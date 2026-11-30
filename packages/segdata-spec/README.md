@@ -171,7 +171,7 @@ Data, cache and publish problems raise a subclass of `errors.SegdataError`. A mi
 | `ObjectExists` | A write-once staged file exists with different bytes. |
 | `SchemaValidationError` | A table fails its schema, the cross-table rules or the taxonomy rules. `resize.scale_points`, and `open_version` with a resize spec, find a point whose `image_id` is absent from `images`. Also a `ValueError`. |
 | `PinMismatch` | A manifest's sha256 differs from its pin, or a feature-set manifest differs from its sha256 or records another dataset manifest sha256. |
-| `ManifestNotFound` | A pinned manifest is absent from the bucket (`sync`, `sync_tables`, `check_published_manifest`); the message is its `s3://` URI. Also a parent manifest is in none of the `parent_dirs` given to `stage_dataset`. |
+| `ManifestNotFound` | A pinned manifest is absent from the bucket (`sync`, `sync_tables`, `sync_feature_set`, `check_published_manifest`); the message is its `s3://` URI. Also a parent manifest is in none of the `parent_dirs` given to `stage_dataset`. |
 | `ChecksumMismatch` | A table, feature index, feature file, image or mask differs from its recorded checksum or size, or a cached resized output's header pixel size differs from the expected size or cannot be read. |
 | `ImageChanged` | An image or feature file no longer matches its recorded ETag. |
 | `ImageMissing` | An image or mask is absent. |
