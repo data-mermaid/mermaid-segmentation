@@ -137,11 +137,12 @@ def evaluate_val_loss(
 
     Raises:
         ValueError: No dataset of ``section`` has a ``split`` block, or a file the bundle
-            metadata lists for ``label_space/`` is missing or differs from its sha256.
+            metadata lists for ``label_space/`` is missing or differs from its sha256, or the metadata
+            lacks a label space file or the ``label_space`` key.
     """
     t0 = time.time()
     label_space_dir = Path(bundle.path) / LABEL_SPACE_DIR
-    require_label_space(label_space_dir, bundle.metadata["label_space"])
+    require_label_space(label_space_dir, bundle.metadata.get("label_space", {}))
     cfg = _bundle_config(bundle)
     resolution = bundle.input_size[0]
     cfg.run_name = name

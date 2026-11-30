@@ -18,6 +18,7 @@ import torch
 from safetensors.torch import save_file
 
 from mermaidseg.data.config import TAXONOMY_NAME
+from mermaidseg.dataset_reconciliation.label_space import LABEL_SPACE_FILES
 from mermaidseg.inference.bundle import (
     MODEL_JSON,
     SCHEMA_VERSION,
@@ -37,7 +38,7 @@ from segdata_spec.sync import check_published_manifest
 LABEL_SPACE_DIR = "label_space"
 
 # Sections that must not change when a run resumes into an existing sidecar.
-_CONTRACT_KEYS = ("architecture", "id2label", "concept_id2name", "preprocessing")
+_CONTRACT_KEYS = ("architecture", "id2label", "concept_id2name", "preprocessing", "label_space")
 
 
 def _jsonable(value: Any) -> Any:
@@ -118,8 +119,8 @@ def write_sidecar(
     """Write ``model.json`` atomically into ``run_dir`` and return its path.
 
     ``label_space`` maps each file of the run's label space copy to its sha256. An existing
-    sidecar must carry the same architecture, id2label, concept_id2name and preprocessing; its
-    label_space and lineage are replaced.
+    sidecar must carry the same architecture, id2label, concept_id2name, preprocessing and
+    label_space; only its lineage is replaced.
 
     Raises:
         ValueError: The existing sidecar differs; the message names the differing keys.
@@ -198,7 +199,13 @@ def _require_empty_out_dir(out_dir: Path) -> None:
 
 
 def require_label_space(source: Path, listed: Mapping[str, str]) -> None:
-    """Raise ValueError unless ``source`` holds every file of ``listed`` with its sha256."""
+    """Raise ValueError unless ``listed`` names every label space file and ``source`` holds each with its sha256.
+
+    Names beyond ``LABEL_SPACE_FILES``, such as ``acknowledged.csv``, are allowed and checked too.
+    """
+    lacking = [name for name in LABEL_SPACE_FILES if name not in listed]
+    if lacking:
+        raise ValueError(f"the label space listed in {MODEL_JSON} lacks {lacking}")
     for name, expected in listed.items():
         path = source / name
         if name != Path(name).name or not path.is_file():

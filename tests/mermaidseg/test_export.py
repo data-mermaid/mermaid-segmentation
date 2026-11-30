@@ -13,7 +13,7 @@ import torch
 from botocore.exceptions import ClientError
 from safetensors.torch import load_file, save_file
 
-from mermaidseg.export import _untied_cpu_state, write_sidecar
+from mermaidseg.export import _untied_cpu_state, require_label_space, write_sidecar
 from mermaidseg.inference.bundle import MODEL_JSON, WEIGHTS
 from tests.mermaidseg.conftest import (
     DS_A,
@@ -92,6 +92,7 @@ def test_resume_with_the_same_contract_refreshes_the_lineage(tmp_path: Path):
     [
         ({"id2label": {0: "ignore", 1: "sand"}}, "id2label"),
         ({"model_class": "Other"}, "architecture"),
+        ({"label_space": {"classes.csv": "aa", "concepts.csv": "cc"}}, "label_space"),
     ],
 )
 def test_resume_with_a_different_contract_names_the_differing_key(tmp_path, override, key):
@@ -100,6 +101,25 @@ def test_resume_with_a_different_contract_names_the_differing_key(tmp_path, over
     with pytest.raises(ValueError, match=key):
         write_sidecar(tmp_path, **_sidecar_kwargs(**override))
     assert (tmp_path / MODEL_JSON).read_text() == before
+
+
+@pytest.mark.parametrize(
+    ("listed", "missing"),
+    [
+        ({}, ["classes.csv", "concepts.csv", "source_labels.csv", "label_space.meta.yaml"]),
+        (
+            {"classes.csv": "a", "concepts.csv": "b", "label_space.meta.yaml": "c"},
+            ["source_labels.csv"],
+        ),
+    ],
+    ids=["empty", "one-missing"],
+)
+def test_require_label_space_refuses_a_listing_that_lacks_a_label_space_file(
+    tmp_path, listed, missing
+):
+    with pytest.raises(ValueError, match=rf"{MODEL_JSON} lacks") as info:
+        require_label_space(tmp_path, listed)
+    assert str(info.value).endswith(f"lacks {missing}")
 
 
 def test_bundle_directory_holds_the_sidecar_weights_and_label_space(deployable, tmp_path):
