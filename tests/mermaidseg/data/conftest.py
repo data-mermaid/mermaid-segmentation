@@ -38,6 +38,7 @@ from segdata_spec.schema import (
     LABEL_COUNTS_SCHEMA,
     LABELS_SCHEMA,
     POINTS_SCHEMA,
+    TaxonomyTables,
     conform,
     validate_dataset_tables,
 )
@@ -355,16 +356,16 @@ def publish_taxonomy_version(
         bucket=DATASET_BUCKET,
         name="mermaid-benthic",
         version=version,
-        tables={
-            "benthic_attributes.parquet": (
+        tables=TaxonomyTables(
+            benthic_attributes=(
                 benthic_attributes
                 if benthic_attributes is not None
                 else pa.table(
                     {"id": ["1", "2"], "name": ["Hard coral", "Acropora"], "parent_id": [None, "1"]}
                 )
             ),
-            "growth_forms.parquet": pa.table({"id": ["9"], "name": ["Branching"]}),
-        },
+            growth_forms=pa.table({"id": ["9"], "name": ["Branching"]}),
+        ),
         etl_package="segdata-etl",
         etl_command="segdata taxonomy",
         source=SourceInfo(type="test", uri="s3://src/", revision="r1"),

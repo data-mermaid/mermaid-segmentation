@@ -6,6 +6,7 @@ from segdata_spec.schema import (
     DATASET_TABLES,
     IMAGES_SCHEMA,
     POINTS_SCHEMA,
+    DatasetTables,
     conform,
     validate_dataset_tables,
     validate_taxonomy_tables,
@@ -196,3 +197,26 @@ def test_a_valid_taxonomy_tree_is_accepted():
 def test_invalid_taxonomy_tables_are_rejected(tables, match):
     with pytest.raises(SchemaValidationError, match=match):
         validate_taxonomy_tables(tables)
+
+
+@pytest.mark.parametrize(
+    ("with_points", "expected"),
+    [
+        (False, ["images.parquet", "labels.parquet", "stats/label_counts.parquet"]),
+        (
+            True,
+            ["images.parquet", "points.parquet", "labels.parquet", "stats/label_counts.parquet"],
+        ),
+    ],
+    ids=["without-points", "with-points"],
+)
+def test_dataset_tables_by_file_name_keys(with_points, expected):
+    tables = _tables(points=with_points)
+    dataset = DatasetTables(
+        images=tables["images.parquet"],
+        labels=tables["labels.parquet"],
+        label_counts=tables["stats/label_counts.parquet"],
+        points=tables.get("points.parquet"),
+    )
+
+    assert list(dataset.by_file_name()) == expected

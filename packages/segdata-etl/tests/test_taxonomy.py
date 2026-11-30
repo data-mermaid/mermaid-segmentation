@@ -82,12 +82,11 @@ def _routes() -> dict[str, _Response]:
 def test_fetch_follows_next_and_maps_parent_and_growth_forms() -> None:
     session = FakeSession(_routes())
     tables = taxonomy.fetch_taxonomy(session, BASE)  # type: ignore[arg-type]
-    assert list(tables) == ["benthic_attributes.parquet", "growth_forms.parquet"]
-    assert tables["benthic_attributes.parquet"].to_pylist() == [
+    assert tables.benthic_attributes.to_pylist() == [
         {"id": "a1", "name": "Hard coral", "parent_id": None},
         {"id": "b2", "name": "Acropora", "parent_id": "a1"},
     ]
-    assert tables["growth_forms.parquet"].to_pylist() == [
+    assert tables.growth_forms.to_pylist() == [
         {"id": "g1", "name": "Branching"},
         {"id": "g2", "name": "Massive"},
     ]

@@ -13,8 +13,6 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
-import pyarrow as pa
-
 from segdata_etl.common.copy_plan import StagedFile, write_copies, write_uploads
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable
@@ -28,6 +26,7 @@ from segdata_spec.manifest import (
     SourceInfo,
     TaxonomyManifest,
 )
+from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_dataset, stage_taxonomy
 
 logger = logging.getLogger(__name__)
@@ -118,7 +117,7 @@ def stage_version(
     client: Any,
     dataset: str,
     kind: Literal["points", "dense"],
-    tables: Mapping[str, pa.Table],
+    tables: DatasetTables,
     image_store: ImageStore,
     etl_command: str,
     source: SourceInfo,
@@ -179,7 +178,7 @@ def stage_taxonomy_version(
     repo: Publishable,
     client: Any,
     name: str,
-    tables: Mapping[str, pa.Table],
+    tables: TaxonomyTables,
     etl_command: str,
     source: SourceInfo,
 ) -> StagedVersion:
@@ -188,7 +187,7 @@ def stage_taxonomy_version(
     The version is the first free name against ``stage_dir`` and the bucket (``client``).
 
     Raises:
-        SchemaValidationError: A table is missing, unknown or fails its schema, ids repeat in a
+        SchemaValidationError: A table fails its schema, ids repeat in a
             table, a ``parent_id`` is not a benthic attribute id, or the parent graph holds a cycle.
         PublishRefused: The tree is dirty or unpushed, or the version is already staged.
         ObjectExists: A staged table exists with other bytes.

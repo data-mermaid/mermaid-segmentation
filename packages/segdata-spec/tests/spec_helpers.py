@@ -25,6 +25,7 @@ from segdata_spec.manifest import (
     Pin,
     SourceInfo,
 )
+from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_dataset, stage_feature_set, stage_taxonomy
 
 
@@ -243,8 +244,19 @@ def publish_version(
             )
     for image_id, data in (masks or {}).items():
         client.put(image_store.bucket, f"{image_store.prefix}{image_id}.png", data)
-    tables = {
-        "images.parquet": _images_table(
+    points_table = None
+    if points is not None:
+        points_table = pa.table(
+            {
+                "image_id": [p[0] for p in points],
+                "row": [p[1] for p in points],
+                "col": [p[2] for p in points],
+                "label_id": [p[3] for p in points],
+                "annotator": ["default"] * len(points),
+            }
+        )
+    tables = DatasetTables(
+        images=_images_table(
             images,
             etags,
             masks,
@@ -254,7 +266,7 @@ def publish_version(
             media_types or {},
             source_names or {},
         ),
-        "labels.parquet": pa.table(
+        labels=pa.table(
             {
                 "label_id": [5, 6],
                 "name": ["x", "y"],
@@ -264,18 +276,9 @@ def publish_version(
                 "mapping_source": ["curated", "curated"],
             }
         ),
-        "stats/label_counts.parquet": pa.table({"image_id": ["a"], "label_id": [5], "n": [1]}),
-    }
-    if points is not None:
-        tables["points.parquet"] = pa.table(
-            {
-                "image_id": [p[0] for p in points],
-                "row": [p[1] for p in points],
-                "col": [p[2] for p in points],
-                "label_id": [p[3] for p in points],
-                "annotator": ["default"] * len(points),
-            }
-        )
+        label_counts=pa.table({"image_id": ["a"], "label_id": [5], "n": [1]}),
+        points=points_table,
+    )
     stage_dir = tmp_path / "fixture-stage"
     manifest, sha = stage_dataset(
         stage_dir,
@@ -305,12 +308,12 @@ def publish_taxonomy_version(client: FakeS3, tmp_path: Path) -> Pin:
         bucket=BUCKET,
         name="mermaid-benthic",
         version=TAX_VERSION,
-        tables={
-            "benthic_attributes.parquet": pa.table(
+        tables=TaxonomyTables(
+            benthic_attributes=pa.table(
                 {"id": ["1", "2"], "name": ["Hard coral", "Acropora"], "parent_id": [None, "1"]}
             ),
-            "growth_forms.parquet": pa.table({"id": ["9"], "name": ["Branching"]}),
-        },
+            growth_forms=pa.table({"id": ["9"], "name": ["Branching"]}),
+        ),
         etl_package="segdata-etl",
         etl_command="segdata taxonomy",
         source=SOURCE,

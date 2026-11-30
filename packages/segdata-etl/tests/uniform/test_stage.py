@@ -20,6 +20,7 @@ from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ManifestNotFound
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import ImageStore, ParentRef, SourceInfo
+from segdata_spec.schema import DatasetTables
 
 GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
 SOURCE = SourceInfo(type="test", uri="s3://src/", revision="r1")
@@ -37,7 +38,7 @@ class _Clock(datetime):
         )
 
 
-def _tables() -> dict[str, pa.Table]:
+def _tables() -> DatasetTables:
     images = pa.table(
         {
             "image_id": ["a"],
@@ -78,12 +79,7 @@ def _tables() -> dict[str, pa.Table]:
         }
     )
     counts = pa.table({"image_id": ["a"], "label_id": [1], "n": [1]})
-    return {
-        "images.parquet": images,
-        "points.parquet": points,
-        "labels.parquet": labels,
-        "stats/label_counts.parquet": counts,
-    }
+    return DatasetTables(images=images, points=points, labels=labels, label_counts=counts)
 
 
 def _stage(
@@ -91,7 +87,7 @@ def _stage(
     repo_root: Path,
     *,
     client: Any = None,
-    tables: dict[str, pa.Table] | None = None,
+    tables: DatasetTables | None = None,
     **kwargs,
 ):
     return stage_version(

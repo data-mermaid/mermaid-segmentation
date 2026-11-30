@@ -13,7 +13,6 @@ import pandas as pd
 from segdata_etl.common import versions
 from segdata_etl.datasets import external
 from segdata_etl.label_maps.curated import curated_source
-from segdata_spec.schema import LABEL_COUNTS_TABLE, LABELS_TABLE, POINTS_TABLE
 
 DATASET = "pacific_labeled_corals"
 ANNOTATORS = ("archived", "host", *(f"visitor{i}" for i in range(1, 6)))
@@ -134,11 +133,9 @@ def run(args: argparse.Namespace, client: Any) -> int:
     return external.publish_version(
         dataset=DATASET,
         kind="points",
-        tables={
-            POINTS_TABLE: points,
-            LABELS_TABLE: labels,
-            LABEL_COUNTS_TABLE: versions.count_labels(points),
-        },
+        points=points,
+        labels=labels,
+        label_counts=versions.count_labels(points),
         source=source,
         label_mapping=external.label_mapping_record(
             labels, curated_source(DATASET), git_sha=repo.git.sha

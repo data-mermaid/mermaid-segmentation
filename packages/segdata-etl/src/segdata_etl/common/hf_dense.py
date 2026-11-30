@@ -40,11 +40,9 @@ from segdata_spec.manifest import ImageStore, LabelMapping, SourceInfo
 from segdata_spec.s3 import crc64nvme_b64
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
-    IMAGES_TABLE,
     LABEL_COUNTS_SCHEMA,
-    LABEL_COUNTS_TABLE,
     LABELS_SCHEMA,
-    LABELS_TABLE,
+    DatasetTables,
 )
 
 logger = logging.getLogger(__name__)
@@ -362,11 +360,11 @@ def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int
         client=client,
         dataset=source.dataset,
         kind="dense",
-        tables={
-            IMAGES_TABLE: pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
-            LABELS_TABLE: labels,
-            LABEL_COUNTS_TABLE: label_counts_table(out.counts),
-        },
+        tables=DatasetTables(
+            images=pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
+            labels=labels,
+            label_counts=label_counts_table(out.counts),
+        ),
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix=source.image_prefix, owner="segdata"),
         etl_command=_command_line(source, args),
         source=SourceInfo(

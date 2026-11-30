@@ -30,6 +30,7 @@ from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import Manifest, Pin, SourceInfo
 from segdata_spec.read import DatasetVersion, open_version
+from segdata_spec.schema import TaxonomyTables
 from segdata_spec.stage import stage_taxonomy
 from segdata_spec.sync import write_sync_marker
 
@@ -76,16 +77,16 @@ def mask_png(values: np.ndarray) -> bytes:
 
 def publish_fixture_taxonomy(client: Any, repo: Path) -> str:
     """Stage a three-attribute taxonomy and copy it into ``client``'s dataset bucket; return its sha256."""
-    tables = {
-        "benthic_attributes.parquet": pa.table(
+    tables = TaxonomyTables(
+        benthic_attributes=pa.table(
             {
                 "id": ["ba-acro", "ba-sand", "ba-hc"],
                 "name": ["Acropora", "Sand", "Hard coral"],
                 "parent_id": [None, None, None],
             }
         ),
-        "growth_forms.parquet": pa.table({"id": ["g1"], "name": ["Branching"]}),
-    }
+        growth_forms=pa.table({"id": ["g1"], "name": ["Branching"]}),
+    )
     stage_dir = repo.parent / "taxonomy-stage"
     _, sha = stage_taxonomy(
         stage_dir,

@@ -193,7 +193,7 @@ def _build(
 def test_images_keep_annotated_images_with_dimensions(source: RecordingS3, tmp_path: Path) -> None:
     result = _build(source, tmp_path)
 
-    images = result.tables["images.parquet"].to_pylist()
+    images = result.tables.images.to_pylist()
     assert [
         {k: row[k] for k in ("image_id", "group", "key", "media_type", "width", "height")}
         for row in images
@@ -236,7 +236,7 @@ def test_a_multipart_original_is_read_whole_for_its_single_part_copy_values(
 
     result = _build(source, tmp_path)
 
-    row = result.tables["images.parquet"].to_pylist()[0]
+    row = result.tables.images.to_pylist()[0]
     assert (row["etag"], row["crc64nvme"], row["source_fingerprint"]) == (
         md5_hex(JPEG),
         crc64nvme(JPEG),
@@ -248,7 +248,7 @@ def test_a_multipart_original_is_read_whole_for_its_single_part_copy_values(
 def test_points_keep_original_row_col_of_kept_images(source: RecordingS3, tmp_path: Path) -> None:
     result = _build(source, tmp_path)
 
-    assert result.tables["points.parquet"].to_pylist() == [
+    assert result.tables.points.to_pylist() == [
         {"image_id": "10", "row": 5, "col": 7, "label_id": 100, "annotator": "default"},
         {"image_id": "10", "row": 8, "col": 9, "label_id": 100, "annotator": "default"},
         {"image_id": "10", "row": 1500, "col": 2900, "label_id": 200, "annotator": "default"},
@@ -296,7 +296,7 @@ def test_parent_rows_matching_the_listed_etag_are_reused_without_any_request(
 
     result = _build(source, tmp_path, parent_images=parent)
 
-    images = {row["image_id"]: row for row in result.tables["images.parquet"].to_pylist()}
+    images = {row["image_id"]: row for row in result.tables.images.to_pylist()}
     assert (images["10"]["etag"], images["10"]["size"], images["10"]["crc64nvme"]) == (
         "parent-etag",
         99,
@@ -316,7 +316,7 @@ def test_carried_rows_keep_the_parents_media_type_unsniffed(
 
     result = _build(source, tmp_path, parent_images=parent)
 
-    images = {row["image_id"]: row for row in result.tables["images.parquet"].to_pylist()}
+    images = {row["image_id"]: row for row in result.tables.images.to_pylist()}
     assert (images["20"]["media_type"], images["20"]["key"]) == ("image/png", "s2/20.png")
     assert result.dropped["unsupported_format"] == 0
 
@@ -364,12 +364,11 @@ def test_an_unlisted_image_the_parent_holds_keeps_the_parents_row_and_points_unt
 
     result = _build(source, tmp_path, _build_with_unlisted_image(), parent)
 
-    images = {row["image_id"]: row for row in result.tables["images.parquet"].to_pylist()}
+    images = {row["image_id"]: row for row in result.tables.images.to_pylist()}
     assert list(images) == ["10", "20", "30"]
     assert images["30"] == CARRIED_ROW
     assert ("30", 4, 5, 200) in [
-        (p["image_id"], p["row"], p["col"], p["label_id"])
-        for p in result.tables["points.parquet"].to_pylist()
+        (p["image_id"], p["row"], p["col"], p["label_id"]) for p in result.tables.points.to_pylist()
     ]
     assert (result.dropped["carried_from_parent"], result.dropped["source_missing"]) == (1, 0)
     assert result.carried == {"30"}
@@ -384,11 +383,10 @@ def test_a_not_found_build_row_the_parent_holds_is_carried_with_its_points(
 
     result = _build(source, tmp_path, build, _parent_holding(CARRIED_ROW))
 
-    images = {row["image_id"]: row for row in result.tables["images.parquet"].to_pylist()}
+    images = {row["image_id"]: row for row in result.tables.images.to_pylist()}
     assert images["30"] == CARRIED_ROW
     assert ("30", 4, 5, 200) in [
-        (p["image_id"], p["row"], p["col"], p["label_id"])
-        for p in result.tables["points.parquet"].to_pylist()
+        (p["image_id"], p["row"], p["col"], p["label_id"]) for p in result.tables.points.to_pylist()
     ]
     assert (result.dropped["carried_from_parent"], result.dropped["source_missing"]) == (1, 0)
     assert result.dropped["no_dimensions"] == 1  # image 21, which the parent lacks
@@ -404,7 +402,7 @@ def test_a_not_found_build_row_the_parent_lacks_is_dropped_as_no_dimensions(
 
     result = _build(source, tmp_path, build, _parent_holding(other))
 
-    assert "30" not in result.tables["images.parquet"].column("image_id").to_pylist()
+    assert "30" not in result.tables.images.column("image_id").to_pylist()
     assert result.dropped["no_dimensions"] == 2
     assert result.dropped["carried_from_parent"] == 0
 
@@ -506,7 +504,7 @@ def test_an_unannotated_not_found_image_the_parent_holds_is_not_carried(
 
     result = _build(source, tmp_path, build, _parent_holding(CARRIED_ROW))
 
-    assert "30" not in result.tables["images.parquet"].column("image_id").to_pylist()
+    assert "30" not in result.tables.images.column("image_id").to_pylist()
     assert result.dropped["no_dimensions"] == 2  # images 21 and 30
     assert result.dropped["carried_from_parent"] == 0
     assert result.carried == frozenset()
@@ -525,8 +523,8 @@ def test_only_the_parent_rows_of_carried_ids_join_the_images(
         _parent_holding(listed_10, CARRIED_ROW, stranger),
     )
 
-    assert result.tables["images.parquet"].column("image_id").to_pylist() == ["10", "20", "30"]
-    assert "99" not in result.tables["points.parquet"].column("image_id").to_pylist()
+    assert result.tables.images.column("image_id").to_pylist() == ["10", "20", "30"]
+    assert "99" not in result.tables.points.column("image_id").to_pylist()
 
 
 def test_an_unlisted_image_the_parent_lacks_is_still_source_missing(
@@ -536,8 +534,8 @@ def test_an_unlisted_image_the_parent_lacks_is_still_source_missing(
 
     result = _build(source, tmp_path, _build_with_unlisted_image(), _parent_holding(other))
 
-    assert result.tables["images.parquet"].column("image_id").to_pylist() == ["10", "20"]
-    assert "30" not in result.tables["points.parquet"].column("image_id").to_pylist()
+    assert result.tables.images.column("image_id").to_pylist() == ["10", "20"]
+    assert "30" not in result.tables.points.column("image_id").to_pylist()
     assert (result.dropped["carried_from_parent"], result.dropped["source_missing"]) == (0, 1)
 
 
@@ -553,7 +551,7 @@ def test_annotations_without_an_image_row_are_counted_and_dropped(
 
     result = _build(source, tmp_path, build)
 
-    assert "99" not in result.tables["points.parquet"].column("image_id").to_pylist()
+    assert "99" not in result.tables.points.column("image_id").to_pylist()
     assert result.dropped["annotations_without_image"] == 1
 
 
@@ -564,8 +562,8 @@ def test_a_missing_source_original_drops_the_image_and_its_points(
 
     result = _build(source, tmp_path)
 
-    assert result.tables["images.parquet"].column("image_id").to_pylist() == ["10"]
-    assert set(result.tables["points.parquet"].column("image_id").to_pylist()) == {"10"}
+    assert result.tables.images.column("image_id").to_pylist() == ["10"]
+    assert set(result.tables.points.column("image_id").to_pylist()) == {"10"}
     assert result.dropped["source_missing"] == 1
     assert "carried_from_parent" not in result.dropped
 
@@ -582,7 +580,7 @@ def test_a_pil_fallback_jpeg_without_a_sof_is_kept_with_the_build_runs_dimension
 
     result = _build(source, tmp_path, build)
 
-    row = result.tables["images.parquet"].to_pylist()[0]
+    row = result.tables.images.to_pylist()[0]
     assert (row["image_id"], row["media_type"], row["width"], row["height"]) == (
         "10",
         "image/jpeg",
@@ -603,7 +601,7 @@ def test_a_whole_read_pil_fallback_jpeg_without_a_sof_is_kept_with_facts_from_it
 
     result = _build(source, tmp_path, build)
 
-    row = result.tables["images.parquet"].to_pylist()[0]
+    row = result.tables.images.to_pylist()[0]
     assert (row["image_id"], row["width"], row["height"]) == ("10", 3000, 2000)
     assert (row["etag"], row["size"], row["crc64nvme"]) == (
         md5_hex(NO_SOF_JPEG),
@@ -622,7 +620,7 @@ def test_a_missing_image_list_leaves_source_names_null_and_is_counted(
     with caplog.at_level("WARNING", logger=raw.__name__):
         result = _build(source, tmp_path)
 
-    images = result.tables["images.parquet"].to_pylist()
+    images = result.tables.images.to_pylist()
     assert [(row["image_id"], row["source_name"]) for row in images] == [
         ("10", "a.jpg"),
         ("20", None),
@@ -643,7 +641,7 @@ def test_an_image_absent_from_its_image_list_keeps_a_null_name_and_is_counted(
     with caplog.at_level("WARNING", logger=raw.__name__):
         result = _build(source, tmp_path)
 
-    images = result.tables["images.parquet"].to_pylist()
+    images = result.tables.images.to_pylist()
     assert [(row["image_id"], row["source_name"]) for row in images] == [
         ("10", "a.jpg"),
         ("20", None),
@@ -666,8 +664,8 @@ def test_an_original_neither_jpeg_nor_png_drops_the_image_and_its_points(
 
     result = _build(source, tmp_path, build)
 
-    assert result.tables["images.parquet"].column("image_id").to_pylist() == [kept]
-    assert set(result.tables["points.parquet"].column("image_id").to_pylist()) == {kept}
+    assert result.tables.images.column("image_id").to_pylist() == [kept]
+    assert set(result.tables.points.column("image_id").to_pylist()) == {kept}
     assert result.dropped["unsupported_format"] == 1
 
 
@@ -710,7 +708,7 @@ def test_a_checkpointed_row_whose_source_changed_is_probed_again(
     result = _build(source, tmp_path)
 
     assert source.image_heads() == [_key(1, "10")]
-    row = result.tables["images.parquet"].to_pylist()[0]
+    row = result.tables.images.to_pylist()[0]
     assert (row["etag"], row["crc64nvme"]) == (md5_hex(changed), crc64nvme(changed))
 
 

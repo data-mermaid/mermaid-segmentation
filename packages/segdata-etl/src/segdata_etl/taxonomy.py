@@ -21,9 +21,8 @@ from segdata_spec.git import publishable_repo
 from segdata_spec.manifest import SourceInfo
 from segdata_spec.schema import (
     BENTHIC_ATTRIBUTES_SCHEMA,
-    BENTHIC_ATTRIBUTES_TABLE,
     GROWTH_FORMS_SCHEMA,
-    GROWTH_FORMS_TABLE,
+    TaxonomyTables,
     conform,
 )
 from segdata_spec.taxonomy import TAXONOMY_NAME
@@ -76,9 +75,7 @@ def _table(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
     return conform(pa.Table.from_pylist(rows, schema=schema), schema).sort_by("id")
 
 
-def fetch_taxonomy(
-    session: requests.Session, base_url: str = DEFAULT_BASE_URL
-) -> dict[str, pa.Table]:
+def fetch_taxonomy(session: requests.Session, base_url: str = DEFAULT_BASE_URL) -> TaxonomyTables:
     """Fetch the benthic attributes and growth forms, sorted by id.
 
     Raises:
@@ -89,7 +86,7 @@ def fetch_taxonomy(
     """
     attributes = _table(_fetch_attributes(session, base_url), BENTHIC_ATTRIBUTES_SCHEMA)
     growth_forms = _table(_fetch_growth_forms(session, base_url), GROWTH_FORMS_SCHEMA)
-    return {BENTHIC_ATTRIBUTES_TABLE: attributes, GROWTH_FORMS_TABLE: growth_forms}
+    return TaxonomyTables(benthic_attributes=attributes, growth_forms=growth_forms)
 
 
 def _command_line(args: argparse.Namespace) -> str:
@@ -99,9 +96,7 @@ def _command_line(args: argparse.Namespace) -> str:
     return shlex.join(parts)
 
 
-def _fetch_source(
-    session: requests.Session, base_url: str
-) -> tuple[dict[str, pa.Table], SourceInfo]:
+def _fetch_source(session: requests.Session, base_url: str) -> tuple[TaxonomyTables, SourceInfo]:
     fetched_at = datetime.now(UTC).isoformat()
     tables = fetch_taxonomy(session, base_url)
     return tables, SourceInfo(type="mermaid-api", uri=base_url, revision=fetched_at)

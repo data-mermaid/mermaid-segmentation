@@ -21,7 +21,7 @@ from segdata_etl.common.s3_objects import SourceChanged
 from segdata_etl.datasets import external
 from segdata_etl.label_maps.curated import curated_source
 from segdata_spec.s3 import is_precondition_failed
-from segdata_spec.schema import LABEL_COUNTS_SCHEMA, LABEL_COUNTS_TABLE, LABELS_TABLE
+from segdata_spec.schema import LABEL_COUNTS_SCHEMA
 
 DATASET = "benthos_yuval"
 _IMAGES_FOLDER = "images"
@@ -220,10 +220,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
     return external.publish_version(
         dataset=DATASET,
         kind="dense",
-        tables={
-            LABELS_TABLE: labels,
-            LABEL_COUNTS_TABLE: _mask_label_counts(stats),
-        },
+        labels=labels,
+        label_counts=_mask_label_counts(stats),
         source=source,
         label_mapping=external.label_mapping_record(
             labels, curated_source(DATASET), git_sha=repo.git.sha

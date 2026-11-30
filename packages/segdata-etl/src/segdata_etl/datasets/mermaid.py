@@ -55,11 +55,10 @@ from segdata_spec.schema import (
     IMAGES_SCHEMA,
     IMAGES_TABLE,
     LABEL_COUNTS_SCHEMA,
-    LABEL_COUNTS_TABLE,
     LABELS_SCHEMA,
     LABELS_TABLE,
     POINTS_SCHEMA,
-    POINTS_TABLE,
+    DatasetTables,
 )
 
 logger = logging.getLogger(__name__)
@@ -478,12 +477,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
         client=client,
         dataset=DATASET,
         kind="points",
-        tables={
-            IMAGES_TABLE: images,
-            POINTS_TABLE: points,
-            LABELS_TABLE: labels_table(pairs),
-            LABEL_COUNTS_TABLE: label_counts_table(labelled),
-        },
+        tables=DatasetTables(
+            images=images,
+            points=points,
+            labels=labels_table(pairs),
+            label_counts=label_counts_table(labelled),
+        ),
         image_store=IMAGE_STORE,
         etl_command=_command_line(args),
         source=SourceInfo(

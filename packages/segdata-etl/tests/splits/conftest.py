@@ -16,6 +16,7 @@ from s3_fake import FakeS3
 
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import ImageStore, ParentRef, Pin, SourceInfo
+from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_dataset, stage_taxonomy
 
 BUCKET = "seg-bucket"
@@ -111,9 +112,9 @@ class FixtureCache:
             dataset=name,
             version=version,
             kind="points",
-            tables={
-                "images.parquet": images,
-                "points.parquet": pa.table(
+            tables=DatasetTables(
+                images=images,
+                points=pa.table(
                     {
                         "image_id": pa.array([], pa.string()),
                         "row": pa.array([], pa.int32()),
@@ -122,11 +123,9 @@ class FixtureCache:
                         "annotator": pa.array([], pa.string()),
                     }
                 ),
-                "labels.parquet": labels if labels is not None else labels_table([]),
-                "stats/label_counts.parquet": (
-                    label_counts if label_counts is not None else label_counts_table([])
-                ),
-            },
+                labels=labels if labels is not None else labels_table([]),
+                label_counts=(label_counts if label_counts is not None else label_counts_table([])),
+            ),
             image_store=STORE,
             etl_package="segdata-etl",
             etl_command="test",
@@ -142,10 +141,10 @@ class FixtureCache:
             bucket=BUCKET,
             name="mermaid-benthic",
             version=version,
-            tables={
-                "benthic_attributes.parquet": benthic_attributes,
-                "growth_forms.parquet": pa.table({"id": ["9"], "name": ["Branching"]}),
-            },
+            tables=TaxonomyTables(
+                benthic_attributes=benthic_attributes,
+                growth_forms=pa.table({"id": ["9"], "name": ["Branching"]}),
+            ),
             etl_package="segdata-etl",
             etl_command="test",
             source=SOURCE,

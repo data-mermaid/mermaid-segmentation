@@ -13,6 +13,7 @@ from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ChecksumMismatch, PublishRefused
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import SourceInfo
+from segdata_spec.schema import TaxonomyTables
 from segdata_spec.stage import stage_taxonomy
 
 NAME = "mermaid-benthic"
@@ -32,12 +33,12 @@ def stage(tmp_path: Path) -> Path:
         bucket=DATASET_BUCKET,
         name=NAME,
         version=VERSION,
-        tables={
-            "benthic_attributes.parquet": pa.table(
+        tables=TaxonomyTables(
+            benthic_attributes=pa.table(
                 {"id": ["1", "2"], "name": ["Hard coral", "Acropora"], "parent_id": [None, "1"]}
             ),
-            "growth_forms.parquet": pa.table({"id": ["9"], "name": ["Branching"]}),
-        },
+            growth_forms=pa.table({"id": ["9"], "name": ["Branching"]}),
+        ),
         etl_package="segdata-etl",
         etl_command="segdata taxonomy",
         source=SourceInfo(type="test", uri="https://api.test", revision="r1"),

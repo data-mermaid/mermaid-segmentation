@@ -23,7 +23,6 @@ from segdata_spec.errors import (
     ObjectExists,
     PinMismatch,
     PublishRefused,
-    SchemaValidationError,
 )
 from segdata_spec.features import check_index, extractor_identity, feature_store_name
 from segdata_spec.git import Publishable, refuse_unpublished
@@ -61,6 +60,8 @@ from segdata_spec.schema import (
     POINTS_SCHEMA,
     POINTS_TABLE,
     TAXONOMY_TABLES,
+    DatasetTables,
+    TaxonomyTables,
     conform,
     validate_dataset_tables,
     validate_taxonomy_tables,
@@ -77,9 +78,6 @@ def table_bytes(table: pa.Table) -> bytes:
 def _conform_all(
     tables: Mapping[str, pa.Table], schemas: Mapping[str, pa.Schema]
 ) -> dict[str, pa.Table]:
-    unknown = sorted(set(tables) - set(schemas))
-    if unknown:
-        raise SchemaValidationError(f"unknown table names: {unknown}")
     return {name: conform(table, schemas[name]) for name, table in tables.items()}
 
 
@@ -271,7 +269,7 @@ def stage_dataset(
     dataset: str,
     version: str,
     kind: Literal["points", "dense"],
-    tables: Mapping[str, pa.Table],
+    tables: DatasetTables,
     image_store: ImageStore,
     etl_package: str,
     etl_command: str,
@@ -296,7 +294,7 @@ def stage_dataset(
         ChecksumMismatch: A parent table differs from the parent manifest.
         ObjectExists: A staged table already exists with different bytes; the manifest is then not written.
     """
-    conformed = _conform_all(tables, DATASET_TABLES)
+    conformed = _conform_all(tables.by_file_name(), DATASET_TABLES)
     validate_dataset_tables(kind, conformed)
     blobs = {name: table_bytes(table) for name, table in conformed.items()}
     version_dir = cache_path(stage_dir, bucket, dataset_prefix(dataset, version))
@@ -331,7 +329,7 @@ def stage_taxonomy(
     bucket: str,
     name: str,
     version: str,
-    tables: Mapping[str, pa.Table],
+    tables: TaxonomyTables,
     etl_package: str,
     etl_command: str,
     source: SourceInfo,
@@ -342,15 +340,12 @@ def stage_taxonomy(
     Returns the manifest and its sha256.
 
     Raises:
-        SchemaValidationError: A table is missing, unknown or fails its schema, ids repeat in a
+        SchemaValidationError: A table fails its schema, ids repeat in a
             table, a ``parent_id`` is not a benthic attribute id, or the parent graph holds a cycle.
         PublishRefused: The version is already staged, or ``repo`` is dirty or unpushed.
         ObjectExists: A staged table already exists with different bytes; the manifest is then not written.
     """
-    missing = sorted(set(TAXONOMY_TABLES) - set(tables))
-    if missing:
-        raise SchemaValidationError(f"missing taxonomy tables: {missing}")
-    conformed = _conform_all(tables, TAXONOMY_TABLES)
+    conformed = _conform_all(tables.by_file_name(), TAXONOMY_TABLES)
     validate_taxonomy_tables(conformed)
     blobs = {table_name: table_bytes(table) for table_name, table in conformed.items()}
     version_dir = cache_path(stage_dir, bucket, taxonomy_prefix(name, version))

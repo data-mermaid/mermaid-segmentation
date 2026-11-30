@@ -31,7 +31,7 @@ from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.manifest import ImageStore, LabelMapping, Manifest, ParentRef, Pin, SourceInfo
 from segdata_spec.read import DatasetVersion, open_taxonomy
-from segdata_spec.schema import IMAGES_TABLE, LABEL_COUNTS_TABLE, LABELS_TABLE, POINTS_TABLE
+from segdata_spec.schema import DatasetTables
 from segdata_spec.taxonomy import TAXONOMY_NAME
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ PACKAGED_CONFIG: Traversable = resources.files(__package__) / "data"
 class CuratedVersion:
     """Everything ``stage_dataset`` needs for one curated version besides the store and git."""
 
-    tables: dict[str, pa.Table]
+    tables: DatasetTables
     parents: tuple[ParentRef, ...]
     label_mapping: LabelMapping
     dropped: dict[str, int]
@@ -91,12 +91,12 @@ def build_curated(
         set(growth_forms.column("id").to_pylist()),
     )
     return CuratedVersion(
-        tables={
-            IMAGES_TABLE: curated.images,
-            POINTS_TABLE: curated.points,
-            LABELS_TABLE: labels,
-            LABEL_COUNTS_TABLE: curated.label_counts,
-        },
+        tables=DatasetTables(
+            images=curated.images,
+            points=curated.points,
+            labels=labels,
+            label_counts=curated.label_counts,
+        ),
         parents=(raw_ref,),
         label_mapping=mapping,
         dropped=curated.dropped,

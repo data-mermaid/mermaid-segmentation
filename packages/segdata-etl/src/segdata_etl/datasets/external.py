@@ -59,12 +59,9 @@ from segdata_spec.read import Taxonomy, open_taxonomy
 from segdata_spec.s3 import crc64nvme_b64, norm_etag
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
-    IMAGES_TABLE,
-    LABEL_COUNTS_TABLE,
     LABELS_SCHEMA,
-    LABELS_TABLE,
     POINTS_SCHEMA,
-    POINTS_TABLE,
+    DatasetTables,
 )
 from segdata_spec.sync import require_published_taxonomy, sync
 from segdata_spec.taxonomy import TAXONOMY_NAME, taxonomy_pin
@@ -494,7 +491,9 @@ def publish_version(
     *,
     dataset: str,
     kind: Literal["points", "dense"],
-    tables: Mapping[str, pa.Table],
+    labels: pa.Table,
+    label_counts: pa.Table,
+    points: pa.Table | None = None,
     source: SourceInfo,
     label_mapping: LabelMapping,
     dropped: Mapping[str, int],
@@ -507,7 +506,8 @@ def publish_version(
 ) -> int:
     """Stage a new version and its plans under ``args.stage_dir``; print its version and sha256.
 
-    ``tables`` holds the dataset-specific tables; ``images.parquet`` is built from the probe, and
+    ``labels``, ``label_counts`` and ``points`` (a points dataset only) are the dataset-specific
+    tables; ``images.parquet`` is built from the probe, and
     ``image_unreadable_header`` always joins ``dropped``. Each image is
     planned as a copy from the ingest prefix in ``copies.jsonl``. ``masks`` holds each kept
     image's mask bytes by image id; they are staged and listed in ``uploads.jsonl``.
@@ -526,7 +526,12 @@ def publish_version(
         client=client,
         dataset=dataset,
         kind=kind,
-        tables={IMAGES_TABLE: pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA), **tables},
+        tables=DatasetTables(
+            images=pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA),
+            labels=labels,
+            label_counts=label_counts,
+            points=points,
+        ),
         image_store=versions.image_store(DATASET_BUCKET, dataset),
         etl_command=build_command(dataset, args),
         source=source,
@@ -615,11 +620,9 @@ def build_point_dataset(
     return publish_version(
         dataset=dataset,
         kind="points",
-        tables={
-            POINTS_TABLE: points,
-            LABELS_TABLE: labels,
-            LABEL_COUNTS_TABLE: versions.count_labels(points),
-        },
+        points=points,
+        labels=labels,
+        label_counts=versions.count_labels(points),
         source=inputs.source,
         label_mapping=label_mapping_record(
             labels, curated_source(dataset), git_sha=inputs.repo.git.sha

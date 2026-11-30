@@ -1,4 +1,5 @@
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 
 import pyarrow as pa
@@ -16,6 +17,7 @@ from segdata_spec.errors import (
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.layout import cache_path
 from segdata_spec.manifest import ImageStore, ParentRef, Pin, SourceInfo
+from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import (
     compute_diff,
     read_parent_tables,
@@ -78,15 +80,13 @@ def _points(rows: list[tuple[str, int, int, int]]) -> pa.Table:
 
 def _dataset_tables(
     images: pa.Table | None = None, points: pa.Table | None = None
-) -> dict[str, pa.Table]:
-    return {
-        "images.parquet": images
+) -> DatasetTables:
+    return DatasetTables(
+        images=images
         if images is not None
         else _images([("a", "e1", 10, "g1"), ("b", "e2", 20, "g1"), ("c", "e3", 30, "g2")]),
-        "points.parquet": points
-        if points is not None
-        else _points([("a", 1, 1, 5), ("b", 2, 2, 6)]),
-        "labels.parquet": pa.table(
+        points=points if points is not None else _points([("a", 1, 1, 5), ("b", 2, 2, 6)]),
+        labels=pa.table(
             {
                 "label_id": [5, 6],
                 "name": ["x", "y"],
@@ -96,10 +96,8 @@ def _dataset_tables(
                 "mermaid_growth_form": pa.nulls(2, pa.string()),
             }
         ),
-        "stats/label_counts.parquet": pa.table(
-            {"image_id": ["a", "b"], "label_id": [5, 6], "n": [1, 1]}
-        ),
-    }
+        label_counts=pa.table({"image_id": ["a", "b"], "label_id": [5, 6], "n": [1, 1]}),
+    )
 
 
 @pytest.fixture
@@ -254,7 +252,7 @@ def test_diff_is_taken_against_the_first_parent_only(stage_dir, repo):
     }
 
 
-def _taxonomy_kwargs(repo: Publishable, tables: dict) -> dict:
+def _taxonomy_kwargs(repo: Publishable, tables: TaxonomyTables) -> dict:
     return {
         "bucket": BUCKET,
         "name": "mermaid-benthic",
@@ -267,13 +265,11 @@ def _taxonomy_kwargs(repo: Publishable, tables: dict) -> dict:
     }
 
 
-def _taxonomy_tables() -> dict[str, pa.Table]:
-    return {
-        "benthic_attributes.parquet": pa.table(
-            {"id": ["1"], "name": ["Coral"], "parent_id": [None]}
-        ),
-        "growth_forms.parquet": pa.table({"id": ["2"], "name": ["Branching"]}),
-    }
+def _taxonomy_tables() -> TaxonomyTables:
+    return TaxonomyTables(
+        benthic_attributes=pa.table({"id": ["1"], "name": ["Coral"], "parent_id": [None]}),
+        growth_forms=pa.table({"id": ["2"], "name": ["Branching"]}),
+    )
 
 
 def test_taxonomy_tables_precede_manifest(stage_dir, repo, write_log):
@@ -292,8 +288,8 @@ def test_taxonomy_tables_precede_manifest(stage_dir, repo, write_log):
 
 
 def test_invalid_table_raises_before_any_write(stage_dir, repo):
-    tables = _dataset_tables()
-    tables["labels.parquet"] = tables["labels.parquet"].drop(["name"])
+    original = _dataset_tables()
+    tables = replace(original, labels=original.labels.drop(["name"]))
 
     with pytest.raises(SchemaValidationError):
         _stage(stage_dir, repo, tables=tables)
@@ -302,9 +298,11 @@ def test_invalid_table_raises_before_any_write(stage_dir, repo):
 
 
 def test_a_taxonomy_parent_cycle_raises_before_any_write(stage_dir, repo):
-    tables = _taxonomy_tables()
-    tables["benthic_attributes.parquet"] = pa.table(
-        {"id": ["a", "b"], "name": ["A", "B"], "parent_id": ["b", "a"]}
+    tables = replace(
+        _taxonomy_tables(),
+        benthic_attributes=pa.table(
+            {"id": ["a", "b"], "name": ["A", "B"], "parent_id": ["b", "a"]}
+        ),
     )
 
     with pytest.raises(SchemaValidationError, match="cycle"):
