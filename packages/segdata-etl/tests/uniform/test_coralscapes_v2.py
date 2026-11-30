@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +57,7 @@ def default_shards() -> dict[str, dict[str, Any]]:
 
 
 def build_staged(
-    monkeypatch, tmp_path, *, shards=None, csv=CSV, extra=(), s3=None
+    monkeypatch, tmp_path, *, shards=None, csv=CSV, extra=(), s3=None, stage_name="stage"
 ) -> tuple[Path, str]:
     """Stage a version; return it with the sha256 of the taxonomy manifest it pins.
 
@@ -71,7 +72,7 @@ def build_staged(
     )
     s3 = s3 if s3 is not None else FakeS3()
     flags, sha = publish_taxonomy(s3, tmp_path)
-    stage = tmp_path / "stage"
+    stage = tmp_path / stage_name
     args = cli.build_parser().parse_args(
         ["build", "coralscapes_v2", "--stage-dir", str(stage), *flags, *extra]
     )
@@ -121,10 +122,30 @@ def test_images_are_staged_byte_identical_with_row_fields_from_the_bytes(monkeyp
     assert manifest["source"]["revision"] == SHA
     assert manifest["source"]["license"]
     assert manifest["image_store"]["prefix"] == "images/coralscapes_v2/"
-    assert manifest["etl"]["command"] == (
-        f"segdata build coralscapes_v2 --stage-dir {version.parents[3]} --revision {SHA} "
-        f"--taxonomy-version 20261101-1234567 --taxonomy-manifest-sha256 {sha}"
+    assert manifest["etl"]["command"] == shlex.join(
+        [
+            "segdata",
+            "build",
+            "coralscapes_v2",
+            "--stage-dir",
+            str(version.parents[3]),
+            "--revision",
+            SHA,
+            "--taxonomy-version",
+            "20261101-1234567",
+            "--taxonomy-manifest-sha256",
+            sha,
+        ]
     )
+
+
+def test_recorded_command_with_a_spaced_stage_dir_parses_back_to_it(monkeypatch, tmp_path):
+    version, _ = build_staged(monkeypatch, tmp_path, stage_name="my stage")
+
+    command = json.loads((version / "manifest.json").read_bytes())["etl"]["command"]
+
+    args = cli.build_parser().parse_args(shlex.split(command)[1:])
+    assert args.stage_dir == tmp_path / "my stage"
 
 
 def test_instance_ids_are_not_staged(monkeypatch, tmp_path):

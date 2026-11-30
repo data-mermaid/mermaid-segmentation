@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import logging
+import shlex
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
 
+from segdata_etl.common.cli_flags import pin_command_parts
 from segdata_etl.common.copy_plan import (
     ImageHeader,
     ImageOutcome,
@@ -382,19 +384,27 @@ def _parent_refs(args: argparse.Namespace) -> list[ParentRef]:
 
 def _command_line(args: argparse.Namespace) -> str:
     parts = [
-        "segdata build mermaid",
-        f"--stage-dir {args.stage_dir}",
-        f"--annotations-uri {args.annotations_uri}",
-        f"--annotation-date-cutoff {args.annotation_date_cutoff}",
+        "segdata",
+        "build",
+        "mermaid",
+        "--stage-dir",
+        str(args.stage_dir),
+        "--annotations-uri",
+        str(args.annotations_uri),
+        "--annotation-date-cutoff",
+        str(args.annotation_date_cutoff),
     ]
     if args.parent_version is not None:
-        parts.append(f"--parent-version {args.parent_version}")
-        parts.append(f"--parent-manifest-sha256 {args.parent_manifest_sha256}")
-    parts.append(f"--feature-family {args.feature_family}")
-    parts.append(f"--extractor-spec {args.extractor_spec}")
+        parts += pin_command_parts(args, "parent-")
+    parts += [
+        "--feature-family",
+        str(args.feature_family),
+        "--extractor-spec",
+        str(args.extractor_spec),
+    ]
     if args.allow_missing_features:
         parts.append("--allow-missing-features")
-    return " ".join(parts)
+    return shlex.join(parts)
 
 
 def _probe_all(

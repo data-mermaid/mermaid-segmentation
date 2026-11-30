@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import re
+import shlex
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -308,11 +309,17 @@ def _taxonomy_pin(args: argparse.Namespace) -> Pin:
 
 
 def _command_line(source: DenseSource, args: argparse.Namespace) -> str:
-    pin = " ".join(pin_command_parts(args, "taxonomy-"))
-    return (
-        f"segdata build {source.dataset} --stage-dir {args.stage_dir} "
-        f"--revision {args.revision} {pin}"
-    )
+    parts = [
+        "segdata",
+        "build",
+        source.dataset,
+        "--stage-dir",
+        str(args.stage_dir),
+        "--revision",
+        args.revision,
+        *pin_command_parts(args, "taxonomy-"),
+    ]
+    return shlex.join(parts)
 
 
 @dataclass
