@@ -10,6 +10,8 @@ from pathlib import Path
 
 from segdata_spec.errors import DirtyTree, PublishRefused
 
+GIT_TIMEOUT_SEC = 10
+
 
 @dataclass(frozen=True)
 class GitState:
@@ -92,16 +94,33 @@ def find_repo_root(start: Path) -> Path:
 def is_tracked(repo_dir: Path, path: Path) -> bool:
     """Whether ``path`` is a file tracked by the repo at ``repo_dir``; False outside it.
 
+    The path is made absolute without following symlinks, so a tracked symlink is looked up as
+    itself. Pathspecs are literal: ``[`` and ``*`` in a name are not globs. False also when git
+    cannot run or exceeds ``GIT_TIMEOUT_SEC``.
+
     Args:
         repo_dir: A directory inside the repo to ask.
         path: The file to look up; relative paths resolve against the current directory.
     """
-    result = subprocess.run(  # noqa: S603
-        ["git", "-C", str(repo_dir), "ls-files", "--error-unmatch", "--", str(path.resolve())],  # noqa: S607
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "git",
+                "--literal-pathspecs",
+                "-C",
+                str(repo_dir),
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                str(path.absolute()),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
     return result.returncode == 0
 
 
