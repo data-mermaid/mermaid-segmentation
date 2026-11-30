@@ -150,3 +150,45 @@ def validate_dataset_tables(
                 raise SchemaValidationError(f"dense dataset: every image needs a {column}")
     if kind == "points" and masks.null_count != images.num_rows:
         raise SchemaValidationError("points dataset: mask_key must be null for every image")
+
+
+def _find_cycle(parents: Mapping[str, str | None]) -> list[str] | None:
+    """Return the ids of one parent-chain cycle, or None; a self-parent is a cycle of one."""
+    done: set[str] = set()
+    for start in parents:
+        path: list[str] = []
+        on_path: set[str] = set()
+        node: str | None = start
+        while node is not None and node not in done:
+            if node in on_path:
+                return path[path.index(node) :]
+            path.append(node)
+            on_path.add(node)
+            node = parents.get(node)
+        done.update(path)
+    return None
+
+
+def validate_taxonomy_tables(tables: Mapping[str, pa.Table]) -> None:
+    """Check cross-row rules on conformed taxonomy tables keyed by file name.
+
+    Raises:
+        SchemaValidationError: ids repeat in either table, a ``parent_id`` is not a benthic
+            attribute id, or the parent graph holds a cycle (a self-parent included).
+    """
+    attributes = tables["benthic_attributes.parquet"]
+    _require_unique(attributes, "id", "benthic_attributes.parquet")
+    _require_unique(tables["growth_forms.parquet"], "id", "growth_forms.parquet")
+    parents = dict(
+        zip(attributes["id"].to_pylist(), attributes["parent_id"].to_pylist(), strict=True)
+    )
+    unknown = {p for p in parents.values() if p is not None} - parents.keys()
+    if unknown:
+        raise SchemaValidationError(
+            f"benthic_attributes.parquet: unknown parent ids {sorted(unknown)}"
+        )
+    cycle = _find_cycle(parents)
+    if cycle is not None:
+        raise SchemaValidationError(
+            f"benthic_attributes.parquet: parent cycle through ids {sorted(cycle)}"
+        )

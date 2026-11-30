@@ -114,10 +114,6 @@ def _bad_attribute_routes(case: str) -> dict[str, _Response]:
     page2 = f"{first}?page=2"
     if case == "empty page":
         routes[first] = _Response({"count": 2, "next": None, "results": []})
-    elif case == "unknown parent":
-        routes[page2] = _Response(
-            {"count": 2, "next": None, "results": [{"id": "a1", "name": "Hard", "parent": "zz"}]}
-        )
     elif case == "next repeats":
         routes[first] = _Response(
             {"count": 9, "next": first, "results": [{"id": "b2", "name": "A", "parent": None}]}
@@ -135,7 +131,6 @@ def _bad_attribute_routes(case: str) -> dict[str, _Response]:
     ("case", "exc", "match"),
     [
         ("empty page", ValueError, "0 rows fetched"),
-        ("unknown parent", ValueError, "unknown parents"),
         ("next repeats", ValueError, "repeats"),
         ("more rows than count", ValueError, "2 rows fetched, API count is 1"),
         ("fewer rows than count", ValueError, "1 rows fetched, API count is 2"),
@@ -147,20 +142,6 @@ def test_fetch_refuses_a_partial_duplicated_or_flattened_fetch(
     session = FakeSession(_bad_attribute_routes(case))
     with pytest.raises(exc, match=match):
         taxonomy.fetch_taxonomy(session, BASE)  # type: ignore[arg-type]
-
-
-def test_fetch_refuses_duplicate_growth_form_ids() -> None:
-    routes = _routes()
-    routes[f"{BASE}/choices/"] = _Response(
-        [
-            {
-                "name": "growthforms",
-                "data": [{"id": "g1", "name": "Massive"}, {"id": "g1", "name": "Branching"}],
-            }
-        ]
-    )
-    with pytest.raises(ValueError, match="growth forms hold duplicate ids"):
-        taxonomy.fetch_taxonomy(FakeSession(routes), BASE)  # type: ignore[arg-type]
 
 
 def test_fetch_refuses_an_empty_growthforms_entry() -> None:

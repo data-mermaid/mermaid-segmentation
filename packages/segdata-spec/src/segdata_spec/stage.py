@@ -61,6 +61,7 @@ from segdata_spec.schema import (
     TAXONOMY_TABLES,
     conform,
     validate_dataset_tables,
+    validate_taxonomy_tables,
 )
 
 
@@ -342,7 +343,8 @@ def stage_taxonomy(
     Returns the manifest and its sha256.
 
     Raises:
-        SchemaValidationError: A table is missing, unknown or fails its schema.
+        SchemaValidationError: A table is missing, unknown or fails its schema, ids repeat in a
+            table, a ``parent_id`` is not a benthic attribute id, or the parent graph holds a cycle.
         PublishRefused: The version is already staged, or ``repo`` is dirty or unpushed.
         ObjectExists: A staged table already exists with different bytes; the manifest is then not written.
     """
@@ -350,6 +352,7 @@ def stage_taxonomy(
     if missing:
         raise SchemaValidationError(f"missing taxonomy tables: {missing}")
     conformed = _conform_all(tables, TAXONOMY_TABLES)
+    validate_taxonomy_tables(conformed)
     blobs = {table_name: table_bytes(table) for table_name, table in conformed.items()}
     version_dir = cache_path(stage_dir, bucket, taxonomy_prefix(name, version))
     refuse_if_staged(version_dir)

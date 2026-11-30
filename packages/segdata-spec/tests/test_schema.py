@@ -8,6 +8,7 @@ from segdata_spec.schema import (
     POINTS_SCHEMA,
     conform,
     validate_dataset_tables,
+    validate_taxonomy_tables,
 )
 
 
@@ -152,3 +153,46 @@ def test_dense_kind_rejects_a_null_mask_key_alone():
 
     with pytest.raises(SchemaValidationError, match="mask_key"):
         validate_dataset_tables("dense", _tables(points=False, images=images))
+
+
+def _taxonomy(attributes: list[tuple[str, str | None]], growth_forms=("g1", "g2")):
+    return {
+        "benthic_attributes.parquet": pa.table(
+            {
+                "id": [a for a, _ in attributes],
+                "name": [f"n{a}" for a, _ in attributes],
+                "parent_id": [p for _, p in attributes],
+            }
+        ),
+        "growth_forms.parquet": pa.table(
+            {"id": list(growth_forms), "name": [f"n{g}" for g in growth_forms]}
+        ),
+    }
+
+
+def test_a_valid_taxonomy_tree_is_accepted():
+    validate_taxonomy_tables(_taxonomy([("1", None), ("2", "1"), ("3", "2")]))
+
+
+@pytest.mark.parametrize(
+    ("tables", "match"),
+    [
+        (_taxonomy([("1", None), ("1", None)]), "benthic_attributes.parquet.*unique"),
+        (_taxonomy([("1", None)], growth_forms=("g1", "g1")), "growth_forms.parquet.*unique"),
+        (_taxonomy([("1", None), ("2", "99")]), "unknown parent ids.*99"),
+        (_taxonomy([("1", "1")]), "cycle"),
+        (_taxonomy([("a", "b"), ("b", "a")]), "cycle.*'a', 'b'"),
+        (_taxonomy([("c", "a"), ("a", "b"), ("b", "a")]), "cycle.*'a', 'b'\\]"),
+    ],
+    ids=[
+        "duplicate-attribute-id",
+        "duplicate-growth-form-id",
+        "dangling-parent",
+        "self-parent",
+        "two-node-cycle",
+        "cycle-reached-through-a-tail",
+    ],
+)
+def test_invalid_taxonomy_tables_are_rejected(tables, match):
+    with pytest.raises(SchemaValidationError, match=match):
+        validate_taxonomy_tables(tables)

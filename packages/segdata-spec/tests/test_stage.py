@@ -301,6 +301,18 @@ def test_invalid_table_raises_before_any_write(stage_dir, repo):
     assert _files(stage_dir) == []
 
 
+def test_a_taxonomy_parent_cycle_raises_before_any_write(stage_dir, repo):
+    tables = _taxonomy_tables()
+    tables["benthic_attributes.parquet"] = pa.table(
+        {"id": ["a", "b"], "name": ["A", "B"], "parent_id": ["b", "a"]}
+    )
+
+    with pytest.raises(SchemaValidationError, match="cycle"):
+        stage_taxonomy(stage_dir, **_taxonomy_kwargs(repo, tables))
+
+    assert _files(stage_dir) == []
+
+
 def test_rerun_after_a_partial_stage_adopts_identical_tables(stage_dir, repo):
     _stage(stage_dir, repo)
     version_dir = _version_dir(stage_dir)

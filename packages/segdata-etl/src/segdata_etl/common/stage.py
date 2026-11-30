@@ -188,7 +188,8 @@ def stage_taxonomy_version(
     The version is the first free name against ``stage_dir`` and the bucket (``client``).
 
     Raises:
-        SchemaValidationError: A table is missing, unknown or fails its schema.
+        SchemaValidationError: A table is missing, unknown or fails its schema, ids repeat in a
+            table, a ``parent_id`` is not a benthic attribute id, or the parent graph holds a cycle.
         PublishRefused: The tree is dirty or unpushed, or the version is already staged.
         ObjectExists: A staged table exists with other bytes.
     """

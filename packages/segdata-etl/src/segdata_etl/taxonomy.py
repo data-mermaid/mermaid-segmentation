@@ -84,25 +84,12 @@ def fetch_taxonomy(
     Raises:
         requests.HTTPError: A response is not 2xx.
         ValueError: ``/choices/`` has no ``growthforms`` entry or it is empty, the attribute pages repeat a URL,
-            disagree with the API count or hold no rows, a table has duplicate ids, or an
-            attribute's parent is not an attribute.
+            disagree with the API count or hold no rows.
         KeyError: An attribute row lacks ``parent``.
     """
     attributes = _table(_fetch_attributes(session, base_url), BENTHIC_ATTRIBUTES_SCHEMA)
     growth_forms = _table(_fetch_growth_forms(session, base_url), GROWTH_FORMS_SCHEMA)
-    _check_tables(attributes, growth_forms)
     return {_BA: attributes, _GF: growth_forms}
-
-
-def _check_tables(attributes: pa.Table, growth_forms: pa.Table) -> None:
-    for label, table in (("benthic attributes", attributes), ("growth forms", growth_forms)):
-        ids = table["id"].to_pylist()
-        if len(set(ids)) != len(ids):
-            raise ValueError(f"{label} hold duplicate ids")
-    known = set(attributes["id"].to_pylist())
-    unknown = {p for p in attributes["parent_id"].to_pylist() if p is not None} - known
-    if unknown:
-        raise ValueError(f"benthic attributes name unknown parents: {sorted(unknown)}")
 
 
 def _command_line(args: argparse.Namespace) -> str:
