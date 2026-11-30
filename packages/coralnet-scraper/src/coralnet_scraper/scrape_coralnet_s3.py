@@ -14,7 +14,6 @@ import argparse
 import json
 import logging
 import math
-import re
 import sys
 import uuid
 from datetime import UTC, datetime
@@ -49,7 +48,6 @@ logger = logging.getLogger(__name__)
 
 _MIN_LISTING_RATIO = 0.95  # a listing below this share of the previous one stops the run
 DEFAULT_BREAKER_COOLDOWN_S = 600.0  # pause after a circuit-breaker trip before probing
-_SOURCE_PREFIX = re.compile(r"/s(\d+)/$")
 
 
 def _summarize_failures(results: dict[int, DownloadResult]) -> list[str]:
@@ -86,11 +84,6 @@ def _source_id_list(text: str) -> list[int]:
         raise argparse.ArgumentTypeError(
             f"expected comma-separated source ids, got {text!r}"
         ) from None
-
-
-def _run_report_key(prefix: str, started_at: datetime, run_suffix: str) -> str:
-    """Return the S3 key of a run report: ``<prefix>/_runs/<UTC time>-<suffix>.json``."""
-    return f"{prefix}/_runs/{started_at.strftime('%Y%m%dT%H%M%SZ')}-{run_suffix}.json"
 
 
 def _build_run_report(
@@ -282,7 +275,7 @@ def _guard_discovery(
     if not discovered:
         logger.error("CoralNet listed no public sources; stopping")
         return False
-    key = f"{prefix}/_meta/discovered_source_ids.json"
+    key = s3_io.discovered_source_ids_key(prefix)
     previous = s3_io.read_json_s3(s3, bucket, key)
     if _listing_shrank(previous, discovered) and not allow_drop:
         logger.error(
@@ -304,7 +297,7 @@ def _stored_source_ids(s3: Any, bucket: str, prefix: str) -> list[int]:
         Bucket=bucket, Prefix=f"{prefix.strip('/')}/", Delimiter="/"
     )
     folders = [cp["Prefix"] for page in pages for cp in page.get("CommonPrefixes", [])]
-    return sorted(int(m.group(1)) for f in folders if (m := _SOURCE_PREFIX.search(f)))
+    return sorted(sid for f in folders if (sid := s3_io.source_id_of_prefix(f)) is not None)
 
 
 def _changed_source_ids(
@@ -326,8 +319,13 @@ def _changed_source_ids(
             logger.exception("Source %s: could not read the live image count", sid)
             unchecked.append(sid)
             continue
-        if live != marker["total_images"]:
-            logger.info("Source %s: %s images, %s when marked", sid, live, marker["total_images"])
+        if live != marker[s3_io.MARKER_TOTAL_IMAGES_KEY]:
+            logger.info(
+                "Source %s: %s images, %s when marked",
+                sid,
+                live,
+                marker[s3_io.MARKER_TOTAL_IMAGES_KEY],
+            )
             changed.append(sid)
     return changed, unchecked
 
@@ -497,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
         transport=transport,
         outcome=outcome,
     )
-    key = _run_report_key(prefix, started_at, uuid.uuid4().hex[:8])
+    key = s3_io.run_report_key(prefix, started_at, uuid.uuid4().hex[:8])
     logger.info("Transport: %s", json.dumps(transport, sort_keys=True))
     summary = _summary_lines(outcome)
     for line in summary:

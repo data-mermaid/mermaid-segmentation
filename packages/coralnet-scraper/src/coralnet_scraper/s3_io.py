@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import re
+from dataclasses import dataclass, fields
+from datetime import datetime
 from typing import Any
 
 import pandas as pd
@@ -11,12 +14,71 @@ from botocore.exceptions import ClientError
 
 _MISSING_KEY_CODES = ("404", "NoSuchKey", "NotFound")
 _DELETE_BATCH_SIZE = 1000  # the DeleteObjects API limit
+_CHUNK_KEY = re.compile(r"/page-(\d+)\.csv$")
+_SOURCE_FOLDER = re.compile(r"/s(\d+)/$")
+
+MARKER_PARENT_KEY = "parent"
+MARKER_TOTAL_IMAGES_KEY = "total_images"
+
+
+@dataclass(frozen=True)
+class MarkerParent:
+    """The published ``coralnet-raw`` version a pinned source's marker names."""
+
+    dataset: str
+    version: str
+    manifest_sha256: str
+
+
+MARKER_PARENT_FIELDS = tuple(f.name for f in fields(MarkerParent))
+
+
+@dataclass
+class CompleteMarker:
+    """The content of a source's ``_complete.json``."""
+
+    source_id: int
+    scraper_version: str
+    completed_at: str
+    stats: dict[str, int]
+    warnings: list[str]
+    parent: MarkerParent | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        """Return the marker document; ``parent`` appears only when set."""
+        document: dict[str, Any] = {
+            "source_id": self.source_id,
+            "scraper_version": self.scraper_version,
+            "completed_at": self.completed_at,
+            **self.stats,
+            "warnings": self.warnings,
+        }
+        if self.parent is not None:
+            document[MARKER_PARENT_KEY] = {f: getattr(self.parent, f) for f in MARKER_PARENT_FIELDS}
+        return document
 
 
 def source_prefix(base_prefix: str, source_id: int) -> str:
     """Return the key prefix ``<base_prefix>/s<source_id>/`` for one source."""
     bp = base_prefix.strip("/")
     return f"{bp}/s{source_id}/"
+
+
+def source_id_of_prefix(folder: str) -> int | None:
+    """Return the source id of a listed folder like ``<prefix>/s42/``, or None for any other."""
+    m = _SOURCE_FOLDER.search(folder)
+    return int(m.group(1)) if m else None
+
+
+def run_report_key(base_prefix: str, started_at: datetime, run_suffix: str) -> str:
+    """Return the S3 key of a run report: ``<prefix>/_runs/<UTC time>-<suffix>.json``."""
+    stamp = started_at.strftime("%Y%m%dT%H%M%SZ")
+    return f"{base_prefix.strip('/')}/_runs/{stamp}-{run_suffix}.json"
+
+
+def discovered_source_ids_key(base_prefix: str) -> str:
+    """Return the S3 key of the saved source listing, ``_meta/discovered_source_ids.json``."""
+    return f"{base_prefix.strip('/')}/_meta/discovered_source_ids.json"
 
 
 def object_key_annotation_csv(base_prefix: str, source_id: int) -> str:
@@ -39,9 +101,14 @@ def object_key_metadata_csv(base_prefix: str, source_id: int) -> str:
     return f"{source_prefix(base_prefix, source_id)}metadata.csv"
 
 
+def images_prefix(base_prefix: str, source_id: int) -> str:
+    """Return the key prefix ``<source prefix>images/`` of a source's image objects."""
+    return f"{source_prefix(base_prefix, source_id)}images/"
+
+
 def object_key_image(base_prefix: str, source_id: int, image_id: str) -> str:
     """Return the S3 key of one source image, ``images/<image_id>.jpg``."""
-    return f"{source_prefix(base_prefix, source_id)}images/{image_id}.jpg"
+    return f"{images_prefix(base_prefix, source_id)}{image_id}.jpg"
 
 
 def object_key_complete_marker(base_prefix: str, source_id: int) -> str:
@@ -57,6 +124,17 @@ def partial_prefix(base_prefix: str, source_id: int) -> str:
 def partial_key(s3_prefix: str, source_id: int, name: str) -> str:
     """Return the key of the file ``name`` in a source's ``_partial/``."""
     return f"{partial_prefix(s3_prefix, source_id)}{name}"
+
+
+def partial_chunk_key(base_prefix: str, source_id: int, page: int) -> str:
+    """Return the key of the saved export chunk of ``page``, ``_partial/page-<page>.csv``."""
+    return partial_key(base_prefix, source_id, f"page-{page}.csv")
+
+
+def chunk_page(key: str) -> int | None:
+    """Return the page number of an export chunk key, or None for any other key."""
+    m = _CHUNK_KEY.search(key)
+    return int(m.group(1)) if m else None
 
 
 def key_exists(client: Any, bucket: str, key: str) -> bool:

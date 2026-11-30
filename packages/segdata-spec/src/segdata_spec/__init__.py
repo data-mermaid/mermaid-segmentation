@@ -2,3 +2,6 @@
 
 # Bucket holding the versioned datasets.
 DATASET_BUCKET = "mermaid-ic-datasets"
+
+# Dataset name of the published CoralNet scrape.
+CORALNET_RAW_DATASET = "coralnet-raw"

@@ -712,13 +712,14 @@ def test_a_checkpointed_row_whose_source_changed_is_probed_again(
     assert (row["etag"], row["crc64nvme"]) == (md5_hex(changed), crc64nvme(changed))
 
 
-def test_source_listings_follow_continuation_tokens_across_pages() -> None:
+@pytest.mark.parametrize("listed_prefix", [PREFIX, f"/{PREFIX}/"])
+def test_source_listings_follow_continuation_tokens_across_pages(listed_prefix: str) -> None:
     s3 = FakeS3(page_size=2)
     source_keys = [_key(1, str(n)) for n in range(5)]
     for key in source_keys:
         s3.put(SRC, key, PNG)
 
-    etags = raw._list_source_etags(s3, SRC, PREFIX, 1)
+    etags = raw._list_source_etags(s3, SRC, listed_prefix, 1)
 
     assert etags == dict.fromkeys(source_keys, quoted_etag(PNG))
 

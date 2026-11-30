@@ -27,7 +27,7 @@ from segdata_etl.label_maps.coralnet_api import (
     fetch_coralnet_label_mappings,
 )
 from segdata_etl.splits.inputs import sync_tables
-from segdata_spec import DATASET_BUCKET
+from segdata_spec import CORALNET_RAW_DATASET, DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.manifest import ImageStore, LabelMapping, Manifest, ParentRef, Pin, SourceInfo
 from segdata_spec.read import DatasetVersion, open_taxonomy
@@ -37,7 +37,6 @@ from segdata_spec.taxonomy import TAXONOMY_NAME
 logger = logging.getLogger(__name__)
 
 DATASET = "coralnet"
-RAW_DATASET = "coralnet-raw"
 PACKAGED_CONFIG: Traversable = resources.files(__package__) / "data"
 
 
@@ -124,13 +123,13 @@ def _taxonomy_pin(args: argparse.Namespace) -> Pin:
 
 
 def _curate(args: argparse.Namespace, client: Any, bucket: str, config_dir: Path) -> CuratedVersion:
-    raw_pin = _pin(args, "raw", RAW_DATASET)
+    raw_pin = _pin(args, "raw", CORALNET_RAW_DATASET)
     tax_pin = _taxonomy_pin(args)
-    synced = sync_tables(client, {RAW_DATASET: raw_pin}, args.cache_dir, bucket, tax_pin)
+    synced = sync_tables(client, {CORALNET_RAW_DATASET: raw_pin}, args.cache_dir, bucket, tax_pin)
     tax = open_taxonomy(args.cache_dir, bucket, tax_pin)
     mappings = fetch_coralnet_label_mappings()
     return build_curated(
-        synced[RAW_DATASET],
+        synced[CORALNET_RAW_DATASET],
         _ref(raw_pin),
         mappings,
         tax.benthic_attributes,

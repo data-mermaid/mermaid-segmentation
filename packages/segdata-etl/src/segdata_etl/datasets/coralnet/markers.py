@@ -14,14 +14,18 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from coralnet_scraper.s3_io import object_key_complete_marker, read_json_s3
-
-_PARENT_KEY = "parent"
-_PARENT_FIELDS = ("dataset", "version", "manifest_sha256")
+from coralnet_scraper.s3_io import (
+    MARKER_PARENT_FIELDS,
+    MARKER_PARENT_KEY,
+    object_key_complete_marker,
+    read_json_s3,
+)
 
 
 def _is_valid_parent(value: object) -> bool:
-    return isinstance(value, dict) and all(isinstance(value.get(f), str) for f in _PARENT_FIELDS)
+    return isinstance(value, dict) and all(
+        isinstance(value.get(f), str) for f in MARKER_PARENT_FIELDS
+    )
 
 
 def _parent_of(client: Any, bucket: str, prefix: str, source_id: int) -> dict[str, Any] | None:
@@ -41,9 +45,9 @@ def _parent_of(client: Any, bucket: str, prefix: str, source_id: int) -> dict[st
         return None
     if not isinstance(document, dict):
         raise RuntimeError(f"source {source_id}: s3://{bucket}/{key} is not a JSON object")
-    if _PARENT_KEY not in document:
+    if MARKER_PARENT_KEY not in document:
         return None
-    parent = document[_PARENT_KEY]
+    parent = document[MARKER_PARENT_KEY]
     if not _is_valid_parent(parent):
         raise RuntimeError(
             f"source {source_id}: s3://{bucket}/{key} has a malformed parent: {parent!r}"

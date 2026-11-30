@@ -33,7 +33,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from coralnet_scraper.config import get_bucket, get_prefix, validate_workers
-from coralnet_scraper.s3_io import object_key_image_list_csv
+from coralnet_scraper.s3_io import images_prefix, object_key_image_list_csv
 from segdata_etl.common.cli_flags import pin_command_parts
 from segdata_etl.common.copy_plan import (
     ImageOutcome,
@@ -52,7 +52,7 @@ from segdata_etl.common.s3_objects import (
 )
 from segdata_etl.common.stage import stage_version
 from segdata_etl.common.versions import bare_fingerprints, count_labels, image_store
-from segdata_spec import DATASET_BUCKET
+from segdata_spec import CORALNET_RAW_DATASET, DATASET_BUCKET
 from segdata_spec.errors import ManifestNotFound
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
@@ -75,7 +75,7 @@ from .markers import pinned_parents
 
 logger = logging.getLogger(__name__)
 
-DATASET = "coralnet-raw"
+DATASET = CORALNET_RAW_DATASET
 # The images live under the "coralnet" family, not the "coralnet-raw" dataset name.
 _IMAGE_FAMILY = "coralnet"
 IMAGE_PREFIX = image_prefix(_IMAGE_FAMILY)
@@ -393,7 +393,7 @@ def _list_source_etags(client: Any, bucket: str, prefix: str, source_id: int) ->
     """Return ``{key: ETag}`` of every object under the source's ``images/`` folder."""
     etags: dict[str, str] = {}
     paginator = client.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket, Prefix=f"{prefix}/s{source_id}/images/"):
+    for page in paginator.paginate(Bucket=bucket, Prefix=images_prefix(prefix, source_id)):
         etags.update({entry["Key"]: entry["ETag"] for entry in page.get("Contents", [])})
     return etags
 

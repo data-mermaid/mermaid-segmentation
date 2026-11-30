@@ -310,8 +310,7 @@ class ImageFetcher:
         Returns:
             The failure counts of :meth:`download_images`.
         """
-        images_prefix = f"{s3_io.source_prefix(s3_prefix, source_id)}images/"
-        sizes = s3_io.object_sizes(self.s3, bucket_name, images_prefix)
+        sizes = s3_io.object_sizes(self.s3, bucket_name, s3_io.images_prefix(s3_prefix, source_id))
         stored = {key for key, size in sizes.items() if size > 0}
 
         def key_of(r: ImageRef) -> str:

@@ -39,6 +39,7 @@ from coralnet_scraper.progress import SourceProgress, Stage
 from coralnet_scraper.session import _PAGE_GET_TIMEOUT, CoralNetSession
 from coralnet_scraper.verify import Verification, orphan_image_keys, verify_source
 from coralnet_scraper.walker import ImageRef, SourceWalker
+from segdata_spec import CORALNET_RAW_DATASET
 
 logger = logging.getLogger(__name__)
 
@@ -244,21 +245,23 @@ class CoralNetDownloader:
 
         The marker carries a ``parent`` pin when an image is present only in the pinned version.
         """
-        marker: dict[str, Any] = {
-            "source_id": source_id,
-            "scraper_version": _SCRAPER_VERSION,
-            "completed_at": datetime.now(UTC).isoformat(),
-            **verification.stats,
-            "warnings": verification.warnings,
-        }
+        parent = None
         if self.pin is not None and verification.stats.get("pinned_images", 0) > 0:
-            marker["parent"] = {
-                "dataset": "coralnet-raw",
-                "version": self.pin.version,
-                "manifest_sha256": self.pin.manifest_sha256,
-            }
+            parent = s3_io.MarkerParent(
+                dataset=CORALNET_RAW_DATASET,
+                version=self.pin.version,
+                manifest_sha256=self.pin.manifest_sha256,
+            )
+        marker = s3_io.CompleteMarker(
+            source_id=source_id,
+            scraper_version=_SCRAPER_VERSION,
+            completed_at=datetime.now(UTC).isoformat(),
+            stats=verification.stats,
+            warnings=verification.warnings,
+            parent=parent,
+        )
         key = s3_io.object_key_complete_marker(s3_prefix, source_id)
-        s3_io.write_json_s3(self.s3, bucket_name, key, marker)
+        s3_io.write_json_s3(self.s3, bucket_name, key, marker.to_json())
         s3_io.delete_prefix(self.s3, bucket_name, s3_io.partial_prefix(s3_prefix, source_id))
         logger.info("Source %s complete: s3://%s/%s", source_id, bucket_name, key)
 

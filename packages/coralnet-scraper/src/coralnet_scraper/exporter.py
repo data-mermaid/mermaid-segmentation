@@ -5,7 +5,6 @@ from __future__ import annotations
 import concurrent
 import io
 import logging
-import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -50,8 +49,6 @@ _EXPORT_OPTIONS: dict[str, Any] = {
     "label_format": "both",
     "optional_columns": ["annotator_info", "metadata_date_aux", "metadata_other"],
 }
-
-_CHUNK_PAGE = re.compile(r"/page-(\d+)\.csv$")
 
 
 def decode_export_csv(resp: requests.Response) -> pd.DataFrame:
@@ -354,11 +351,9 @@ class AnnotationExporter:
         """
         keys = s3_io.object_sizes(self.s3, bucket_name, s3_io.partial_prefix(s3_prefix, source_id))
         saved = sorted(
-            page
-            for key in keys
-            if (m := _CHUNK_PAGE.search(key)) and (page := int(m.group(1))) in pages
+            page for key in keys if (page := s3_io.chunk_page(key)) is not None and page in pages
         )
-        chunk_keys = [s3_io.partial_key(s3_prefix, source_id, f"page-{page}.csv") for page in saved]
+        chunk_keys = [s3_io.partial_chunk_key(s3_prefix, source_id, page) for page in saved]
         with ThreadPoolExecutor(max_workers=self.export_workers) as executor:
             chunks = list(
                 executor.map(lambda k: self._read_saved_chunk(bucket_name, k), chunk_keys)
@@ -398,7 +393,7 @@ class AnnotationExporter:
             FileNotFoundError: If a page has no saved chunk.
         """
         missing = [page for page in pages if page not in saved]
-        keys = [s3_io.partial_key(s3_prefix, source_id, f"page-{page}.csv") for page in missing]
+        keys = [s3_io.partial_chunk_key(s3_prefix, source_id, page) for page in missing]
 
         def read(key: str) -> pd.DataFrame:
             chunk = s3_io.read_csv_s3(self.s3, bucket_name, key, encoding="utf-8")
@@ -477,7 +472,7 @@ class AnnotationExporter:
         ``stop`` ends the page's export retries once set (see :meth:`_export_validated`).
         """
         chunk = self._export_one_page(source_id, page_num, page_refs, stop=stop)
-        key = s3_io.partial_key(s3_prefix, source_id, f"page-{page_num}.csv")
+        key = s3_io.partial_chunk_key(s3_prefix, source_id, page_num)
         _upload_csv(self.s3, bucket_name, key, chunk)
         return len(chunk)
 

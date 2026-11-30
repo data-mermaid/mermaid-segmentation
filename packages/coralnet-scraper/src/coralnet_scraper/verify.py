@@ -161,7 +161,7 @@ def verify_source(
     annotated = set(annotations["Name"].dropna().astype(str))
     v.warnings += _list_warnings(image_list, annotated)
 
-    image_sizes = _image_object_sizes(objects, f"{base}images/")
+    image_sizes = _image_object_sizes(objects, s3_io.images_prefix(prefix, source_id))
     absent = [i for i in ids if image_sizes.get(i, 0) <= 0]
     exempt = [i for i in absent if i in pinned and i not in image_sizes]
     missing = [i for i in absent if i not in exempt]
@@ -192,7 +192,7 @@ def orphan_image_keys(s3: Any, bucket: str, prefix: str, source_id: int) -> list
     if image_list is None:
         raise FileNotFoundError(f"s3://{bucket}/{list_key}")
     listed = set(_listed_ids(image_list))
-    images_prefix = f"{s3_io.source_prefix(prefix, source_id)}images/"
+    images_prefix = s3_io.images_prefix(prefix, source_id)
     return [
         key
         for key in s3_io.object_sizes(s3, bucket, images_prefix)
