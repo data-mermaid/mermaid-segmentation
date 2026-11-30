@@ -367,16 +367,25 @@ def test_open_version_raises_not_cached_for_a_deleted_table_and_is_a_file_not_fo
 
 
 @pytest.mark.parametrize("opener", ["open_version", "open_tables"])
-def test_opening_a_version_that_breaks_a_label_rule_raises(fake_s3, tmp_path, cache, opener):
-    # A version staged before the rule existed: labels.parquet repeats a case-folded name.
+@pytest.mark.parametrize(
+    ("column", "values", "match"),
+    [
+        ("name", ["x", "X"], r"case-folded.*\('X', 6\), \('x', 5\)"),
+        ("label_id", [0, 6], r"\[0\] are below 1"),
+        ("label_id", [1, 2], r"points\.parquet: label_ids \[5, 6\] lie outside 1\.\.2"),
+    ],
+    ids=["case-folded-name", "label-id-zero", "point-above-max"],
+)
+def test_opening_a_version_that_breaks_a_label_rule_names_the_version(
+    fake_s3, tmp_path, cache, opener, column, values, match
+):
+    # The fixture's labels are (5, "x"), (6, "y") and its points use label_ids 5 and 6.
     manifest, _ = publish_version(fake_s3, tmp_path)
     labels = _published_table(fake_s3, "labels.parquet")
-    names = labels.column("name").to_pylist()
-    renamed = labels.set_column(
-        labels.schema.get_field_index("name"), "name", pa.array([names[0], names[0].upper()])
-    )
-    pin = _republish_table(fake_s3, manifest, "labels.parquet", renamed)
+    index = labels.schema.get_field_index(column)
+    broken = labels.set_column(index, column, pa.array(values, labels.schema.field(column).type))
+    pin = _republish_table(fake_s3, manifest, "labels.parquet", broken)
     sync(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
 
-    with pytest.raises(SchemaValidationError, match="case-folded"):
+    with pytest.raises(SchemaValidationError, match=rf"^ds {VERSION}: .*{match}"):
         {"open_version": open_version, "open_tables": open_tables}[opener](cache, BUCKET, pin)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -169,12 +169,19 @@ def _require_unique(table: pa.Table, column: str, file_name: str) -> None:
         raise SchemaValidationError(f"{file_name}: {column!r} values are not unique")
 
 
+def _require_no_nulls(table: pa.Table, column: str, file_name: str) -> None:
+    if table.column(column).null_count:
+        raise SchemaValidationError(f"{file_name}: {column!r} holds nulls")
+
+
 def _check_labels(labels: pa.Table) -> int:
     """Check the label table rules of the global-id scheme and return the largest ``label_id``.
 
     A source's global label id is ``offset + label_id`` with 0 as background, so ids start at 1.
     Names must be unique case-folded, since targets are looked up by name.
     """
+    for column in ("label_id", "name"):
+        _require_no_nulls(labels, column, LABELS_TABLE)
     _require_unique(labels, "label_id", LABELS_TABLE)
     ids = labels.column("label_id")
     below_one = sorted(set(ids.filter(pc.less(ids, 1)).to_pylist()))
@@ -183,11 +190,14 @@ def _check_labels(labels: pa.Table) -> int:
             f"{LABELS_TABLE}: label_ids {below_one[:_MAX_LISTED_IDS]} are below 1; "
             "0 is background and ids start at 1"
         )
-    folded = Counter(name.casefold() for name in labels.column("name").to_pylist())
-    repeated = sorted(name for name, count in folded.items() if count > 1)
+    by_folded: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    for name, label_id in zip(labels.column("name").to_pylist(), ids.to_pylist(), strict=True):
+        by_folded[name.casefold()].append((name, label_id))
+    repeated = [sorted(rows) for _, rows in sorted(by_folded.items()) if len(rows) > 1]
     if repeated:
         raise SchemaValidationError(
-            f"{LABELS_TABLE}: names repeat when case-folded: {repeated[:_MAX_LISTED_IDS]}"
+            f"{LABELS_TABLE}: names repeat when case-folded, as (name, label_id): "
+            f"{repeated[:_MAX_LISTED_IDS]}"
         )
     return int(pc.max(ids).as_py() or 0)
 
@@ -197,6 +207,7 @@ def _check_point_label_ids(points: pa.Table, largest: int) -> None:
 
     An id within that range but absent from ``labels.parquet`` is allowed.
     """
+    _require_no_nulls(points, "label_id", POINTS_TABLE)
     ids = points.column("label_id")
     out_of_range = pc.or_(pc.less(ids, 1), pc.greater(ids, largest))
     bad = sorted(set(ids.filter(out_of_range).to_pylist()))
@@ -210,11 +221,14 @@ def _check_point_label_ids(points: pa.Table, largest: int) -> None:
 def validate_dataset_tables(
     kind: Literal["points", "dense"], tables: Mapping[str, pa.Table]
 ) -> None:
-    """Check cross-table rules on conformed dataset tables keyed by file name.
+    """Check cross-table rules on dataset tables keyed by file name.
+
+    Staging passes conformed tables; reading passes the tables as stored, so the label checks
+    reject nulls themselves.
 
     Raises:
         SchemaValidationError: A required table is absent, ``points.parquet`` presence disagrees
-            with ``kind``, ids repeat, a ``labels.parquet`` ``label_id`` is below 1, label names
+            with ``kind``, ids repeat, a ``label_id`` or label ``name`` is null, a ``labels.parquet`` ``label_id`` is below 1, label names
             repeat when case-folded, a point ``label_id`` lies outside
             ``1..max(labels.label_id)``, ``mask_key`` population disagrees with ``kind``, or a
             row with a ``mask_key`` lacks ``mask_etag`` or ``mask_size``.

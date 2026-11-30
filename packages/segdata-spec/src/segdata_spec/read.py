@@ -12,7 +12,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from segdata_spec._marker import load_synced, marker_files
-from segdata_spec.errors import NotCached, NotSynced, PinMismatch
+from segdata_spec.errors import NotCached, NotSynced, PinMismatch, SchemaValidationError
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
     MANIFEST_NAME,
@@ -173,7 +173,10 @@ def _read_version(cache_dir: Path, bucket: str, pin: Pin) -> tuple[Manifest, dic
         _read_pinned_manifest(cache_dir, bucket, prefix, pin.manifest_sha256)
     )
     tables = _read_tables(cache_dir, bucket, prefix, manifest.files)
-    validate_dataset_tables(manifest.kind, tables)
+    try:
+        validate_dataset_tables(manifest.kind, tables)
+    except SchemaValidationError as exc:
+        raise SchemaValidationError(f"{pin.name} {pin.version}: {exc}") from exc
     return manifest, tables
 
 

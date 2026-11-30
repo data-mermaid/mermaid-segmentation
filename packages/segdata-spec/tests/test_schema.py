@@ -176,7 +176,7 @@ def test_a_missing_required_table_is_named(name):
                 images=_images(mask_key=["m/a.png", "m/b.png"]),
                 labels=_labels(ids=(7, 8), names=("Acropora", "acropora")),
             ),
-            "case-folded.*acropora",
+            r"case-folded.*\[\('Acropora', 7\), \('acropora', 8\)\]",
         ),
         ("points", _tables(points=True, point_ids=(7, 0)), r"\[0\] lie outside 1\.\.8"),
         ("points", _tables(points=True, point_ids=(9,)), r"\[9\] lie outside 1\.\.8"),
@@ -192,6 +192,22 @@ def test_a_missing_required_table_is_named(name):
 def test_label_table_rules_reject_the_tables(kind, tables, match):
     with pytest.raises(SchemaValidationError, match=match):
         validate_dataset_tables(kind, tables)
+
+
+@pytest.mark.parametrize(
+    ("file_name", "column"),
+    [("labels.parquet", "name"), ("labels.parquet", "label_id"), ("points.parquet", "label_id")],
+)
+def test_a_null_label_column_is_rejected_on_unconformed_tables(file_name, column):
+    # The read path passes tables as stored, without conform's non-null cast.
+    tables = _tables(points=True)
+    table = tables[file_name]
+    index = table.schema.get_field_index(column)
+    nulls = pa.nulls(table.num_rows, table.schema.field(column).type)
+    tables[file_name] = table.set_column(index, pa.field(column, nulls.type), nulls)
+
+    with pytest.raises(SchemaValidationError, match=f"{column!r} holds nulls"):
+        validate_dataset_tables("points", tables)
 
 
 def test_point_ids_up_to_the_max_pass_with_gaps_in_the_label_ids():
