@@ -39,6 +39,7 @@ from segdata_spec.errors import (
     ManifestNotFound,
     PinMismatch,
 )
+from segdata_spec.layout import taxonomy_prefix
 from segdata_spec.manifest import Pin
 from segdata_spec.resize import ResizeSpec
 from segdata_spec.sync import (
@@ -573,7 +574,8 @@ def test_check_published_manifest_gives_both_shas_on_mismatch(fake_s3, pin):
 def test_check_published_manifest_taxonomy_flag_selects_the_taxonomy_prefix(fake_s3, tmp_path):
     tax = publish_taxonomy_version(fake_s3, tmp_path)
 
-    assert check_published_manifest(fake_s3, BUCKET, tax, taxonomy=True) is None
+    published = fake_s3.objects[(BUCKET, taxonomy_prefix(tax.name, tax.version) + "manifest.json")]
+    assert check_published_manifest(fake_s3, BUCKET, tax, taxonomy=True) == published
     with pytest.raises(ManifestNotFound):
         check_published_manifest(fake_s3, BUCKET, tax, taxonomy=False)
 

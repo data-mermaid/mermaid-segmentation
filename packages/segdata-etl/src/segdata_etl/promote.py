@@ -53,7 +53,7 @@ from segdata_etl.common.s3_objects import (
     put_new,
 )
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import ChecksumMismatch, PublishRefused
+from segdata_spec.errors import ManifestNotFound, PinMismatch, PublishRefused
 from segdata_spec.features import check_claimed_extractor, claim_extractor
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
@@ -67,11 +67,13 @@ from segdata_spec.manifest import (
     FeatureSetManifest,
     ImageStore,
     Manifest,
+    Pin,
     TaxonomyManifest,
+    check_file_entry,
     manifest_sha256,
 )
 from segdata_spec.s3 import crc64nvme_b64, exists, get_bytes, is_not_found, norm_etag
-from segdata_spec.sync import require_published_taxonomy
+from segdata_spec.sync import check_published_manifest, require_published_taxonomy
 
 logger = logging.getLogger(__name__)
 
@@ -179,12 +181,9 @@ def _read_table(
     """Return the staged bytes of table ``name`` after checking them against the manifest."""
     entry = manifest.files[name]
     path = version_dir / name
-    if not path.is_file():
-        raise ChecksumMismatch(f"staged table {name} is missing")
-    data = path.read_bytes()
-    if len(data) != entry.bytes or hashlib.sha256(data).hexdigest() != entry.sha256:
-        raise ChecksumMismatch(f"staged table {name} does not match the manifest")
-    return data
+    return check_file_entry(
+        entry, path.read_bytes() if path.is_file() else None, f"staged table {name}"
+    )
 
 
 def _image_expectations(images: bytes, prefix: str) -> dict[str, _Expected]:
@@ -301,20 +300,20 @@ def _check_parents(client: Any, manifest: Manifest) -> list[bytes]:
     """Refuse unless every parent's published ``manifest.json`` has the pinned bytes; return them."""
     bodies: list[bytes] = []
     for parent in manifest.parents:
-        key = dataset_prefix(parent.dataset, parent.version) + MANIFEST_NAME
+        pin = Pin(
+            name=parent.dataset, version=parent.version, manifest_sha256=parent.manifest_sha256
+        )
         try:
-            body = get_bytes(client, DATASET_BUCKET, key)
-        except ClientError as exc:
-            if is_not_found(exc):
-                raise PublishRefused(
-                    f"parent {parent.dataset} {parent.version} is not published in {DATASET_BUCKET}"
-                ) from exc
-            raise
-        if manifest_sha256(body) != parent.manifest_sha256:
+            bodies.append(check_published_manifest(client, DATASET_BUCKET, pin))
+        except ManifestNotFound as exc:
+            raise PublishRefused(
+                f"parent {parent.dataset} {parent.version} is not published in {DATASET_BUCKET}"
+            ) from exc
+        except PinMismatch as exc:
+            key = dataset_prefix(parent.dataset, parent.version) + MANIFEST_NAME
             raise PublishRefused(
                 f"parent manifest s3://{DATASET_BUCKET}/{key} does not match its pin"
-            )
-        bodies.append(body)
+            ) from exc
     return bodies
 
 

@@ -12,6 +12,7 @@ from typing import Any
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
+from botocore.exceptions import ClientError
 from s3_fake import FakeS3, client_error, crc64nvme, quoted_etag
 
 from segdata_etl import cli, promote
@@ -589,6 +590,25 @@ def test_parent_manifest_with_other_bytes_than_the_pin_refuses_with_no_writes(
     fake.put(DATASET_BUCKET, PARENT_KEY, PARENT_MANIFEST + b" ")
 
     with pytest.raises(PublishRefused, match="parent"):
+        run_promote(fake, stage, version)
+
+    assert writes(fake) == []
+
+
+def test_parent_manifest_read_denied_propagates_and_writes_nothing(repo, tmp_path):  # noqa: F811
+    fake, stage, version = stage_mermaid(tmp_path)
+    pin_parent(stage, version)
+    fake.put(DATASET_BUCKET, PARENT_KEY, PARENT_MANIFEST)
+    real_get = fake.get_object
+
+    def denied(*, Bucket, Key, **kwargs):
+        if Key == PARENT_KEY:
+            raise client_error("AccessDenied", 403, "GetObject")
+        return real_get(Bucket=Bucket, Key=Key, **kwargs)
+
+    fake.get_object = denied
+
+    with pytest.raises(ClientError):
         run_promote(fake, stage, version)
 
     assert writes(fake) == []

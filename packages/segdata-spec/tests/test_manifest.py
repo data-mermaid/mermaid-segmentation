@@ -1,9 +1,11 @@
+import hashlib
 import json
 
 import pytest
 from pydantic import ValidationError
 
-from segdata_spec.manifest import Manifest, Pin, dump_manifest
+from segdata_spec.errors import ChecksumMismatch
+from segdata_spec.manifest import FileEntry, Manifest, Pin, check_file_entry, dump_manifest
 
 SHA = "a" * 64
 
@@ -114,3 +116,33 @@ def test_a_taxonomy_pin_round_trips_in_the_manifest():
     assert json.loads(data)["taxonomy"] == pin
     assert Manifest.model_validate_json(data).taxonomy == Pin.model_validate(pin)
     assert Manifest.model_validate_json(data) == manifest
+
+
+_DATA = b"parquet bytes"
+_SHA = hashlib.sha256(_DATA).hexdigest()
+
+
+def test_check_file_entry_returns_matching_bytes() -> None:
+    entry = FileEntry(sha256=_SHA, bytes=len(_DATA), rows=1)
+
+    assert check_file_entry(entry, _DATA, "table x") == _DATA
+
+
+@pytest.mark.parametrize(
+    ("entry", "data", "message"),
+    [
+        (FileEntry(sha256=_SHA, bytes=len(_DATA), rows=1), None, "table x is missing"),
+        (FileEntry(sha256=_SHA, bytes=len(_DATA) + 1, rows=1), _DATA, "table x does not match"),
+        (
+            FileEntry(sha256=hashlib.sha256(b"other bytes").hexdigest(), bytes=len(_DATA), rows=1),
+            _DATA,
+            "table x does not match",
+        ),
+    ],
+    ids=["missing", "wrong-size", "wrong-sha"],
+)
+def test_check_file_entry_refuses_a_bad_file(
+    entry: FileEntry, data: bytes | None, message: str
+) -> None:
+    with pytest.raises(ChecksumMismatch, match=message):
+        check_file_entry(entry, data, "table x")

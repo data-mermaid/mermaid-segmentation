@@ -32,7 +32,6 @@ from segdata_spec.errors import (
     ManifestNotFound,
     PinMismatch,
     PublishRefused,
-    SegdataError,
 )
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
@@ -56,6 +55,7 @@ from segdata_spec.manifest import (
     Pin,
     TaxonomyManifest,
     _check_dataset_pin,
+    check_file_entry,
 )
 from segdata_spec.resize import ResizeSpec, resize_image, resize_mask, scaled_size
 from segdata_spec.s3 import (
@@ -140,32 +140,55 @@ def _fetch_file(
     cache_dir: Path,
     bucket: str,
     key: str,
-    expected_sha256: str,
-    error: type[SegdataError],
+    verify: Callable[[bytes, str], None],
 ) -> bytes:
-    """Return the file's bytes from the cache or S3, raising ``error`` on a sha256 mismatch.
+    """Return the file's bytes from the cache or S3, after ``verify`` accepts them.
 
-    A cached file is verified and never re-downloaded; a downloaded file is cached only once it
-    verifies.
+    ``verify(data, where)`` raises on bytes it refuses, naming ``where``: the cache path for a
+    cached file, the S3 URI for a download. A cached file is verified and never re-downloaded; a
+    downloaded file is cached only once it verifies.
     """
     path = cache_path(cache_dir, bucket, key)
     if path.exists():
         data = path.read_bytes()
-        if _sha256(data) != expected_sha256:
-            raise error(f"cached file {path} does not match its expected sha256")
+        verify(data, f"cached file {path}")
         return data
     data = get_bytes(client, bucket, key)
-    if _sha256(data) != expected_sha256:
-        raise error(f"s3://{bucket}/{key} does not match its expected sha256")
+    verify(data, f"s3://{bucket}/{key}")
     _write_atomic(path, data)
     return bytes(data)
+
+
+def _pin_verifier(expected_sha256: str) -> Callable[[bytes, str], None]:
+    """Return a verifier that raises ``PinMismatch`` on bytes whose sha256 is not ``expected_sha256``."""
+
+    def verify(data: bytes, where: str) -> None:
+        if _sha256(data) != expected_sha256:
+            raise PinMismatch(f"{where} does not match its expected sha256")
+
+    return verify
+
+
+def _entry_verifier(entry: FileEntry) -> Callable[[bytes, str], None]:
+    """Return a verifier that raises ``ChecksumMismatch`` on bytes that differ from ``entry``."""
+
+    def verify(data: bytes, where: str) -> None:
+        check_file_entry(entry, data, where)
+
+    return verify
 
 
 def _fetch_tables(
     client: Any, cache_dir: Path, bucket: str, prefix: str, files: Mapping[str, FileEntry]
 ) -> dict[str, bytes]:
     return {
-        name: _fetch_file(client, cache_dir, bucket, prefix + name, entry.sha256, ChecksumMismatch)
+        name: _fetch_file(
+            client,
+            cache_dir,
+            bucket,
+            prefix + name,
+            _entry_verifier(entry),
+        )
         for name, entry in files.items()
     }
 
@@ -446,15 +469,17 @@ def _write_marker(
 def _fetch_manifest(client: Any, cache_dir: Path, bucket: str, prefix: str, pin: Pin) -> bytes:
     key = prefix + MANIFEST_NAME
     try:
-        return _fetch_file(client, cache_dir, bucket, key, pin.manifest_sha256, PinMismatch)
+        return _fetch_file(client, cache_dir, bucket, key, _pin_verifier(pin.manifest_sha256))
     except ClientError as exc:
         if not is_not_found(exc):
             raise
         raise ManifestNotFound(f"s3://{bucket}/{key}") from exc
 
 
-def check_published_manifest(client: Any, bucket: str, pin: Pin, *, taxonomy: bool = False) -> None:
-    """Check that ``pin``'s manifest is in ``bucket`` with the pinned sha256.
+def check_published_manifest(
+    client: Any, bucket: str, pin: Pin, *, taxonomy: bool = False
+) -> bytes:
+    """Return ``pin``'s manifest bytes from ``bucket`` once their sha256 equals the pinned one.
 
     Reads only: nothing is cached and no table or image is fetched. ``taxonomy`` selects the
     taxonomy prefix instead of the dataset prefix.
@@ -478,6 +503,7 @@ def check_published_manifest(client: Any, bucket: str, pin: Pin, *, taxonomy: bo
             f"manifest s3://{bucket}/{key} has sha256 {actual}, but the pin expects "
             f"{pin.manifest_sha256}"
         )
+    return data
 
 
 def require_published_taxonomy(client: Any, bucket: str, pin: Pin) -> None:
@@ -746,7 +772,11 @@ def sync_feature_set(
     prefix = feature_set_prefix(dataset.name, dataset.version, family)
     manifest = FeatureSetManifest.model_validate_json(
         _fetch_file(
-            client, cache_dir, bucket, prefix + MANIFEST_NAME, pin.manifest_sha256, PinMismatch
+            client,
+            cache_dir,
+            bucket,
+            prefix + MANIFEST_NAME,
+            _pin_verifier(pin.manifest_sha256),
         )
     )
     _check_dataset_pin(manifest, dataset)

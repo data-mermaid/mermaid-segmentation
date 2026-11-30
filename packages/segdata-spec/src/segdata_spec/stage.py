@@ -19,7 +19,6 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from segdata_spec.errors import (
-    ChecksumMismatch,
     ManifestNotFound,
     ObjectExists,
     PinMismatch,
@@ -51,6 +50,7 @@ from segdata_spec.manifest import (
     SourceInfo,
     Stats,
     TaxonomyManifest,
+    check_file_entry,
     dump_manifest,
     manifest_sha256,
 )
@@ -210,7 +210,7 @@ def read_version_tables(
     Raises:
         ManifestNotFound: No directory holds the manifest.
         PinMismatch: The manifest's sha256 differs from ``sha256``.
-        ChecksumMismatch: A listed table is missing or its sha256 differs from its manifest entry.
+        ChecksumMismatch: A listed table is missing or its size or sha256 differs from its manifest entry.
     """
     prefix = dataset_prefix(name, version)
     version_dir, manifest_bytes = _find_manifest(dirs, bucket, prefix)
@@ -223,12 +223,9 @@ def read_version_tables(
         if entry is None:
             continue
         path = version_dir / table
-        if not path.is_file():
-            raise ChecksumMismatch(f"{prefix}{table} is missing next to its manifest")
-        data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != entry.sha256:
-            raise ChecksumMismatch(f"{prefix}{table} does not match its manifest")
-        blobs[table] = data
+        blobs[table] = check_file_entry(
+            entry, path.read_bytes() if path.is_file() else None, f"{prefix}{table}"
+        )
     return manifest, blobs
 
 
@@ -242,7 +239,7 @@ def read_parent_tables(
     Raises:
         ManifestNotFound: No directory holds the parent's manifest.
         PinMismatch: The parent manifest's sha256 differs from ``parent.manifest_sha256``.
-        ChecksumMismatch: A table is missing or its sha256 differs from its manifest entry.
+        ChecksumMismatch: A table is missing or its size or sha256 differs from its manifest entry.
     """
     _, blobs = read_version_tables(
         parent_dirs,

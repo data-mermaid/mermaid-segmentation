@@ -772,6 +772,7 @@ def _read_parent_tables(
 
     Raises:
         PinMismatch: The staged or cached parent manifest differs from its pin.
+        ManifestNotFound: The parent manifest is absent from the dataset bucket.
     """
     try:
         return read_parent_tables((args.stage_dir,), DATASET_BUCKET, parent)
