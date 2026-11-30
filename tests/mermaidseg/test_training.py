@@ -644,7 +644,10 @@ def _checkpoint_lineage(**overrides: Any) -> dict[str, Any]:
         "git_sha": "abc123",
         "git_dirty": False,
         "seed": 1,
-        "data_version": {"datasets": {"ds": {"version": "v1"}}, "taxonomy": None},
+        "data_version": {
+            "datasets": {"ds": {"version": "v1"}},
+            "taxonomy": {"version": "t1", "manifest_sha256": "tt"},
+        },
         **overrides,
     }
 

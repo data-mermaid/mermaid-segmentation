@@ -166,7 +166,10 @@ def test_inherit_lineage_keeps_only_the_source_sha_dirty_flag_and_data_without_m
     source = {
         "git_dirty": False,
         "git_sha": "old",
-        "data_version": {"datasets": {"d": {"version": "v1"}}, "taxonomy": None},
+        "data_version": {
+            "datasets": {"d": {"version": "v1"}},
+            "taxonomy": {"version": "t1", "manifest_sha256": "tt"},
+        },
         "parent": {"git_dirty": True},
         "resolved_config": {"b": 2},
     }
@@ -177,7 +180,10 @@ def test_inherit_lineage_keeps_only_the_source_sha_dirty_flag_and_data_without_m
     assert result["parent"] == {
         "git_sha": "old",
         "git_dirty": False,
-        "data_version": {"datasets": {"d": {"version": "v1"}}, "taxonomy": None},
+        "data_version": {
+            "datasets": {"d": {"version": "v1"}},
+            "taxonomy": {"version": "t1", "manifest_sha256": "tt"},
+        },
     }
     assert {k: result[k] for k in ("git_sha", "seed", "resolved_config")} == {
         "git_sha": "abc",
