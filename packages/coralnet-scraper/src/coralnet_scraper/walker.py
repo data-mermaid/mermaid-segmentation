@@ -6,7 +6,7 @@ import logging
 import re
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 from bs4 import BeautifulSoup
 
@@ -19,6 +19,7 @@ from coralnet_scraper.errors import (
     _retrying,
     _TotalChanged,
 )
+from coralnet_scraper.progress import SourceProgress
 from coralnet_scraper.session import _PAGE_EXPORT_TIMEOUT, CoralNetSession, browse_page_url
 
 logger = logging.getLogger(__name__)
@@ -123,16 +124,6 @@ def _check_walk_page(
         raise WalkIncomplete(f"browse page {page} repeats an image id")
 
 
-class ResetPartial(Protocol):
-    """Discard a source's ``_partial/`` when its overview count changed."""
-
-    def __call__(
-        self, *, source_id: int, bucket_name: str, s3_prefix: str, total_images: int
-    ) -> Any:
-        """Delete the source's partial work."""
-        ...
-
-
 class SourceWalker:
     """Walk the browse pages of a source, checkpointing the walk in its ``_partial/``."""
 
@@ -140,25 +131,19 @@ class SourceWalker:
         self,
         auth: CoralNetSession,
         s3: Any,
-        *,
-        reset_partial: ResetPartial,
     ) -> None:
         """Create the walker; no network call is made.
 
         Args:
             auth: The CoralNet session whose main session walks the pages.
             s3: S3 client holding the sources' ``_partial/``.
-            reset_partial: Called with the keywords ``source_id``, ``bucket_name``,
-                ``s3_prefix`` and ``total_images`` when the overview count changed during
-                the walk; it discards the source's ``_partial/``.
         """
         self.auth = auth
         self.s3 = s3
-        self._reset_partial = reset_partial
 
     def walk_source(
-        self, source_id: int, bucket_name: str, s3_prefix: str, *, total_images: int
-    ) -> tuple[list[ImageRef], int]:
+        self, source_id: int, bucket_name: str, s3_prefix: str, *, progress: SourceProgress
+    ) -> list[ImageRef]:
         """Walk every browse page of a source and return its images, checked against its count.
 
         Progress is saved to ``_partial/walk.json`` every
@@ -169,23 +154,24 @@ class SourceWalker:
         A walk is retried up to :data:`_WALK_ATTEMPTS` times. A page that breaks a walk rule
         (see :func:`_check_walk_page`) resumes from the last checkpoint; a page without the
         export form logs the session in again first. When the walk ends, the overview is
-        read again: a changed count discards the source's ``_partial/`` and walks against the
-        new count; a walk that found another number of images starts again at page 1.
+        read again: a changed count resets ``progress`` (discarding the source's ``_partial/``)
+        and walks against the new count; a walk that found another number of images starts
+        again at page 1.
 
         Args:
             source_id: CoralNet source id.
             bucket_name: Bucket holding the source's ``_partial/``.
             s3_prefix: Key prefix of the scrape.
-            total_images: Image count of the overview when the source's download began.
+            progress: The source's saved progress; its ``total_images`` is the count the walk
+                is checked against, and a count that changes during the walk resets it.
 
         Returns:
-            The images in walk order, and the overview count they match.
+            The images in walk order; their number is ``progress.total_images``.
 
         Raises:
             Exception: The last attempt's error once no attempt is left or it is not
                 worth repeating, e.g. :class:`WalkIncomplete` or ``requests.HTTPError``.
         """
-        expected = total_images
         expired = False
         for attempt in _retrying(_WALK_ATTEMPTS):
             with attempt:
@@ -193,26 +179,25 @@ class SourceWalker:
                     self.auth.relogin(self.auth.session)
                     expired = False
                 try:
-                    refs = self._walk_once(source_id, bucket_name, s3_prefix, expected)
+                    refs = self._walk_once(source_id, bucket_name, s3_prefix, progress)
                 except SessionExpired:
                     expired = True
                     raise
                 except _TotalChanged as e:
                     logger.warning("source %s: %s", source_id, e)
-                    expected = e.total
                     raise
-        return refs, expected
+        return refs
 
     def _walk_once(
-        self, source_id: int, bucket_name: str, s3_prefix: str, expected: int
+        self, source_id: int, bucket_name: str, s3_prefix: str, source_progress: SourceProgress
     ) -> list[ImageRef]:
         """Finish the source's walk from its saved progress and return its images.
 
         Raises:
             SessionExpired: If a browse page has no export form.
             WalkIncomplete: If a page breaks a walk rule, the overview count is no longer
-                ``expected`` (``_partial/`` is discarded), or the walk found another number
-                of images (the walk's progress is discarded).
+                ``source_progress.total_images`` (``_partial/`` is discarded), or the walk
+                found another number of images (the walk's progress is discarded).
         """
         key = s3_io.partial_key(s3_prefix, source_id, _WALK_FILE)
         saved = s3_io.read_json_s3(self.s3, bucket_name, key)
@@ -222,7 +207,9 @@ class SourceWalker:
         if progress.last_page:
             logger.info("source %s: walk resumes after page %d", source_id, progress.last_page)
         self._walk_pages(source_id, bucket_name, key, progress)
-        self._check_walk_total(source_id, bucket_name, s3_prefix, len(progress.refs), expected)
+        self._check_walk_total(
+            source_id, bucket_name, s3_prefix, len(progress.refs), source_progress
+        )
         progress.complete = True
         s3_io.write_json_s3(self.s3, bucket_name, key, progress.to_json())
         logger.info("source %s: walk found %d images", source_id, len(progress.refs))
@@ -255,26 +242,27 @@ class SourceWalker:
                 logger.info("source %s: walked %d pages", source_id, progress.last_page)
 
     def _check_walk_total(
-        self, source_id: int, bucket_name: str, s3_prefix: str, found: int, expected: int
+        self,
+        source_id: int,
+        bucket_name: str,
+        s3_prefix: str,
+        found: int,
+        source_progress: SourceProgress,
     ) -> None:
-        """Read the overview again and check the ``found`` images against it.
+        """Read the overview again and check the ``found`` images against ``source_progress``.
 
         Raises:
             ContentError: If the overview lists no image count.
-            _TotalChanged: If the count is no longer ``expected``; ``_partial/`` is discarded
-                and a fresh state for the new count is saved.
+            _TotalChanged: If the count is no longer ``source_progress.total_images``;
+                ``source_progress`` is reset to the new count.
             WalkCountMismatch: If ``found`` differs from the count; ``walk.json`` is discarded.
         """
         total = self.auth.fetch_total_images(source_id)
         if total is None:
             raise ContentError(f"source {source_id}: overview lists no image count")
+        expected = source_progress.total_images
         if total != expected:
-            self._reset_partial(
-                source_id=source_id,
-                bucket_name=bucket_name,
-                s3_prefix=s3_prefix,
-                total_images=total,
-            )
+            source_progress.reset(total)
             raise _TotalChanged(total)
         if found != expected:
             key = s3_io.partial_key(s3_prefix, source_id, _WALK_FILE)

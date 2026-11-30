@@ -35,6 +35,7 @@ from coralnet_scraper.parsers import (
     parse_total_images_from_source_html,
 )
 from coralnet_scraper.pin import RawPin
+from coralnet_scraper.progress import SourceProgress, Stage
 from coralnet_scraper.session import _PAGE_GET_TIMEOUT, CoralNetSession
 from coralnet_scraper.verify import Verification, orphan_image_keys, verify_source
 from coralnet_scraper.walker import ImageRef, SourceWalker
@@ -42,7 +43,6 @@ from coralnet_scraper.walker import ImageRef, SourceWalker
 logger = logging.getLogger(__name__)
 
 _SOURCE_INACCESSIBLE_STATUS = 404  # a missing source overview; a 403 is a block, not the source
-_STATE_FILE = "state.json"
 _SCRAPER_VERSION = importlib.metadata.version("coralnet-scraper")
 
 _T = TypeVar("_T")
@@ -120,7 +120,7 @@ class CoralNetDownloader:
         )
         self.pin = pin
         self.exporter = AnnotationExporter(self.auth, self.s3, export_workers=self.export_workers)
-        self.walker = SourceWalker(self.auth, self.s3, reset_partial=self._reset_partial)
+        self.walker = SourceWalker(self.auth, self.s3)
         self.images = ImageFetcher(self.auth, self.s3, max_workers=self.max_workers)
 
     @property
@@ -232,58 +232,6 @@ class CoralNetDownloader:
         key = s3_io.object_key_labelset_csv(s3_prefix, source_id)
         _upload_csv(self.s3, bucket_name, key, labelset_df)
         logger.info("Labelset saved s3://%s/%s", bucket_name, key)
-
-    def _load_state(
-        self, source_id: int, bucket_name: str, s3_prefix: str, total_images: int
-    ) -> dict[str, Any] | None:
-        """Return the source's ``_partial/state.json``.
-
-        Returns:
-            The state; None when there is none, or it was recorded for another overview
-            total.
-        """
-        state = s3_io.read_json_s3(
-            self.s3, bucket_name, s3_io.partial_key(s3_prefix, source_id, _STATE_FILE)
-        )
-        if state is None:
-            return None
-        if state["total_images"] != total_images:
-            logger.warning(
-                "Source %s: CoralNet lists %d images, %d when the partial download began; "
-                "starting over",
-                source_id,
-                total_images,
-                state["total_images"],
-            )
-            return None
-        return cast("dict[str, Any]", state)
-
-    def _reset_partial(
-        self, *, source_id: int, bucket_name: str, s3_prefix: str, total_images: int
-    ) -> dict[str, Any]:
-        """Delete the source's ``_partial/``, then save and return a fresh state.
-
-        Partial work without a usable state is discarded: a changed source cannot be stitched.
-        """
-        s3_io.delete_prefix(self.s3, bucket_name, s3_io.partial_prefix(s3_prefix, source_id))
-        fresh: dict[str, Any] = {"total_images": total_images, "stages": []}
-        self._save_state(source_id, bucket_name, s3_prefix, fresh)
-        return fresh
-
-    def _save_state(
-        self, source_id: int, bucket_name: str, s3_prefix: str, state: dict[str, Any]
-    ) -> None:
-        """Stamp ``state`` with the current UTC time and write it to ``_partial/state.json``."""
-        state["updated_at"] = datetime.now(UTC).isoformat()
-        key = s3_io.partial_key(s3_prefix, source_id, _STATE_FILE)
-        s3_io.write_json_s3(self.s3, bucket_name, key, state)
-
-    def _finish_stage(
-        self, source_id: int, bucket_name: str, s3_prefix: str, state: dict[str, Any], stage: str
-    ) -> None:
-        """Record ``stage`` as done in the source's state."""
-        state["stages"].append(stage)
-        self._save_state(source_id, bucket_name, s3_prefix, state)
 
     def _pinned_ids(self, source_id: int) -> frozenset[int]:
         """Return the image ids the pin holds for the source; empty without a pin."""
@@ -467,32 +415,32 @@ class CoralNetDownloader:
         bucket_name: str,
         s3_prefix: str,
         overview_html: str,
-        state: dict[str, Any],
+        progress: SourceProgress,
     ) -> list[Failure]:
         """Run the metadata and labelset stages not yet done; return their failures."""
-        stages: list[tuple[str, FailureCode, Callable[[], None]]] = [
+        stages: list[tuple[Stage, FailureCode, Callable[[], None]]] = [
             (
-                "metadata",
+                Stage.METADATA,
                 FailureCode.METADATA_DOWNLOAD_FAILED,
                 lambda: self.download_metadata(
                     source_id, bucket_name, s3_prefix, overview_html=overview_html
                 ),
             ),
             (
-                "labelset",
+                Stage.LABELSET,
                 FailureCode.LABELSET_FAILED,
                 lambda: self.download_labelset(source_id, bucket_name, s3_prefix),
             ),
         ]
         errs = []
         for stage, code, run in stages:
-            if stage in state["stages"]:
+            if progress.is_done(stage):
                 continue
             result = self._run_stage(source_id, code, run)
             if isinstance(result, Failure):
                 errs.append(result)
             else:
-                self._finish_stage(source_id, bucket_name, s3_prefix, state, stage)
+                progress.finish(stage)
         return errs
 
     def _run_stage(self, source_id: int, code: FailureCode, run: Callable[[], _T]) -> _T | Failure:
@@ -519,28 +467,22 @@ class CoralNetDownloader:
         source_id: int,
         bucket_name: str,
         s3_prefix: str,
-        state: dict[str, Any],
+        progress: SourceProgress,
     ) -> list[ImageRef]:
         """Return the walk's images, uploading ``image_list.csv`` unless the walk stage is done.
 
-        A walk that ended on a changed overview count starts ``state`` afresh with that count,
-        as the walk already discarded the rest of ``_partial/``.
+        A walk that ended on a changed overview count resets ``progress`` to that count.
 
         Raises:
             WalkCountMismatch: If the last walk attempt found other than the overview's count
                 of images; ``_partial/walk.json`` is deleted so the next run walks again.
         """
-        refs, total = self.walker.walk_source(
-            source_id, bucket_name, s3_prefix, total_images=state["total_images"]
-        )
-        if total != state["total_images"]:
-            state.update(total_images=total, stages=[])
-            self._save_state(source_id, bucket_name, s3_prefix, state)
-        if "walk" not in state["stages"]:
+        refs = self.walker.walk_source(source_id, bucket_name, s3_prefix, progress=progress)
+        if not progress.is_done(Stage.WALK):
             list_key = s3_io.object_key_image_list_csv(s3_prefix, source_id)
             _upload_csv(self.s3, bucket_name, list_key, _image_list_frame(refs))
             logger.info("Image list CSV s3://%s/%s", bucket_name, list_key)
-            self._finish_stage(source_id, bucket_name, s3_prefix, state, "walk")
+            progress.finish(Stage.WALK)
         return refs
 
     def _download_stages(
@@ -561,19 +503,17 @@ class CoralNetDownloader:
         not recorded.
         """
         sid = source_id
-        state = self._load_state(sid, bucket_name, s3_prefix, total_images) or self._reset_partial(
-            source_id=sid, bucket_name=bucket_name, s3_prefix=s3_prefix, total_images=total_images
-        )
-        errs = self._download_details(sid, bucket_name, s3_prefix, overview_html, state)
+        progress = SourceProgress.load(self.s3, bucket_name, s3_prefix, sid, total_images)
+        errs = self._download_details(sid, bucket_name, s3_prefix, overview_html, progress)
         refs = self._run_stage(
             sid,
             FailureCode.IMAGE_LIST_FAILED,
-            lambda: self._walk_and_list(sid, bucket_name, s3_prefix, state),
+            lambda: self._walk_and_list(sid, bucket_name, s3_prefix, progress),
         )
         if isinstance(refs, Failure):
             return DownloadResult(False, errors=[*errs, refs])
-        total_images = state["total_images"]
-        if "export" not in state["stages"]:
+        total_images = progress.total_images
+        if not progress.is_done(Stage.EXPORT):
             exported = self._run_stage(
                 sid,
                 FailureCode.ANNOTATIONS_FAILED,
@@ -588,15 +528,15 @@ class CoralNetDownloader:
             )
             if isinstance(exported, Failure):
                 return DownloadResult(False, errors=[*errs, exported])
-            self._finish_stage(sid, bucket_name, s3_prefix, state, "export")
+            progress.finish(Stage.EXPORT)
         image_failures = ImageFailures()
-        if "images" not in state["stages"]:
+        if not progress.is_done(Stage.IMAGES):
             image_failures = self.images.download_missing_images(
                 refs, sid, bucket_name, s3_prefix, pinned=self._pinned_ids(sid)
             )
             errs += image_failures.failures()
             if image_failures == ImageFailures():
-                self._finish_stage(sid, bucket_name, s3_prefix, state, "images")
+                progress.finish(Stage.IMAGES)
         if errs:
             return DownloadResult(ok=False, errors=errs, image_failures=image_failures)
         failure = self._verify_and_mark(sid, bucket_name, s3_prefix, total_images, prune, dry_run)

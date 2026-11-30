@@ -132,9 +132,7 @@ def _failing_step_downloader(
         for name in ("download_metadata", "download_labelset", "download_annotations")
     }
     mocks["walk_source"] = MagicMock(
-        side_effect=overrides.get(
-            "walk_source", lambda *args, total_images: (_refs({1: [1]}), total_images)
-        )
+        side_effect=overrides.get("walk_source", lambda *args, progress: _refs({1: [1]}))
     )
     owners = {
         "download_metadata": dl,
