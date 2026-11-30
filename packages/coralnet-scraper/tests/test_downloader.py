@@ -332,11 +332,12 @@ def test_download_labelset_raises_and_uploads_nothing_when_the_page_fails(
     assert fake_s3.objects == {}
 
 
-def test_an_overview_outage_fails_with_one_overview_fetch_failure(http_server, fake_s3):
+@pytest.mark.parametrize("method", ["download_source", "verify_existing"])
+def test_an_overview_outage_fails_with_one_overview_fetch_failure(http_server, fake_s3, method):
     http_server.script("/source/1/", Reply(503))
     dl = _site_downloader(http_server, fake_s3)
 
-    res = dl.download_source(1, bucket_name="b", s3_prefix="p")
+    res = getattr(dl, method)(1, bucket_name="b", s3_prefix="p")
 
     assert res.ok is False
     assert [f.code for f in res.errors] == [FailureCode.OVERVIEW_FETCH_FAILED]
@@ -351,13 +352,14 @@ def test_an_overview_outage_fails_with_one_overview_fetch_failure(http_server, f
         (404, [Failure(FailureCode.SOURCE_INACCESSIBLE, "HTTP 404")]),
     ],
 )
+@pytest.mark.parametrize("method", ["download_source", "verify_existing"])
 def test_an_overview_answering_403_or_404_fails_with_its_code_and_is_not_retried(
-    http_server, fake_s3, status, errors
+    http_server, fake_s3, status, errors, method
 ):
     http_server.script("/source/1/", Reply(status))
     dl = _site_downloader(http_server, fake_s3)
 
-    res = dl.download_source(1, bucket_name="b", s3_prefix="p")
+    res = getattr(dl, method)(1, bucket_name="b", s3_prefix="p")
 
     assert res.ok is False
     assert res.errors == errors

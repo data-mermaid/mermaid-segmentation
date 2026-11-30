@@ -331,25 +331,30 @@ class CoralNetDownloader:
             logger.info("Source %s: pruned %d orphan image objects", source_id, len(keys))
         return len(keys)
 
-    def verify_existing(self, source_id: int, bucket_name: str, s3_prefix: str) -> DownloadResult:
-        """Verify a source already on S3 against CoralNet's live image count.
-
-        The overview supplies both the status counts and the total. A source that passes
-        gets its completion marker; nothing is downloaded. A source with no confirmed images
-        or no images is skipped, and a skip writes no marker.
-
-        Args:
-            source_id: CoralNet source id.
-            bucket_name: Bucket holding the source.
-            s3_prefix: Key prefix of the scrape.
+    def _read_overview(self, source_id: int) -> tuple[str, int] | DownloadResult:
+        """Fetch the source overview and decide whether the source should proceed.
 
         Returns:
-            ``ok`` with a skip flag for a skipped source; ``ok`` for a source that passed;
-            otherwise the verification failures, ``overview_total_missing``, or
-            ``source_inaccessible`` with the reason for a private or missing source, in
-            ``errors``.
+            ``(overview_html, total_images)`` for a source to process; otherwise the terminal
+            result: ``overview_forbidden``, ``source_inaccessible`` (HTTP 404 or a private
+            source), ``overview_fetch_failed`` or ``overview_total_missing`` as failures, and
+            ``ok`` with a skip flag for a source with no confirmed images or no images.
         """
-        overview_html = self.auth.source_overview_html(source_id)
+        try:
+            overview_html = self.auth.source_overview_html(source_id)
+        except Exception as e:  # noqa: BLE001
+            response = e.response if isinstance(e, requests.HTTPError) else None
+            status = response.status_code if response is not None else None
+            if status == 403:
+                return DownloadResult(False, errors=[Failure(FailureCode.OVERVIEW_FORBIDDEN)])
+            if status == _SOURCE_INACCESSIBLE_STATUS:
+                return DownloadResult(
+                    False, errors=[Failure(FailureCode.SOURCE_INACCESSIBLE, f"HTTP {status}")]
+                )
+            return DownloadResult(
+                False,
+                errors=[Failure(FailureCode.OVERVIEW_FETCH_FAILED, f"{type(e).__name__}: {e}")],
+            )
         accessible, reason = parse_source_access(overview_html)
         if not accessible:
             logger.error("Source %s not accessible: %s", source_id, reason)
@@ -366,12 +371,37 @@ class CoralNetDownloader:
         if counts.total_images == 0:
             logger.info("Source %s reports zero images; skipping", source_id)
             return DownloadResult(ok=True, skipped_no_images=True)
+        return overview_html, counts.total_images
+
+    def verify_existing(self, source_id: int, bucket_name: str, s3_prefix: str) -> DownloadResult:
+        """Verify a source already on S3 against CoralNet's live image count.
+
+        The overview supplies both the status counts and the total. A source that passes
+        gets its completion marker; nothing is downloaded. A source with no confirmed images
+        or no images is skipped, and a skip writes no marker.
+
+        Args:
+            source_id: CoralNet source id.
+            bucket_name: Bucket holding the source.
+            s3_prefix: Key prefix of the scrape.
+
+        Returns:
+            ``ok`` with a skip flag for a skipped source; ``ok`` for a source that passed;
+            otherwise the verification failures, or the overview failures
+            (``overview_forbidden``, ``source_inaccessible`` with the reason for a private or
+            missing source, ``overview_fetch_failed``, ``overview_total_missing``), in
+            ``errors``. A failed overview fetch is a failure, not an exception.
+        """
+        overview = self._read_overview(source_id)
+        if isinstance(overview, DownloadResult):
+            return overview
+        _, total_images = overview
         verification = verify_source(
             self.s3,
             bucket_name,
             s3_prefix,
             source_id,
-            expected_total=counts.total_images,
+            expected_total=total_images,
             pinned=self._pinned_ids(source_id),
         )
         if not verification.ok:
@@ -406,7 +436,9 @@ class CoralNetDownloader:
 
         Returns:
             The outcome, with failures in ``errors`` and per-kind image counts in
-            ``image_failures``. A failed walk or annotations export ends the download, as does
+            ``image_failures``. A login failure or a failed overview (``overview_forbidden``,
+            ``source_inaccessible``, ``overview_fetch_failed``, ``overview_total_missing``)
+            ends the download before any stage. A failed walk or annotations export ends the download, as does
             a walk whose image count differs from the overview's
             (``walk_count_mismatch:<found>!=<total>``; the next run walks again). A failed
             verification adds ``verification_failed`` and discards ``_partial/``.
@@ -415,44 +447,16 @@ class CoralNetDownloader:
         logger.info("Downloading CoralNet source %s", sid)
         if not self.logged_in and not self.login():
             return DownloadResult(False, errors=[Failure(FailureCode.LOGIN_FAILED)])
-        try:
-            overview_html = self.auth.source_overview_html(sid)
-        except Exception as e:  # noqa: BLE001
-            response = e.response if isinstance(e, requests.HTTPError) else None
-            status = response.status_code if response is not None else None
-            if status == 403:
-                return DownloadResult(False, errors=[Failure(FailureCode.OVERVIEW_FORBIDDEN)])
-            if status == _SOURCE_INACCESSIBLE_STATUS:
-                return DownloadResult(
-                    False, errors=[Failure(FailureCode.SOURCE_INACCESSIBLE, f"HTTP {status}")]
-                )
-            return DownloadResult(
-                False,
-                errors=[Failure(FailureCode.OVERVIEW_FETCH_FAILED, f"{type(e).__name__}: {e}")],
-            )
-        accessible, reason = parse_source_access(overview_html)
-        if not accessible:
-            logger.error("Source %s not accessible: %s", sid, reason)
-            return DownloadResult(
-                False, errors=[Failure(FailureCode.SOURCE_INACCESSIBLE, reason or "")]
-            )
-
-        counts = parse_image_status_counts(overview_html)
-        if counts.confirmed == 0:
-            logger.info("Source %s has zero confirmed images on website; skipping", sid)
-            return DownloadResult(ok=True, skipped_no_confirmed=True)
-        if counts.total_images is None:
-            logger.error("Source %s: overview lists no image count", sid)
-            return DownloadResult(False, errors=[Failure(FailureCode.OVERVIEW_TOTAL_MISSING)])
-        if counts.total_images == 0:
-            logger.info("Source %s reports zero images; skipping", sid)
-            return DownloadResult(ok=True, skipped_no_images=True)
+        overview = self._read_overview(sid)
+        if isinstance(overview, DownloadResult):
+            return overview
+        overview_html, total_images = overview
         return self._download_stages(
             sid,
             bucket_name,
             s3_prefix,
             overview_html,
-            counts.total_images,
+            total_images,
             prune=prune,
             dry_run=dry_run,
         )
