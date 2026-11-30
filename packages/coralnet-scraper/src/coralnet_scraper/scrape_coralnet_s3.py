@@ -294,7 +294,7 @@ def _guard_discovery(
 def _stored_source_ids(s3: Any, bucket: str, prefix: str) -> list[int]:
     """Return the ids of the sources that have an ``s<id>/`` folder under ``prefix``."""
     pages = s3.get_paginator("list_objects_v2").paginate(
-        Bucket=bucket, Prefix=f"{prefix.strip('/')}/", Delimiter="/"
+        Bucket=bucket, Prefix=s3_io.base_prefix_folder(prefix), Delimiter="/"
     )
     folders = [cp["Prefix"] for page in pages for cp in page.get("CommonPrefixes", [])]
     return sorted(sid for f in folders if (sid := s3_io.source_id_of_prefix(f)) is not None)

@@ -48,9 +48,8 @@ class _TotalChanged(WalkIncomplete):
     """The overview's image count changed while the walk ran."""
 
     def __init__(self, total: int) -> None:
-        """Record the overview's new image count ``total``."""
+        """Build the message from the overview's new image count ``total``."""
         super().__init__(f"overview image count changed to {total} during the walk")
-        self.total = total
 
 
 class WalkCountMismatch(WalkIncomplete):

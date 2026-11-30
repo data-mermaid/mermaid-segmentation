@@ -17,6 +17,7 @@ from botocore.exceptions import ClientError
 from coralnet_scraper.s3_io import (
     MARKER_PARENT_FIELDS,
     MARKER_PARENT_KEY,
+    MarkerParent,
     object_key_complete_marker,
     read_json_s3,
 )
@@ -28,8 +29,8 @@ def _is_valid_parent(value: object) -> bool:
     )
 
 
-def _parent_of(client: Any, bucket: str, prefix: str, source_id: int) -> dict[str, Any] | None:
-    """The source marker's ``parent`` entry; ``None`` for a missing marker or no ``parent`` key.
+def _parent_of(client: Any, bucket: str, prefix: str, source_id: int) -> MarkerParent | None:
+    """The source marker's ``parent`` pin; ``None`` for a missing marker or no ``parent`` key.
 
     Raises:
         RuntimeError: The marker is unreadable (an S3 error other than not-found, malformed
@@ -52,13 +53,13 @@ def _parent_of(client: Any, bucket: str, prefix: str, source_id: int) -> dict[st
         raise RuntimeError(
             f"source {source_id}: s3://{bucket}/{key} has a malformed parent: {parent!r}"
         )
-    return parent
+    return MarkerParent(**{f: parent[f] for f in MARKER_PARENT_FIELDS})
 
 
 def pinned_parents(
     client: Any, bucket: str, prefix: str, source_ids: Iterable[int], *, workers: int
-) -> dict[int, dict[str, Any]]:
-    """Map each pinned id among ``source_ids`` to the ``parent`` entry its marker records.
+) -> dict[int, MarkerParent]:
+    """Map each pinned id among ``source_ids`` to the ``parent`` pin its marker records.
 
     A source with no marker, or a marker without a ``parent`` key, is absent. Markers are read
     on ``workers`` threads.

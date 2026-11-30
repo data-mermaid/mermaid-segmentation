@@ -172,7 +172,7 @@ def verify_source(
         v.warnings.append(f"orphan_image_objects:{len(orphans)}")
 
     v.stats = {
-        "total_images": len(image_list),
+        s3_io.MARKER_TOTAL_IMAGES_KEY: len(image_list),
         "annotation_rows": len(annotations),
         "annotated_images": len(annotated),
         "image_objects": len(image_sizes),

@@ -33,7 +33,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from coralnet_scraper.config import get_bucket, get_prefix, validate_workers
-from coralnet_scraper.s3_io import images_prefix, object_key_image_list_csv
+from coralnet_scraper.s3_io import MarkerParent, images_prefix, object_key_image_list_csv
 from segdata_etl.common.cli_flags import pin_command_parts
 from segdata_etl.common.copy_plan import (
     ImageOutcome,
@@ -113,11 +113,11 @@ class PinnedImageLost(ValueError):
     """A pinned source has an image that is in neither the scrape bucket nor the parent."""
 
 
-def _marker_records(source_id: int, parent: Mapping[str, Any]) -> str:
+def _marker_records(source_id: int, parent: MarkerParent) -> str:
     """One lost source's marker parent, e.g. ``s12 marker records coralnet-raw@v1 (...)``."""
     return (
-        f"s{source_id} marker records {parent['dataset']}@{parent['version']} "
-        f"(manifest_sha256 {parent['manifest_sha256']})"
+        f"s{source_id} marker records {parent.dataset}@{parent.version} "
+        f"(manifest_sha256 {parent.manifest_sha256})"
     )
 
 
@@ -125,7 +125,7 @@ def _pinned_loss(
     kind: str,
     image_ids: list[str],
     source_ids: list[int],
-    pinned: Mapping[int, Mapping[str, Any]],
+    pinned: Mapping[int, MarkerParent],
 ) -> PinnedImageLost:
     """The error for ``image_ids`` of one ``kind`` lost from pinned ``source_ids``.
 
@@ -184,7 +184,7 @@ def labels_table(id2name: dict[str, Any]) -> pa.Table:
 def _select_images(
     build: BuildTables,
     parent_ids: frozenset[str],
-    pinned_sources: Mapping[int, Mapping[str, Any]],
+    pinned_sources: Mapping[int, MarkerParent],
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, int], list[str]]:
     """Return the annotated images with dimensions, their annotations, the dropped counts and carries.
 
@@ -264,7 +264,7 @@ def _parent_ids(parent_images: pa.Table | None) -> frozenset[str]:
 def _split_carried(
     missing: list[str],
     held: frozenset[str],
-    pinned_sources: Mapping[int, Mapping[str, Any]],
+    pinned_sources: Mapping[int, MarkerParent],
     source_of: Mapping[str, int],
 ) -> tuple[list[str], list[str]]:
     """Split the ids absent from the listing into those the parent holds and those it lacks.
@@ -610,7 +610,7 @@ def _select_rows(
     workers: int,
     csv_reader: CsvReader | None,
     parent_images: pa.Table | None,
-    pinned_sources: Mapping[int, Mapping[str, Any]],
+    pinned_sources: Mapping[int, MarkerParent],
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, int], list[int], list[str]]:
     """Return the kept rows with source fingerprint and name, their points, drops, unlisted, carried.
 
@@ -671,7 +671,7 @@ def build_raw(
     workers: int,
     checkpoint: Path,
     parent_images: pa.Table | None = None,
-    pinned_sources: Mapping[int, Mapping[str, Any]] = MappingProxyType({}),
+    pinned_sources: Mapping[int, MarkerParent] = MappingProxyType({}),
     csv_reader: CsvReader | None = None,
 ) -> RawTables:
     """Probe the kept originals and return the ``coralnet-raw`` tables.

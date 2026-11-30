@@ -239,11 +239,13 @@ class CoralNetDownloader:
                 version=self.pin.version,
                 manifest_sha256=self.pin.manifest_sha256,
             )
+        stats = dict(verification.stats)
         marker = s3_io.CompleteMarker(
             source_id=source_id,
             scraper_version=_SCRAPER_VERSION,
             completed_at=datetime.now(UTC).isoformat(),
-            stats=verification.stats,
+            total_images=stats.pop(s3_io.MARKER_TOTAL_IMAGES_KEY),
+            stats=stats,
             warnings=verification.warnings,
             parent=parent,
         )

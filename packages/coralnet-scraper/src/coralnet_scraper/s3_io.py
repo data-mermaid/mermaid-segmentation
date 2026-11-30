@@ -40,16 +40,21 @@ class CompleteMarker:
     source_id: int
     scraper_version: str
     completed_at: str
+    total_images: int
     stats: dict[str, int]
     warnings: list[str]
     parent: MarkerParent | None = None
 
     def to_json(self) -> dict[str, Any]:
-        """Return the marker document; ``parent`` appears only when set."""
+        """Return the marker document; ``parent`` appears only when set.
+
+        ``stats`` holds the counts other than ``total_images``.
+        """
         document: dict[str, Any] = {
             "source_id": self.source_id,
             "scraper_version": self.scraper_version,
             "completed_at": self.completed_at,
+            MARKER_TOTAL_IMAGES_KEY: self.total_images,
             **self.stats,
             "warnings": self.warnings,
         }
@@ -58,10 +63,14 @@ class CompleteMarker:
         return document
 
 
+def base_prefix_folder(base_prefix: str) -> str:
+    """Return the key prefix ``<base_prefix>/`` that holds every source folder."""
+    return f"{base_prefix.strip('/')}/"
+
+
 def source_prefix(base_prefix: str, source_id: int) -> str:
     """Return the key prefix ``<base_prefix>/s<source_id>/`` for one source."""
-    bp = base_prefix.strip("/")
-    return f"{bp}/s{source_id}/"
+    return f"{base_prefix_folder(base_prefix)}s{source_id}/"
 
 
 def source_id_of_prefix(folder: str) -> int | None:
