@@ -742,14 +742,16 @@ def test_sync_feature_set_refuses_a_tampered_index_before_any_feature(fake_s3, t
 
 
 @pytest.mark.parametrize(
-    ("namespace", "resize_ids"),
-    [(None, ["original"]), ("tables", [])],
+    ("namespace", "groups", "resize_ids"),
+    [(None, {"a"}, ["original"]), ("tables", (), [])],
     ids=["resize-namespace", "tables-namespace"],
 )
-def test_write_sync_marker_returns_the_marker_it_wrote(fake_s3, pin, cache, namespace, resize_ids):
+def test_write_sync_marker_returns_the_marker_it_wrote(
+    fake_s3, pin, cache, namespace, groups, resize_ids
+):
     sync_tables(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
 
-    path = write_sync_marker(cache, BUCKET, pin, None, {"a"}, namespace=namespace)
+    path = write_sync_marker(cache, BUCKET, pin, None, groups, namespace=namespace)
 
     directory = synced_marker_dir(cache, namespace or resize_id(None), BUCKET, "ds", VERSION)
     assert path.parent == directory
@@ -758,3 +760,23 @@ def test_write_sync_marker_returns_the_marker_it_wrote(fake_s3, pin, cache, name
     assert synced_resize_ids(cache, BUCKET, "ds", VERSION) == resize_ids
     if namespace is None:
         assert open_version(cache, BUCKET, pin).synced_groups == frozenset({"a"})
+
+
+@pytest.mark.parametrize("namespace", ["features", "../x", "abc123def456"])
+def test_write_sync_marker_refuses_an_unknown_namespace(pin, cache, namespace):
+    with pytest.raises(ValueError, match=re.escape(namespace)):
+        write_sync_marker(cache, BUCKET, pin, None, {"a"}, namespace=namespace)
+
+    assert not (cache / "synced").exists()
+
+
+@pytest.mark.parametrize(
+    ("resize", "groups"),
+    [(None, {"a"}), (None, None), (SPEC, ())],
+    ids=["groups", "all-groups", "resize"],
+)
+def test_write_sync_marker_refuses_groups_or_resize_on_a_tables_marker(pin, cache, resize, groups):
+    with pytest.raises(ValueError, match="tables"):
+        write_sync_marker(cache, BUCKET, pin, resize, groups, namespace="tables")
+
+    assert not (cache / "synced").exists()

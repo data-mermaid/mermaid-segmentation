@@ -448,6 +448,17 @@ def _dataset_result(
     )
 
 
+def _check_marker_arguments(
+    resize: ResizeSpec | None, groups: Collection[str] | None, namespace: str | None
+) -> None:
+    if namespace is None:
+        return
+    if namespace != TABLES_MARKER_ID:
+        raise ValueError(f"marker namespace {namespace!r} must be None or {TABLES_MARKER_ID!r}")
+    if resize is not None or groups is None or len(groups) > 0:
+        raise ValueError(f"a {TABLES_MARKER_ID} marker takes no resize spec and no groups")
+
+
 def write_sync_marker(
     cache_dir: Path,
     bucket: str,
@@ -466,7 +477,12 @@ def write_sync_marker(
 
     Returns:
         The path of the marker file written.
+
+    Raises:
+        ValueError: namespace is neither None nor the tables namespace, or a tables marker is
+            given a resize spec or groups.
     """
+    _check_marker_arguments(resize, groups, namespace)
     directory = synced_marker_dir(
         cache_dir, namespace or resize_id(resize), bucket, pin.name, pin.version
     )
