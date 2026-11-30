@@ -10,6 +10,8 @@ from pathlib import Path
 
 from segdata_spec.errors import DirtyTree, PublishRefused
 
+GIT_TIMEOUT_SEC = 10
+
 
 @dataclass(frozen=True)
 class GitState:
@@ -60,6 +62,18 @@ def uv_lock_sha256(repo_dir: Path) -> str | None:
     return hashlib.sha256(lock.read_bytes()).hexdigest()
 
 
+def refuse_unpublished(git: GitState) -> None:
+    """Refuse a tree that is dirty or whose HEAD no remote branch contains.
+
+    Raises:
+        PublishRefused: The tree has uncommitted tracked changes or HEAD is on no remote branch.
+    """
+    if git.dirty:
+        raise PublishRefused("working tree has uncommitted changes to tracked files")
+    if not git.pushed:
+        raise PublishRefused(f"HEAD {git.sha} is not contained in any remote branch")
+
+
 def _refuse_unpublishable(git: GitState, repo_dir: Path) -> str:
     """Return the sha256 of ``repo_dir``'s ``uv.lock`` for a publishable tree.
 
@@ -67,10 +81,7 @@ def _refuse_unpublishable(git: GitState, repo_dir: Path) -> str:
         PublishRefused: The tree has uncommitted tracked changes, HEAD is on no remote branch, or
             ``repo_dir`` has no ``uv.lock``.
     """
-    if git.dirty:
-        raise PublishRefused("working tree has uncommitted changes to tracked files")
-    if not git.pushed:
-        raise PublishRefused(f"HEAD {git.sha} is not contained in any remote branch")
+    refuse_unpublished(git)
     lock = uv_lock_sha256(repo_dir)
     if lock is None:
         raise PublishRefused(f"no uv.lock in {repo_dir}")
@@ -92,16 +103,33 @@ def find_repo_root(start: Path) -> Path:
 def is_tracked(repo_dir: Path, path: Path) -> bool:
     """Whether ``path`` is a file tracked by the repo at ``repo_dir``; False outside it.
 
+    The path is made absolute without following symlinks, so a tracked symlink is looked up as
+    itself. Pathspecs are literal: ``[`` and ``*`` in a name are not globs. False also when git
+    cannot run or exceeds ``GIT_TIMEOUT_SEC``.
+
     Args:
         repo_dir: A directory inside the repo to ask.
         path: The file to look up; relative paths resolve against the current directory.
     """
-    result = subprocess.run(  # noqa: S603
-        ["git", "-C", str(repo_dir), "ls-files", "--error-unmatch", "--", str(path.resolve())],  # noqa: S607
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "git",
+                "--literal-pathspecs",
+                "-C",
+                str(repo_dir),
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                str(path.absolute()),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
     return result.returncode == 0
 
 
@@ -130,7 +158,6 @@ def clean_git_state(start: Path, *, inputs: Sequence[Path] = ()) -> GitState:
 class Publishable:
     """A repo whose tree was checked clean, pushed and locked; holding one is the proof."""
 
-    root: Path
     git: GitState
     uv_lock_sha256: str
 
@@ -144,4 +171,4 @@ def publishable_repo(start: Path) -> Publishable:
     """
     root = find_repo_root(start)
     git = probe_git(root)
-    return Publishable(root=root, git=git, uv_lock_sha256=_refuse_unpublishable(git, root))
+    return Publishable(git=git, uv_lock_sha256=_refuse_unpublishable(git, root))

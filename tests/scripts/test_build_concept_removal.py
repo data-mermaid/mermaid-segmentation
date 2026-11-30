@@ -39,7 +39,10 @@ def clean_tree(monkeypatch) -> list[tuple[Path, ...]]:
 
 
 def _write_inputs(tmp_path):
-    """Write the cache, data config and concepts; return ``(cache_dir, data_config, concepts, pin)``."""
+    """Write the cache, data config and concepts; return ``(cache_dir, data_config, concepts, pin)``.
+
+    The data config's one entry has the split file ``tmp_path / "coralnet.csv"``.
+    """
     cache_dir, _, pin = write_version(
         tmp_path,
         kind="points",
@@ -165,7 +168,7 @@ def test_a_dirty_tree_refuses_before_any_output_is_written(tmp_path, monkeypatch
     assert not out.parent.exists()
 
 
-def test_the_data_and_schema_configs_are_checked_as_tracked_inputs(tmp_path, clean_tree):
+def test_every_committed_input_is_checked_as_tracked(tmp_path, clean_tree):
     cache_dir, data_config, concepts, _ = _write_inputs(tmp_path)
 
     script.main(
@@ -183,4 +186,4 @@ def test_the_data_and_schema_configs_are_checked_as_tracked_inputs(tmp_path, cle
         ]
     )
 
-    assert clean_tree == [(data_config, data_config)]
+    assert clean_tree == [(data_config, data_config, concepts, tmp_path / "coralnet.csv")]

@@ -11,6 +11,7 @@ from mermaidseg.data.config import TAXONOMY_NAME, DataSection, entry_split_group
 from mermaidseg.dataset_reconciliation.artifact_meta import (
     concept_sidecar_meta,
     file_sha1,
+    read_sidecar,
     repo_relative,
 )
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
@@ -104,6 +105,11 @@ def build_label_space(
         if entry.train is not None
     }
     mapping_path = concept_mapping_path(training_cfg)
+    for key, artifact in (
+        ("concept_removal", "concept removal"),
+        ("concept_source_mask", "concept source mask"),
+    ):
+        _check_sidecar_concepts(training_cfg[key], mapping_path, artifact)
     schema_sources = set(load_section(schema_config, "data")["datasets"])
     schema = ConceptSchema.from_csv(
         mapping_path,
@@ -138,6 +144,23 @@ def build_label_space(
         }
     )
     return space
+
+
+def _check_sidecar_concepts(csv: str, mapping_path: str | Path, artifact: str) -> None:
+    """Raise ValueError if the sidecar of the ``csv`` artifact was built from another concept table.
+
+    An empty ``csv`` names no artifact and passes.
+    """
+    if not csv:
+        return
+    path = resolve_repo_path(csv)
+    recorded = read_sidecar(path, artifact=artifact).get("concepts_csv_sha1")
+    current = file_sha1(mapping_path)
+    if recorded != current:
+        raise ValueError(
+            f"{artifact} {path} was built from a concept table with sha1 {recorded}, "
+            f"but {mapping_path} has sha1 {current}"
+        )
 
 
 def summarize_label_space(space: LabelSpace) -> list[str]:

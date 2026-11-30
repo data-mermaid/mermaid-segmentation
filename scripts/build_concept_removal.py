@@ -65,11 +65,17 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument(f"--{name.replace('_', '-')}", type=int, default=value)
     args = p.parse_args(argv)
     rule = CoverageRule(**{name: getattr(args, name) for name in rule.as_dict()})
+    section = DataSection.model_validate(load_section(args.data_config, "data"))
     git = clean_git_state(
-        Path(__file__).resolve().parent, inputs=(args.data_config, args.schema_config)
+        Path(__file__).resolve().parent,
+        inputs=(
+            args.data_config,
+            args.schema_config,
+            args.concepts,
+            *section.split_files(REPO_ROOT),
+        ),
     )
 
-    section = DataSection.model_validate(load_section(args.data_config, "data"))
     counts = section_train_label_counts(section, args.cache_dir)
 
     schema_sources = set(load_section(args.schema_config, "data")["datasets"])

@@ -3,21 +3,24 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
+from spec_helpers import EXTRACTOR, feature_index
 
 from segdata_spec import stage
 from segdata_spec.errors import (
     ManifestNotFound,
     ObjectExists,
     PinMismatch,
+    PublishRefused,
     SchemaValidationError,
 )
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.layout import cache_path
-from segdata_spec.manifest import ImageStore, ParentRef, SourceInfo
+from segdata_spec.manifest import ImageStore, ParentRef, Pin, SourceInfo
 from segdata_spec.stage import (
     compute_diff,
     read_parent_tables,
     stage_dataset,
+    stage_feature_set,
     stage_taxonomy,
 )
 
@@ -101,9 +104,7 @@ def _dataset_tables(
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Publishable:
-    return Publishable(
-        root=tmp_path / "repo", git=CLEAN, uv_lock_sha256=hashlib.sha256(LOCK).hexdigest()
-    )
+    return Publishable(git=CLEAN, uv_lock_sha256=hashlib.sha256(LOCK).hexdigest())
 
 
 @pytest.fixture
@@ -345,3 +346,75 @@ def test_read_parent_tables_refuses_a_manifest_that_misses_its_pin(tmp_path, rep
 
     with pytest.raises(PinMismatch):
         read_parent_tables([tmp_path], BUCKET, bad)
+
+
+def _stage_dataset_for_features(stage_dir: Path, repo: Publishable) -> Pin:
+    store = ImageStore(bucket=BUCKET, prefix="images/ds/", owner="segdata")
+    _, sha = _stage(stage_dir, repo, image_store=store)
+    return Pin(name="ds", version=VERSION, manifest_sha256=sha)
+
+
+def _stage_features(stage_dir: Path, repo: Publishable, dataset: Pin):
+    return stage_feature_set(
+        stage_dir,
+        dataset_dirs=(stage_dir,),
+        bucket=BUCKET,
+        dataset=dataset,
+        family="effnet",
+        index=feature_index(["a", "b"]),
+        extractor=EXTRACTOR,
+        allow_missing=True,
+        etl_package="segdata-etl",
+        etl_command="segdata features attach ds",
+        repo=repo,
+    )
+
+
+@pytest.mark.parametrize("which", ["dataset", "taxonomy", "feature_set"])
+def test_a_dirty_publishable_is_refused_and_nothing_is_written(which, stage_dir, repo):
+    dirty = Publishable(
+        git=GitState(sha="abcdef1234567", dirty=True, pushed=True),
+        uv_lock_sha256=repo.uv_lock_sha256,
+    )
+    if which == "feature_set":
+        dataset = _stage_dataset_for_features(stage_dir, repo)
+    before = _files(stage_dir)
+
+    with pytest.raises(PublishRefused, match="uncommitted"):
+        if which == "dataset":
+            _stage(stage_dir, dirty)
+        elif which == "taxonomy":
+            stage_taxonomy(stage_dir, **_taxonomy_kwargs(dirty, _taxonomy_tables()))
+        else:
+            _stage_features(stage_dir, dirty, dataset)
+
+    assert _files(stage_dir) == before
+    if which != "feature_set":
+        assert before == []
+
+
+@pytest.mark.parametrize("which", ["dataset", "taxonomy"])
+def test_existing_staged_manifest_refuses_and_writes_nothing(which, stage_dir, repo):
+    prefix = PREFIX if which == "dataset" else f"taxonomy/mermaid-benthic/{VERSION}/"
+    version_dir = _version_dir(stage_dir, prefix)
+    version_dir.mkdir(parents=True)
+    (version_dir / "manifest.json").write_bytes(b"x")
+
+    with pytest.raises(PublishRefused, match="already staged"):
+        if which == "dataset":
+            _stage(stage_dir, repo)
+        else:
+            stage_taxonomy(stage_dir, **_taxonomy_kwargs(repo, _taxonomy_tables()))
+
+    assert sorted(p.name for p in version_dir.iterdir()) == ["manifest.json"]
+
+
+def test_atomic_write_never_overwrites_and_leaves_no_temp_file(tmp_path):
+    path = tmp_path / "out.bin"
+    path.write_bytes(b"old")
+
+    with pytest.raises(FileExistsError):
+        stage._atomic_write(path, b"new")
+
+    assert path.read_bytes() == b"old"
+    assert sorted(tmp_path.iterdir()) == [path]

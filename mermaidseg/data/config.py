@@ -111,6 +111,12 @@ class DataSection(_Strict):
                 entry.train.transform = self.default.train.transform
         return self
 
+    def split_files(self, root: Path) -> tuple[Path, ...]:
+        """The split files of the entries that have one, under ``root``, in config order."""
+        return tuple(
+            root / e.split_file for e in self.datasets.values() if e.split_file is not None
+        )
+
 
 @dataclass(frozen=True)
 class SyncPlan:

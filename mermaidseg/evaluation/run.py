@@ -19,6 +19,7 @@ import torch
 
 from mermaidseg.data.config import DataSection, Split, SplitSelection, entry_split_groups
 from mermaidseg.data.factory import load_benthic_hierarchy, open_dataset_version
+from mermaidseg.dataset_reconciliation.label_space import read_label_space_meta
 from mermaidseg.evaluation.coralscapes_probe import (
     CORALSCAPES39,
     CORALSCAPES_V2,
@@ -47,12 +48,12 @@ from mermaidseg.evaluation.summary import (
     summarize_pacific,
     write_summary,
 )
-from mermaidseg.evaluation.val_loss import evaluate_val_loss
+from mermaidseg.evaluation.val_loss import evaluate_val_loss, require_bundle_label_space
 from mermaidseg.inference.bundle import MODEL_JSON, ModelBundle, load_bundle
 from mermaidseg.inference.predictor import CBMPredictor
 from mermaidseg.io import REPO_ROOT, load_section, resolve_repo_path
 from mermaidseg.model.meta import resolve_amp_dtype
-from mermaidseg.run_setup import concept_removal_list
+from mermaidseg.run_setup import check_input_sha1, concept_removal_list
 
 logger = logging.getLogger(__name__)
 
@@ -174,9 +175,25 @@ def concept_mapping_path_of(run_config: dict) -> Path:
     return resolve_repo_path(run_config["training"]["concept_mapping_path"])
 
 
-def run_removed_concepts(run_config: dict) -> list[str]:
-    """Channels removed by the run's ``training.concept_removal``, if any."""
-    return concept_removal_list(run_config["training"])
+def run_removed_concepts(run_config: dict, bundle: ModelBundle) -> list[str]:
+    """Channels removed by the run's ``training.concept_removal``, if any.
+
+    The removal list must be the one the bundle's label space was built from.
+
+    Raises:
+        ValueError: The bundle has no verified label space, or the removal list (or its absence)
+            differs from the one the label space records.
+    """
+    training = run_config["training"]
+    label_space_dir = require_bundle_label_space(bundle)
+    check_input_sha1(
+        read_label_space_meta(label_space_dir),
+        training,
+        "concept_removal",
+        "concept_removal_sha1",
+        label_space_dir,
+    )
+    return concept_removal_list(training)
 
 
 def concept_names_of(bundle: ModelBundle) -> list[str]:
@@ -424,7 +441,7 @@ def run_evaluations(options: EvalOptions) -> dict:
 
     removed_concepts: list[str] = []
     if needs_concepts:
-        removed_concepts = run_removed_concepts(bundle.config)
+        removed_concepts = run_removed_concepts(bundle.config, bundle)
         logger.info("Concept removal of the bundle's run: %d channels", len(removed_concepts))
     hierarchy = None
     if any(entry.needs_hierarchy for entry in selected):

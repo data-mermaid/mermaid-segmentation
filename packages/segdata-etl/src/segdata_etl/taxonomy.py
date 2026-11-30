@@ -129,6 +129,7 @@ def run_taxonomy(
     (``source_client``), so the staged name is the name ``segdata promote --taxonomy`` publishes.
 
     Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
         PublishRefused: The git tree is dirty or unpushed.
         ValueError: The API data fails its checks.
     """

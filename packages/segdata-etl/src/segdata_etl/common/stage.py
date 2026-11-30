@@ -137,7 +137,9 @@ def stage_version(
 
     Raises:
         SchemaValidationError: A table fails its schema or the cross-table rules.
-        ObjectConflict: A staged table or plan file exists with other bytes.
+        PublishRefused: The tree is dirty or unpushed, or the version is already staged.
+        ObjectExists: A staged table exists with other bytes.
+        ObjectConflict: A staged upload plan file exists with other bytes.
     """
     version = next_version(stage_dir, DATASET_BUCKET, dataset, git_sha=repo.git.sha, client=client)
     manifest, sha = stage_dataset(
@@ -187,7 +189,8 @@ def stage_taxonomy_version(
 
     Raises:
         SchemaValidationError: A table is missing, unknown or fails its schema.
-        ObjectExists: A staged table exists with different bytes.
+        PublishRefused: The tree is dirty or unpushed, or the version is already staged.
+        ObjectExists: A staged table exists with other bytes.
     """
     version = next_free_version(
         stage_dir,

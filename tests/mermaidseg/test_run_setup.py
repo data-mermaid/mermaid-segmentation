@@ -255,10 +255,11 @@ def _label_space_copy_recording_inputs(run: SimpleNamespace, **recorded: str) ->
     [
         ({}, None),
         ({"concept_source_mask_sha1": "stale"}, "concept_source_mask_sha1"),
+        ({"concept_removal_sha1": "stale"}, "concept_removal_sha1"),
     ],
-    ids=["matches", "mask-differs"],
+    ids=["matches", "mask-differs", "removal-differs"],
 )
-def test_source_mask_with_a_label_space_dir_checks_the_mask_against_its_meta(
+def test_source_mask_with_a_label_space_dir_checks_the_mask_and_removal_against_its_meta(
     label_space_run, recorded, stale_key
 ):
     copy = _label_space_copy_recording_inputs(label_space_run, **recorded)

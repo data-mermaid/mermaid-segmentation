@@ -20,10 +20,11 @@ from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.features import check_claimed_extractor
 from segdata_spec.git import Publishable, publishable_repo
-from segdata_spec.layout import MANIFEST_NAME, feature_set_prefix
+from segdata_spec.layout import MANIFEST_NAME, cache_path, feature_set_prefix
 from segdata_spec.manifest import FeatureSetPin, Pin
 from segdata_spec.read import open_tables
 from segdata_spec.s3 import exists
+from segdata_spec.stage import refuse_if_staged
 from segdata_spec.sync import sync_tables
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,9 @@ def attach(
             f"feature set {family} of {pin.name} {pin.version} is already published in "
             f"{DATASET_BUCKET}"
         )
+    refuse_if_staged(
+        cache_path(stage_dir, DATASET_BUCKET, feature_set_prefix(pin.name, pin.version, family))
+    )
     tables = open_tables(cache_dir, DATASET_BUCKET, pin)
     if tables.points is None:
         raise ValueError(f"{pin.name} {pin.version} has no points.parquet to check coverage on")

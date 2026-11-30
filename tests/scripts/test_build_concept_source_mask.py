@@ -210,7 +210,14 @@ def test_a_dirty_tree_refuses_before_any_output_is_written(inputs, tmp_path, mon
     assert not out.parent.exists()
 
 
-def test_the_data_and_schema_configs_are_checked_as_tracked_inputs(inputs, tmp_path, clean_tree):
+def test_every_committed_input_is_checked_as_tracked(inputs, tmp_path, clean_tree):
     _run(inputs, tmp_path / "mask.csv")
 
-    assert clean_tree == [(inputs["data_config"], inputs["data_config"])]
+    assert clean_tree == [
+        (
+            inputs["data_config"],
+            inputs["data_config"],
+            inputs["concepts"],
+            tmp_path / "coralnet.csv",
+        )
+    ]

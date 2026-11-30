@@ -20,7 +20,7 @@ import argparse
 from pathlib import Path
 
 from mermaidseg.data.config import DataSection
-from mermaidseg.dataset_reconciliation.artifact_meta import repo_relative
+from mermaidseg.dataset_reconciliation.artifact_meta import meta_path, repo_relative
 from mermaidseg.dataset_reconciliation.label_space import (
     CLASSES_CSV,
     CONCEPTS_CSV,
@@ -40,21 +40,22 @@ from segdata_spec.git import clean_git_state
 def _tracked_inputs(args: argparse.Namespace, acknowledged: Path) -> tuple[Path, ...]:
     """The repo files the build reads or the meta pins.
 
-    These are the configs, concept table, removal list, mask, acknowledged file and each dataset's
-    split file. An empty optional key, an entry without a split file and a missing ``acknowledged`` file name
-    nothing.
+    These are the configs, concept table, removal list, mask, the sidecars of the removal list and
+    the mask, acknowledged file and each dataset's split file. An empty optional key, an entry
+    without a split file and a missing ``acknowledged`` file name nothing.
     """
     training = load_section(args.training_config, "training")
     data = DataSection.model_validate(load_section(args.data_config, "data"))
-    named = [training["concept_mapping_path"], training["concept_removal"]]
-    named.append(training["concept_source_mask"])
+    sidecars = [training["concept_removal"], training["concept_source_mask"]]
     return (
         args.data_config,
         args.training_config,
         args.schema_config,
-        *(resolve_repo_path(value) for value in named if value),
+        resolve_repo_path(training["concept_mapping_path"]),
+        *(resolve_repo_path(value) for value in sidecars if value),
+        *(meta_path(resolve_repo_path(value)) for value in sidecars if value),
         *((acknowledged,) if acknowledged.is_file() else ()),
-        *(REPO_ROOT / e.split_file for e in data.datasets.values() if e.split_file is not None),
+        *data.split_files(REPO_ROOT),
     )
 
 

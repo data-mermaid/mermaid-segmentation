@@ -114,7 +114,7 @@ def publish_version(fake: FakeS3, repo: Path, groups: dict[str, str] | None = No
         etl_package="segdata-etl",
         etl_command="segdata build ds",
         source=SourceInfo(type="test", uri="s3://src/", revision="r1"),
-        repo=Publishable(root=repo, git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+        repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
     )
     root = stage_dir / DATASET_BUCKET
     for path in sorted(root.rglob("*")):
@@ -404,6 +404,21 @@ def test_rerun_after_a_published_set_refuses_as_already_published(repo, tmp_path
         attach_and_promote(fake, tmp_path, sha)
 
     assert [c for c in fake.calls if c[0] in ("put", "copy")] == []
+
+
+def test_rerun_after_a_staged_set_refuses_before_any_vector_read(repo, tmp_path):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    for image_id, (_, pts) in IMAGES.items():
+        seed_vector(fake, image_id, pts)
+    attach(fake, tmp_path, sha)
+    fake.calls.clear()
+
+    with pytest.raises(PublishRefused, match="already staged"):
+        attach(fake, tmp_path, sha)
+
+    assert source_calls(fake) == []
+    assert [c for c in fake.calls if c[2].endswith(".featurevector")] == []
 
 
 def test_missing_uv_lock_refuses_before_any_s3_call(repo, tmp_path):

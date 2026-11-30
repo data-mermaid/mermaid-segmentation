@@ -195,7 +195,7 @@ def _lineage_inputs(
         *_label_space_files(resolve_repo_path(training_cfg.label_space)),
         *(resolve_repo_path(path) for path in named if path),
         *(meta_path(resolve_repo_path(path)) for path in sidecars if path),
-        *(REPO_ROOT / e.split_file for e in section.datasets.values() if e.split_file is not None),
+        *section.split_files(REPO_ROOT),
     ]
 
 

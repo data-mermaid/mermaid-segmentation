@@ -107,8 +107,8 @@ def test_tables_only_runs_the_tables_path_and_not_the_full_sync(
 ) -> None:
     config = tmp_path / "data.yaml"
     config.write_text(_CONFIG)
-    plan = SyncPlan(pins={}, taxonomy=None, selection={}, split_files={})
-    result = SyncResult(datasets={}, taxonomy=None)
+    plan = SyncPlan(pins={}, taxonomy=_TAXONOMY_PIN, selection={}, split_files={})
+    result = SyncResult(datasets={}, taxonomy=_TAXONOMY_PIN)
     seen: dict[str, Any] = {}
 
     def _run_table_sync(p: SyncPlan, cache: Path, client: Any) -> SyncResult:

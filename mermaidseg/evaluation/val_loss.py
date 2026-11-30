@@ -109,6 +109,24 @@ def _bundle_config(bundle: ModelBundle) -> ConfigDict:
     return cfg
 
 
+def require_bundle_label_space(bundle: ModelBundle) -> Path:
+    """The verified ``label_space/`` directory of ``bundle``.
+
+    Raises:
+        ValueError: ``bundle`` has neither a ``label_space/`` nor a ``label_space`` metadata key
+            (it was exported before label spaces); or a file the metadata lists is missing,
+            unlisted, or differs from its sha256.
+    """
+    label_space_dir = Path(bundle.path) / LABEL_SPACE_DIR
+    if not label_space_dir.is_dir() and "label_space" not in bundle.metadata:
+        raise ValueError(
+            f"bundle {bundle.path} has no label_space/; it was exported before label spaces "
+            "existed, so re-export it from a retrained run"
+        )
+    require_label_space(label_space_dir, bundle.metadata.get("label_space", {}))
+    return label_space_dir
+
+
 def evaluate_val_loss(
     *,
     bundle: ModelBundle,
@@ -136,13 +154,12 @@ def evaluate_val_loss(
     ``(dataset, "val")``, only those images (see :func:`mermaidseg.data.factory.build_datasets`).
 
     Raises:
-        ValueError: No dataset of ``section`` has a ``split`` block, or a file the bundle
-            metadata lists for ``label_space/`` is missing or differs from its sha256, or the metadata
-            lacks a label space file or the ``label_space`` key.
+        ValueError: No dataset of ``section`` has a ``split`` block; ``bundle`` has no
+            ``label_space/`` and lists none in its metadata; or a file the metadata lists is
+            missing, or differs from its sha256, or the metadata lacks a label space file.
     """
     t0 = time.time()
-    label_space_dir = Path(bundle.path) / LABEL_SPACE_DIR
-    require_label_space(label_space_dir, bundle.metadata.get("label_space", {}))
+    label_space_dir = require_bundle_label_space(bundle)
     cfg = _bundle_config(bundle)
     resolution = bundle.input_size[0]
     cfg.run_name = name
