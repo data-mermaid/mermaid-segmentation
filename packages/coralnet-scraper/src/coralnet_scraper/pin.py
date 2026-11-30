@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.layout import cache_path, dataset_prefix
 from segdata_spec.manifest import Pin
+from segdata_spec.schema import IMAGES_TABLE
 from segdata_spec.sync import sync_tables
 
 _DATASET = "coralnet-raw"
@@ -72,7 +73,7 @@ def load_raw_pin(s3: Any, version: str, manifest_sha256: str, cache_dir: Path) -
     """
     pin = Pin(name=_DATASET, version=version, manifest_sha256=manifest_sha256)
     sync_tables(s3, {pin.name: pin}, cache_dir, bucket=DATASET_BUCKET)
-    images_key = f"{dataset_prefix(pin.name, pin.version)}images.parquet"
+    images_key = f"{dataset_prefix(pin.name, pin.version)}{IMAGES_TABLE}"
     images = pq.read_table(
         cache_path(cache_dir, DATASET_BUCKET, images_key), columns=["image_id", "group"]
     )

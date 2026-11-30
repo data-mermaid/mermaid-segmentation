@@ -58,7 +58,15 @@ from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import ParentRef, Pin, SourceInfo
 from segdata_spec.s3 import crc64nvme_b64, get_bytes, norm_etag
-from segdata_spec.schema import IMAGES_SCHEMA, LABELS_SCHEMA, POINTS_SCHEMA
+from segdata_spec.schema import (
+    IMAGES_SCHEMA,
+    IMAGES_TABLE,
+    LABEL_COUNTS_TABLE,
+    LABELS_SCHEMA,
+    LABELS_TABLE,
+    POINTS_SCHEMA,
+    POINTS_TABLE,
+)
 from segdata_spec.stage import read_parent_tables
 from segdata_spec.sync import sync_tables
 
@@ -713,10 +721,10 @@ def build_raw(
     point_ids = [*rows["image_id"].astype(str), *carried]
     point_table, counts = _points_and_counts(points[points["image_id"].astype(str).isin(point_ids)])
     tables = {
-        "images.parquet": _with_carried(_images_table(rows), parent_images, carried),
-        "points.parquet": point_table,
-        "labels.parquet": labels_table(build.id2name),
-        "stats/label_counts.parquet": counts,
+        IMAGES_TABLE: _with_carried(_images_table(rows), parent_images, carried),
+        POINTS_TABLE: point_table,
+        LABELS_TABLE: labels_table(build.id2name),
+        LABEL_COUNTS_TABLE: counts,
     }
     return RawTables(tables=tables, dropped=dropped, carried=frozenset(carried))
 
@@ -853,7 +861,7 @@ def run_raw(args: argparse.Namespace) -> int:
         None
         if parent is None
         else bare_fingerprints(
-            pq.read_table(io.BytesIO(_read_parent_tables(args, client, parent)["images.parquet"]))
+            pq.read_table(io.BytesIO(_read_parent_tables(args, client, parent)[IMAGES_TABLE]))
         )
     )
     result = build_raw(
@@ -881,6 +889,6 @@ def run_raw(args: argparse.Namespace) -> int:
         parents=() if parent is None else (parent,),
         extra_parent_dirs=(args.cache_dir,),
         dropped=result.dropped,
-        copies=_copies(result.tables["images.parquet"], source_bucket, result.carried),
+        copies=_copies(result.tables[IMAGES_TABLE], source_bucket, result.carried),
     )
     return 0

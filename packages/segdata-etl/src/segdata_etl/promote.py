@@ -74,6 +74,7 @@ from segdata_spec.manifest import (
     manifest_sha256,
 )
 from segdata_spec.s3 import crc64nvme_b64, exists, get_bytes, is_not_found, norm_etag
+from segdata_spec.schema import IMAGES_TABLE
 from segdata_spec.sync import check_published_manifest, require_published_taxonomy
 
 logger = logging.getLogger(__name__)
@@ -161,7 +162,7 @@ def _read_manifest(version_dir: Path, dataset: str, version: str) -> tuple[bytes
 def _verify_tables(version_dir: Path, manifest: Manifest) -> dict[str, bytes]:
     """Check each listed table against the manifest; return the staged bytes by table name."""
     tables = {name: _read_table(version_dir, name, manifest) for name in manifest.files}
-    if "images.parquet" not in tables:
+    if IMAGES_TABLE not in tables:
         raise PublishRefused("the manifest lists no images.parquet")
     return tables
 
@@ -245,7 +246,7 @@ def _upload_step(
     _require_filled(line, ("crc64nvme",), where)
     row = expected[line["dst_key"]]
     _require_filled({"etag": row.etag}, ("etag",), f"images.parquet row for {where}")
-    _check_against_row(line, row, False, where, "images.parquet")
+    _check_against_row(line, row, False, where, IMAGES_TABLE)
     path = cache_path(stage_dir, *line["local_path"].split("/", 1))
     data = path.read_bytes() if path.is_file() else None
     if data is None or len(data) != line["size"] or crc64nvme_b64(data) != line["crc64nvme"]:
@@ -404,8 +405,8 @@ def _staged_dataset(stage_dir: Path, version_dir: Path, dataset: str, version: s
     """Read and check the staged dataset version and its plans, with no S3 call."""
     manifest_bytes, manifest = _read_manifest(version_dir, dataset, version)
     tables = _verify_tables(version_dir, manifest)
-    expected = _image_expectations(tables["images.parquet"], manifest.image_store.prefix)
-    steps = _plan_steps(stage_dir, version_dir, expected, "images.parquet", IMAGE_STORAGE_CLASS)
+    expected = _image_expectations(tables[IMAGES_TABLE], manifest.image_store.prefix)
+    steps = _plan_steps(stage_dir, version_dir, expected, IMAGES_TABLE, IMAGE_STORAGE_CLASS)
     return _DatasetUnit(manifest, manifest_bytes, steps, tables, expected)
 
 

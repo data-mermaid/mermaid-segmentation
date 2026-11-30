@@ -8,8 +8,9 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from mermaidseg.data.config import TAXONOMY_NAME, DataSection, entry_split_groups, sync_plan
+from mermaidseg.data.config import DataSection, entry_split_groups, sync_plan
 from segdata_spec.resize import ResizeSpec
+from segdata_spec.taxonomy import TAXONOMY_NAME
 
 SHA_A = "a" * 64
 SHA_B = "b" * 64

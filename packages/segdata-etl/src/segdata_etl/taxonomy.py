@@ -21,17 +21,17 @@ from segdata_spec.git import publishable_repo
 from segdata_spec.manifest import SourceInfo
 from segdata_spec.schema import (
     BENTHIC_ATTRIBUTES_SCHEMA,
+    BENTHIC_ATTRIBUTES_TABLE,
     GROWTH_FORMS_SCHEMA,
+    GROWTH_FORMS_TABLE,
     conform,
 )
+from segdata_spec.taxonomy import TAXONOMY_NAME
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://api.datamermaid.org/v1"
-NAME = "mermaid-benthic"
 TIMEOUT = (10, 60)
-_BA = "benthic_attributes.parquet"
-_GF = "growth_forms.parquet"
 
 
 def _get_json(session: requests.Session, url: str) -> Any:
@@ -89,7 +89,7 @@ def fetch_taxonomy(
     """
     attributes = _table(_fetch_attributes(session, base_url), BENTHIC_ATTRIBUTES_SCHEMA)
     growth_forms = _table(_fetch_growth_forms(session, base_url), GROWTH_FORMS_SCHEMA)
-    return {_BA: attributes, _GF: growth_forms}
+    return {BENTHIC_ATTRIBUTES_TABLE: attributes, GROWTH_FORMS_TABLE: growth_forms}
 
 
 def _command_line(args: argparse.Namespace) -> str:
@@ -126,7 +126,7 @@ def run_taxonomy(
         args.stage_dir,
         repo=repo,
         client=source_client,
-        name=NAME,
+        name=TAXONOMY_NAME,
         tables=tables,
         etl_command=_command_line(args),
         source=source,

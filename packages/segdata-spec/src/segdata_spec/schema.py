@@ -87,16 +87,23 @@ FEATURE_INDEX_SCHEMA: pa.Schema = pa.schema(
     ]
 )
 
+IMAGES_TABLE = "images.parquet"
+POINTS_TABLE = "points.parquet"
+LABELS_TABLE = "labels.parquet"
+LABEL_COUNTS_TABLE = "stats/label_counts.parquet"
+BENTHIC_ATTRIBUTES_TABLE = "benthic_attributes.parquet"
+GROWTH_FORMS_TABLE = "growth_forms.parquet"
+
 DATASET_TABLES: dict[str, pa.Schema] = {
-    "images.parquet": IMAGES_SCHEMA,
-    "points.parquet": POINTS_SCHEMA,
-    "labels.parquet": LABELS_SCHEMA,
-    "stats/label_counts.parquet": LABEL_COUNTS_SCHEMA,
+    IMAGES_TABLE: IMAGES_SCHEMA,
+    POINTS_TABLE: POINTS_SCHEMA,
+    LABELS_TABLE: LABELS_SCHEMA,
+    LABEL_COUNTS_TABLE: LABEL_COUNTS_SCHEMA,
 }
 
 TAXONOMY_TABLES: dict[str, pa.Schema] = {
-    "benthic_attributes.parquet": BENTHIC_ATTRIBUTES_SCHEMA,
-    "growth_forms.parquet": GROWTH_FORMS_SCHEMA,
+    BENTHIC_ATTRIBUTES_TABLE: BENTHIC_ATTRIBUTES_SCHEMA,
+    GROWTH_FORMS_TABLE: GROWTH_FORMS_SCHEMA,
 }
 
 

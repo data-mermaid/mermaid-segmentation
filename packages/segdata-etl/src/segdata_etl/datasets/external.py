@@ -57,12 +57,20 @@ from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import LabelMapping, Pin, SourceInfo
 from segdata_spec.read import Taxonomy, open_taxonomy
 from segdata_spec.s3 import crc64nvme_b64, norm_etag
-from segdata_spec.schema import IMAGES_SCHEMA, LABELS_SCHEMA, POINTS_SCHEMA
+from segdata_spec.schema import (
+    IMAGES_SCHEMA,
+    IMAGES_TABLE,
+    LABEL_COUNTS_TABLE,
+    LABELS_SCHEMA,
+    LABELS_TABLE,
+    POINTS_SCHEMA,
+    POINTS_TABLE,
+)
 from segdata_spec.sync import require_published_taxonomy, sync
+from segdata_spec.taxonomy import TAXONOMY_NAME, taxonomy_pin
 
 logger = logging.getLogger(__name__)
 
-TAXONOMY_NAME = "mermaid-benthic"
 _IMAGES_FOLDER = "images"
 _PNG = "image/png"
 
@@ -123,7 +131,7 @@ def load_taxonomy(
     Raises:
         PublishRefused: The pinned taxonomy manifest is not published in ``bucket``.
     """
-    pin = Pin(name=TAXONOMY_NAME, version=version, manifest_sha256=manifest_sha256)
+    pin = taxonomy_pin(version, manifest_sha256)
     require_published_taxonomy(client, bucket, pin)
     sync(client, {}, cache_dir, bucket=bucket, taxonomy=pin)
     return open_taxonomy(cache_dir, bucket, pin)
@@ -518,7 +526,7 @@ def publish_version(
         client=client,
         dataset=dataset,
         kind=kind,
-        tables={"images.parquet": pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA), **tables},
+        tables={IMAGES_TABLE: pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA), **tables},
         image_store=versions.image_store(DATASET_BUCKET, dataset),
         etl_command=build_command(dataset, args),
         source=source,
@@ -608,9 +616,9 @@ def build_point_dataset(
         dataset=dataset,
         kind="points",
         tables={
-            "points.parquet": points,
-            "labels.parquet": labels,
-            "stats/label_counts.parquet": versions.count_labels(points),
+            POINTS_TABLE: points,
+            LABELS_TABLE: labels,
+            LABEL_COUNTS_TABLE: versions.count_labels(points),
         },
         source=inputs.source,
         label_mapping=label_mapping_record(

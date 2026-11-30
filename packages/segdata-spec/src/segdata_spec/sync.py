@@ -65,6 +65,7 @@ from segdata_spec.s3 import (
     is_precondition_failed,
     norm_etag,
 )
+from segdata_spec.schema import IMAGES_TABLE
 
 _IMAGE_COLUMNS = [
     "image_id",
@@ -436,7 +437,7 @@ def _sync_images(
 
 
 def _images_table(table_bytes: Mapping[str, bytes]) -> pa.Table:
-    return pq.read_table(io.BytesIO(table_bytes["images.parquet"]))
+    return pq.read_table(io.BytesIO(table_bytes[IMAGES_TABLE]))
 
 
 def _dataset_result(

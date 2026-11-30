@@ -47,14 +47,19 @@ from segdata_spec.git import publishable_repo
 from segdata_spec.layout import (
     cache_path,
     dataset_prefix,
+    image_prefix,
 )
 from segdata_spec.manifest import ImageStore, LabelMapping, ParentRef, Pin, SourceInfo
 from segdata_spec.s3 import is_not_found, is_precondition_failed, norm_etag
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
+    IMAGES_TABLE,
     LABEL_COUNTS_SCHEMA,
+    LABEL_COUNTS_TABLE,
     LABELS_SCHEMA,
+    LABELS_TABLE,
     POINTS_SCHEMA,
+    POINTS_TABLE,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,7 +68,7 @@ DATASET = "mermaid"
 SOURCE_BUCKET = "coral-reef-training"
 SOURCE_IMAGE_PREFIX = "mermaid/"
 DEFAULT_ANNOTATIONS_URI = f"s3://{SOURCE_BUCKET}/mermaid/mermaid_confirmed_annotations.parquet"
-IMAGE_PREFIX = "images/mermaid/"
+IMAGE_PREFIX = image_prefix(DATASET)
 IMAGE_STORE = ImageStore(bucket=DATASET_BUCKET, prefix=IMAGE_PREFIX, owner="segdata")
 # Each image's pyspacer vector sits beside its source image.
 FEATURE_TEMPLATE = f"s3://{SOURCE_BUCKET}/{SOURCE_IMAGE_PREFIX}{{image_id}}_featurevector"
@@ -350,9 +355,7 @@ def load_parent_rows(stage_dir: Path, version: str | None) -> dict[str, dict[str
     """Read the staged parent's image rows by ``image_id``; empty without a parent."""
     if version is None:
         return {}
-    path = cache_path(
-        stage_dir, DATASET_BUCKET, dataset_prefix(DATASET, version) + "images.parquet"
-    )
+    path = cache_path(stage_dir, DATASET_BUCKET, dataset_prefix(DATASET, version) + IMAGES_TABLE)
     return {row["image_id"]: row for row in bare_fingerprints(pq.read_table(path)).to_pylist()}
 
 
@@ -360,9 +363,7 @@ def load_parent_labels(stage_dir: Path, version: str | None) -> pa.Table | None:
     """Read the staged parent's ``labels.parquet``; None without a parent."""
     if version is None:
         return None
-    path = cache_path(
-        stage_dir, DATASET_BUCKET, dataset_prefix(DATASET, version) + "labels.parquet"
-    )
+    path = cache_path(stage_dir, DATASET_BUCKET, dataset_prefix(DATASET, version) + LABELS_TABLE)
     return pq.read_table(path)
 
 
@@ -478,10 +479,10 @@ def run(args: argparse.Namespace, client: Any) -> int:
         dataset=DATASET,
         kind="points",
         tables={
-            "images.parquet": images,
-            "points.parquet": points,
-            "labels.parquet": labels_table(pairs),
-            "stats/label_counts.parquet": label_counts_table(labelled),
+            IMAGES_TABLE: images,
+            POINTS_TABLE: points,
+            LABELS_TABLE: labels_table(pairs),
+            LABEL_COUNTS_TABLE: label_counts_table(labelled),
         },
         image_store=IMAGE_STORE,
         etl_command=_command_line(args),

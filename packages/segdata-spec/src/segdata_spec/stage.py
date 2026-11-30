@@ -57,7 +57,9 @@ from segdata_spec.manifest import (
 from segdata_spec.schema import (
     DATASET_TABLES,
     FEATURE_INDEX_SCHEMA,
+    IMAGES_TABLE,
     POINTS_SCHEMA,
+    POINTS_TABLE,
     TAXONOMY_TABLES,
     conform,
     validate_dataset_tables,
@@ -147,8 +149,8 @@ def _etl_info(package: str, command: str, repo: Publishable) -> EtlInfo:
 
 
 def _dataset_stats(tables: Mapping[str, pa.Table], dropped: Mapping[str, int]) -> Stats:
-    images = tables["images.parquet"]
-    points = tables.get("points.parquet")
+    images = tables[IMAGES_TABLE]
+    points = tables.get(POINTS_TABLE)
     return Stats(
         n_images=images.num_rows,
         n_points=points.num_rows if points is not None else 0,
@@ -168,13 +170,13 @@ def compute_diff(parent: Mapping[str, pa.Table], child: Mapping[str, pa.Table]) 
     Tables are keyed by file name; ``points.parquet`` absent on a side counts as empty.
     """
     cols = ["image_id", "key", "etag", "size"]
-    p_img = parent["images.parquet"].select(cols)
-    c_img = child["images.parquet"].select(cols)
+    p_img = parent[IMAGES_TABLE].select(cols)
+    c_img = child[IMAGES_TABLE].select(cols)
     common = p_img.join(c_img.select(["image_id"]), keys="image_id", join_type="inner").num_rows
     unchanged = p_img.join(c_img, keys=cols, join_type="inner").num_rows
     point_keys = ["image_id", "row", "col", "label_id", "annotator"]
-    p_pts = parent.get("points.parquet", POINTS_SCHEMA.empty_table())
-    c_pts = child.get("points.parquet", POINTS_SCHEMA.empty_table())
+    p_pts = parent.get(POINTS_TABLE, POINTS_SCHEMA.empty_table())
+    c_pts = child.get(POINTS_TABLE, POINTS_SCHEMA.empty_table())
     return DiffFromParent(
         images_added=_anti_count(c_img, p_img, ["image_id"]),
         images_removed=_anti_count(p_img, c_img, ["image_id"]),
@@ -247,7 +249,7 @@ def read_parent_tables(
         parent.dataset,
         parent.version,
         parent.manifest_sha256,
-        ("images.parquet", "points.parquet"),
+        (IMAGES_TABLE, POINTS_TABLE),
     )
     return blobs
 
@@ -415,9 +417,9 @@ def stage_feature_set(
         dataset.name,
         dataset.version,
         dataset.manifest_sha256,
-        ("images.parquet",),
+        (IMAGES_TABLE,),
     )
-    images = pq.read_table(io.BytesIO(blobs["images.parquet"]), columns=["image_id"])
+    images = pq.read_table(io.BytesIO(blobs[IMAGES_TABLE]), columns=["image_id"])
     conformed = conform(index, FEATURE_INDEX_SCHEMA)
     store = feature_store_name(manifest.image_store, bucket)
     missing = check_index(

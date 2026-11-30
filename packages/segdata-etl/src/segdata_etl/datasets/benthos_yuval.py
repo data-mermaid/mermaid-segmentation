@@ -21,7 +21,7 @@ from segdata_etl.common.s3_objects import SourceChanged
 from segdata_etl.datasets import external
 from segdata_etl.label_maps.curated import curated_source
 from segdata_spec.s3 import is_precondition_failed
-from segdata_spec.schema import LABEL_COUNTS_SCHEMA
+from segdata_spec.schema import LABEL_COUNTS_SCHEMA, LABEL_COUNTS_TABLE, LABELS_TABLE
 
 DATASET = "benthos_yuval"
 _IMAGES_FOLDER = "images"
@@ -221,8 +221,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
         dataset=DATASET,
         kind="dense",
         tables={
-            "labels.parquet": labels,
-            "stats/label_counts.parquet": _mask_label_counts(stats),
+            LABELS_TABLE: labels,
+            LABEL_COUNTS_TABLE: _mask_label_counts(stats),
         },
         source=source,
         label_mapping=external.label_mapping_record(

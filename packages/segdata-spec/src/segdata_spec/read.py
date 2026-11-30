@@ -37,6 +37,14 @@ from segdata_spec.manifest import (
     manifest_sha256,
 )
 from segdata_spec.resize import ResizeSpec, scale_images, scale_points
+from segdata_spec.schema import (
+    BENTHIC_ATTRIBUTES_TABLE,
+    GROWTH_FORMS_TABLE,
+    IMAGES_TABLE,
+    LABEL_COUNTS_TABLE,
+    LABELS_TABLE,
+    POINTS_TABLE,
+)
 
 
 @dataclass(frozen=True)
@@ -196,11 +204,11 @@ def open_version(
     """
     marker = load_synced(_require_marker_dir(cache_dir, bucket, pin, resize))
     manifest, tables = _read_version(cache_dir, bucket, pin)
-    images = _without_images(tables["images.parquet"], marker.skipped)
-    points = tables.get("points.parquet")
+    images = _without_images(tables[IMAGES_TABLE], marker.skipped)
+    points = tables.get(POINTS_TABLE)
     if points is not None:
         points = _without_images(points, marker.skipped)
-    label_counts = _without_images(tables["stats/label_counts.parquet"], marker.skipped)
+    label_counts = _without_images(tables[LABEL_COUNTS_TABLE], marker.skipped)
     if resize is not None:
         if points is not None:
             points = scale_points(points, images, resize)
@@ -209,7 +217,7 @@ def open_version(
         manifest=manifest,
         images=images,
         points=points,
-        labels=tables["labels.parquet"],
+        labels=tables[LABELS_TABLE],
         label_counts=label_counts,
         cache_dir=cache_dir,
         resize=resize,
@@ -237,10 +245,10 @@ def open_tables(cache_dir: Path, bucket: str, pin: Pin) -> VersionTables:
     manifest, tables = _read_version(cache_dir, bucket, pin)
     return VersionTables(
         manifest=manifest,
-        images=tables["images.parquet"],
-        points=tables.get("points.parquet"),
-        labels=tables["labels.parquet"],
-        label_counts=tables["stats/label_counts.parquet"],
+        images=tables[IMAGES_TABLE],
+        points=tables.get(POINTS_TABLE),
+        labels=tables[LABELS_TABLE],
+        label_counts=tables[LABEL_COUNTS_TABLE],
     )
 
 
@@ -258,8 +266,8 @@ def open_taxonomy(cache_dir: Path, bucket: str, pin: Pin) -> Taxonomy:
     tables = _read_tables(cache_dir, bucket, prefix, manifest.files)
     return Taxonomy(
         manifest=manifest,
-        benthic_attributes=tables["benthic_attributes.parquet"],
-        growth_forms=tables["growth_forms.parquet"],
+        benthic_attributes=tables[BENTHIC_ATTRIBUTES_TABLE],
+        growth_forms=tables[GROWTH_FORMS_TABLE],
     )
 
 

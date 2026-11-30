@@ -4,6 +4,15 @@ from __future__ import annotations
 
 import pyarrow as pa
 
+from segdata_spec.manifest import Pin
+
+TAXONOMY_NAME = "mermaid-benthic"
+
+
+def taxonomy_pin(version: str, manifest_sha256: str) -> Pin:
+    """Return the ``Pin`` of the shared benthic taxonomy at ``version``."""
+    return Pin(name=TAXONOMY_NAME, version=version, manifest_sha256=manifest_sha256)
+
 
 def roll_up(
     label: str | None, benthic_hierarchy: dict[str, str | None], subset: set[str]
