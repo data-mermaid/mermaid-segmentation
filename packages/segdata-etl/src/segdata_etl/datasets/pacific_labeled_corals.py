@@ -133,11 +133,9 @@ def run(args: argparse.Namespace, client: Any) -> int:
     return external.publish_version(
         dataset=DATASET,
         kind="points",
-        tables={
-            "points.parquet": points,
-            "labels.parquet": labels,
-            "stats/label_counts.parquet": versions.count_labels(points),
-        },
+        points=points,
+        labels=labels,
+        label_counts=versions.count_labels(points),
         source=source,
         label_mapping=external.label_mapping_record(
             labels, curated_source(DATASET), git_sha=repo.git.sha

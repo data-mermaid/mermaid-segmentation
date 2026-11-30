@@ -7,7 +7,7 @@ from typing import Any
 
 import pandas as pd
 
-from mermaidseg.data.config import TAXONOMY_NAME, DataSection, entry_split_groups
+from mermaidseg.data.config import DataSection, entry_split_groups
 from mermaidseg.dataset_reconciliation.artifact_meta import (
     concept_sidecar_meta,
     file_sha1,
@@ -29,7 +29,7 @@ from mermaidseg.run_setup import concept_mapping_path, concept_removal_list
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.manifest import Pin
 from segdata_spec.read import open_tables, open_taxonomy
-from segdata_spec.taxonomy import hierarchy_from_table
+from segdata_spec.taxonomy import hierarchy_from_table, taxonomy_pin
 
 
 def _read_acknowledged(path: Path) -> pd.DataFrame:
@@ -117,7 +117,7 @@ def build_label_space(
         removed_concepts=concept_removal_list(training_cfg),
     )
     taxonomy = open_taxonomy(
-        cache_dir, DATASET_BUCKET, Pin(name=TAXONOMY_NAME, **section.taxonomy.model_dump())
+        cache_dir, DATASET_BUCKET, taxonomy_pin(**section.taxonomy.model_dump())
     )
     space = resolve_label_space(
         tables,

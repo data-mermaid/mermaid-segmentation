@@ -9,7 +9,6 @@ import pytest
 import yaml
 
 import scripts.check_cache as script
-from segdata_spec._marker import SyncMarker, dump_marker
 from segdata_spec.layout import resize_id, synced_marker_dir
 from segdata_spec.manifest import Pin
 from tests.mermaidseg.data.conftest import (
@@ -26,12 +25,20 @@ def _image_file(cache_dir: Path, name: str, group: str) -> Path:
     return cache_dir / IMAGE_BUCKET / IMAGE_PREFIX / f"{name}_{group}1.jpg"
 
 
-def _write_dataset(tmp_path: Path, name: str) -> tuple[Path, Pin]:
+def _write_dataset(
+    tmp_path: Path, name: str, groups: frozenset[str] | None = None
+) -> tuple[Path, Pin]:
     # Image ids carry the dataset name so two datasets share a cache without sharing files.
     images = [ImageSpec(f"{name}_a1", group="a"), ImageSpec(f"{name}_b1", group="b")]
     points = [(f"{name}_a1", 0, 0, 1), (f"{name}_b1", 0, 0, 1)]
     cache_dir, _, pin = write_version(
-        tmp_path, kind="points", images=images, labels={1: "Sand"}, points=points, name=name
+        tmp_path,
+        kind="points",
+        images=images,
+        labels={1: "Sand"},
+        points=points,
+        name=name,
+        groups=groups,
     )
     return cache_dir, pin
 
@@ -81,7 +88,8 @@ def _config_for(
 
 def _marker_file(cache_dir: Path, pin: Pin) -> Path:
     directory = synced_marker_dir(cache_dir, resize_id(None), BUCKET, pin.name, pin.version)
-    return directory / "marker.json"
+    (path,) = directory.glob("*.json")
+    return path
 
 
 def test_synced_datasets_report_one_ok_line_each_and_exit_zero(tmp_path, capsys):
@@ -115,8 +123,7 @@ def test_synced_datasets_report_one_ok_line_each_and_exit_zero(tmp_path, capsys)
     ],
 )
 def test_selected_groups_must_exist_and_be_synced(tmp_path, capsys, synced, train, ok, named):
-    cache_dir, pin = _write_dataset(tmp_path, "ds_x")
-    _marker_file(cache_dir, pin).write_bytes(dump_marker(SyncMarker(None, frozenset(synced))))
+    cache_dir, pin = _write_dataset(tmp_path, "ds_x", frozenset(synced))
     config = _write_config(tmp_path, {"ds_x": _entry(pin, train)})
 
     code, lines = _run(config, cache_dir, capsys)

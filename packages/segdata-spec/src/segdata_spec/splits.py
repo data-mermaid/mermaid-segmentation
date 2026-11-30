@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pyarrow as pa
 
-from segdata_spec.errors import SplitCoverageError
+from segdata_spec.errors import SplitCoverageError, SplitFileInvalid
 
 REQUIRED_COLUMNS = ("group", "split")
 SPLITS = frozenset({"train", "val", "test", "excluded"})
@@ -37,13 +37,13 @@ def _read_columns(path: Path) -> dict[str, list[str]]:
 def _check_columns(path: Path, columns: Mapping[str, list[str]]) -> None:
     missing = [c for c in REQUIRED_COLUMNS if c not in columns]
     if missing:
-        raise ValueError(f"split file {path.name} lacks required columns {missing}")
+        raise SplitFileInvalid(f"split file {path.name} lacks required columns {missing}")
 
 
 def _check_splits(path: Path, splits: list[str]) -> None:
     bad = sorted(set(splits) - SPLITS)
     if bad:
-        raise ValueError(
+        raise SplitFileInvalid(
             f"split file {path.name} has split values {bad}, expected train/val/test/excluded"
         )
 
@@ -51,7 +51,7 @@ def _check_splits(path: Path, splits: list[str]) -> None:
 def _check_unique_groups(path: Path, groups: list[str]) -> None:
     duplicated = sorted(g for g, n in Counter(groups).items() if n > 1)
     if duplicated:
-        raise ValueError(f"split file {path.name} lists groups more than once: {duplicated}")
+        raise SplitFileInvalid(f"split file {path.name} lists groups more than once: {duplicated}")
 
 
 def _check_split_groups(path: Path, splits: list[str], split_groups: list[str]) -> None:
@@ -62,16 +62,18 @@ def _check_split_groups(path: Path, splits: list[str], split_groups: list[str]) 
         seen.setdefault(split_group, set()).add(split)
     straddling = sorted(g for g, found in seen.items() if len(found) > 1)
     if straddling:
-        raise ValueError(f"split file {path.name} puts split_group {straddling} in several splits")
+        raise SplitFileInvalid(
+            f"split file {path.name} puts split_group {straddling} in several splits"
+        )
 
 
 def read_split_file(path: Path) -> pa.Table:
     """Read a split file with every column as a string.
 
     Raises:
-        ValueError: A required column is missing, a split value is not train/val/test/excluded, a group
+        SplitFileInvalid: A required column is missing, a split value is not train/val/test/excluded, a group
             appears twice, or (when ``split_group`` is present) a non-blank split_group spans two
-            splits. A blank split_group means none and is never checked.
+            splits (also a ``ValueError``). A blank split_group means none and is never checked.
     """
     columns = _read_columns(path)
     _check_columns(path, columns)

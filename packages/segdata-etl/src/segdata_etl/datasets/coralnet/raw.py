@@ -58,7 +58,13 @@ from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import ParentRef, Pin, SourceInfo
 from segdata_spec.s3 import crc64nvme_b64, get_bytes, norm_etag
-from segdata_spec.schema import IMAGES_SCHEMA, LABELS_SCHEMA, POINTS_SCHEMA
+from segdata_spec.schema import (
+    IMAGES_SCHEMA,
+    IMAGES_TABLE,
+    LABELS_SCHEMA,
+    POINTS_SCHEMA,
+    DatasetTables,
+)
 from segdata_spec.stage import read_parent_tables
 from segdata_spec.sync import sync_tables
 
@@ -143,12 +149,12 @@ class BuildTables:
 
 @dataclass(frozen=True)
 class RawTables:
-    """The ``coralnet-raw`` tables keyed by file name, the dropped counts by reason, and the carried ids.
+    """The ``coralnet-raw`` tables, the dropped counts by reason, and the carried ids.
 
     ``carried`` holds the image ids whose rows come from the parent with no scrape original.
     """
 
-    tables: dict[str, pa.Table]
+    tables: DatasetTables
     dropped: dict[str, int]
     carried: frozenset[str] = frozenset()
 
@@ -712,12 +718,12 @@ def build_raw(
     dropped["source_name_missing"] = _count_unnamed(rows, unlisted)
     point_ids = [*rows["image_id"].astype(str), *carried]
     point_table, counts = _points_and_counts(points[points["image_id"].astype(str).isin(point_ids)])
-    tables = {
-        "images.parquet": _with_carried(_images_table(rows), parent_images, carried),
-        "points.parquet": point_table,
-        "labels.parquet": labels_table(build.id2name),
-        "stats/label_counts.parquet": counts,
-    }
+    tables = DatasetTables(
+        images=_with_carried(_images_table(rows), parent_images, carried),
+        points=point_table,
+        labels=labels_table(build.id2name),
+        label_counts=counts,
+    )
     return RawTables(tables=tables, dropped=dropped, carried=frozenset(carried))
 
 
@@ -772,6 +778,7 @@ def _read_parent_tables(
 
     Raises:
         PinMismatch: The staged or cached parent manifest differs from its pin.
+        ManifestNotFound: The parent manifest is absent from the dataset bucket.
     """
     try:
         return read_parent_tables((args.stage_dir,), DATASET_BUCKET, parent)
@@ -852,7 +859,7 @@ def run_raw(args: argparse.Namespace) -> int:
         None
         if parent is None
         else bare_fingerprints(
-            pq.read_table(io.BytesIO(_read_parent_tables(args, client, parent)["images.parquet"]))
+            pq.read_table(io.BytesIO(_read_parent_tables(args, client, parent)[IMAGES_TABLE]))
         )
     )
     result = build_raw(
@@ -880,6 +887,6 @@ def run_raw(args: argparse.Namespace) -> int:
         parents=() if parent is None else (parent,),
         extra_parent_dirs=(args.cache_dir,),
         dropped=result.dropped,
-        copies=_copies(result.tables["images.parquet"], source_bucket, result.carried),
+        copies=_copies(result.tables.images, source_bucket, result.carried),
     )
     return 0

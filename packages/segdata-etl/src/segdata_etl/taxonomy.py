@@ -22,16 +22,15 @@ from segdata_spec.manifest import SourceInfo
 from segdata_spec.schema import (
     BENTHIC_ATTRIBUTES_SCHEMA,
     GROWTH_FORMS_SCHEMA,
+    TaxonomyTables,
     conform,
 )
+from segdata_spec.taxonomy import TAXONOMY_NAME
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://api.datamermaid.org/v1"
-NAME = "mermaid-benthic"
 TIMEOUT = (10, 60)
-_BA = "benthic_attributes.parquet"
-_GF = "growth_forms.parquet"
 
 
 def _get_json(session: requests.Session, url: str) -> Any:
@@ -76,33 +75,18 @@ def _table(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
     return conform(pa.Table.from_pylist(rows, schema=schema), schema).sort_by("id")
 
 
-def fetch_taxonomy(
-    session: requests.Session, base_url: str = DEFAULT_BASE_URL
-) -> dict[str, pa.Table]:
+def fetch_taxonomy(session: requests.Session, base_url: str = DEFAULT_BASE_URL) -> TaxonomyTables:
     """Fetch the benthic attributes and growth forms, sorted by id.
 
     Raises:
         requests.HTTPError: A response is not 2xx.
         ValueError: ``/choices/`` has no ``growthforms`` entry or it is empty, the attribute pages repeat a URL,
-            disagree with the API count or hold no rows, a table has duplicate ids, or an
-            attribute's parent is not an attribute.
+            disagree with the API count or hold no rows.
         KeyError: An attribute row lacks ``parent``.
     """
     attributes = _table(_fetch_attributes(session, base_url), BENTHIC_ATTRIBUTES_SCHEMA)
     growth_forms = _table(_fetch_growth_forms(session, base_url), GROWTH_FORMS_SCHEMA)
-    _check_tables(attributes, growth_forms)
-    return {_BA: attributes, _GF: growth_forms}
-
-
-def _check_tables(attributes: pa.Table, growth_forms: pa.Table) -> None:
-    for label, table in (("benthic attributes", attributes), ("growth forms", growth_forms)):
-        ids = table["id"].to_pylist()
-        if len(set(ids)) != len(ids):
-            raise ValueError(f"{label} hold duplicate ids")
-    known = set(attributes["id"].to_pylist())
-    unknown = {p for p in attributes["parent_id"].to_pylist() if p is not None} - known
-    if unknown:
-        raise ValueError(f"benthic attributes name unknown parents: {sorted(unknown)}")
+    return TaxonomyTables(benthic_attributes=attributes, growth_forms=growth_forms)
 
 
 def _command_line(args: argparse.Namespace) -> str:
@@ -112,9 +96,7 @@ def _command_line(args: argparse.Namespace) -> str:
     return shlex.join(parts)
 
 
-def _fetch_source(
-    session: requests.Session, base_url: str
-) -> tuple[dict[str, pa.Table], SourceInfo]:
+def _fetch_source(session: requests.Session, base_url: str) -> tuple[TaxonomyTables, SourceInfo]:
     fetched_at = datetime.now(UTC).isoformat()
     tables = fetch_taxonomy(session, base_url)
     return tables, SourceInfo(type="mermaid-api", uri=base_url, revision=fetched_at)
@@ -139,7 +121,7 @@ def run_taxonomy(
         args.stage_dir,
         repo=repo,
         client=source_client,
-        name=NAME,
+        name=TAXONOMY_NAME,
         tables=tables,
         etl_command=_command_line(args),
         source=source,

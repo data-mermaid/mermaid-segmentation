@@ -27,12 +27,12 @@ from segdata_etl.common.manifest import IngestSource, build_manifest
 from segdata_etl.common.release import INGEST_BUCKET, S3Target, ingest_prefix
 from segdata_etl.label_maps.curated import curated_source
 from segdata_spec import DATASET_BUCKET
-from segdata_spec._marker import SyncMarker, dump_marker
 from segdata_spec.git import GitState, Publishable
-from segdata_spec.layout import resize_id, synced_marker_dir
 from segdata_spec.manifest import Manifest, Pin, SourceInfo
 from segdata_spec.read import DatasetVersion, open_version
+from segdata_spec.schema import TaxonomyTables
 from segdata_spec.stage import stage_taxonomy
+from segdata_spec.sync import write_sync_marker
 
 CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
 TAXONOMY_VERSION = "20261101-1234567"
@@ -77,16 +77,16 @@ def mask_png(values: np.ndarray) -> bytes:
 
 def publish_fixture_taxonomy(client: Any, repo: Path) -> str:
     """Stage a three-attribute taxonomy and copy it into ``client``'s dataset bucket; return its sha256."""
-    tables = {
-        "benthic_attributes.parquet": pa.table(
+    tables = TaxonomyTables(
+        benthic_attributes=pa.table(
             {
                 "id": ["ba-acro", "ba-sand", "ba-hc"],
                 "name": ["Acropora", "Sand", "Hard coral"],
                 "parent_id": [None, None, None],
             }
         ),
-        "growth_forms.parquet": pa.table({"id": ["g1"], "name": ["Branching"]}),
-    }
+        growth_forms=pa.table({"id": ["g1"], "name": ["Branching"]}),
+    )
     stage_dir = repo.parent / "taxonomy-stage"
     _, sha = stage_taxonomy(
         stage_dir,
@@ -158,15 +158,8 @@ def stage_version(
     stage = tmp_path / "stage"
     taxonomy_sha = publish_fixture_taxonomy(s3, repo)
     pin = run_builder(builder, build_args(builder, stage, taxonomy_sha), s3, capsys)
-    write_sync_marker(stage, pin)
+    write_sync_marker(stage, DATASET_BUCKET, pin, None, None)
     return Staged(stage, pin, open_version(stage, DATASET_BUCKET, pin), taxonomy_sha)
-
-
-def write_sync_marker(stage: Path, pin: Pin) -> None:
-    """Mark a staged version as synced with every group, which ``open_version`` requires."""
-    directory = synced_marker_dir(stage, resize_id(None), DATASET_BUCKET, pin.name, pin.version)
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "marker.json").write_bytes(dump_marker(SyncMarker(None, None)))
 
 
 def plan_lines(stage: Path, pin: Pin, name: str) -> list[dict[str, Any]]:

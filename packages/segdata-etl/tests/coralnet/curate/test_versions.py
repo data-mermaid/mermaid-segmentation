@@ -22,7 +22,7 @@ from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import ImageStore, Manifest, ParentRef, Pin, SourceInfo
-from segdata_spec.schema import IMAGES_SCHEMA, POINTS_SCHEMA
+from segdata_spec.schema import IMAGES_SCHEMA, POINTS_SCHEMA, DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_dataset, stage_taxonomy
 
 CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
@@ -118,7 +118,7 @@ def _raw_images() -> list[dict[str, object]]:
     return [_image(KEPT, "s1"), _image(BLACK, "s1"), _image(OVERRIDDEN, "s2")]
 
 
-def _raw_tables() -> dict[str, pa.Table]:
+def _raw_tables() -> DatasetTables:
     images = pa.Table.from_pylist(_raw_images(), schema=IMAGES_SCHEMA)
     points = pa.Table.from_pylist(
         [
@@ -148,26 +148,21 @@ def _raw_tables() -> dict[str, pa.Table]:
             "n": [1, 1, 1, 1],
         }
     )
-    return {
-        "images.parquet": images,
-        "points.parquet": points,
-        "labels.parquet": labels,
-        "stats/label_counts.parquet": counts,
-    }
+    return DatasetTables(images=images, points=points, labels=labels, label_counts=counts)
 
 
-def _taxonomy_tables() -> dict[str, pa.Table]:
+def _taxonomy_tables() -> TaxonomyTables:
     rows = [("ba-acro", "Acropora"), ("ba-por", "Porites")]
-    return {
-        "benthic_attributes.parquet": pa.table(
+    return TaxonomyTables(
+        benthic_attributes=pa.table(
             {
                 "id": [r[0] for r in rows],
                 "name": [r[1] for r in rows],
                 "parent_id": pa.nulls(len(rows), pa.string()),
             }
         ),
-        "growth_forms.parquet": pa.table({"id": ["g1"], "name": ["Branching"]}),
-    }
+        growth_forms=pa.table({"id": ["g1"], "name": ["Branching"]}),
+    )
 
 
 def _upload_staged(client: FakeS3, stage_dir: Path) -> None:

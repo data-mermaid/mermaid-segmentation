@@ -24,6 +24,7 @@ from mermaidseg.data.config import DataSection
 from mermaidseg.data.factory import build_datasets
 from mermaidseg.io import REPO_ROOT, load_section
 from segdata_spec.errors import SegdataError
+from segdata_spec.layout import resize_id
 
 # Failures of the cache or the config. Anything else is a bug and propagates as a traceback.
 _CHECK_ERRORS = (SegdataError, OSError, ValueError)
@@ -71,7 +72,7 @@ def check_cache(section: DataSection, cache_dir: Path) -> list[tuple[str, bool]]
     """
     results: list[tuple[str, bool]] = []
     for name, entry in section.datasets.items():
-        resize = entry.resize.id if entry.resize else "original"
+        resize = resize_id(entry.resize)
         failure = _check_dataset(section, name, cache_dir)
         results.append(_line(name, f"version {entry.version}, resize {resize}", failure))
     return results

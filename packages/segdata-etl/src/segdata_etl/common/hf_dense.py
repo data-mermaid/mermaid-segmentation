@@ -35,9 +35,15 @@ from segdata_etl.common.stage import stage_version
 from segdata_etl.label_maps.curated import curated_source, load_curated
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
+from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import ImageStore, LabelMapping, SourceInfo
 from segdata_spec.s3 import crc64nvme_b64
-from segdata_spec.schema import IMAGES_SCHEMA, LABEL_COUNTS_SCHEMA, LABELS_SCHEMA
+from segdata_spec.schema import (
+    IMAGES_SCHEMA,
+    LABEL_COUNTS_SCHEMA,
+    LABELS_SCHEMA,
+    DatasetTables,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +89,7 @@ class DenseSource:
     @property
     def image_prefix(self) -> str:
         """Key prefix of the dataset's objects in the image store."""
-        return f"images/{self.dataset}/"
+        return image_prefix(self.dataset)
 
 
 def add_revision_argument(parser: argparse.ArgumentParser, source: DenseSource) -> None:
@@ -354,11 +360,11 @@ def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int
         client=client,
         dataset=source.dataset,
         kind="dense",
-        tables={
-            "images.parquet": pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
-            "labels.parquet": labels,
-            "stats/label_counts.parquet": label_counts_table(out.counts),
-        },
+        tables=DatasetTables(
+            images=pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
+            labels=labels,
+            label_counts=label_counts_table(out.counts),
+        ),
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix=source.image_prefix, owner="segdata"),
         etl_command=_command_line(source, args),
         source=SourceInfo(

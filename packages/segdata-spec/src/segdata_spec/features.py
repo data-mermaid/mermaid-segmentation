@@ -8,7 +8,6 @@ feature file is written into it.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -19,14 +18,14 @@ from botocore.exceptions import ClientError
 from segdata_spec.errors import ExtractorMismatch, FeatureIndexInvalid
 from segdata_spec.layout import (
     EXTRACTOR_SPEC_NAME,
-    check_segment,
+    FEATURE_EXTENSION,
     feature_key,
     feature_store_prefix,
+    image_store_segment,
 )
 from segdata_spec.manifest import ImageStore
 from segdata_spec.s3 import get_bytes, is_not_found, is_precondition_failed
 
-_FEATURE_EXTENSION = ".featurevector"
 # The fields that identify an extractor; two specs with equal values produce the same features.
 EXTRACTOR_IDENTITY_KEYS = ("class_path", "crop_size", "feature_dim", "weights_sha256")
 
@@ -52,9 +51,6 @@ def _identity_differences(stored: Mapping[str, Any], identity: Mapping[str, Any]
     ]
 
 
-_IMAGE_STORE_PREFIX = re.compile(r"images/([^/]+)/")
-
-
 def feature_store_name(image_store: ImageStore, bucket: str) -> str:
     """Return the store name of ``image_store``, the segment of its ``images/<segment>/`` prefix.
 
@@ -62,13 +58,22 @@ def feature_store_name(image_store: ImageStore, bucket: str) -> str:
         ValueError: The image store is outside ``bucket``, its prefix is not exactly
             ``images/<segment>/``, or the segment is not a lowercase key segment.
     """
-    match = _IMAGE_STORE_PREFIX.fullmatch(image_store.prefix)
-    if image_store.bucket != bucket or match is None:
+    if image_store.bucket != bucket:
         raise ValueError(
             f"image store s3://{image_store.bucket}/{image_store.prefix} is not "
             f"s3://{bucket}/images/<segment>/"
         )
-    return check_segment(match.group(1), "image store segment")
+    return image_store_segment(image_store.prefix)
+
+
+def feature_store_family_prefix(image_store: ImageStore, bucket: str, family: str) -> str:
+    """Return ``features/<store>/<family>/``, the feature-file home of ``family`` for ``image_store``.
+
+    Raises:
+        ValueError: The image store is not a valid store in ``bucket``, or ``family`` is not a
+            lowercase key segment.
+    """
+    return feature_store_prefix(feature_store_name(image_store, bucket), family)
 
 
 def feature_file_key(
@@ -92,9 +97,9 @@ def _is_feature_key(key: str, store: str, family: str, image_id: str) -> bool:
     if key == feature_key(store, family, image_id):
         return True
     stem = f"{feature_store_prefix(store, family)}{image_id}~"
-    if not (key.startswith(stem) and key.endswith(_FEATURE_EXTENSION)):
+    if not (key.startswith(stem) and key.endswith(FEATURE_EXTENSION)):
         return False
-    suffix = key[len(stem) : -len(_FEATURE_EXTENSION)]
+    suffix = key[len(stem) : -len(FEATURE_EXTENSION)]
     try:
         return key == feature_key(store, family, image_id, suffix)
     except ValueError:
@@ -142,9 +147,7 @@ def extractor_spec_bytes(extractor: Mapping[str, Any]) -> bytes:
 
 
 def _extractor_key(image_store: ImageStore, bucket: str, family: str) -> str:
-    return (
-        feature_store_prefix(feature_store_name(image_store, bucket), family) + EXTRACTOR_SPEC_NAME
-    )
+    return feature_store_family_prefix(image_store, bucket, family) + EXTRACTOR_SPEC_NAME
 
 
 def _refuse_other_identity(stored: bytes, extractor: Mapping[str, Any], where: str) -> None:

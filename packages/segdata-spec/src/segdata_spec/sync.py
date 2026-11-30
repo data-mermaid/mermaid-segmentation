@@ -32,7 +32,6 @@ from segdata_spec.errors import (
     ManifestNotFound,
     PinMismatch,
     PublishRefused,
-    SegdataError,
 )
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
@@ -56,6 +55,7 @@ from segdata_spec.manifest import (
     Pin,
     TaxonomyManifest,
     _check_dataset_pin,
+    check_file_entry,
 )
 from segdata_spec.resize import ResizeSpec, resize_image, resize_mask, scaled_size
 from segdata_spec.s3 import (
@@ -65,6 +65,7 @@ from segdata_spec.s3 import (
     is_precondition_failed,
     norm_etag,
 )
+from segdata_spec.schema import IMAGES_TABLE
 
 _IMAGE_COLUMNS = [
     "image_id",
@@ -140,32 +141,55 @@ def _fetch_file(
     cache_dir: Path,
     bucket: str,
     key: str,
-    expected_sha256: str,
-    error: type[SegdataError],
+    verify: Callable[[bytes, str], None],
 ) -> bytes:
-    """Return the file's bytes from the cache or S3, raising ``error`` on a sha256 mismatch.
+    """Return the file's bytes from the cache or S3, after ``verify`` accepts them.
 
-    A cached file is verified and never re-downloaded; a downloaded file is cached only once it
-    verifies.
+    ``verify(data, where)`` raises on bytes it refuses, naming ``where``: the cache path for a
+    cached file, the S3 URI for a download. A cached file is verified and never re-downloaded; a
+    downloaded file is cached only once it verifies.
     """
     path = cache_path(cache_dir, bucket, key)
     if path.exists():
         data = path.read_bytes()
-        if _sha256(data) != expected_sha256:
-            raise error(f"cached file {path} does not match its expected sha256")
+        verify(data, f"cached file {path}")
         return data
     data = get_bytes(client, bucket, key)
-    if _sha256(data) != expected_sha256:
-        raise error(f"s3://{bucket}/{key} does not match its expected sha256")
+    verify(data, f"s3://{bucket}/{key}")
     _write_atomic(path, data)
     return bytes(data)
+
+
+def _pin_verifier(expected_sha256: str) -> Callable[[bytes, str], None]:
+    """Return a verifier that raises ``PinMismatch`` on bytes whose sha256 is not ``expected_sha256``."""
+
+    def verify(data: bytes, where: str) -> None:
+        if _sha256(data) != expected_sha256:
+            raise PinMismatch(f"{where} does not match its expected sha256")
+
+    return verify
+
+
+def _entry_verifier(entry: FileEntry) -> Callable[[bytes, str], None]:
+    """Return a verifier that raises ``ChecksumMismatch`` on bytes that differ from ``entry``."""
+
+    def verify(data: bytes, where: str) -> None:
+        check_file_entry(entry, data, where)
+
+    return verify
 
 
 def _fetch_tables(
     client: Any, cache_dir: Path, bucket: str, prefix: str, files: Mapping[str, FileEntry]
 ) -> dict[str, bytes]:
     return {
-        name: _fetch_file(client, cache_dir, bucket, prefix + name, entry.sha256, ChecksumMismatch)
+        name: _fetch_file(
+            client,
+            cache_dir,
+            bucket,
+            prefix + name,
+            _entry_verifier(entry),
+        )
         for name, entry in files.items()
     }
 
@@ -413,7 +437,7 @@ def _sync_images(
 
 
 def _images_table(table_bytes: Mapping[str, bytes]) -> pa.Table:
-    return pq.read_table(io.BytesIO(table_bytes["images.parquet"]))
+    return pq.read_table(io.BytesIO(table_bytes[IMAGES_TABLE]))
 
 
 def _dataset_result(
@@ -424,33 +448,66 @@ def _dataset_result(
     )
 
 
-def _write_marker(
+def _check_marker_arguments(
+    resize: ResizeSpec | None, groups: Collection[str] | None, namespace: str | None
+) -> None:
+    if namespace is None:
+        return
+    if namespace != TABLES_MARKER_ID:
+        raise ValueError(f"marker namespace {namespace!r} must be None or {TABLES_MARKER_ID!r}")
+    if resize is not None or groups is None or len(groups) > 0:
+        raise ValueError(f"a {TABLES_MARKER_ID} marker takes no resize spec and no groups")
+
+
+def write_sync_marker(
     cache_dir: Path,
     bucket: str,
     pin: Pin,
-    spec: ResizeSpec | None,
+    resize: ResizeSpec | None,
     groups: Collection[str] | None,
-    marker_id: str | None = None,
+    *,
+    namespace: str | None = None,
     skipped: frozenset[str] = frozenset(),
-) -> None:
-    """Write this sync's own marker file; markers are never read or rewritten here.
+) -> Path:
+    """Write a new sync marker file for ``pin`` into the cache; existing markers are untouched.
 
-    ``marker_id`` names the marker namespace; it defaults to the resize id of ``spec``.
+    The marker records ``resize``, the synced ``groups`` (None means all groups) and the
+    ``skipped`` image ids. ``namespace`` names the marker namespace and defaults to the
+    resize id of ``resize``.
+
+    Returns:
+        The path of the marker file written.
+
+    Raises:
+        ValueError: namespace is neither None nor the tables namespace, or a tables marker is
+            given a resize spec or groups.
     """
-    namespace = marker_id or resize_id(spec)
-    directory = synced_marker_dir(cache_dir, namespace, bucket, pin.name, pin.version)
-    marker = SyncMarker(spec, None if groups is None else frozenset(groups), skipped)
-    _write_atomic(new_marker_path(directory), dump_marker(marker))
-
-
-def _fetch_manifest(client: Any, cache_dir: Path, bucket: str, prefix: str, pin: Pin) -> bytes:
-    return _fetch_file(
-        client, cache_dir, bucket, prefix + MANIFEST_NAME, pin.manifest_sha256, PinMismatch
+    _check_marker_arguments(resize, groups, namespace)
+    directory = synced_marker_dir(
+        cache_dir, namespace or resize_id(resize), bucket, pin.name, pin.version
     )
+    marker = SyncMarker(resize, None if groups is None else frozenset(groups), skipped)
+    path = new_marker_path(directory)
+    _write_atomic(path, dump_marker(marker))
+    return path
 
 
-def check_published_manifest(client: Any, bucket: str, pin: Pin, *, taxonomy: bool = False) -> None:
-    """Check that ``pin``'s manifest is in ``bucket`` with the pinned sha256.
+def _fetch_manifest(
+    client: Any, cache_dir: Path, bucket: str, prefix: str, expected_sha256: str
+) -> bytes:
+    key = prefix + MANIFEST_NAME
+    try:
+        return _fetch_file(client, cache_dir, bucket, key, _pin_verifier(expected_sha256))
+    except ClientError as exc:
+        if not is_not_found(exc):
+            raise
+        raise ManifestNotFound(f"s3://{bucket}/{key}") from exc
+
+
+def check_published_manifest(
+    client: Any, bucket: str, pin: Pin, *, taxonomy: bool = False
+) -> bytes:
+    """Return ``pin``'s manifest bytes from ``bucket`` once their sha256 equals the pinned one.
 
     Reads only: nothing is cached and no table or image is fetched. ``taxonomy`` selects the
     taxonomy prefix instead of the dataset prefix.
@@ -474,6 +531,7 @@ def check_published_manifest(client: Any, bucket: str, pin: Pin, *, taxonomy: bo
             f"manifest s3://{bucket}/{key} has sha256 {actual}, but the pin expects "
             f"{pin.manifest_sha256}"
         )
+    return data
 
 
 def require_published_taxonomy(client: Any, bucket: str, pin: Pin) -> None:
@@ -513,14 +571,24 @@ def _fetch_dataset_tables(
     """
     manifests = {
         name: Manifest.model_validate_json(
-            _fetch_manifest(client, cache_dir, bucket, dataset_prefix(pin.name, pin.version), pin)
+            _fetch_manifest(
+                client,
+                cache_dir,
+                bucket,
+                dataset_prefix(pin.name, pin.version),
+                pin.manifest_sha256,
+            )
         )
         for name, pin in pins.items()
     }
     tax_files: Mapping[str, FileEntry] = {}
     if taxonomy is not None:
         tax_bytes = _fetch_manifest(
-            client, cache_dir, bucket, taxonomy_prefix(taxonomy.name, taxonomy.version), taxonomy
+            client,
+            cache_dir,
+            bucket,
+            taxonomy_prefix(taxonomy.name, taxonomy.version),
+            taxonomy.manifest_sha256,
         )
         tax_files = TaxonomyManifest.model_validate_json(tax_bytes).files
     images = {
@@ -568,6 +636,7 @@ def sync_tables(
     groups; ``open_tables`` reads such a version and ``open_version`` does not.
 
     Raises:
+        ManifestNotFound: A manifest is absent from the bucket; the message is its s3:// URI.
         PinMismatch: A manifest, downloaded or cached, differs from its pin.
         ChecksumMismatch: A table, downloaded or cached, differs from its record.
         ValueError: A published key would leave the cache.
@@ -576,7 +645,7 @@ def sync_tables(
     _run_check_split(images, check_split)
     results: dict[str, DatasetSyncResult] = {}
     for name, pin in pins.items():
-        _write_marker(cache_dir, bucket, pin, None, (), TABLES_MARKER_ID)
+        write_sync_marker(cache_dir, bucket, pin, None, (), namespace=TABLES_MARKER_ID)
         results[name] = _dataset_result(pin, None)
     return SyncResult(datasets=results, taxonomy=taxonomy)
 
@@ -620,6 +689,7 @@ def sync(
     with results taken in row order, so the error raised matches a serial run. Configure ``client`` with ``max_pool_connections`` of at least ``max_workers``.
 
     Raises:
+        ManifestNotFound: A manifest is absent from the bucket; the message is its s3:// URI.
         PinMismatch: A manifest, downloaded or cached, differs from its pin.
         ChecksumMismatch: A table, image or mask, downloaded or cached, differs from its record,
             or a resized output, cached or new, has a header that cannot be read or a pixel size
@@ -650,7 +720,7 @@ def sync(
             resize.get(name),
             workers,
         )
-        _write_marker(
+        write_sync_marker(
             cache_dir, bucket, pin, resize.get(name), selection.get(name), skipped=skipped
         )
         results[name] = _dataset_result(pin, resize.get(name), skipped)
@@ -731,6 +801,7 @@ def sync_feature_set(
             or records a dataset manifest sha256 other than the pin's dataset.
         ChecksumMismatch: The index differs from its manifest entry, or a feature file,
             downloaded or cached, differs from its index row.
+        ManifestNotFound: The set manifest is absent from the bucket; the message is its s3:// URI.
         FeatureIndexInvalid: ``image_ids`` names an image not in the index.
         FeatureMissing: A selected feature file is absent.
         ImageChanged: A feature file no longer matches its indexed ETag.
@@ -739,9 +810,7 @@ def sync_feature_set(
     dataset, family = pin.dataset, pin.family
     prefix = feature_set_prefix(dataset.name, dataset.version, family)
     manifest = FeatureSetManifest.model_validate_json(
-        _fetch_file(
-            client, cache_dir, bucket, prefix + MANIFEST_NAME, pin.manifest_sha256, PinMismatch
-        )
+        _fetch_manifest(client, cache_dir, bucket, prefix, pin.manifest_sha256)
     )
     _check_dataset_pin(manifest, dataset)
     index = pq.read_table(

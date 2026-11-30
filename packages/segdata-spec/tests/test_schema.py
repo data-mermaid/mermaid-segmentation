@@ -1,3 +1,5 @@
+import re
+
 import pyarrow as pa
 import pytest
 
@@ -6,8 +8,10 @@ from segdata_spec.schema import (
     DATASET_TABLES,
     IMAGES_SCHEMA,
     POINTS_SCHEMA,
+    DatasetTables,
     conform,
     validate_dataset_tables,
+    validate_taxonomy_tables,
 )
 
 
@@ -147,8 +151,86 @@ def test_invalid_table_sets_are_rejected(kind, tables):
         validate_dataset_tables(kind, tables)
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["images.parquet", "labels.parquet", "stats/label_counts.parquet"],
+)
+def test_a_missing_required_table_is_named(name):
+    tables = _tables(points=True)
+    del tables[name]
+
+    with pytest.raises(SchemaValidationError, match=re.escape(f"missing table {name}")):
+        validate_dataset_tables("points", tables)
+
+
 def test_dense_kind_rejects_a_null_mask_key_alone():
     images = _images(mask_key=["m/a.png", None], mask_etag=["me", "me"], mask_size=[5, 5])
 
     with pytest.raises(SchemaValidationError, match="mask_key"):
         validate_dataset_tables("dense", _tables(points=False, images=images))
+
+
+def _taxonomy(attributes: list[tuple[str, str | None]], growth_forms=("g1", "g2")):
+    return {
+        "benthic_attributes.parquet": pa.table(
+            {
+                "id": [a for a, _ in attributes],
+                "name": [f"n{a}" for a, _ in attributes],
+                "parent_id": [p for _, p in attributes],
+            }
+        ),
+        "growth_forms.parquet": pa.table(
+            {"id": list(growth_forms), "name": [f"n{g}" for g in growth_forms]}
+        ),
+    }
+
+
+def test_a_valid_taxonomy_tree_is_accepted():
+    validate_taxonomy_tables(_taxonomy([("1", None), ("2", "1"), ("3", "2")]))
+
+
+@pytest.mark.parametrize(
+    ("tables", "match"),
+    [
+        (_taxonomy([("1", None), ("1", None)]), "benthic_attributes.parquet.*unique"),
+        (_taxonomy([("1", None)], growth_forms=("g1", "g1")), "growth_forms.parquet.*unique"),
+        (_taxonomy([("1", None), ("2", "99")]), "unknown parent ids.*99"),
+        (_taxonomy([("1", "1")]), "cycle"),
+        (_taxonomy([("a", "b"), ("b", "a")]), "cycle.*'a', 'b'"),
+        (_taxonomy([("c", "a"), ("a", "b"), ("b", "a")]), "cycle.*'a', 'b'\\]"),
+    ],
+    ids=[
+        "duplicate-attribute-id",
+        "duplicate-growth-form-id",
+        "dangling-parent",
+        "self-parent",
+        "two-node-cycle",
+        "cycle-reached-through-a-tail",
+    ],
+)
+def test_invalid_taxonomy_tables_are_rejected(tables, match):
+    with pytest.raises(SchemaValidationError, match=match):
+        validate_taxonomy_tables(tables)
+
+
+@pytest.mark.parametrize(
+    ("with_points", "expected"),
+    [
+        (False, ["images.parquet", "labels.parquet", "stats/label_counts.parquet"]),
+        (
+            True,
+            ["images.parquet", "points.parquet", "labels.parquet", "stats/label_counts.parquet"],
+        ),
+    ],
+    ids=["without-points", "with-points"],
+)
+def test_dataset_tables_by_file_name_keys(with_points, expected):
+    tables = _tables(points=with_points)
+    dataset = DatasetTables(
+        images=tables["images.parquet"],
+        labels=tables["labels.parquet"],
+        label_counts=tables["stats/label_counts.parquet"],
+        points=tables.get("points.parquet"),
+    )
+
+    assert list(dataset.by_file_name()) == expected

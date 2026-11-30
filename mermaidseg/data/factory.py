@@ -8,7 +8,6 @@ from typing import Any, get_args
 
 from mermaidseg.data.base import VersionDataset
 from mermaidseg.data.config import (
-    TAXONOMY_NAME,
     DataSection,
     Split,
     entry_split_groups,
@@ -19,7 +18,7 @@ from mermaidseg.io import build_eval_transform, compile_transform
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.manifest import Pin
 from segdata_spec.read import DatasetVersion, VersionTables, open_taxonomy, open_version
-from segdata_spec.taxonomy import hierarchy_from_table
+from segdata_spec.taxonomy import hierarchy_from_table, taxonomy_pin
 
 
 def _transform_for(
@@ -149,8 +148,8 @@ def load_benthic_hierarchy(section: DataSection, cache_dir: Path) -> dict[str, s
         Lower-cased name -> parent name (see ``segdata_spec.taxonomy.hierarchy_from_table``).
 
     Raises:
-        FileNotFoundError: The pinned taxonomy is not in the cache.
+        NotCached: The pinned taxonomy is not in the cache (also a ``FileNotFoundError``).
         segdata_spec.errors.PinMismatch: The cached taxonomy differs from the pin.
     """
-    pin = Pin(name=TAXONOMY_NAME, **section.taxonomy.model_dump())
+    pin = taxonomy_pin(**section.taxonomy.model_dump())
     return hierarchy_from_table(open_taxonomy(cache_dir, DATASET_BUCKET, pin).benthic_attributes)

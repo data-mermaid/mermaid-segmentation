@@ -57,12 +57,17 @@ from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import LabelMapping, Pin, SourceInfo
 from segdata_spec.read import Taxonomy, open_taxonomy
 from segdata_spec.s3 import crc64nvme_b64, norm_etag
-from segdata_spec.schema import IMAGES_SCHEMA, LABELS_SCHEMA, POINTS_SCHEMA
+from segdata_spec.schema import (
+    IMAGES_SCHEMA,
+    LABELS_SCHEMA,
+    POINTS_SCHEMA,
+    DatasetTables,
+)
 from segdata_spec.sync import require_published_taxonomy, sync
+from segdata_spec.taxonomy import TAXONOMY_NAME, taxonomy_pin
 
 logger = logging.getLogger(__name__)
 
-TAXONOMY_NAME = "mermaid-benthic"
 _IMAGES_FOLDER = "images"
 _PNG = "image/png"
 
@@ -123,7 +128,7 @@ def load_taxonomy(
     Raises:
         PublishRefused: The pinned taxonomy manifest is not published in ``bucket``.
     """
-    pin = Pin(name=TAXONOMY_NAME, version=version, manifest_sha256=manifest_sha256)
+    pin = taxonomy_pin(version, manifest_sha256)
     require_published_taxonomy(client, bucket, pin)
     sync(client, {}, cache_dir, bucket=bucket, taxonomy=pin)
     return open_taxonomy(cache_dir, bucket, pin)
@@ -486,7 +491,9 @@ def publish_version(
     *,
     dataset: str,
     kind: Literal["points", "dense"],
-    tables: Mapping[str, pa.Table],
+    labels: pa.Table,
+    label_counts: pa.Table,
+    points: pa.Table | None = None,
     source: SourceInfo,
     label_mapping: LabelMapping,
     dropped: Mapping[str, int],
@@ -499,7 +506,8 @@ def publish_version(
 ) -> int:
     """Stage a new version and its plans under ``args.stage_dir``; print its version and sha256.
 
-    ``tables`` holds the dataset-specific tables; ``images.parquet`` is built from the probe, and
+    ``labels``, ``label_counts`` and ``points`` (a points dataset only) are the dataset-specific
+    tables; ``images.parquet`` is built from the probe, and
     ``image_unreadable_header`` always joins ``dropped``. Each image is
     planned as a copy from the ingest prefix in ``copies.jsonl``. ``masks`` holds each kept
     image's mask bytes by image id; they are staged and listed in ``uploads.jsonl``.
@@ -518,7 +526,12 @@ def publish_version(
         client=client,
         dataset=dataset,
         kind=kind,
-        tables={"images.parquet": pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA), **tables},
+        tables=DatasetTables(
+            images=pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA),
+            labels=labels,
+            label_counts=label_counts,
+            points=points,
+        ),
         image_store=versions.image_store(DATASET_BUCKET, dataset),
         etl_command=build_command(dataset, args),
         source=source,
@@ -607,11 +620,9 @@ def build_point_dataset(
     return publish_version(
         dataset=dataset,
         kind="points",
-        tables={
-            "points.parquet": points,
-            "labels.parquet": labels,
-            "stats/label_counts.parquet": versions.count_labels(points),
-        },
+        points=points,
+        labels=labels,
+        label_counts=versions.count_labels(points),
         source=inputs.source,
         label_mapping=label_mapping_record(
             labels, curated_source(dataset), git_sha=inputs.repo.git.sha

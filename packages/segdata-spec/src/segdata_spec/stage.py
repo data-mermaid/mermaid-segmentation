@@ -19,12 +19,10 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from segdata_spec.errors import (
-    ChecksumMismatch,
     ManifestNotFound,
     ObjectExists,
     PinMismatch,
     PublishRefused,
-    SchemaValidationError,
 )
 from segdata_spec.features import check_index, extractor_identity, feature_store_name
 from segdata_spec.git import Publishable, refuse_unpublished
@@ -51,16 +49,22 @@ from segdata_spec.manifest import (
     SourceInfo,
     Stats,
     TaxonomyManifest,
+    check_file_entry,
     dump_manifest,
     manifest_sha256,
 )
 from segdata_spec.schema import (
     DATASET_TABLES,
     FEATURE_INDEX_SCHEMA,
+    IMAGES_TABLE,
     POINTS_SCHEMA,
+    POINTS_TABLE,
     TAXONOMY_TABLES,
+    DatasetTables,
+    TaxonomyTables,
     conform,
     validate_dataset_tables,
+    validate_taxonomy_tables,
 )
 
 
@@ -74,9 +78,6 @@ def table_bytes(table: pa.Table) -> bytes:
 def _conform_all(
     tables: Mapping[str, pa.Table], schemas: Mapping[str, pa.Schema]
 ) -> dict[str, pa.Table]:
-    unknown = sorted(set(tables) - set(schemas))
-    if unknown:
-        raise SchemaValidationError(f"unknown table names: {unknown}")
     return {name: conform(table, schemas[name]) for name, table in tables.items()}
 
 
@@ -146,8 +147,8 @@ def _etl_info(package: str, command: str, repo: Publishable) -> EtlInfo:
 
 
 def _dataset_stats(tables: Mapping[str, pa.Table], dropped: Mapping[str, int]) -> Stats:
-    images = tables["images.parquet"]
-    points = tables.get("points.parquet")
+    images = tables[IMAGES_TABLE]
+    points = tables.get(POINTS_TABLE)
     return Stats(
         n_images=images.num_rows,
         n_points=points.num_rows if points is not None else 0,
@@ -167,13 +168,13 @@ def compute_diff(parent: Mapping[str, pa.Table], child: Mapping[str, pa.Table]) 
     Tables are keyed by file name; ``points.parquet`` absent on a side counts as empty.
     """
     cols = ["image_id", "key", "etag", "size"]
-    p_img = parent["images.parquet"].select(cols)
-    c_img = child["images.parquet"].select(cols)
+    p_img = parent[IMAGES_TABLE].select(cols)
+    c_img = child[IMAGES_TABLE].select(cols)
     common = p_img.join(c_img.select(["image_id"]), keys="image_id", join_type="inner").num_rows
     unchanged = p_img.join(c_img, keys=cols, join_type="inner").num_rows
     point_keys = ["image_id", "row", "col", "label_id", "annotator"]
-    p_pts = parent.get("points.parquet", POINTS_SCHEMA.empty_table())
-    c_pts = child.get("points.parquet", POINTS_SCHEMA.empty_table())
+    p_pts = parent.get(POINTS_TABLE, POINTS_SCHEMA.empty_table())
+    c_pts = child.get(POINTS_TABLE, POINTS_SCHEMA.empty_table())
     return DiffFromParent(
         images_added=_anti_count(c_img, p_img, ["image_id"]),
         images_removed=_anti_count(p_img, c_img, ["image_id"]),
@@ -209,7 +210,7 @@ def read_version_tables(
     Raises:
         ManifestNotFound: No directory holds the manifest.
         PinMismatch: The manifest's sha256 differs from ``sha256``.
-        ChecksumMismatch: A listed table is missing or its sha256 differs from its manifest entry.
+        ChecksumMismatch: A listed table is missing or its size or sha256 differs from its manifest entry.
     """
     prefix = dataset_prefix(name, version)
     version_dir, manifest_bytes = _find_manifest(dirs, bucket, prefix)
@@ -222,12 +223,9 @@ def read_version_tables(
         if entry is None:
             continue
         path = version_dir / table
-        if not path.is_file():
-            raise ChecksumMismatch(f"{prefix}{table} is missing next to its manifest")
-        data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != entry.sha256:
-            raise ChecksumMismatch(f"{prefix}{table} does not match its manifest")
-        blobs[table] = data
+        blobs[table] = check_file_entry(
+            entry, path.read_bytes() if path.is_file() else None, f"{prefix}{table}"
+        )
     return manifest, blobs
 
 
@@ -241,7 +239,7 @@ def read_parent_tables(
     Raises:
         ManifestNotFound: No directory holds the parent's manifest.
         PinMismatch: The parent manifest's sha256 differs from ``parent.manifest_sha256``.
-        ChecksumMismatch: A table is missing or its sha256 differs from its manifest entry.
+        ChecksumMismatch: A table is missing or its size or sha256 differs from its manifest entry.
     """
     _, blobs = read_version_tables(
         parent_dirs,
@@ -249,7 +247,7 @@ def read_parent_tables(
         parent.dataset,
         parent.version,
         parent.manifest_sha256,
-        ("images.parquet", "points.parquet"),
+        (IMAGES_TABLE, POINTS_TABLE),
     )
     return blobs
 
@@ -271,7 +269,7 @@ def stage_dataset(
     dataset: str,
     version: str,
     kind: Literal["points", "dense"],
-    tables: Mapping[str, pa.Table],
+    tables: DatasetTables,
     image_store: ImageStore,
     etl_package: str,
     etl_command: str,
@@ -296,7 +294,7 @@ def stage_dataset(
         ChecksumMismatch: A parent table differs from the parent manifest.
         ObjectExists: A staged table already exists with different bytes; the manifest is then not written.
     """
-    conformed = _conform_all(tables, DATASET_TABLES)
+    conformed = _conform_all(tables.by_file_name(), DATASET_TABLES)
     validate_dataset_tables(kind, conformed)
     blobs = {name: table_bytes(table) for name, table in conformed.items()}
     version_dir = cache_path(stage_dir, bucket, dataset_prefix(dataset, version))
@@ -331,7 +329,7 @@ def stage_taxonomy(
     bucket: str,
     name: str,
     version: str,
-    tables: Mapping[str, pa.Table],
+    tables: TaxonomyTables,
     etl_package: str,
     etl_command: str,
     source: SourceInfo,
@@ -342,14 +340,13 @@ def stage_taxonomy(
     Returns the manifest and its sha256.
 
     Raises:
-        SchemaValidationError: A table is missing, unknown or fails its schema.
+        SchemaValidationError: A table fails its schema, ids repeat in a
+            table, a ``parent_id`` is not a benthic attribute id, or the parent graph holds a cycle.
         PublishRefused: The version is already staged, or ``repo`` is dirty or unpushed.
         ObjectExists: A staged table already exists with different bytes; the manifest is then not written.
     """
-    missing = sorted(set(TAXONOMY_TABLES) - set(tables))
-    if missing:
-        raise SchemaValidationError(f"missing taxonomy tables: {missing}")
-    conformed = _conform_all(tables, TAXONOMY_TABLES)
+    conformed = _conform_all(tables.by_file_name(), TAXONOMY_TABLES)
+    validate_taxonomy_tables(conformed)
     blobs = {table_name: table_bytes(table) for table_name, table in conformed.items()}
     version_dir = cache_path(stage_dir, bucket, taxonomy_prefix(name, version))
     refuse_if_staged(version_dir)
@@ -415,9 +412,9 @@ def stage_feature_set(
         dataset.name,
         dataset.version,
         dataset.manifest_sha256,
-        ("images.parquet",),
+        (IMAGES_TABLE,),
     )
-    images = pq.read_table(io.BytesIO(blobs["images.parquet"]), columns=["image_id"])
+    images = pq.read_table(io.BytesIO(blobs[IMAGES_TABLE]), columns=["image_id"])
     conformed = conform(index, FEATURE_INDEX_SCHEMA)
     store = feature_store_name(manifest.image_store, bucket)
     missing = check_index(

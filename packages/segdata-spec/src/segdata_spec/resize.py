@@ -17,6 +17,8 @@ import pyarrow.compute as pc
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
+from segdata_spec.errors import SchemaValidationError
+
 _FILTERS: dict[str, Image.Resampling] = {
     "lanczos": Image.Resampling.LANCZOS,
     "bicubic": Image.Resampling.BICUBIC,
@@ -143,12 +145,13 @@ def scale_points(points: pa.Table, images: pa.Table, spec: ResizeSpec) -> pa.Tab
     as the ETL manifest computes it. Row order and column types are preserved.
 
     Raises:
-        ValueError: A point references an ``image_id`` absent from ``images``.
+        SchemaValidationError: A point references an ``image_id`` absent from ``images`` (also a
+            ``ValueError``).
     """
     widths, heights = _scaled_sizes(images, spec)
     index = pc.index_in(points["image_id"], value_set=images["image_id"])
     if index.null_count:
-        raise ValueError("points reference image_ids missing from images")
+        raise SchemaValidationError("points reference image_ids missing from images")
 
     def _axis(column: str, orig_name: str, new_values: list[int]) -> pa.ChunkedArray:
         orig = pc.take(images[orig_name].cast(pa.float64()), index)

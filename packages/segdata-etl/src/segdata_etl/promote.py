@@ -53,10 +53,11 @@ from segdata_etl.common.s3_objects import (
     put_new,
 )
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import ChecksumMismatch, PublishRefused
+from segdata_spec.errors import ManifestNotFound, PinMismatch, PublishRefused
 from segdata_spec.features import check_claimed_extractor, claim_extractor
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
+    FEATURE_SETS_DIR,
     MANIFEST_NAME,
     cache_path,
     dataset_prefix,
@@ -67,11 +68,14 @@ from segdata_spec.manifest import (
     FeatureSetManifest,
     ImageStore,
     Manifest,
+    Pin,
     TaxonomyManifest,
+    check_file_entry,
     manifest_sha256,
 )
 from segdata_spec.s3 import crc64nvme_b64, exists, get_bytes, is_not_found, norm_etag
-from segdata_spec.sync import require_published_taxonomy
+from segdata_spec.schema import IMAGES_TABLE
+from segdata_spec.sync import check_published_manifest, require_published_taxonomy
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +162,7 @@ def _read_manifest(version_dir: Path, dataset: str, version: str) -> tuple[bytes
 def _verify_tables(version_dir: Path, manifest: Manifest) -> dict[str, bytes]:
     """Check each listed table against the manifest; return the staged bytes by table name."""
     tables = {name: _read_table(version_dir, name, manifest) for name in manifest.files}
-    if "images.parquet" not in tables:
+    if IMAGES_TABLE not in tables:
         raise PublishRefused("the manifest lists no images.parquet")
     return tables
 
@@ -179,12 +183,9 @@ def _read_table(
     """Return the staged bytes of table ``name`` after checking them against the manifest."""
     entry = manifest.files[name]
     path = version_dir / name
-    if not path.is_file():
-        raise ChecksumMismatch(f"staged table {name} is missing")
-    data = path.read_bytes()
-    if len(data) != entry.bytes or hashlib.sha256(data).hexdigest() != entry.sha256:
-        raise ChecksumMismatch(f"staged table {name} does not match the manifest")
-    return data
+    return check_file_entry(
+        entry, path.read_bytes() if path.is_file() else None, f"staged table {name}"
+    )
 
 
 def _image_expectations(images: bytes, prefix: str) -> dict[str, _Expected]:
@@ -245,7 +246,7 @@ def _upload_step(
     _require_filled(line, ("crc64nvme",), where)
     row = expected[line["dst_key"]]
     _require_filled({"etag": row.etag}, ("etag",), f"images.parquet row for {where}")
-    _check_against_row(line, row, False, where, "images.parquet")
+    _check_against_row(line, row, False, where, IMAGES_TABLE)
     path = cache_path(stage_dir, *line["local_path"].split("/", 1))
     data = path.read_bytes() if path.is_file() else None
     if data is None or len(data) != line["size"] or crc64nvme_b64(data) != line["crc64nvme"]:
@@ -301,20 +302,20 @@ def _check_parents(client: Any, manifest: Manifest) -> list[bytes]:
     """Refuse unless every parent's published ``manifest.json`` has the pinned bytes; return them."""
     bodies: list[bytes] = []
     for parent in manifest.parents:
-        key = dataset_prefix(parent.dataset, parent.version) + MANIFEST_NAME
+        pin = Pin(
+            name=parent.dataset, version=parent.version, manifest_sha256=parent.manifest_sha256
+        )
         try:
-            body = get_bytes(client, DATASET_BUCKET, key)
-        except ClientError as exc:
-            if is_not_found(exc):
-                raise PublishRefused(
-                    f"parent {parent.dataset} {parent.version} is not published in {DATASET_BUCKET}"
-                ) from exc
-            raise
-        if manifest_sha256(body) != parent.manifest_sha256:
+            bodies.append(check_published_manifest(client, DATASET_BUCKET, pin))
+        except ManifestNotFound as exc:
+            raise PublishRefused(
+                f"parent {parent.dataset} {parent.version} is not published in {DATASET_BUCKET}"
+            ) from exc
+        except PinMismatch as exc:
+            key = dataset_prefix(parent.dataset, parent.version) + MANIFEST_NAME
             raise PublishRefused(
                 f"parent manifest s3://{DATASET_BUCKET}/{key} does not match its pin"
-            )
-        bodies.append(body)
+            ) from exc
     return bodies
 
 
@@ -404,8 +405,8 @@ def _staged_dataset(stage_dir: Path, version_dir: Path, dataset: str, version: s
     """Read and check the staged dataset version and its plans, with no S3 call."""
     manifest_bytes, manifest = _read_manifest(version_dir, dataset, version)
     tables = _verify_tables(version_dir, manifest)
-    expected = _image_expectations(tables["images.parquet"], manifest.image_store.prefix)
-    steps = _plan_steps(stage_dir, version_dir, expected, "images.parquet", IMAGE_STORAGE_CLASS)
+    expected = _image_expectations(tables[IMAGES_TABLE], manifest.image_store.prefix)
+    steps = _plan_steps(stage_dir, version_dir, expected, IMAGES_TABLE, IMAGE_STORAGE_CLASS)
     return _DatasetUnit(manifest, manifest_bytes, steps, tables, expected)
 
 
@@ -435,7 +436,7 @@ def _staged_family_dirs(version_dir: Path) -> list[Path]:
     Raises:
         PublishRefused: A folder has no ``manifest.json``, so the set was not fully staged.
     """
-    root = version_dir / "features"
+    root = version_dir / FEATURE_SETS_DIR
     if not root.is_dir():
         return []
     dirs = sorted(root.iterdir())

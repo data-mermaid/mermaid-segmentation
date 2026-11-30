@@ -12,8 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from segdata_spec.manifest import Pin
 from segdata_spec.resize import ResizeSpec
 from segdata_spec.splits import read_split_file
-
-TAXONOMY_NAME = "mermaid-benthic"
+from segdata_spec.taxonomy import taxonomy_pin
 
 Split = Literal["train", "val", "test"]
 
@@ -182,7 +181,7 @@ def sync_plan(data_cfg: Mapping[str, Any], repo_root: Path) -> SyncPlan:
 
     Raises:
         pydantic.ValidationError: The section has an unknown key, no taxonomy pin or an invalid block.
-        ValueError: A split file is malformed (see ``segdata_spec.splits.read_split_file``).
+        SplitFileInvalid: A split file is malformed (also a ``ValueError``; see ``segdata_spec.splits.read_split_file``).
     """
     section = DataSection.model_validate(data_cfg)
     return SyncPlan(
@@ -190,7 +189,7 @@ def sync_plan(data_cfg: Mapping[str, Any], repo_root: Path) -> SyncPlan:
             name: Pin(name=name, version=e.version, manifest_sha256=e.manifest_sha256)
             for name, e in section.datasets.items()
         },
-        taxonomy=Pin(name=TAXONOMY_NAME, **section.taxonomy.model_dump()),
+        taxonomy=taxonomy_pin(**section.taxonomy.model_dump()),
         selection={name: _entry_selection(e, repo_root) for name, e in section.datasets.items()},
         resize={name: e.resize for name, e in section.datasets.items()},
         split_files={

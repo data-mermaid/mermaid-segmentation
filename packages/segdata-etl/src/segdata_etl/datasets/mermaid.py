@@ -42,20 +42,23 @@ from segdata_etl.common.s3_objects import EXTENSIONS
 from segdata_etl.common.stage import stage_version
 from segdata_etl.common.versions import bare_fingerprints
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.features import feature_store_name
+from segdata_spec.features import feature_store_family_prefix
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import (
     cache_path,
     dataset_prefix,
-    feature_store_prefix,
+    image_prefix,
 )
 from segdata_spec.manifest import ImageStore, LabelMapping, ParentRef, Pin, SourceInfo
 from segdata_spec.s3 import is_not_found, is_precondition_failed, norm_etag
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
+    IMAGES_TABLE,
     LABEL_COUNTS_SCHEMA,
     LABELS_SCHEMA,
+    LABELS_TABLE,
     POINTS_SCHEMA,
+    DatasetTables,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,7 +67,7 @@ DATASET = "mermaid"
 SOURCE_BUCKET = "coral-reef-training"
 SOURCE_IMAGE_PREFIX = "mermaid/"
 DEFAULT_ANNOTATIONS_URI = f"s3://{SOURCE_BUCKET}/mermaid/mermaid_confirmed_annotations.parquet"
-IMAGE_PREFIX = "images/mermaid/"
+IMAGE_PREFIX = image_prefix(DATASET)
 IMAGE_STORE = ImageStore(bucket=DATASET_BUCKET, prefix=IMAGE_PREFIX, owner="segdata")
 # Each image's pyspacer vector sits beside its source image.
 FEATURE_TEMPLATE = f"s3://{SOURCE_BUCKET}/{SOURCE_IMAGE_PREFIX}{{image_id}}_featurevector"
@@ -351,9 +354,7 @@ def load_parent_rows(stage_dir: Path, version: str | None) -> dict[str, dict[str
     """Read the staged parent's image rows by ``image_id``; empty without a parent."""
     if version is None:
         return {}
-    path = cache_path(
-        stage_dir, DATASET_BUCKET, dataset_prefix(DATASET, version) + "images.parquet"
-    )
+    path = cache_path(stage_dir, DATASET_BUCKET, dataset_prefix(DATASET, version) + IMAGES_TABLE)
     return {row["image_id"]: row for row in bare_fingerprints(pq.read_table(path)).to_pylist()}
 
 
@@ -361,9 +362,7 @@ def load_parent_labels(stage_dir: Path, version: str | None) -> pa.Table | None:
     """Read the staged parent's ``labels.parquet``; None without a parent."""
     if version is None:
         return None
-    path = cache_path(
-        stage_dir, DATASET_BUCKET, dataset_prefix(DATASET, version) + "labels.parquet"
-    )
+    path = cache_path(stage_dir, DATASET_BUCKET, dataset_prefix(DATASET, version) + LABELS_TABLE)
     return pq.read_table(path)
 
 
@@ -444,7 +443,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     """
     parents = _parent_refs(args)
     extractor = read_extractor_spec(args.extractor_spec)
-    feature_store_prefix(feature_store_name(IMAGE_STORE, DATASET_BUCKET), args.feature_family)
+    feature_store_family_prefix(IMAGE_STORE, DATASET_BUCKET, args.feature_family)
     repo = publishable_repo(Path(__file__).resolve().parent)
     source = read_annotations(client, args.annotations_uri)
     annotations, n_after_cutoff = apply_cutoff(source.table, args.annotation_date_cutoff)
@@ -478,12 +477,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
         client=client,
         dataset=DATASET,
         kind="points",
-        tables={
-            "images.parquet": images,
-            "points.parquet": points,
-            "labels.parquet": labels_table(pairs),
-            "stats/label_counts.parquet": label_counts_table(labelled),
-        },
+        tables=DatasetTables(
+            images=images,
+            points=points,
+            labels=labels_table(pairs),
+            label_counts=label_counts_table(labelled),
+        ),
         image_store=IMAGE_STORE,
         etl_command=_command_line(args),
         source=SourceInfo(

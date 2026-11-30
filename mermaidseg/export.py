@@ -17,7 +17,6 @@ from typing import Any
 import torch
 from safetensors.torch import save_file
 
-from mermaidseg.data.config import TAXONOMY_NAME
 from mermaidseg.dataset_reconciliation.label_space import LABEL_SPACE_FILES
 from mermaidseg.inference.bundle import (
     MODEL_JSON,
@@ -34,6 +33,7 @@ from segdata_spec.errors import ManifestNotFound, PinMismatch
 from segdata_spec.git import on_remote
 from segdata_spec.manifest import Pin
 from segdata_spec.sync import check_published_manifest
+from segdata_spec.taxonomy import TAXONOMY_NAME
 
 LABEL_SPACE_DIR = "label_space"
 

@@ -48,14 +48,13 @@ from segdata_spec.git import GitState, clean_git_state
 from segdata_spec.manifest import Manifest, Pin
 from segdata_spec.read import open_taxonomy
 from segdata_spec.splits import read_split_file
-from segdata_spec.taxonomy import hierarchy_from_table
+from segdata_spec.taxonomy import TAXONOMY_NAME, hierarchy_from_table, taxonomy_pin
 
 logger = logging.getLogger(__name__)
 
 SPLITS = ("train", "val", "test")
 DATASET = "coralnet"
 RAW_DATASET = "coralnet-raw"
-TAXONOMY = "mermaid-benthic"
 INPUT_FILES = ("near_dup_labels", "metadata", "test_sources", "exclude_sources", "training_config")
 
 
@@ -355,9 +354,7 @@ def _pins(args: argparse.Namespace) -> tuple[dict[str, Pin], Pin]:
             name=RAW_DATASET, version=args.raw_version, manifest_sha256=args.raw_manifest_sha256
         ),
     }
-    taxonomy = Pin(
-        name=TAXONOMY, version=args.taxonomy_version, manifest_sha256=args.taxonomy_manifest_sha256
-    )
+    taxonomy = taxonomy_pin(args.taxonomy_version, args.taxonomy_manifest_sha256)
     return datasets, taxonomy
 
 
@@ -459,7 +456,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         params=params,
     )
     split_table = _with_excluded(split_table, excluded & set(n_images.index))
-    meta = _meta(args, {**datasets, TAXONOMY: taxonomy}, excluded, params, summary, git)
+    meta = _meta(args, {**datasets, TAXONOMY_NAME: taxonomy}, excluded, params, summary, git)
     split_file = write_outputs(args.out_dir, split_table, summary, dist, meta)
     logger.info("wrote %s", split_file)
     return 0

@@ -19,6 +19,7 @@ from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ExtractorMismatch, PinMismatch, PublishRefused
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import ImageStore, SourceInfo
+from segdata_spec.schema import DatasetTables
 from segdata_spec.stage import stage_dataset
 
 VERSION = "20261120-abcdef1"
@@ -78,9 +79,9 @@ def publish_version(fake: FakeS3, repo: Path, groups: dict[str, str] | None = No
             "attrs": [json.dumps({"source_id": IMAGES[i][0]}) for i in ids],
         }
     )
-    tables = {
-        "images.parquet": images,
-        "points.parquet": pa.table(
+    tables = DatasetTables(
+        images=images,
+        points=pa.table(
             {
                 "image_id": [p[0] for p in points],
                 "row": [p[1] for p in points],
@@ -89,7 +90,7 @@ def publish_version(fake: FakeS3, repo: Path, groups: dict[str, str] | None = No
                 "annotator": ["default"] * len(points),
             }
         ),
-        "labels.parquet": pa.table(
+        labels=pa.table(
             {
                 "label_id": [1],
                 "name": ["x"],
@@ -99,8 +100,8 @@ def publish_version(fake: FakeS3, repo: Path, groups: dict[str, str] | None = No
                 "mapping_source": ["identity"],
             }
         ),
-        "stats/label_counts.parquet": pa.table({"image_id": ["a"], "label_id": [1], "n": [2]}),
-    }
+        label_counts=pa.table({"image_id": ["a"], "label_id": [1], "n": [2]}),
+    )
     stage_dir = repo.parent / "fixture-stage"
     _, sha = stage_dataset(
         stage_dir,

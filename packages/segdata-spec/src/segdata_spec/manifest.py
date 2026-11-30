@@ -14,7 +14,7 @@ from pydantic import (
     model_serializer,
 )
 
-from segdata_spec.errors import PinMismatch
+from segdata_spec.errors import ChecksumMismatch, PinMismatch
 
 # YYYYMMDD-<etl git sha7>, with -N for a second build on the same day.
 Version = Annotated[str, StringConstraints(pattern=r"^\d{8}-[0-9a-f]{7}(-\d+)?$")]
@@ -92,6 +92,19 @@ class FileEntry(_Model):
     sha256: str
     bytes: int
     rows: int
+
+
+def check_file_entry(entry: FileEntry, data: bytes | None, what: str) -> bytes:
+    """Return ``data`` once it matches ``entry``'s size and sha256; ``None`` is a missing file.
+
+    Raises:
+        ChecksumMismatch: ``data`` is None, or its length or sha256 differs from ``entry``.
+    """
+    if data is None:
+        raise ChecksumMismatch(f"{what} is missing")
+    if len(data) != entry.bytes or hashlib.sha256(data).hexdigest() != entry.sha256:
+        raise ChecksumMismatch(f"{what} does not match its manifest")
+    return data
 
 
 class Stats(_Model):

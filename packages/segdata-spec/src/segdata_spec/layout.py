@@ -18,6 +18,10 @@ TABLES_MARKER_ID = "tables"
 FEATURES_MARKER_ID = "features"
 _RESERVED_MARKER_IDS = {TABLES_MARKER_ID, FEATURES_MARKER_ID}
 _SEGMENT = re.compile(r"[a-z0-9][a-z0-9._-]*")
+_IMAGE_STORE_PREFIX = re.compile(r"images/([^/]+)/")
+FEATURE_EXTENSION = ".featurevector"
+# The folder of a dataset version that holds its feature sets, one subfolder per family.
+FEATURE_SETS_DIR = "features"
 
 
 def dataset_prefix(name: str, version: str) -> str:
@@ -31,8 +35,12 @@ def taxonomy_prefix(name: str, version: str) -> str:
 
 
 def image_prefix(dataset: str) -> str:
-    """Return the key prefix of ``dataset``'s images, ending in ``/``."""
-    return f"images/{dataset}/"
+    """Return ``images/<dataset>/``, the key prefix of ``dataset``'s images.
+
+    Raises:
+        ValueError: ``dataset`` is not a lowercase key segment.
+    """
+    return f"images/{check_segment(dataset, 'image store')}/"
 
 
 def check_segment(value: str, what: str) -> str:
@@ -44,6 +52,19 @@ def check_segment(value: str, what: str) -> str:
     if not _SEGMENT.fullmatch(value) or ".." in value:
         raise ValueError(f"{what} {value!r} is not a valid key segment ([a-z0-9][a-z0-9._-]*)")
     return value
+
+
+def image_store_segment(prefix: str) -> str:
+    """Return the segment of an ``images/<segment>/`` prefix, the inverse of ``image_prefix``.
+
+    Raises:
+        ValueError: ``prefix`` is not exactly ``images/<segment>/``, or the segment is not a
+            lowercase key segment.
+    """
+    match = _IMAGE_STORE_PREFIX.fullmatch(prefix)
+    if match is None:
+        raise ValueError(f"image store prefix {prefix!r} is not images/<segment>/")
+    return check_segment(match.group(1), "image store segment")
 
 
 def feature_store_prefix(store: str, family: str) -> str:
@@ -62,7 +83,7 @@ def feature_key(store: str, family: str, image_id: str, suffix: str | None = Non
         ValueError: ``store``, ``family`` or ``suffix`` is not a lowercase key segment.
     """
     stem = image_id if suffix is None else f"{image_id}~{check_segment(suffix, 'suffix')}"
-    return f"{feature_store_prefix(store, family)}{stem}.featurevector"
+    return f"{feature_store_prefix(store, family)}{stem}{FEATURE_EXTENSION}"
 
 
 def feature_set_prefix(name: str, version: str, family: str) -> str:
@@ -71,7 +92,7 @@ def feature_set_prefix(name: str, version: str, family: str) -> str:
     Raises:
         ValueError: ``family`` is not a lowercase key segment.
     """
-    return f"{dataset_prefix(name, version)}features/{check_segment(family, 'family')}/"
+    return f"{dataset_prefix(name, version)}{FEATURE_SETS_DIR}/{check_segment(family, 'family')}/"
 
 
 def cache_path(cache_dir: Path, bucket: str, key: str) -> Path:

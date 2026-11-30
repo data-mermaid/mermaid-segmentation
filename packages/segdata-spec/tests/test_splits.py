@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from segdata_spec.errors import SegdataError, SplitCoverageError
+from segdata_spec.errors import SegdataError, SplitCoverageError, SplitFileInvalid
 from segdata_spec.splits import check_coverage, coverage_checker, read_split_file
 
 
@@ -31,13 +31,13 @@ def test_valid_file_reads_groups_as_strings(tmp_path: Path) -> None:
 )
 def test_missing_required_column_names_it(tmp_path: Path, text: str, column: str) -> None:
     path = _write(tmp_path, text)
-    with pytest.raises(ValueError, match=column) as exc:
+    with pytest.raises(SplitFileInvalid, match=column) as exc:
         read_split_file(path)
     assert path.name in str(exc.value)
 
 
 def test_unknown_split_value_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="validation"):
+    with pytest.raises(SplitFileInvalid, match="validation"):
         read_split_file(_write(tmp_path, "group,split\ns1,validation\n"))
 
 
@@ -47,13 +47,13 @@ def test_excluded_split_value_is_read_and_kept(tmp_path: Path) -> None:
 
 
 def test_duplicate_group_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="s1"):
+    with pytest.raises(SplitFileInvalid, match="s1"):
         read_split_file(_write(tmp_path, "group,split\ns1,train\ns1,val\n"))
 
 
 def test_split_group_across_two_splits_is_rejected(tmp_path: Path) -> None:
     text = "group,split,split_group\ns1,train,7\ns2,test,7\n"
-    with pytest.raises(ValueError, match="7"):
+    with pytest.raises(SplitFileInvalid, match="7"):
         read_split_file(_write(tmp_path, text))
 
 

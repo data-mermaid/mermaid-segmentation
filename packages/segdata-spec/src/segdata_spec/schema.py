@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Literal
 
 import pyarrow as pa
@@ -87,17 +88,58 @@ FEATURE_INDEX_SCHEMA: pa.Schema = pa.schema(
     ]
 )
 
+IMAGES_TABLE = "images.parquet"
+POINTS_TABLE = "points.parquet"
+LABELS_TABLE = "labels.parquet"
+LABEL_COUNTS_TABLE = "stats/label_counts.parquet"
+BENTHIC_ATTRIBUTES_TABLE = "benthic_attributes.parquet"
+GROWTH_FORMS_TABLE = "growth_forms.parquet"
+
 DATASET_TABLES: dict[str, pa.Schema] = {
-    "images.parquet": IMAGES_SCHEMA,
-    "points.parquet": POINTS_SCHEMA,
-    "labels.parquet": LABELS_SCHEMA,
-    "stats/label_counts.parquet": LABEL_COUNTS_SCHEMA,
+    IMAGES_TABLE: IMAGES_SCHEMA,
+    POINTS_TABLE: POINTS_SCHEMA,
+    LABELS_TABLE: LABELS_SCHEMA,
+    LABEL_COUNTS_TABLE: LABEL_COUNTS_SCHEMA,
 }
 
 TAXONOMY_TABLES: dict[str, pa.Schema] = {
-    "benthic_attributes.parquet": BENTHIC_ATTRIBUTES_SCHEMA,
-    "growth_forms.parquet": GROWTH_FORMS_SCHEMA,
+    BENTHIC_ATTRIBUTES_TABLE: BENTHIC_ATTRIBUTES_SCHEMA,
+    GROWTH_FORMS_TABLE: GROWTH_FORMS_SCHEMA,
 }
+
+
+@dataclass(frozen=True)
+class DatasetTables:
+    """The tables of one dataset version; ``points`` is present exactly for a points dataset."""
+
+    images: pa.Table
+    labels: pa.Table
+    label_counts: pa.Table
+    points: pa.Table | None = None
+
+    def by_file_name(self) -> dict[str, pa.Table]:
+        """The tables keyed by their file name in the version, omitting an absent ``points``."""
+        named = {IMAGES_TABLE: self.images}
+        if self.points is not None:
+            named[POINTS_TABLE] = self.points
+        named[LABELS_TABLE] = self.labels
+        named[LABEL_COUNTS_TABLE] = self.label_counts
+        return named
+
+
+@dataclass(frozen=True)
+class TaxonomyTables:
+    """The two tables of one taxonomy version."""
+
+    benthic_attributes: pa.Table
+    growth_forms: pa.Table
+
+    def by_file_name(self) -> dict[str, pa.Table]:
+        """The tables keyed by their file name in the version."""
+        return {
+            BENTHIC_ATTRIBUTES_TABLE: self.benthic_attributes,
+            GROWTH_FORMS_TABLE: self.growth_forms,
+        }
 
 
 def conform(table: pa.Table, schema: pa.Schema) -> pa.Table:
@@ -130,17 +172,17 @@ def validate_dataset_tables(
 
     Raises:
         SchemaValidationError: A required table is absent, ``points.parquet`` presence disagrees
-            with ``kind``, ids repeat, ``mask_key`` population disagrees with ``kind``, or
-            a row with a ``mask_key`` lacks ``mask_etag`` or ``mask_size``.
+            with ``kind``, ids repeat, ``mask_key`` population disagrees with ``kind``, or a row
+            with a ``mask_key`` lacks ``mask_etag`` or ``mask_size``.
     """
-    for name in ("images.parquet", "labels.parquet", "stats/label_counts.parquet"):
+    for name in (IMAGES_TABLE, LABELS_TABLE, LABEL_COUNTS_TABLE):
         if name not in tables:
             raise SchemaValidationError(f"missing table {name}")
-    if (kind == "points") != ("points.parquet" in tables):
-        raise SchemaValidationError("points.parquet must be present exactly when kind is points")
-    images = tables["images.parquet"]
-    _require_unique(images, "image_id", "images.parquet")
-    _require_unique(tables["labels.parquet"], "label_id", "labels.parquet")
+    if (kind == "points") != (POINTS_TABLE in tables):
+        raise SchemaValidationError(f"{POINTS_TABLE} must be present exactly when kind is points")
+    images = tables[IMAGES_TABLE]
+    _require_unique(images, "image_id", IMAGES_TABLE)
+    _require_unique(tables[LABELS_TABLE], "label_id", LABELS_TABLE)
     masks = images.column("mask_key")
     if kind == "dense" and masks.null_count:
         raise SchemaValidationError("dense dataset: every image needs a mask_key")
@@ -150,3 +192,45 @@ def validate_dataset_tables(
                 raise SchemaValidationError(f"dense dataset: every image needs a {column}")
     if kind == "points" and masks.null_count != images.num_rows:
         raise SchemaValidationError("points dataset: mask_key must be null for every image")
+
+
+def _find_cycle(parents: Mapping[str, str | None]) -> list[str] | None:
+    """Return the ids of one parent-chain cycle, or None; a self-parent is a cycle of one."""
+    done: set[str] = set()
+    for start in parents:
+        path: list[str] = []
+        on_path: set[str] = set()
+        node: str | None = start
+        while node is not None and node not in done:
+            if node in on_path:
+                return path[path.index(node) :]
+            path.append(node)
+            on_path.add(node)
+            node = parents.get(node)
+        done.update(path)
+    return None
+
+
+def validate_taxonomy_tables(tables: Mapping[str, pa.Table]) -> None:
+    """Check cross-row rules on conformed taxonomy tables keyed by file name.
+
+    Raises:
+        SchemaValidationError: ids repeat in either table, a ``parent_id`` is not a benthic
+            attribute id, or the parent graph holds a cycle (a self-parent included).
+    """
+    attributes = tables[BENTHIC_ATTRIBUTES_TABLE]
+    _require_unique(attributes, "id", BENTHIC_ATTRIBUTES_TABLE)
+    _require_unique(tables[GROWTH_FORMS_TABLE], "id", GROWTH_FORMS_TABLE)
+    parents = dict(
+        zip(attributes["id"].to_pylist(), attributes["parent_id"].to_pylist(), strict=True)
+    )
+    unknown = {p for p in parents.values() if p is not None} - parents.keys()
+    if unknown:
+        raise SchemaValidationError(
+            f"benthic_attributes.parquet: unknown parent ids {sorted(unknown)}"
+        )
+    cycle = _find_cycle(parents)
+    if cycle is not None:
+        raise SchemaValidationError(
+            f"benthic_attributes.parquet: parent cycle through ids {sorted(cycle)}"
+        )

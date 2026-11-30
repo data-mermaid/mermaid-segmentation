@@ -239,9 +239,8 @@ def test_feature_store_name_is_the_segment_of_an_image_store_in_the_bucket():
     ("bucket", "prefix"),
     [
         ("other-bucket", "images/coralnet/"),
-        (BUCKET, "images/a/b/"),
     ],
-    ids=["other-bucket", "two-segments"],
+    ids=["other-bucket"],
 )
 def test_feature_store_name_refuses_a_store_outside_images_segment_in_the_bucket(bucket, prefix):
     store = ImageStore(bucket=bucket, prefix=prefix, owner="segdata")

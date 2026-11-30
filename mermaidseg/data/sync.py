@@ -7,6 +7,7 @@ from typing import Any
 
 from mermaidseg.data.config import SyncPlan
 from segdata_spec import DATASET_BUCKET
+from segdata_spec.layout import resize_id
 from segdata_spec.splits import coverage_checker
 from segdata_spec.sync import SyncResult, sync, sync_tables
 
@@ -55,7 +56,7 @@ def format_summary(result: SyncResult) -> str:
     """
     lines = []
     for name, r in result.datasets.items():
-        line = f"{name}: version {r.version}, resize {r.resize.id if r.resize else 'original'}"
+        line = f"{name}: version {r.version}, resize {resize_id(r.resize)}"
         if r.skipped:
             line += f", skipped {len(r.skipped)} undecodable: {sorted(r.skipped)}"
         lines.append(line)

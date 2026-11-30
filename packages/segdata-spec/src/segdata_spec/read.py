@@ -12,7 +12,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from segdata_spec._marker import load_synced, marker_files
-from segdata_spec.errors import NotSynced, PinMismatch
+from segdata_spec.errors import NotCached, NotSynced, PinMismatch
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
     MANIFEST_NAME,
@@ -37,6 +37,14 @@ from segdata_spec.manifest import (
     manifest_sha256,
 )
 from segdata_spec.resize import ResizeSpec, scale_images, scale_points
+from segdata_spec.schema import (
+    BENTHIC_ATTRIBUTES_TABLE,
+    GROWTH_FORMS_TABLE,
+    IMAGES_TABLE,
+    LABEL_COUNTS_TABLE,
+    LABELS_TABLE,
+    POINTS_TABLE,
+)
 
 
 @dataclass(frozen=True)
@@ -121,7 +129,7 @@ class Taxonomy:
 
 def _require(path: Path) -> Path:
     if not path.is_file():
-        raise FileNotFoundError(f"{path} is not in the cache; run sync first")
+        raise NotCached(f"{path} is not in the cache; run sync first")
     return path
 
 
@@ -188,17 +196,19 @@ def open_version(
     Raises:
         NotSynced: No marker exists for ``pin`` and ``resize``.
         CorruptSyncMarker: A marker file cannot be parsed.
-        FileNotFoundError: The manifest or a table it lists is not in the cache.
+        NotCached: The manifest or a table it lists is not in the cache (also a
+            ``FileNotFoundError``).
         PinMismatch: The cached manifest differs from ``pin``.
-        ValueError: With ``resize``, a point references an ``image_id`` absent from ``images``.
+        SchemaValidationError: With ``resize``, a point references an ``image_id`` absent from
+            ``images`` (also a ``ValueError``).
     """
     marker = load_synced(_require_marker_dir(cache_dir, bucket, pin, resize))
     manifest, tables = _read_version(cache_dir, bucket, pin)
-    images = _without_images(tables["images.parquet"], marker.skipped)
-    points = tables.get("points.parquet")
+    images = _without_images(tables[IMAGES_TABLE], marker.skipped)
+    points = tables.get(POINTS_TABLE)
     if points is not None:
         points = _without_images(points, marker.skipped)
-    label_counts = _without_images(tables["stats/label_counts.parquet"], marker.skipped)
+    label_counts = _without_images(tables[LABEL_COUNTS_TABLE], marker.skipped)
     if resize is not None:
         if points is not None:
             points = scale_points(points, images, resize)
@@ -207,7 +217,7 @@ def open_version(
         manifest=manifest,
         images=images,
         points=points,
-        labels=tables["labels.parquet"],
+        labels=tables[LABELS_TABLE],
         label_counts=label_counts,
         cache_dir=cache_dir,
         resize=resize,
@@ -223,7 +233,8 @@ def open_tables(cache_dir: Path, bucket: str, pin: Pin) -> VersionTables:
 
     Raises:
         NotSynced: No tables-only or image marker exists for ``pin``.
-        FileNotFoundError: The manifest or a table it lists is not in the cache.
+        NotCached: The manifest or a table it lists is not in the cache (also a
+            ``FileNotFoundError``).
         PinMismatch: The cached manifest differs from ``pin``.
     """
     tables_dir = synced_marker_dir(cache_dir, TABLES_MARKER_ID, bucket, pin.name, pin.version)
@@ -234,10 +245,10 @@ def open_tables(cache_dir: Path, bucket: str, pin: Pin) -> VersionTables:
     manifest, tables = _read_version(cache_dir, bucket, pin)
     return VersionTables(
         manifest=manifest,
-        images=tables["images.parquet"],
-        points=tables.get("points.parquet"),
-        labels=tables["labels.parquet"],
-        label_counts=tables["stats/label_counts.parquet"],
+        images=tables[IMAGES_TABLE],
+        points=tables.get(POINTS_TABLE),
+        labels=tables[LABELS_TABLE],
+        label_counts=tables[LABEL_COUNTS_TABLE],
     )
 
 
@@ -245,7 +256,8 @@ def open_taxonomy(cache_dir: Path, bucket: str, pin: Pin) -> Taxonomy:
     """Open a taxonomy version that ``sync`` cached, re-verifying its manifest against ``pin``.
 
     Raises:
-        FileNotFoundError: The manifest or a table it lists is not in the cache.
+        NotCached: The manifest or a table it lists is not in the cache (also a
+            ``FileNotFoundError``).
         PinMismatch: The cached manifest differs from ``pin``.
     """
     prefix = taxonomy_prefix(pin.name, pin.version)
@@ -254,8 +266,8 @@ def open_taxonomy(cache_dir: Path, bucket: str, pin: Pin) -> Taxonomy:
     tables = _read_tables(cache_dir, bucket, prefix, manifest.files)
     return Taxonomy(
         manifest=manifest,
-        benthic_attributes=tables["benthic_attributes.parquet"],
-        growth_forms=tables["growth_forms.parquet"],
+        benthic_attributes=tables[BENTHIC_ATTRIBUTES_TABLE],
+        growth_forms=tables[GROWTH_FORMS_TABLE],
     )
 
 
@@ -264,7 +276,7 @@ def open_feature_set(cache_dir: Path, bucket: str, pin: FeatureSetPin) -> Featur
 
     Raises:
         NotSynced: No feature-set marker exists for ``pin``.
-        FileNotFoundError: The set manifest or its index is not in the cache.
+        NotCached: The set manifest or its index is not in the cache (also a ``FileNotFoundError``).
         PinMismatch: The cached set manifest differs from the pin's ``manifest_sha256``, or records a
             dataset manifest sha256 other than the pin's dataset.
     """

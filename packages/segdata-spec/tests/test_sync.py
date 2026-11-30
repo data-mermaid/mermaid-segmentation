@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 from PIL import Image
 from spec_helpers import (
     BUCKET,
@@ -20,6 +21,7 @@ from spec_helpers import (
     TAX_VERSION,
     VERSION,
     FakeS3,
+    _client_error,
     feature_key_of,
     jpeg_bytes,
     mask_bytes,
@@ -37,7 +39,9 @@ from segdata_spec.errors import (
     ManifestNotFound,
     PinMismatch,
 )
+from segdata_spec.layout import resize_id, synced_marker_dir, synced_resize_ids, taxonomy_prefix
 from segdata_spec.manifest import Pin
+from segdata_spec.read import open_version
 from segdata_spec.resize import ResizeSpec
 from segdata_spec.sync import (
     _IN_FLIGHT_PER_WORKER,
@@ -46,6 +50,7 @@ from segdata_spec.sync import (
     sync,
     sync_feature_set,
     sync_tables,
+    write_sync_marker,
 )
 
 PREFIX = f"datasets/ds/{VERSION}/"
@@ -571,9 +576,27 @@ def test_check_published_manifest_gives_both_shas_on_mismatch(fake_s3, pin):
 def test_check_published_manifest_taxonomy_flag_selects_the_taxonomy_prefix(fake_s3, tmp_path):
     tax = publish_taxonomy_version(fake_s3, tmp_path)
 
-    assert check_published_manifest(fake_s3, BUCKET, tax, taxonomy=True) is None
+    published = fake_s3.objects[(BUCKET, taxonomy_prefix(tax.name, tax.version) + "manifest.json")]
+    assert check_published_manifest(fake_s3, BUCKET, tax, taxonomy=True) == published
     with pytest.raises(ManifestNotFound):
         check_published_manifest(fake_s3, BUCKET, tax, taxonomy=False)
+
+
+def test_sync_tables_names_the_key_of_a_missing_manifest(fake_s3, pin, cache):
+    del fake_s3.objects[(BUCKET, PREFIX + "manifest.json")]
+
+    with pytest.raises(ManifestNotFound, match=re.escape(f"s3://{BUCKET}/{PREFIX}manifest.json")):
+        sync_tables(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
+
+
+def test_sync_tables_propagates_a_forbidden_manifest_error(fake_s3, pin, cache, monkeypatch):
+    def forbidden(**kwargs):
+        raise _client_error("AccessDenied", 403, "GetObject")
+
+    monkeypatch.setattr(fake_s3, "get_object", forbidden)
+
+    with pytest.raises(ClientError):
+        sync_tables(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
 
 
 def test_sync_tables_caches_tables_and_requests_no_image(fake_s3, tmp_path, cache):
@@ -643,6 +666,15 @@ def test_sync_feature_set_refuses_a_wrong_sha_before_any_feature(fake_s3, tmp_pa
     assert _feature_gets(fake_s3) == []
 
 
+def test_sync_feature_set_names_the_key_of_a_missing_manifest(fake_s3, tmp_path, cache):
+    fpin = publish_feature_set_version(fake_s3, tmp_path)
+    key = f"datasets/ds/{VERSION}/features/effnet/manifest.json"
+    del fake_s3.objects[(BUCKET, key)]
+
+    with pytest.raises(ManifestNotFound, match=re.escape(f"s3://{BUCKET}/{key}")):
+        sync_feature_set(fake_s3, fpin, cache, bucket=BUCKET)
+
+
 def test_sync_feature_set_refuses_an_unindexed_id_before_any_feature(fake_s3, tmp_path, cache):
     fpin = publish_feature_set_version(fake_s3, tmp_path)
 
@@ -707,3 +739,44 @@ def test_sync_feature_set_refuses_a_tampered_index_before_any_feature(fake_s3, t
         sync_feature_set(fake_s3, fpin, cache, bucket=BUCKET)
 
     assert _feature_gets(fake_s3) == []
+
+
+@pytest.mark.parametrize(
+    ("namespace", "groups", "resize_ids"),
+    [(None, {"a"}, ["original"]), ("tables", (), [])],
+    ids=["resize-namespace", "tables-namespace"],
+)
+def test_write_sync_marker_returns_the_marker_it_wrote(
+    fake_s3, pin, cache, namespace, groups, resize_ids
+):
+    sync_tables(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
+
+    path = write_sync_marker(cache, BUCKET, pin, None, groups, namespace=namespace)
+
+    directory = synced_marker_dir(cache, namespace or resize_id(None), BUCKET, "ds", VERSION)
+    assert path.parent == directory
+    assert path.suffix == ".json"
+    assert path.is_file()
+    assert synced_resize_ids(cache, BUCKET, "ds", VERSION) == resize_ids
+    if namespace is None:
+        assert open_version(cache, BUCKET, pin).synced_groups == frozenset({"a"})
+
+
+@pytest.mark.parametrize("namespace", ["features", "../x", "abc123def456"])
+def test_write_sync_marker_refuses_an_unknown_namespace(pin, cache, namespace):
+    with pytest.raises(ValueError, match=re.escape(namespace)):
+        write_sync_marker(cache, BUCKET, pin, None, {"a"}, namespace=namespace)
+
+    assert not (cache / "synced").exists()
+
+
+@pytest.mark.parametrize(
+    ("resize", "groups"),
+    [(None, {"a"}), (None, None), (SPEC, ())],
+    ids=["groups", "all-groups", "resize"],
+)
+def test_write_sync_marker_refuses_groups_or_resize_on_a_tables_marker(pin, cache, resize, groups):
+    with pytest.raises(ValueError, match="tables"):
+        write_sync_marker(cache, BUCKET, pin, resize, groups, namespace="tables")
+
+    assert not (cache / "synced").exists()

@@ -5,6 +5,7 @@ import pyarrow as pa
 import pytest
 from PIL import Image, UnidentifiedImageError
 
+from segdata_spec.errors import SchemaValidationError
 from segdata_spec.resize import (
     ResizeSpec,
     resize_image,
@@ -226,7 +227,7 @@ def test_scale_points_raises_on_image_id_missing_from_images():
     points = _points([("a", 1, 2), ("zzz", 3, 4)])
     images = _images(("a", 4000, 3000))
 
-    with pytest.raises(ValueError, match="missing from images"):
+    with pytest.raises(SchemaValidationError, match="missing from images"):
         scale_points(points, images, ResizeSpec(max_edge=2048))
 
 
