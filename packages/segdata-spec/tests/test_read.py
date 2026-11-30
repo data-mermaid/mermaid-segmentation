@@ -4,6 +4,7 @@ import json
 import shutil
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from spec_helpers import (
@@ -17,7 +18,7 @@ from spec_helpers import (
     publish_version,
 )
 
-from segdata_spec.errors import NotCached, NotSynced, PinMismatch
+from segdata_spec.errors import NotCached, NotSynced, PinMismatch, SchemaValidationError
 from segdata_spec.manifest import FileEntry, Pin, dump_manifest, manifest_sha256
 from segdata_spec.read import open_feature_set, open_tables, open_taxonomy, open_version
 from segdata_spec.resize import ResizeSpec
@@ -194,16 +195,9 @@ def test_open_version_keeps_source_names(fake_s3, tmp_path, cache):
     assert version.images["source_name"].to_pylist() == ["reef-1.jpg", "reef-2.jpg"]
 
 
-def _publish_without_source_name(fake_s3, tmp_path) -> Pin:
-    """Rewrite a published version's images table without ``source_name``, as an older ETL did.
-
-    ``stage_dataset`` refuses such a table, so the table and manifest go straight into S3.
-    """
-    manifest, pin = publish_version(
-        fake_s3, tmp_path, images={"a": (jpeg_bytes(64, 48), "g1")}, sizes={"a": (64, 48)}
-    )
-    key = (BUCKET, f"{PREFIX}images.parquet")
-    table = pq.read_table(io.BytesIO(fake_s3.objects[key])).drop_columns(["source_name"])
+def _republish_table(fake_s3, manifest, file_name: str, table) -> Pin:
+    """Overwrite one published table and its manifest entry, bypassing ``stage_dataset``."""
+    key = (BUCKET, f"{PREFIX}{file_name}")
     sink = io.BytesIO()
     pq.write_table(table, sink)
     fake_s3.put(*key, sink.getvalue())
@@ -212,10 +206,26 @@ def _publish_without_source_name(fake_s3, tmp_path) -> Pin:
         bytes=len(sink.getvalue()),
         rows=table.num_rows,
     )
-    legacy = manifest.model_copy(update={"files": {**manifest.files, "images.parquet": entry}})
+    legacy = manifest.model_copy(update={"files": {**manifest.files, file_name: entry}})
     manifest_bytes = dump_manifest(legacy)
     fake_s3.put(BUCKET, f"{PREFIX}manifest.json", manifest_bytes)
     return Pin(name="ds", version=VERSION, manifest_sha256=manifest_sha256(manifest_bytes))
+
+
+def _published_table(fake_s3, file_name: str):
+    return pq.read_table(io.BytesIO(fake_s3.objects[(BUCKET, f"{PREFIX}{file_name}")]))
+
+
+def _publish_without_source_name(fake_s3, tmp_path) -> Pin:
+    """Rewrite a published version's images table without ``source_name``, as an older ETL did.
+
+    ``stage_dataset`` refuses such a table, so the table and manifest go straight into S3.
+    """
+    manifest, _ = publish_version(
+        fake_s3, tmp_path, images={"a": (jpeg_bytes(64, 48), "g1")}, sizes={"a": (64, 48)}
+    )
+    table = _published_table(fake_s3, "images.parquet").drop_columns(["source_name"])
+    return _republish_table(fake_s3, manifest, "images.parquet", table)
 
 
 def test_a_version_without_a_source_name_column_syncs_and_opens(fake_s3, tmp_path, cache):
@@ -354,3 +364,19 @@ def test_open_version_raises_not_cached_for_a_deleted_table_and_is_a_file_not_fo
         open_version(cache, BUCKET, pin)
 
     assert isinstance(raised.value, NotCached)
+
+
+@pytest.mark.parametrize("opener", ["open_version", "open_tables"])
+def test_opening_a_version_that_breaks_a_label_rule_raises(fake_s3, tmp_path, cache, opener):
+    # A version staged before the rule existed: labels.parquet repeats a case-folded name.
+    manifest, _ = publish_version(fake_s3, tmp_path)
+    labels = _published_table(fake_s3, "labels.parquet")
+    names = labels.column("name").to_pylist()
+    renamed = labels.set_column(
+        labels.schema.get_field_index("name"), "name", pa.array([names[0], names[0].upper()])
+    )
+    pin = _republish_table(fake_s3, manifest, "labels.parquet", renamed)
+    sync(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
+
+    with pytest.raises(SchemaValidationError, match="case-folded"):
+        {"open_version": open_version, "open_tables": open_tables}[opener](cache, BUCKET, pin)

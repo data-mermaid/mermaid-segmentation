@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -160,9 +161,50 @@ def conform(table: pa.Table, schema: pa.Schema) -> pa.Table:
     return result
 
 
+_MAX_LISTED_IDS = 10
+
+
 def _require_unique(table: pa.Table, column: str, file_name: str) -> None:
     if pc.count_distinct(table.column(column)).as_py() != table.num_rows:
         raise SchemaValidationError(f"{file_name}: {column!r} values are not unique")
+
+
+def _check_labels(labels: pa.Table) -> int:
+    """Check the label table rules of the global-id scheme and return the largest ``label_id``.
+
+    A source's global label id is ``offset + label_id`` with 0 as background, so ids start at 1.
+    Names must be unique case-folded, since targets are looked up by name.
+    """
+    _require_unique(labels, "label_id", LABELS_TABLE)
+    ids = labels.column("label_id")
+    below_one = sorted(set(ids.filter(pc.less(ids, 1)).to_pylist()))
+    if below_one:
+        raise SchemaValidationError(
+            f"{LABELS_TABLE}: label_ids {below_one[:_MAX_LISTED_IDS]} are below 1; "
+            "0 is background and ids start at 1"
+        )
+    folded = Counter(name.casefold() for name in labels.column("name").to_pylist())
+    repeated = sorted(name for name, count in folded.items() if count > 1)
+    if repeated:
+        raise SchemaValidationError(
+            f"{LABELS_TABLE}: names repeat when case-folded: {repeated[:_MAX_LISTED_IDS]}"
+        )
+    return int(pc.max(ids).as_py() or 0)
+
+
+def _check_point_label_ids(points: pa.Table, largest: int) -> None:
+    """Check every point ``label_id`` lies in ``1..largest``.
+
+    An id within that range but absent from ``labels.parquet`` is allowed.
+    """
+    ids = points.column("label_id")
+    out_of_range = pc.or_(pc.less(ids, 1), pc.greater(ids, largest))
+    bad = sorted(set(ids.filter(out_of_range).to_pylist()))
+    if bad:
+        raise SchemaValidationError(
+            f"{POINTS_TABLE}: label_ids {bad[:_MAX_LISTED_IDS]} lie outside 1..{largest}, "
+            f"the range of {LABELS_TABLE}"
+        )
 
 
 def validate_dataset_tables(
@@ -172,8 +214,10 @@ def validate_dataset_tables(
 
     Raises:
         SchemaValidationError: A required table is absent, ``points.parquet`` presence disagrees
-            with ``kind``, ids repeat, ``mask_key`` population disagrees with ``kind``, or a row
-            with a ``mask_key`` lacks ``mask_etag`` or ``mask_size``.
+            with ``kind``, ids repeat, a ``labels.parquet`` ``label_id`` is below 1, label names
+            repeat when case-folded, a point ``label_id`` lies outside
+            ``1..max(labels.label_id)``, ``mask_key`` population disagrees with ``kind``, or a
+            row with a ``mask_key`` lacks ``mask_etag`` or ``mask_size``.
     """
     for name in (IMAGES_TABLE, LABELS_TABLE, LABEL_COUNTS_TABLE):
         if name not in tables:
@@ -182,7 +226,9 @@ def validate_dataset_tables(
         raise SchemaValidationError(f"{POINTS_TABLE} must be present exactly when kind is points")
     images = tables[IMAGES_TABLE]
     _require_unique(images, "image_id", IMAGES_TABLE)
-    _require_unique(tables[LABELS_TABLE], "label_id", LABELS_TABLE)
+    largest = _check_labels(tables[LABELS_TABLE])
+    if kind == "points":
+        _check_point_label_ids(tables[POINTS_TABLE], largest)
     masks = images.column("mask_key")
     if kind == "dense" and masks.null_count:
         raise SchemaValidationError("dense dataset: every image needs a mask_key")
