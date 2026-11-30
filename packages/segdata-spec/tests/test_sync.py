@@ -666,6 +666,15 @@ def test_sync_feature_set_refuses_a_wrong_sha_before_any_feature(fake_s3, tmp_pa
     assert _feature_gets(fake_s3) == []
 
 
+def test_sync_feature_set_names_the_key_of_a_missing_manifest(fake_s3, tmp_path, cache):
+    fpin = publish_feature_set_version(fake_s3, tmp_path)
+    key = f"datasets/ds/{VERSION}/features/effnet/manifest.json"
+    del fake_s3.objects[(BUCKET, key)]
+
+    with pytest.raises(ManifestNotFound, match=re.escape(f"s3://{BUCKET}/{key}")):
+        sync_feature_set(fake_s3, fpin, cache, bucket=BUCKET)
+
+
 def test_sync_feature_set_refuses_an_unindexed_id_before_any_feature(fake_s3, tmp_path, cache):
     fpin = publish_feature_set_version(fake_s3, tmp_path)
 

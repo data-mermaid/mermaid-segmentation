@@ -476,10 +476,12 @@ def write_sync_marker(
     return path
 
 
-def _fetch_manifest(client: Any, cache_dir: Path, bucket: str, prefix: str, pin: Pin) -> bytes:
+def _fetch_manifest(
+    client: Any, cache_dir: Path, bucket: str, prefix: str, expected_sha256: str
+) -> bytes:
     key = prefix + MANIFEST_NAME
     try:
-        return _fetch_file(client, cache_dir, bucket, key, _pin_verifier(pin.manifest_sha256))
+        return _fetch_file(client, cache_dir, bucket, key, _pin_verifier(expected_sha256))
     except ClientError as exc:
         if not is_not_found(exc):
             raise
@@ -553,14 +555,24 @@ def _fetch_dataset_tables(
     """
     manifests = {
         name: Manifest.model_validate_json(
-            _fetch_manifest(client, cache_dir, bucket, dataset_prefix(pin.name, pin.version), pin)
+            _fetch_manifest(
+                client,
+                cache_dir,
+                bucket,
+                dataset_prefix(pin.name, pin.version),
+                pin.manifest_sha256,
+            )
         )
         for name, pin in pins.items()
     }
     tax_files: Mapping[str, FileEntry] = {}
     if taxonomy is not None:
         tax_bytes = _fetch_manifest(
-            client, cache_dir, bucket, taxonomy_prefix(taxonomy.name, taxonomy.version), taxonomy
+            client,
+            cache_dir,
+            bucket,
+            taxonomy_prefix(taxonomy.name, taxonomy.version),
+            taxonomy.manifest_sha256,
         )
         tax_files = TaxonomyManifest.model_validate_json(tax_bytes).files
     images = {
@@ -773,6 +785,7 @@ def sync_feature_set(
             or records a dataset manifest sha256 other than the pin's dataset.
         ChecksumMismatch: The index differs from its manifest entry, or a feature file,
             downloaded or cached, differs from its index row.
+        ManifestNotFound: The set manifest is absent from the bucket; the message is its s3:// URI.
         FeatureIndexInvalid: ``image_ids`` names an image not in the index.
         FeatureMissing: A selected feature file is absent.
         ImageChanged: A feature file no longer matches its indexed ETag.
@@ -781,13 +794,7 @@ def sync_feature_set(
     dataset, family = pin.dataset, pin.family
     prefix = feature_set_prefix(dataset.name, dataset.version, family)
     manifest = FeatureSetManifest.model_validate_json(
-        _fetch_file(
-            client,
-            cache_dir,
-            bucket,
-            prefix + MANIFEST_NAME,
-            _pin_verifier(pin.manifest_sha256),
-        )
+        _fetch_manifest(client, cache_dir, bucket, prefix, pin.manifest_sha256)
     )
     _check_dataset_pin(manifest, dataset)
     index = pq.read_table(
