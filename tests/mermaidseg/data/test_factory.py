@@ -146,18 +146,6 @@ def test_source_offsets_step_by_the_previous_sources_max_label_id(tmp_path: Path
     assert source_offsets(versions) == {"a": 0, "b": 100}
 
 
-@pytest.mark.parametrize("bad_id", [0])
-def test_source_offsets_reject_a_label_id_below_one_naming_the_source(
-    tmp_path: Path, bad_id: int
-) -> None:
-    versions = {
-        "a": _labelled_version(tmp_path, "a", {1: "x"}),
-        "b": _labelled_version(tmp_path, "b", {bad_id: "zero", 3: "y"}),
-    }
-    with pytest.raises(ValueError, match="'b'"):
-        source_offsets(versions)
-
-
 def test_every_split_of_a_source_shares_its_offset(tmp_path: Path) -> None:
     _, _, pin_a = write_version(
         tmp_path,

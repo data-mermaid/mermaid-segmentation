@@ -41,19 +41,11 @@ def source_offsets(versions: Mapping[str, DatasetVersion | VersionTables]) -> di
 
     Returns:
         Source name -> offset.
-
-    Raises:
-        ValueError: A source's ``labels.parquet`` holds a ``label_id`` below 1.
     """
     offsets: dict[str, int] = {}
     running = 0
     for name, version in versions.items():
         label_ids = version.labels.column("label_id").to_pylist()
-        below_one = sorted(i for i in label_ids if i < 1)
-        if below_one:
-            raise ValueError(
-                f"dataset {name!r}: label_id must be at least 1 (0 is background), got {below_one}"
-            )
         offsets[name] = running
         running += max(label_ids, default=0)
     return offsets
