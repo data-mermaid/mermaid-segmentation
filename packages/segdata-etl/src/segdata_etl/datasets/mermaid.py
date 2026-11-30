@@ -27,7 +27,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
 
-from segdata_etl.common.cli_flags import pin_command_parts
+from segdata_etl.common.cli_flags import half_pin_error, pin_command_parts, pin_flags
 from segdata_etl.common.copy_plan import (
     ImageHeader,
     ImageOutcome,
@@ -100,10 +100,7 @@ def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
         required=True,
         help="YYYY-MM-DD; keep annotations updated through the end of this day (UTC), inclusive",
     )
-    parser.add_argument("--parent-version", default=None, help="Staged version to reuse rows from")
-    parser.add_argument(
-        "--parent-manifest-sha256", default=None, help="Manifest sha256 of --parent-version"
-    )
+    pin_flags(parser, "parent-", "the parent version to reuse rows from", required=False)
     parser.add_argument(
         "--feature-family",
         default=DEFAULT_FEATURE_FAMILY,
@@ -369,8 +366,9 @@ def load_parent_labels(stage_dir: Path, version: str | None) -> pa.Table | None:
 
 
 def _parent_refs(args: argparse.Namespace) -> list[ParentRef]:
-    if (args.parent_version is None) != (args.parent_manifest_sha256 is None):
-        raise ValueError("--parent-version and --parent-manifest-sha256 go together")
+    error = half_pin_error(args, "parent-")
+    if error:
+        raise ValueError(error)
     if args.parent_version is None:
         return []
     return [
