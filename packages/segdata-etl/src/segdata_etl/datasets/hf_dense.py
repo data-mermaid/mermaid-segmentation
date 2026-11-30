@@ -164,7 +164,7 @@ class MaskInvalid(ValueError):
 def label_pixel_counts(
     mask: bytes, size: tuple[int, int], vocab_ids: Collection[int]
 ) -> dict[int, int]:
-    """Count mask pixels per native label, excluding 0.
+    """Count mask pixels per native label, excluding 0; the check both dense builds share.
 
     The mask must match ``size`` (width, height), have a mode whose pixel values are label ids, and
     hold only ids in ``vocab_ids`` or 0.
@@ -176,7 +176,8 @@ def label_pixel_counts(
         decoded = Image.open(io.BytesIO(mask))
         if decoded.size != size:
             raise MaskInvalid(
-                f"mask is {decoded.size[0]}x{decoded.size[1]}, image is {size[0]}x{size[1]}"
+                f"mask size {decoded.size[0]}x{decoded.size[1]} differs from image size "
+                f"{size[0]}x{size[1]}"
             )
         if decoded.mode not in _ID_MODES:
             raise MaskInvalid(f"mask mode {decoded.mode} does not hold label ids")

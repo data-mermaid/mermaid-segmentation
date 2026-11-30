@@ -3,23 +3,21 @@
 from __future__ import annotations
 
 import argparse
-import io
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 from botocore.exceptions import ClientError
-from PIL import Image
 
 from segdata_etl.common.ingested import IngestedDataset
 from segdata_etl.common.labels import label_mapping_record
 from segdata_etl.common.s3_objects import SourceChanged
 from segdata_etl.datasets import external
+from segdata_etl.datasets.hf_dense import MaskInvalid, label_pixel_counts
 from segdata_etl.label_maps.curated import curated_source
 from segdata_spec.s3 import is_precondition_failed
 from segdata_spec.schema import LABEL_COUNTS_SCHEMA
@@ -28,15 +26,6 @@ DATASET = "benthos_yuval"
 _IMAGES_FOLDER = "images"
 _MASKS_FOLDER = "labels"
 _UNLABELED = 0
-
-
-@dataclass(frozen=True)
-class _MaskStats:
-    """Size of one decoded mask and its pixel count per value, value 0 included."""
-
-    width: int
-    height: int
-    counts: Mapping[int, int]
 
 
 def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
@@ -91,20 +80,6 @@ def _tile_labels(annotations: pd.DataFrame, classes: Mapping[str, int]) -> dict[
     return labels
 
 
-def _mask_stats(png: bytes) -> _MaskStats:
-    """Decode a mask PNG and count its pixels per value; a 3-channel mask uses channel 0."""
-    with Image.open(io.BytesIO(png)) as handle:
-        values = np.asarray(handle)
-    if values.ndim == 3:
-        values = values[..., 0]
-    ids, counts = np.unique(values, return_counts=True)
-    return _MaskStats(
-        width=int(values.shape[1]),
-        height=int(values.shape[0]),
-        counts=dict(zip(ids.tolist(), counts.tolist(), strict=True)),
-    )
-
-
 def _read_masks(
     client: Any,
     images: Sequence[external.IngestedImage],
@@ -138,16 +113,9 @@ def _read_masks(
     return {image.image_id: mask for image, mask in zip(images, masks, strict=True)}
 
 
-def _mask_problem(
-    stat: _MaskStats, size: tuple[int, int], listed: set[int], label_ids: Collection[int]
-) -> str | None:
-    """Describe why a mask disagrees with its image size, the labels or the ingested rows."""
-    if (stat.width, stat.height) != size:
-        return f"mask size {(stat.width, stat.height)} differs from image size {size}"
-    present = set(stat.counts) - {_UNLABELED}
-    unknown = sorted(present - set(label_ids))
-    if unknown:
-        return f"mask values not in labels.parquet: {unknown}"
+def _labels_disagree(counts: Mapping[int, int], listed: set[int]) -> str | None:
+    """Describe how the labels present in a mask differ from the ingested rows' labels."""
+    present = set(counts)
     if present != listed:
         return (
             f"mask labels {sorted(present)} differ from the ingested rows' labels {sorted(listed)}"
@@ -155,36 +123,40 @@ def _mask_problem(
     return None
 
 
-def _require_masks_match(
+def _checked_counts(
     images: Sequence[external.IngestedImage],
     sniffed: Mapping[str, external.ImageHeader],
-    stats: Mapping[str, _MaskStats],
+    masks: Mapping[str, bytes],
     tile_labels: Mapping[str, set[int]],
     label_ids: Collection[int],
-) -> None:
-    """Refuse a mask whose size, values or present labels disagree with its tile.
+) -> dict[str, dict[int, int]]:
+    """Return each tile's mask pixels per label, 0 left out, once its mask passes both checks.
+
+    A mask must pass the shared dense check and list exactly the labels its tile's rows list.
 
     Raises:
-        ValueError: The first such tile, naming its image id and the disagreement.
+        ValueError: The first bad tile, naming its image id and the disagreement.
     """
+    checked: dict[str, dict[int, int]] = {}
     for image in images:
-        problem = _mask_problem(
-            stats[image.image_id],
-            (sniffed[image.key].width, sniffed[image.key].height),
-            tile_labels.get(image.image_id, set()),
-            label_ids,
-        )
+        size = (sniffed[image.key].width, sniffed[image.key].height)
+        try:
+            counts = label_pixel_counts(masks[image.image_id], size, label_ids)
+        except MaskInvalid as exc:
+            raise ValueError(f"tile {image.image_id}: {exc}") from exc
+        problem = _labels_disagree(counts, tile_labels.get(image.image_id, set()))
         if problem is not None:
             raise ValueError(f"tile {image.image_id}: {problem}")
+        checked[image.image_id] = counts
+    return checked
 
 
-def _mask_label_counts(stats: Mapping[str, _MaskStats]) -> pa.Table:
+def _mask_label_counts(stats: Mapping[str, Mapping[int, int]]) -> pa.Table:
     """Build ``stats/label_counts.parquet``: mask pixels per ``(image_id, label_id)``, no 0."""
     rows = [
         {"image_id": image_id, "label_id": label_id, "n": n}
         for image_id in sorted(stats)
-        for label_id, n in sorted(stats[image_id].counts.items())
-        if label_id != _UNLABELED
+        for label_id, n in sorted(stats[image_id].items())
     ]
     return pa.Table.from_pylist(rows, schema=LABEL_COUNTS_SCHEMA)
 
@@ -216,9 +188,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
     tile_labels = _tile_labels(ingested.annotations, ingested.classes)
     probe = external.probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
     masks = _read_masks(client, probe.images, ingested=ingested, workers=args.workers)
-    stats = {image_id: _mask_stats(mask) for image_id, mask in masks.items()}
     label_ids = labels.column("label_id").to_pylist()
-    _require_masks_match(probe.images, probe.sniffed, stats, tile_labels, label_ids)
+    stats = _checked_counts(probe.images, probe.sniffed, masks, tile_labels, label_ids)
     return external.publish_version(
         dataset=DATASET,
         kind="dense",
