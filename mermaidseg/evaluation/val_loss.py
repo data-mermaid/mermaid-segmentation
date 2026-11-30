@@ -140,6 +140,23 @@ def _bundle_config(bundle: ModelBundle) -> ConfigDict:
     return cfg
 
 
+def require_bundle_label_space(bundle: ModelBundle) -> Path:
+    """The verified ``label_space/`` directory of ``bundle``.
+
+    Raises:
+        ValueError: ``bundle`` has no ``label_space/`` or lists none in its metadata, or a file
+            of it is missing or differs from its sha256 in the metadata.
+    """
+    label_space_dir = Path(bundle.path) / LABEL_SPACE_DIR
+    if not label_space_dir.is_dir() or "label_space" not in bundle.metadata:
+        raise ValueError(
+            f"bundle {bundle.path} has no label_space/; it was exported before label spaces "
+            "existed, so re-export it from a retrained run"
+        )
+    require_label_space(label_space_dir, bundle.metadata["label_space"])
+    return label_space_dir
+
+
 def evaluate_val_loss(
     *,
     bundle: ModelBundle,
@@ -173,13 +190,7 @@ def evaluate_val_loss(
             is missing or differs from its sha256 in the metadata.
     """
     t0 = time.time()
-    label_space_dir = Path(bundle.path) / LABEL_SPACE_DIR
-    if not label_space_dir.is_dir() or "label_space" not in bundle.metadata:
-        raise ValueError(
-            f"bundle {bundle.path} has no label_space/; it was exported before label spaces "
-            "existed, so re-export it from a retrained run"
-        )
-    require_label_space(label_space_dir, bundle.metadata["label_space"])
+    label_space_dir = require_bundle_label_space(bundle)
     cfg = _bundle_config(bundle)
     resolution = bundle.input_size[0]
     cfg.run_name = name

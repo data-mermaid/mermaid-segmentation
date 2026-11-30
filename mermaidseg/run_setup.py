@@ -65,7 +65,7 @@ def concept_removal_list(training_cfg: Any) -> list[str]:
     return load_concept_removal(resolve_repo_path(path))
 
 
-def _check_input_sha1(
+def check_input_sha1(
     meta: Mapping[str, Any], training_cfg: Any, key: str, meta_key: str, directory: Path
 ) -> None:
     """Raise ValueError unless the file ``training_cfg[key]`` names has the sha1 ``meta`` records."""
@@ -95,10 +95,10 @@ def load_run_concept_source_mask(
         return None
     if label_space_dir is not None:
         meta = read_label_space_meta(label_space_dir)
-        _check_input_sha1(
+        check_input_sha1(
             meta, training_cfg, "concept_source_mask", "concept_source_mask_sha1", label_space_dir
         )
-        _check_input_sha1(
+        check_input_sha1(
             meta, training_cfg, "concept_removal", "concept_removal_sha1", label_space_dir
         )
     return load_concept_source_mask(
@@ -205,9 +205,10 @@ def build_registry(
 ) -> tuple[SourceLabelRegistry, ConceptSchema]:
     """Label registry over ``dataset_dict``, from the label space of ``training.label_space``.
 
-    With ``label_space_dir`` (a trained bundle's label space), that directory is read instead and
-    the label space is fixed, so the repository's label keys and input files are not compared
-    with it.
+    With ``label_space_dir`` (a trained bundle's label space), that directory is read instead of
+    ``training.label_space``. With or without it, only the dataset and taxonomy pins and the
+    labels of the readers are checked against the label space. CI checks the label keys and input
+    files of the committed training configs (``tests/configs/test_derived_configs.py``).
 
     The registry reads one reader per source: its train split, else the first split listed.
     Every split of a source shares its global offset (see
