@@ -171,10 +171,13 @@ def validate_dataset_tables(
     """Check cross-table rules on conformed dataset tables keyed by file name.
 
     Raises:
-        SchemaValidationError: ``points.parquet`` presence disagrees with ``kind``, ids repeat,
-            ``mask_key`` population disagrees with ``kind``, or a row with a ``mask_key`` lacks
-            ``mask_etag`` or ``mask_size``.
+        SchemaValidationError: A required table is absent, ``points.parquet`` presence disagrees
+            with ``kind``, ids repeat, ``mask_key`` population disagrees with ``kind``, or a row
+            with a ``mask_key`` lacks ``mask_etag`` or ``mask_size``.
     """
+    for name in (IMAGES_TABLE, LABELS_TABLE, LABEL_COUNTS_TABLE):
+        if name not in tables:
+            raise SchemaValidationError(f"missing table {name}")
     if (kind == "points") != (POINTS_TABLE in tables):
         raise SchemaValidationError(f"{POINTS_TABLE} must be present exactly when kind is points")
     images = tables[IMAGES_TABLE]

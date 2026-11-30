@@ -1,3 +1,5 @@
+import re
+
 import pyarrow as pa
 import pytest
 
@@ -147,6 +149,18 @@ def test_valid_tables_pass():
 def test_invalid_table_sets_are_rejected(kind, tables):
     with pytest.raises(SchemaValidationError):
         validate_dataset_tables(kind, tables)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["images.parquet", "labels.parquet", "stats/label_counts.parquet"],
+)
+def test_a_missing_required_table_is_named(name):
+    tables = _tables(points=True)
+    del tables[name]
+
+    with pytest.raises(SchemaValidationError, match=re.escape(f"missing table {name}")):
+        validate_dataset_tables("points", tables)
 
 
 def test_dense_kind_rejects_a_null_mask_key_alone():
