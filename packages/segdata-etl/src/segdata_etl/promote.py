@@ -57,6 +57,7 @@ from segdata_spec.errors import ManifestNotFound, PinMismatch, PublishRefused
 from segdata_spec.features import check_claimed_extractor, claim_extractor
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
+    FEATURE_SETS_DIR,
     MANIFEST_NAME,
     cache_path,
     dataset_prefix,
@@ -434,7 +435,7 @@ def _staged_family_dirs(version_dir: Path) -> list[Path]:
     Raises:
         PublishRefused: A folder has no ``manifest.json``, so the set was not fully staged.
     """
-    root = version_dir / "features"
+    root = version_dir / FEATURE_SETS_DIR
     if not root.is_dir():
         return []
     dirs = sorted(root.iterdir())

@@ -42,12 +42,11 @@ from segdata_etl.common.s3_objects import EXTENSIONS
 from segdata_etl.common.stage import stage_version
 from segdata_etl.common.versions import bare_fingerprints
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.features import feature_store_name
+from segdata_spec.features import feature_store_family_prefix
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import (
     cache_path,
     dataset_prefix,
-    feature_store_prefix,
 )
 from segdata_spec.manifest import ImageStore, LabelMapping, ParentRef, Pin, SourceInfo
 from segdata_spec.s3 import is_not_found, is_precondition_failed, norm_etag
@@ -444,7 +443,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     """
     parents = _parent_refs(args)
     extractor = read_extractor_spec(args.extractor_spec)
-    feature_store_prefix(feature_store_name(IMAGE_STORE, DATASET_BUCKET), args.feature_family)
+    feature_store_family_prefix(IMAGE_STORE, DATASET_BUCKET, args.feature_family)
     repo = publishable_repo(Path(__file__).resolve().parent)
     source = read_annotations(client, args.annotations_uri)
     annotations, n_after_cutoff = apply_cutoff(source.table, args.annotation_date_cutoff)
