@@ -59,18 +59,59 @@ def uv_lock_sha256(repo_dir: Path) -> str | None:
     return hashlib.sha256(lock.read_bytes()).hexdigest()
 
 
-def refuse_unpublishable(git: GitState, repo_dir: Path) -> str:
+def refuse_unpublished(git: GitState) -> None:
+    """Refuse a tree that is dirty or whose HEAD no remote branch contains.
+
+    Raises:
+        PublishRefused: The tree has uncommitted tracked changes or HEAD is on no remote branch.
+    """
+    if git.dirty:
+        raise PublishRefused("working tree has uncommitted changes to tracked files")
+    if not git.pushed:
+        raise PublishRefused(f"HEAD {git.sha} is not contained in any remote branch")
+
+
+def _refuse_unpublishable(git: GitState, repo_dir: Path) -> str:
     """Return the sha256 of ``repo_dir``'s ``uv.lock`` for a publishable tree.
 
     Raises:
         PublishRefused: The tree has uncommitted tracked changes, HEAD is on no remote branch, or
             ``repo_dir`` has no ``uv.lock``.
     """
-    if git.dirty:
-        raise PublishRefused("working tree has uncommitted changes to tracked files")
-    if not git.pushed:
-        raise PublishRefused(f"HEAD {git.sha} is not contained in any remote branch")
+    refuse_unpublished(git)
     lock = uv_lock_sha256(repo_dir)
     if lock is None:
         raise PublishRefused(f"no uv.lock in {repo_dir}")
     return lock
+
+
+def find_repo_root(start: Path) -> Path:
+    """Return the nearest directory at or above ``start`` holding both ``.git`` and ``uv.lock``.
+
+    Raises:
+        FileNotFoundError: No such directory exists.
+    """
+    for directory in (start, *start.parents):
+        if (directory / ".git").exists() and (directory / "uv.lock").is_file():
+            return directory
+    raise FileNotFoundError(f"no git root holding uv.lock at or above {start}")
+
+
+@dataclass(frozen=True)
+class Publishable:
+    """A repo whose tree was checked clean, pushed and locked; holding one is the proof."""
+
+    git: GitState
+    uv_lock_sha256: str
+
+
+def publishable_repo(start: Path) -> Publishable:
+    """Find the repo root above ``start``, probe its git state and refuse an unpublishable tree.
+
+    Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
+        PublishRefused: The git tree is dirty or unpushed, or ``uv.lock`` is missing.
+    """
+    root = find_repo_root(start)
+    git = probe_git(root)
+    return Publishable(git=git, uv_lock_sha256=_refuse_unpublishable(git, root))

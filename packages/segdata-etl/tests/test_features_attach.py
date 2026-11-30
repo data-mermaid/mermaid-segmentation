@@ -17,7 +17,7 @@ from segdata_etl import cli
 from segdata_etl.common.featurevector import FeatureVectorsInvalid, FeatureVectorsMissing
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ExtractorMismatch, PinMismatch, PublishRefused
-from segdata_spec.git import GitState
+from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import ImageStore, SourceInfo
 from segdata_spec.stage import stage_dataset
 
@@ -45,8 +45,8 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "repo"
     root.mkdir()
     (root / "uv.lock").write_bytes(b"lock")
-    monkeypatch.setattr("segdata_etl.common.stage.find_repo_root", lambda _start: root)
-    monkeypatch.setattr("segdata_etl.common.stage.probe_git", lambda _dir: CLEAN_GIT)
+    monkeypatch.setattr("segdata_spec.git.find_repo_root", lambda _start: root)
+    monkeypatch.setattr("segdata_spec.git.probe_git", lambda _dir: CLEAN_GIT)
     return root
 
 
@@ -114,8 +114,7 @@ def publish_version(fake: FakeS3, repo: Path, groups: dict[str, str] | None = No
         etl_package="segdata-etl",
         etl_command="segdata build ds",
         source=SourceInfo(type="test", uri="s3://src/", revision="r1"),
-        repo_dir=repo,
-        git=CLEAN_GIT,
+        repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
     )
     root = stage_dir / DATASET_BUCKET
     for path in sorted(root.rglob("*")):
@@ -405,6 +404,21 @@ def test_rerun_after_a_published_set_refuses_as_already_published(repo, tmp_path
         attach_and_promote(fake, tmp_path, sha)
 
     assert [c for c in fake.calls if c[0] in ("put", "copy")] == []
+
+
+def test_rerun_after_a_staged_set_refuses_before_any_vector_read(repo, tmp_path):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    for image_id, (_, pts) in IMAGES.items():
+        seed_vector(fake, image_id, pts)
+    attach(fake, tmp_path, sha)
+    fake.calls.clear()
+
+    with pytest.raises(PublishRefused, match="already staged"):
+        attach(fake, tmp_path, sha)
+
+    assert source_calls(fake) == []
+    assert [c for c in fake.calls if c[2].endswith(".featurevector")] == []
 
 
 def test_missing_uv_lock_refuses_before_any_s3_call(repo, tmp_path):
