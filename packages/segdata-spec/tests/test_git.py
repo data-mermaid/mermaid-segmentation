@@ -4,8 +4,15 @@ from pathlib import Path
 
 import pytest
 
-from segdata_spec.errors import PublishRefused
-from segdata_spec.git import Publishable, on_remote, probe_git, publishable_repo
+from segdata_spec.errors import DirtyTree, PublishRefused
+from segdata_spec.git import (
+    Publishable,
+    clean_git_state,
+    is_tracked,
+    on_remote,
+    probe_git,
+    publishable_repo,
+)
 
 
 def _run(cwd: Path, *args: str) -> None:
@@ -162,3 +169,88 @@ def test_publishable_repo_refuses_a_missing_uv_lock(tmp_path, monkeypatch):
 def test_publishable_repo_raises_when_no_root_holds_git_and_uv_lock(tmp_path):
     with pytest.raises(FileNotFoundError, match="uv.lock"):
         publishable_repo(tmp_path)
+
+
+def test_clean_git_state_returns_head_for_a_clean_unpushed_repo_without_a_lock_check(tmp_path):
+    work, _ = _repo_with_lock(tmp_path)
+    _make_unpushed(work)
+    nested = work / "pkg"
+    nested.mkdir()
+
+    state = clean_git_state(nested)
+
+    assert state.sha == _head(work)
+    assert state.pushed is False
+
+
+def test_clean_git_state_refuses_a_modified_tracked_file(tmp_path):
+    work, _ = _repo_with_lock(tmp_path)
+    _make_dirty(work)
+
+    with pytest.raises(DirtyTree, match="uncommitted"):
+        clean_git_state(work)
+
+
+def test_clean_git_state_accepts_a_tracked_input(tmp_path):
+    work, _ = _repo_with_lock(tmp_path)
+
+    state = clean_git_state(work, inputs=[work / "f.txt"])
+
+    assert state.sha == _head(work)
+
+
+@pytest.mark.parametrize("where", ["untracked_in_repo", "outside_repo"])
+def test_clean_git_state_refuses_an_input_that_is_not_a_tracked_file_of_the_repo(tmp_path, where):
+    work, _ = _repo_with_lock(tmp_path)
+    path = (work if where == "untracked_in_repo" else tmp_path) / "cfg.yaml"
+    path.write_text("x")
+
+    with pytest.raises(DirtyTree, match="cfg.yaml"):
+        clean_git_state(work, inputs=[path])
+
+
+def test_is_tracked_follows_a_committed_symlink_as_a_repo_file_not_its_target(tmp_path):
+    work, _ = _repo_with_lock(tmp_path)
+    target = tmp_path / "elsewhere.yaml"
+    target.write_text("x")
+    (work / "cfg.yaml").symlink_to(target)
+    _run(work, "add", "cfg.yaml")
+    _run(work, "commit", "-m", "link")
+
+    assert is_tracked(work, work / "cfg.yaml") is True
+
+
+@pytest.mark.parametrize(
+    ("tracked_names", "queried", "expected"),
+    [
+        (["a[b].csv"], "a[b].csv", True),
+        (["ab.csv"], "a[b].csv", False),
+        (["ab.csv"], "*.csv", False),
+    ],
+    ids=["tracked-bracket-name", "bracket-name-not-matching-glob-sibling", "star-not-a-glob"],
+)
+def test_is_tracked_reads_glob_characters_literally(tmp_path, tracked_names, queried, expected):
+    work, _ = _repo_with_lock(tmp_path)
+    for name in tracked_names:
+        (work / name).write_text("x")
+        _run(work, "add", "--", name)
+    _run(work, "commit", "-m", "files")
+    (work / queried).write_text("y")
+
+    assert is_tracked(work, work / queried) is expected
+
+
+@pytest.mark.parametrize(
+    "error",
+    [subprocess.TimeoutExpired(cmd="git", timeout=10), OSError("no git")],
+    ids=["timeout", "oserror"],
+)
+def test_is_tracked_is_false_when_git_cannot_answer(tmp_path, monkeypatch, error):
+    work, _ = _repo_with_lock(tmp_path)
+
+    def _raise(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr("segdata_spec.git.subprocess.run", _raise)
+
+    assert is_tracked(work, work / "f.txt") is False

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +11,7 @@ from mermaidseg.data.config import TAXONOMY_NAME, DataSection, entry_split_group
 from mermaidseg.dataset_reconciliation.artifact_meta import (
     concept_sidecar_meta,
     file_sha1,
+    read_sidecar,
     repo_relative,
 )
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
@@ -68,7 +68,7 @@ def build_label_space(
     schema_config: Path,
     cache_dir: Path,
     acknowledged: Path,
-    git: Mapping[str, object],
+    git_sha: str,
 ) -> LabelSpace:
     """Resolve and check the label space of a run from a tables-only cache, with its meta filled.
 
@@ -82,7 +82,7 @@ def build_label_space(
         schema_config: Data config whose datasets freeze the concept channels.
         cache_dir: Tables-only cache.
         acknowledged: ``ACK_COLUMNS`` CSV of acknowledged cases; a missing file has none.
-        git: ``mermaidseg.lineage.git_state()``, read before anything is written.
+        git_sha: Commit of the clean tree the inputs are read from.
 
     Raises:
         ValueError: The label space is refused (see :func:`check_label_space`).
@@ -103,11 +103,16 @@ def build_label_space(
         if entry.train is not None
     }
     mapping_path = concept_mapping_path(training_cfg)
+    for key, artifact in (
+        ("concept_removal", "concept removal"),
+        ("concept_source_mask", "concept source mask"),
+    ):
+        _check_sidecar_concepts(training_cfg[key], mapping_path, artifact)
     schema_sources = set(load_section(schema_config, "data")["datasets"])
     schema = ConceptSchema.from_csv(
         mapping_path,
         sources=schema_sources,
-        removed_concepts=concept_removal_list(training_cfg, mapping_path),
+        removed_concepts=concept_removal_list(training_cfg),
     )
     taxonomy = open_taxonomy(
         cache_dir, DATASET_BUCKET, Pin(name=TAXONOMY_NAME, **section.taxonomy.model_dump())
@@ -125,17 +130,34 @@ def build_label_space(
         {
             "data_version": data_version(section),
             "label_keys_sha1": label_keys_sha1(training_cfg),
-            **concept_sidecar_meta(data_config, Path(mapping_path), schema_config, git),
+            **concept_sidecar_meta(data_config, Path(mapping_path), schema_config, git_sha),
             "training_config": repo_relative(training_config),
             **_file_fields("concept_removal", _optional_path(training_cfg["concept_removal"])),
             **_file_fields(
                 "concept_source_mask", _optional_path(training_cfg["concept_source_mask"])
             ),
-            **_file_fields("acknowledged", acknowledged if acknowledged.is_file() else None),
+            "acknowledged": repo_relative(acknowledged) if acknowledged.is_file() else None,
             **_count_meta(space),
         }
     )
     return space
+
+
+def _check_sidecar_concepts(csv: str, mapping_path: str | Path, artifact: str) -> None:
+    """Raise ValueError if the sidecar of the ``csv`` artifact was built from another concept table.
+
+    An empty ``csv`` names no artifact and passes.
+    """
+    if not csv:
+        return
+    path = resolve_repo_path(csv)
+    recorded = read_sidecar(path, artifact=artifact).get("concepts_csv_sha1")
+    current = file_sha1(mapping_path)
+    if recorded != current:
+        raise ValueError(
+            f"{artifact} {path} was built from a concept table with sha1 {recorded}, "
+            f"but {mapping_path} has sha1 {current}"
+        )
 
 
 def summarize_label_space(space: LabelSpace) -> list[str]:
