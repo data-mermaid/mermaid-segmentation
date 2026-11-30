@@ -182,7 +182,7 @@ def sync_plan(data_cfg: Mapping[str, Any], repo_root: Path) -> SyncPlan:
 
     Raises:
         pydantic.ValidationError: The section has an unknown key, no taxonomy pin or an invalid block.
-        ValueError: A split file is malformed (see ``segdata_spec.splits.read_split_file``).
+        SplitFileInvalid: A split file is malformed (also a ``ValueError``; see ``segdata_spec.splits.read_split_file``).
     """
     section = DataSection.model_validate(data_cfg)
     return SyncPlan(

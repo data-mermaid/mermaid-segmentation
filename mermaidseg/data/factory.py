@@ -149,7 +149,7 @@ def load_benthic_hierarchy(section: DataSection, cache_dir: Path) -> dict[str, s
         Lower-cased name -> parent name (see ``segdata_spec.taxonomy.hierarchy_from_table``).
 
     Raises:
-        FileNotFoundError: The pinned taxonomy is not in the cache.
+        NotCached: The pinned taxonomy is not in the cache (also a ``FileNotFoundError``).
         segdata_spec.errors.PinMismatch: The cached taxonomy differs from the pin.
     """
     pin = Pin(name=TAXONOMY_NAME, **section.taxonomy.model_dump())

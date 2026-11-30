@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 from PIL import Image
 from spec_helpers import (
     BUCKET,
@@ -20,6 +21,7 @@ from spec_helpers import (
     TAX_VERSION,
     VERSION,
     FakeS3,
+    _client_error,
     feature_key_of,
     jpeg_bytes,
     mask_bytes,
@@ -574,6 +576,23 @@ def test_check_published_manifest_taxonomy_flag_selects_the_taxonomy_prefix(fake
     assert check_published_manifest(fake_s3, BUCKET, tax, taxonomy=True) is None
     with pytest.raises(ManifestNotFound):
         check_published_manifest(fake_s3, BUCKET, tax, taxonomy=False)
+
+
+def test_sync_tables_names_the_key_of_a_missing_manifest(fake_s3, pin, cache):
+    del fake_s3.objects[(BUCKET, PREFIX + "manifest.json")]
+
+    with pytest.raises(ManifestNotFound, match=re.escape(f"s3://{BUCKET}/{PREFIX}manifest.json")):
+        sync_tables(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
+
+
+def test_sync_tables_propagates_a_forbidden_manifest_error(fake_s3, pin, cache, monkeypatch):
+    def forbidden(**kwargs):
+        raise _client_error("AccessDenied", 403, "GetObject")
+
+    monkeypatch.setattr(fake_s3, "get_object", forbidden)
+
+    with pytest.raises(ClientError):
+        sync_tables(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
 
 
 def test_sync_tables_caches_tables_and_requests_no_image(fake_s3, tmp_path, cache):

@@ -17,7 +17,7 @@ from spec_helpers import (
     publish_version,
 )
 
-from segdata_spec.errors import NotSynced, PinMismatch
+from segdata_spec.errors import NotCached, NotSynced, PinMismatch
 from segdata_spec.manifest import FileEntry, Pin, dump_manifest, manifest_sha256
 from segdata_spec.read import open_feature_set, open_tables, open_taxonomy, open_version
 from segdata_spec.resize import ResizeSpec
@@ -341,3 +341,16 @@ def test_open_feature_set_refuses_a_set_built_for_another_dataset_sha(fake_s3, t
 
     with pytest.raises(PinMismatch, match="0" * 64):
         open_feature_set(cache, BUCKET, other)
+
+
+def test_open_version_raises_not_cached_for_a_deleted_table_and_is_a_file_not_found(
+    fake_s3, tmp_path, cache
+):
+    _, pin = publish_version(fake_s3, tmp_path)
+    sync(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
+    (cache / BUCKET / PREFIX / "images.parquet").unlink()
+
+    with pytest.raises(FileNotFoundError) as raised:
+        open_version(cache, BUCKET, pin)
+
+    assert isinstance(raised.value, NotCached)

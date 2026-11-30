@@ -444,9 +444,13 @@ def _write_marker(
 
 
 def _fetch_manifest(client: Any, cache_dir: Path, bucket: str, prefix: str, pin: Pin) -> bytes:
-    return _fetch_file(
-        client, cache_dir, bucket, prefix + MANIFEST_NAME, pin.manifest_sha256, PinMismatch
-    )
+    key = prefix + MANIFEST_NAME
+    try:
+        return _fetch_file(client, cache_dir, bucket, key, pin.manifest_sha256, PinMismatch)
+    except ClientError as exc:
+        if not is_not_found(exc):
+            raise
+        raise ManifestNotFound(f"s3://{bucket}/{key}") from exc
 
 
 def check_published_manifest(client: Any, bucket: str, pin: Pin, *, taxonomy: bool = False) -> None:
@@ -568,6 +572,7 @@ def sync_tables(
     groups; ``open_tables`` reads such a version and ``open_version`` does not.
 
     Raises:
+        ManifestNotFound: A manifest is absent from the bucket; the message is its s3:// URI.
         PinMismatch: A manifest, downloaded or cached, differs from its pin.
         ChecksumMismatch: A table, downloaded or cached, differs from its record.
         ValueError: A published key would leave the cache.
@@ -620,6 +625,7 @@ def sync(
     with results taken in row order, so the error raised matches a serial run. Configure ``client`` with ``max_pool_connections`` of at least ``max_workers``.
 
     Raises:
+        ManifestNotFound: A manifest is absent from the bucket; the message is its s3:// URI.
         PinMismatch: A manifest, downloaded or cached, differs from its pin.
         ChecksumMismatch: A table, image or mask, downloaded or cached, differs from its record,
             or a resized output, cached or new, has a header that cannot be read or a pixel size
