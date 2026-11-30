@@ -17,6 +17,7 @@ from botocore.exceptions import ClientError
 from PIL import Image
 
 from segdata_etl.common.ingested import IngestedDataset
+from segdata_etl.common.labels import label_mapping_record
 from segdata_etl.common.s3_objects import SourceChanged
 from segdata_etl.datasets import external
 from segdata_etl.label_maps.curated import curated_source
@@ -199,6 +200,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     """
     inputs = external.read_external_inputs(args, client, DATASET)
     repo, ingested, source = inputs.repo, inputs.ingested, inputs.source
+    mapping_file = curated_source(DATASET)
     dropped, labels = inputs.dropped, inputs.labels
     images = _with_masks(external.ingested_images(ingested.objects, benthos_identity))
     external.require_same_ids(
@@ -223,8 +225,11 @@ def run(args: argparse.Namespace, client: Any) -> int:
         labels=labels,
         label_counts=_mask_label_counts(stats),
         source=source,
-        label_mapping=external.label_mapping_record(
-            labels, curated_source(DATASET), git_sha=repo.git.sha
+        label_mapping=label_mapping_record(
+            labels,
+            sha256=mapping_file.sha256,
+            path=mapping_file.path,
+            git_sha=repo.git.sha,
         ),
         dropped=dropped,
         repo=repo,

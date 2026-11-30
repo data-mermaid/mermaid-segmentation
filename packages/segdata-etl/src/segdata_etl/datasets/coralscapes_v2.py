@@ -60,9 +60,9 @@ SOURCE = DenseSource(
 
 
 def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Add the ``--revision`` flag; ``workdir`` is unused because the build stages under ``--stage-dir``."""
+    """Add ``--revision``, the taxonomy pin and ``--cache-dir``; ``workdir`` is unused because the build stages under ``--stage-dir``."""
     del workdir
-    hf_dense.add_revision_argument(parser, SOURCE)
+    hf_dense.add_build_arguments(parser, SOURCE)
 
 
 def run(args: argparse.Namespace, client: Any) -> int:

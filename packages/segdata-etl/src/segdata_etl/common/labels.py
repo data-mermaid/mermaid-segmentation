@@ -4,9 +4,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
+
+from segdata_spec.manifest import LabelMapping
+from segdata_spec.read import Taxonomy, open_taxonomy
+from segdata_spec.sync import require_published_taxonomy, sync
+from segdata_spec.taxonomy import taxonomy_pin
 
 TaxonomyNameIndex = Mapping[str, list[tuple[str, str]]]
 
@@ -73,3 +80,34 @@ def resolve_taxonomy_name(name: str, index: TaxonomyNameIndex) -> tuple[str, str
     if len(matches) > 1:
         raise AmbiguousTaxonomyName(name, [match_name for _, match_name in matches])
     return matches[0] if matches else None
+
+
+def load_taxonomy(
+    client: Any, bucket: str, *, version: str, manifest_sha256: str, cache_dir: Path
+) -> Taxonomy:
+    """Check the pinned ``mermaid-benthic`` taxonomy is published in ``bucket``, sync it and open it.
+
+    Raises:
+        PublishRefused: The pinned taxonomy manifest is not published in ``bucket``.
+    """
+    pin = taxonomy_pin(version, manifest_sha256)
+    require_published_taxonomy(client, bucket, pin)
+    sync(client, {}, cache_dir, bucket=bucket, taxonomy=pin)
+    return open_taxonomy(cache_dir, bucket, pin)
+
+
+def label_mapping_record(
+    labels: pa.Table, *, sha256: str, path: str, git_sha: str | None
+) -> LabelMapping:
+    """Describe the curated mapping of ``labels`` for the manifest."""
+    targets = labels.column("mermaid_benthic_attribute").to_pylist()
+    ids = labels.column("mermaid_benthic_attribute_id").to_pylist()
+    return LabelMapping(
+        source="curated",
+        sha256=sha256,
+        path=path,
+        git_ref=git_sha,
+        n_labels=labels.num_rows,
+        n_mapped=sum(target is not None for target in targets),
+        n_unresolved=sum(t is not None and i is None for t, i in zip(targets, ids, strict=True)),
+    )

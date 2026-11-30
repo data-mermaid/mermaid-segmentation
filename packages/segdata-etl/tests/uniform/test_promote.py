@@ -352,9 +352,9 @@ def test_rerun_after_a_crash_finds_the_images_present_and_writes_the_manifest(re
 
 
 def test_hf_uploads_land_byte_identical_with_the_planned_crc(monkeypatch, tmp_path):
-    version_path = build_coralscapes(monkeypatch, tmp_path)
-    stage = tmp_path / "stage"
     fake = FakeS3()
+    version_path = build_coralscapes(monkeypatch, tmp_path, s3=fake)
+    stage = tmp_path / "stage"
 
     run_promote(fake, stage, version_path.name, dataset="coralscapes_v2")
 
@@ -376,11 +376,11 @@ def test_hf_uploads_land_byte_identical_with_the_planned_crc(monkeypatch, tmp_pa
 def test_hf_upload_whose_local_bytes_differ_from_the_plan_refuses_at_preflight(
     monkeypatch, tmp_path
 ):
-    version_path = build_coralscapes(monkeypatch, tmp_path)
+    fake = FakeS3()
+    version_path = build_coralscapes(monkeypatch, tmp_path, s3=fake)
     stage = tmp_path / "stage"
     local = stage / DATASET_BUCKET / "images/coralscapes_v2/train/a1.jpg"
     local.write_bytes(jpeg_bytes(4, 3) + b"\x00")
-    fake = FakeS3()
 
     with pytest.raises(PublishRefused, match="a1.jpg"):
         run_promote(fake, stage, version_path.name, dataset="coralscapes_v2")
@@ -448,15 +448,17 @@ def test_planned_copy_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_
 
 
 def test_planned_upload_key_holding_other_bytes_refuses_with_only_heads(monkeypatch, tmp_path):
-    version_path = build_coralscapes(monkeypatch, tmp_path)
     fake = FakeS3()
+    version_path = build_coralscapes(monkeypatch, tmp_path, s3=fake)
     taken = "images/coralscapes_v2/train/a1.jpg"
     fake.put(DATASET_BUCKET, taken, IMG_A + b"x")
 
     with pytest.raises(PublishRefused, match=taken):
         run_promote(fake, tmp_path / "stage", version_path.name, dataset="coralscapes_v2")
 
-    assert {op for op, *_ in fake.calls} == {"head"}
+    # The promote also reads the pinned taxonomy manifest; it writes nothing.
+    assert {op for op, *_ in fake.calls} == {"head", "get"}
+    assert writes(fake) == []
 
 
 def plant_same_length(fake: FakeS3, key: str, data: bytes, differs: str) -> None:
@@ -505,8 +507,8 @@ def test_table_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path): 
 
 
 def test_planned_upload_key_holding_identical_bytes_still_promotes(monkeypatch, tmp_path):
-    version_path = build_coralscapes(monkeypatch, tmp_path)
     fake = FakeS3()
+    version_path = build_coralscapes(monkeypatch, tmp_path, s3=fake)
     fake.put(DATASET_BUCKET, "images/coralscapes_v2/train/a1.jpg", IMG_A)
 
     run_promote(fake, tmp_path / "stage", version_path.name, dataset="coralscapes_v2")
@@ -620,9 +622,9 @@ DENSE = "coralscapes_v2"
 
 def stage_dense(monkeypatch, tmp_path: Path) -> tuple[FakeS3, Path, str]:
     """Stage coralscapes, then move its image uploads into copies.jsonl; masks stay uploads."""
-    version_path = build_coralscapes(monkeypatch, tmp_path)
-    stage = tmp_path / "stage"
     fake = FakeS3()
+    version_path = build_coralscapes(monkeypatch, tmp_path, s3=fake)
+    stage = tmp_path / "stage"
     lines = [json.loads(x) for x in (version_path / "uploads.jsonl").read_text().splitlines()]
     copies = []
     for line in lines:

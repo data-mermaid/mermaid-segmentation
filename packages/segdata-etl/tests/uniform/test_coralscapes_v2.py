@@ -16,14 +16,18 @@ from PIL import Image
 from s3_fake import FakeS3, crc64nvme
 
 from segdata_etl import cli
+from segdata_etl.common.labels import load_taxonomy
 from segdata_spec import DATASET_BUCKET
+from segdata_spec.errors import PublishRefused
 
 from .conftest import jpeg_bytes, png_bytes
-from .hf_helpers import image_col, install_hub, mask_png
+from .hf_helpers import image_col, install_hub, mask_png, publish_taxonomy
 
 SHA = "8a4567b2fbec14882e09aebff63a7a1ca5e24dca"
-CSV = "label_id,name,mermaid_benthic_attribute\n1,alpha,hard coral\n2,beta,\n"
-ID2LABEL = {"1": "alpha", "2": "beta", "7": "gamma"}
+# Label 1 resolves in the fixture taxonomy, 2 has no target, 7 targets a name the taxonomy lacks and
+# 9 is absent from the curated map.
+CSV = "label_id,name,mermaid_benthic_attribute\n1,alpha,hard coral\n2,beta,\n7,gamma,unobtainium\n"
+ID2LABEL = {"1": "alpha", "2": "beta", "7": "gamma", "9": "delta"}
 # 4x3 mask: label 0 x5, label 2 x4, label 7 x3.
 PIXELS = [0, 0, 0, 0, 0, 2, 2, 2, 2, 7, 7, 7]
 
@@ -51,7 +55,13 @@ def default_shards() -> dict[str, dict[str, Any]]:
     }
 
 
-def build(monkeypatch, tmp_path, *, shards=None, csv=CSV, extra=()) -> Path:
+def build_staged(
+    monkeypatch, tmp_path, *, shards=None, csv=CSV, extra=(), s3=None
+) -> tuple[Path, str]:
+    """Stage a version; return it with the sha256 of the taxonomy manifest it pins.
+
+    The fixture taxonomy is published into ``s3``, a fresh fake when not given.
+    """
     hub = install_hub(
         monkeypatch,
         tmp_path,
@@ -59,14 +69,21 @@ def build(monkeypatch, tmp_path, *, shards=None, csv=CSV, extra=()) -> Path:
         curated_csv=("coralscapes_v2", csv),
         shards=shards or default_shards(),
     )
+    s3 = s3 if s3 is not None else FakeS3()
+    flags, sha = publish_taxonomy(s3, tmp_path)
     stage = tmp_path / "stage"
     args = cli.build_parser().parse_args(
-        ["build", "coralscapes_v2", "--stage-dir", str(stage), *extra]
+        ["build", "coralscapes_v2", "--stage-dir", str(stage), *flags, *extra]
     )
-    assert args.run(args, FakeS3()) == 0
+    assert args.run(args, s3) == 0
+    s3.calls.clear()
     assert {r for _, _, r in hub.downloaded} == {SHA}
     (version,) = (stage / DATASET_BUCKET / "datasets" / "coralscapes_v2").iterdir()
-    return version
+    return version, sha
+
+
+def build(monkeypatch, tmp_path, **kwargs) -> Path:
+    return build_staged(monkeypatch, tmp_path, **kwargs)[0]
 
 
 def table(version: Path, name: str) -> list[dict[str, Any]]:
@@ -78,7 +95,7 @@ def images_root(version: Path) -> Path:
 
 
 def test_images_are_staged_byte_identical_with_row_fields_from_the_bytes(monkeypatch, tmp_path):
-    version = build(monkeypatch, tmp_path)
+    version, sha = build_staged(monkeypatch, tmp_path)
 
     rows = {r["image_id"]: r for r in table(version, "images.parquet")}
     a = rows["a1"]
@@ -105,7 +122,8 @@ def test_images_are_staged_byte_identical_with_row_fields_from_the_bytes(monkeyp
     assert manifest["source"]["license"]
     assert manifest["image_store"]["prefix"] == "images/coralscapes_v2/"
     assert manifest["etl"]["command"] == (
-        f"segdata build coralscapes_v2 --stage-dir {version.parents[3]} --revision {SHA}"
+        f"segdata build coralscapes_v2 --stage-dir {version.parents[3]} --revision {SHA} "
+        f"--taxonomy-version 20261101-1234567 --taxonomy-manifest-sha256 {sha}"
     )
 
 
@@ -116,28 +134,82 @@ def test_instance_ids_are_not_staged(monkeypatch, tmp_path):
     assert staged == ["a1.jpg", "a1_label.png", "b1.png", "b1_label.png"]
 
 
-def test_labels_join_the_curated_map_and_leave_absent_ids_unmapped(monkeypatch, tmp_path):
+def test_labels_join_the_curated_map_and_resolve_targets_in_the_taxonomy(monkeypatch, tmp_path):
     version = build(monkeypatch, tmp_path)
 
     labels = {r["label_id"]: r for r in table(version, "labels.parquet")}
     assert labels[1] == {
         "label_id": 1,
         "name": "alpha",
-        "mermaid_benthic_attribute_id": None,
-        "mermaid_benthic_attribute": "hard coral",
+        "mermaid_benthic_attribute_id": "ba-hc",
+        "mermaid_benthic_attribute": "Hard coral",
         "mermaid_growth_form": None,
         "mapping_source": "curated",
     }
     assert labels[2]["mermaid_benthic_attribute"] is None
-    assert labels[7]["mermaid_benthic_attribute"] is None
-    assert labels[7]["name"] == "gamma"
-    mapping = json.loads((version / "manifest.json").read_bytes())["label_mapping"]
-    assert {k: mapping[k] for k in ("source", "sha256", "n_labels", "n_mapped")} == {
-        "source": "curated",
-        "sha256": hashlib.sha256(CSV.encode()).hexdigest(),
-        "n_labels": 3,
-        "n_mapped": 1,
+    assert labels[2]["mermaid_benthic_attribute_id"] is None
+    assert labels[9]["mermaid_benthic_attribute"] is None
+    assert labels[9]["name"] == "delta"
+
+
+def test_a_target_absent_from_the_taxonomy_keeps_its_curated_value_with_a_null_id(
+    monkeypatch, tmp_path
+):
+    version = build(monkeypatch, tmp_path)
+
+    labels = {r["label_id"]: r for r in table(version, "labels.parquet")}
+    assert labels[7]["mermaid_benthic_attribute"] == "unobtainium"
+    assert labels[7]["mermaid_benthic_attribute_id"] is None
+
+
+def test_manifest_pins_the_taxonomy_and_records_the_label_mapping(monkeypatch, tmp_path):
+    version, sha = build_staged(monkeypatch, tmp_path)
+
+    manifest = json.loads((version / "manifest.json").read_bytes())
+    assert manifest["taxonomy"] == {
+        "name": "mermaid-benthic",
+        "version": "20261101-1234567",
+        "manifest_sha256": sha,
     }
+    mapping = manifest["label_mapping"]
+    assert {k: mapping[k] for k in ("source", "n_labels", "n_mapped", "n_unresolved")} == {
+        "source": "curated",
+        "n_labels": 4,
+        "n_mapped": 2,
+        "n_unresolved": 1,
+    }
+    assert mapping["sha256"] == hashlib.sha256(CSV.encode()).hexdigest()
+    assert mapping["path"].endswith("curated/coralscapes_v2.csv")
+    assert mapping["git_ref"] == "abcdef1234567"
+
+
+def test_a_taxonomy_pin_cached_but_not_published_refuses_the_build(monkeypatch, tmp_path):
+    install_hub(
+        monkeypatch,
+        tmp_path,
+        vocabulary=("id2label.json", ID2LABEL),
+        curated_csv=("coralscapes_v2", CSV),
+        shards=default_shards(),
+    )
+    s3 = FakeS3()
+    flags, sha = publish_taxonomy(s3, tmp_path)
+    load_taxonomy(
+        s3,
+        DATASET_BUCKET,
+        version="20261101-1234567",
+        manifest_sha256=sha,
+        cache_dir=tmp_path / "cache",
+    )
+    s3.objects.clear()
+    stage = tmp_path / "stage"
+    args = cli.build_parser().parse_args(
+        ["build", "coralscapes_v2", "--stage-dir", str(stage), *flags]
+    )
+
+    with pytest.raises(PublishRefused, match="is not published"):
+        args.run(args, s3)
+
+    assert not stage.exists() or not [f for f in stage.rglob("*") if f.is_file()]
 
 
 def test_curated_name_disagreeing_with_the_vocabulary_fails_the_build(monkeypatch, tmp_path):
@@ -223,7 +295,7 @@ def test_rgb_mask_drops_the_row(monkeypatch, tmp_path, caplog):
 
 
 def test_mask_value_outside_the_vocabulary_drops_the_row(monkeypatch, tmp_path, caplog):
-    # The vocabulary ids are 1, 2 and 7, so 8 is the first id outside it.
+    # The vocabulary ids are 1, 2, 7 and 9, so 8 is outside it.
     version, dropped = stage_with_bad_mask(
         monkeypatch, tmp_path, caplog, IMG_A, mask_png([0, 8] * 6, 4, 3)
     )
