@@ -575,7 +575,7 @@ def test_run_removed_concepts_returns_channels_when_sha1_matches(tmp_path: Path)
     meta_path(removal).write_text("{}\n")
     bundle = _label_space_with_removal_sha1(tmp_path, file_sha1(removal))
 
-    names = run.run_removed_concepts({"training": {"concept_removal": str(removal)}}, bundle)
+    names = run.run_removed_concepts({"training": {"concept_removal": str(removal)}}, bundle)  # type: ignore[arg-type]
 
     assert names == ["removed__a", "removed__b"]
 
@@ -586,11 +586,11 @@ def test_run_removed_concepts_raises_when_list_is_gone_but_meta_records_one(
     bundle = _label_space_with_removal_sha1(tmp_path, "abc123")
 
     with pytest.raises(ValueError, match="concept_removal_sha1"):
-        run.run_removed_concepts({"training": {"concept_removal": None}}, bundle)
+        run.run_removed_concepts({"training": {"concept_removal": None}}, bundle)  # type: ignore[arg-type]
 
 
 def test_run_removed_concepts_refuses_a_bundle_without_a_label_space(tmp_path: Path) -> None:
     bundle = SimpleNamespace(path=tmp_path, metadata={})
 
     with pytest.raises(ValueError, match="exported before label spaces existed"):
-        run.run_removed_concepts({"training": {"concept_removal": None}}, bundle)
+        run.run_removed_concepts({"training": {"concept_removal": None}}, bundle)  # type: ignore[arg-type]
