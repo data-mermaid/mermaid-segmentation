@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from dataclasses import replace
@@ -19,6 +20,7 @@ from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1, meta_path
 from mermaidseg.dataset_reconciliation.label_space import META_YAML
 from mermaidseg.evaluation import metrics, point_sources, run
 from mermaidseg.evaluation.run import EvalOptions, run_evaluations
+from mermaidseg.export import LABEL_SPACE_FILES
 from mermaidseg.inference.bundle import MODEL_JSON, load_bundle
 from mermaidseg.io import REPO_ROOT
 from tests.mermaidseg.conftest import deployable_lineage, export_ckpt, repo_with_origin
@@ -60,7 +62,6 @@ def _options(
         bundle=bundle,
         cache_dir=cache.cache_dir,
         data_config=data_config,
-        schema_config=REPO_ROOT / "configs" / "data_config.yaml",
         output_dir=tmp_path / "out",
         evals=list(run.ALL_EVALS),
         split="val",
@@ -562,11 +563,17 @@ def test_a_coralscapes_error_is_recorded_when_the_config_has_no_coralscapes_entr
 
 
 def _label_space_with_removal_sha1(root: Path, sha1: str | None) -> SimpleNamespace:
-    """A bundle stand-in whose ``label_space/`` records ``sha1`` as the removal list's."""
+    """A bundle stand-in with a complete, listed ``label_space/`` whose meta records ``sha1``."""
     directory = root / "label_space"
     directory.mkdir()
+    for name in LABEL_SPACE_FILES:
+        (directory / name).write_text(f"{name}\n")
     (directory / META_YAML).write_text(yaml.safe_dump({"concept_removal_sha1": sha1}))
-    return SimpleNamespace(path=root, metadata={"label_space": {}})
+    listing = {
+        name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
+        for name in LABEL_SPACE_FILES
+    }
+    return SimpleNamespace(path=root, metadata={"label_space": listing})
 
 
 def test_run_removed_concepts_returns_channels_when_sha1_matches(tmp_path: Path) -> None:

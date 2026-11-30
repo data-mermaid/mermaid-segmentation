@@ -18,6 +18,7 @@ import torch
 from safetensors.torch import save_file
 
 from mermaidseg.data.config import TAXONOMY_NAME
+from mermaidseg.dataset_reconciliation.label_space import LABEL_SPACE_FILES
 from mermaidseg.inference.bundle import (
     MODEL_JSON,
     SCHEMA_VERSION,
@@ -198,9 +199,13 @@ def _require_empty_out_dir(out_dir: Path) -> None:
 
 
 def require_label_space(source: Path, listed: Mapping[str, str]) -> None:
-    """Raise ValueError unless ``source`` holds every file of ``listed`` with its sha256."""
-    if not source.is_dir():
-        raise ValueError(f"label space directory not found: {source}")
+    """Raise ValueError unless ``listed`` names every label space file and ``source`` holds each with its sha256.
+
+    Names beyond ``LABEL_SPACE_FILES``, such as ``acknowledged.csv``, are allowed and checked too.
+    """
+    lacking = [name for name in LABEL_SPACE_FILES if name not in listed]
+    if lacking:
+        raise ValueError(f"the label space listed in {MODEL_JSON} lacks {lacking}")
     for name, expected in listed.items():
         path = source / name
         if name != Path(name).name or not path.is_file():

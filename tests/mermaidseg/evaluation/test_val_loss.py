@@ -13,11 +13,11 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from mermaidseg.data.config import DataSection, SplitSelection
+from mermaidseg.dataset_reconciliation.label_space import LABEL_SPACE_FILES
 from mermaidseg.evaluation import val_loss
 from mermaidseg.evaluation.val_loss import (
     _Accumulator,
     _bundle_config,
-    _check_layout,
     evaluate_val_loss,
     split_blocks_only,
 )
@@ -43,26 +43,6 @@ def test_accumulator_averages_each_key_over_the_batches_it_appears_in():
     second.add({"loss": 5.0, "multi_hot/bleached": 0.4})
     first.merge(second)
     assert first.means() == pytest.approx({"loss": 3.0, "multi_hot/bleached": 0.3})
-
-
-def _bundle(id2label: dict[int, str], concept_id2name: dict[int, str]) -> SimpleNamespace:
-    return SimpleNamespace(id2label=id2label, concept_id2name=concept_id2name)
-
-
-@pytest.mark.parametrize(
-    ("registry_classes", "concept_names", "match"),
-    [
-        ({1: "acropora", 2: "rubble"}, NAMES, "rubble"),
-        ({1: "acropora", 2: "sand"}, ["bleached", "other", "sand"], "'anthropogenic'"),
-        ({1: "acropora", 2: "sand"}, [*NAMES, "extra"], "lengths: bundle 3 vs registry 4"),
-    ],
-    ids=["class", "concept", "length"],
-)
-def test_layout_check_names_what_differs(registry_classes, concept_names, match):
-    bundle = _bundle({0: "ignore", 1: "acropora", 2: "sand"}, dict(enumerate(NAMES, start=1)))
-    registry = SimpleNamespace(target_id2label=registry_classes)
-    with pytest.raises(ValueError, match=match):
-        _check_layout(bundle, registry, concept_names)
 
 
 def test_bundle_config_takes_the_model_and_training_sections_from_the_bundle():
@@ -140,6 +120,25 @@ def test_val_loss_raises_when_no_dataset_has_the_split(tmp_path, monkeypatch):
         )
 
 
+def _label_space_bytes(name: str) -> bytes:
+    return f"{name} contents\n".encode()
+
+
+def _label_space_listing() -> dict[str, str]:
+    """The sha256 of each label space file as ``_write_label_space`` writes it."""
+    return {
+        name: hashlib.sha256(_label_space_bytes(name)).hexdigest() for name in LABEL_SPACE_FILES
+    }
+
+
+def _write_label_space(space: Path) -> None:
+    """Write the label space files that ``space`` lacks, with the contents ``_label_space_listing`` hashes."""
+    space.mkdir(parents=True, exist_ok=True)
+    for name in LABEL_SPACE_FILES:
+        if not (space / name).exists():
+            (space / name).write_bytes(_label_space_bytes(name))
+
+
 class _EchoModel(nn.Module):
     """Bundle model whose class logits, concept logits and concept scores are the image itself."""
 
@@ -210,13 +209,13 @@ class _Harness:
             input_size=(8, 8),
             path="bundle/path",
             model=_EchoModel(),
-            metadata={"label_space": {}},
+            metadata={"label_space": _label_space_listing()},
         )
 
     def run(self, tmp_path, *, label_space: bool = True, **kwargs):
         self.bundle.path = tmp_path / "bundle"
         if label_space:
-            (self.bundle.path / "label_space").mkdir(parents=True, exist_ok=True)
+            _write_label_space(self.bundle.path / "label_space")
         return evaluate_val_loss(
             bundle=self.bundle,  # type: ignore[arg-type]
             section=kwargs.pop("section", _VAL_SECTION),
@@ -337,37 +336,40 @@ def test_val_loss_reads_the_label_space_of_the_bundle_not_the_repo_path_of_its_c
     assert harness.registry_kwargs["label_space_dir"] == tmp_path / "bundle" / "label_space"
 
 
-def test_val_loss_refuses_a_bundle_without_a_label_space(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("listed", "make_dir"),
+    [("extra.csv", True), ("../outside.csv", True), ("classes.csv", False)],
+    ids=["absent-file", "outside-the-directory", "absent-directory"],
+)
+def test_val_loss_refuses_a_listed_label_space_file_that_is_not_in_the_bundle(
+    tmp_path, monkeypatch, listed, make_dir
+):
     harness = _Harness(monkeypatch, {("ds", "val"): _images(1.0)})
+    (tmp_path / "bundle").mkdir()
+    (tmp_path / "bundle" / "outside.csv").write_text("x\n")
+    harness.bundle.metadata = {
+        "label_space": {**_label_space_listing(), listed: hashlib.sha256(b"x\n").hexdigest()}
+    }
 
-    with pytest.raises(ValueError) as excinfo:
-        harness.run(tmp_path, label_space=False)
-
-    assert str(excinfo.value) == (
-        f"bundle {tmp_path / 'bundle'} has no label_space/; it was exported before label "
-        "spaces existed, so re-export it from a retrained run"
-    )
+    with pytest.raises(ValueError, match="is missing"):
+        harness.run(tmp_path, label_space=make_dir)
 
 
 def test_val_loss_refuses_a_bundle_whose_label_space_was_edited_after_export(tmp_path, monkeypatch):
     harness = _Harness(monkeypatch, {("ds", "val"): _images(1.0)})
     space = tmp_path / "bundle" / "label_space"
     space.mkdir(parents=True)
-    (space / "classes.csv").write_text("exported\n")
-    harness.bundle.metadata = {
-        "label_space": {"classes.csv": hashlib.sha256(b"exported\n").hexdigest()}
-    }
     (space / "classes.csv").write_text("edited\n")
 
     with pytest.raises(ValueError, match="differs from the sha256"):
         harness.run(tmp_path)
 
 
-def test_val_loss_refuses_a_bundle_whose_metadata_has_no_label_space(tmp_path, monkeypatch):
+def test_val_loss_refuses_a_bundle_whose_metadata_has_no_label_space_key(tmp_path, monkeypatch):
     harness = _Harness(monkeypatch, {("ds", "val"): _images(1.0)})
     harness.bundle.metadata = {}
 
-    with pytest.raises(ValueError, match="exported before label spaces existed"):
+    with pytest.raises(ValueError, match="lacks"):
         harness.run(tmp_path)
 
 
@@ -414,9 +416,9 @@ def _run_real_val_loss(monkeypatch, tmp_path, schema, model, dataset, **kwargs):
         input_size=tuple(IMAGE_SIZE),
         path=tmp_path / "bundle",
         model=model,
-        metadata={"label_space": {}},
+        metadata={"label_space": _label_space_listing()},
     )
-    (tmp_path / "bundle" / "label_space").mkdir(parents=True)
+    _write_label_space(tmp_path / "bundle" / "label_space")
     result = evaluate_val_loss(
         bundle=bundle,  # type: ignore[arg-type]
         section=_VAL_SECTION,

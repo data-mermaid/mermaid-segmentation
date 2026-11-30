@@ -23,10 +23,7 @@ from mermaidseg.data.factory import build_datasets
 from mermaidseg.dataset_reconciliation.artifact_meta import meta_path
 from mermaidseg.dataset_reconciliation.concept_source_mask import attach_source_rows
 from mermaidseg.dataset_reconciliation.label_space import (
-    CLASSES_CSV,
-    CONCEPTS_CSV,
-    META_YAML,
-    SOURCE_LABELS_CSV,
+    LABEL_SPACE_FILES,
 )
 from mermaidseg.export import write_sidecar
 from mermaidseg.inference.bundle import sha256_file
@@ -167,13 +164,12 @@ def make_shuffled_loader(
 
 # The run's copy of its label space, inside the run directory.
 _RUN_LABEL_SPACE = "label_space"
-_LABEL_SPACE_FILES = (CLASSES_CSV, CONCEPTS_CSV, SOURCE_LABELS_CSV, META_YAML)
 _ACKNOWLEDGED_CSV = "acknowledged.csv"
 
 
 def _label_space_files(source: Path) -> list[Path]:
     """The generated files of the label space ``source``, then ``acknowledged.csv`` if present."""
-    files = [source / name for name in _LABEL_SPACE_FILES]
+    files = [source / name for name in LABEL_SPACE_FILES]
     acknowledged = source / _ACKNOWLEDGED_CSV
     return files + [acknowledged] if acknowledged.is_file() else files
 
@@ -183,7 +179,7 @@ def _lineage_inputs(
 ) -> list[Path]:
     """The files a run reads from the repo whose content lineage does not record.
 
-    These are its training and concept schema configs, the files the training config names, the
+    These are its training config, the files the training config names, the
     sidecars of its removal list and mask, and each dataset's split file. The label space
     contributes its listed files, so one untracked file fails the check. Empty config entries are
     skipped.
@@ -196,7 +192,6 @@ def _lineage_inputs(
     sidecars = [training_cfg.concept_removal, training_cfg.concept_source_mask]
     return [
         resolve_repo_path(args.training_config),
-        resolve_repo_path(args.concept_schema_config),
         *_label_space_files(resolve_repo_path(training_cfg.label_space)),
         *(resolve_repo_path(path) for path in named if path),
         *(meta_path(resolve_repo_path(path)) for path in sidecars if path),
@@ -228,12 +223,8 @@ def _copy_label_space(files: list[Path], target: Path) -> dict[str, str]:
 
     The copy is staged in ``.{target name}.partial`` beside ``target`` and renamed onto it, so a
     crash leaves no partial ``target``. An existing ``target`` (a resumed or relaunched run) is
-    kept when its files match ``files``.
-
-    Raises:
-        ValueError: An existing ``target`` differs from ``files``; the message names the files.
+    kept; the caller checks it against ``files`` first (:func:`_check_label_space_copy`).
     """
-    _check_label_space_copy(files, target)
     if target.exists():
         return {path.name: sha256_file(target / path.name) for path in files}
     staging = target.with_name(f".{target.name}.partial")
@@ -413,7 +404,6 @@ def run(args: argparse.Namespace) -> None:
         dataset_dict,
         cfg.training,
         section=section,
-        schema_config=resolve_repo_path(args.concept_schema_config),
         device=device,
     )
     print0(
