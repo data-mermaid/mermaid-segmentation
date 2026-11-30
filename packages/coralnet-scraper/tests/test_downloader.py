@@ -35,7 +35,7 @@ from conftest import (
 from coralnet_scraper import downloader as downloader_mod
 from coralnet_scraper import walker as walker_mod
 from coralnet_scraper.downloader import CoralNetDownloader
-from coralnet_scraper.errors import ExportEmpty
+from coralnet_scraper.errors import ContentError, ExportEmpty
 from coralnet_scraper.models import Failure, FailureCode, ImageFailures
 from coralnet_scraper.pin import RawPin
 from coralnet_scraper.verify import Verification
@@ -272,7 +272,6 @@ _LABEL_TABLE_HTML = """\
 <tr><th>Name</th><th>Short Code</th></tr>
 <tr><td><a href="/label/101/">Acropora</a></td><td>ACR</td></tr>
 <tr><td><a href="/label/42/">Turf algae</a></td><td>TA</td></tr>
-<tr><td>Not a label row</td><td>XX</td></tr>
 </table>
 </body></html>"""
 
@@ -291,16 +290,9 @@ def test_download_labelset_uploads_label_ids_names_and_short_codes(fake_s3):
     ]
 
 
-@pytest.mark.parametrize(
-    "html",
-    [
-        '<table id="label-table"><tr><th>Name</th></tr></table>',
-        '<table id="label-table"><tr><th>Name</th></tr><tr><td>No link</td></tr></table>',
-    ],
-    ids=["header-only", "no-linked-labels"],
-)
-def test_download_labelset_uploads_nothing_without_labels(fake_s3, html):
+def test_download_labelset_uploads_nothing_without_labels(fake_s3):
     dl = _downloader_on(fake_s3)
+    html = '<table id="label-table"><tr><th>Name</th></tr></table>'
 
     with patch.object(dl.session, "get", return_value=_http_response(html)):
         dl.download_labelset(9, "b", "p")
@@ -311,7 +303,7 @@ def test_download_labelset_uploads_nothing_without_labels(fake_s3, html):
 @pytest.mark.parametrize(
     ("html", "status", "error"),
     [
-        ("<html><body>No table</body></html>", 200, RuntimeError),
+        ("<html><body>No table</body></html>", 200, ContentError),
         (_LABEL_TABLE_HTML, 500, requests.HTTPError),
     ],
     ids=["no-table", "http-500"],

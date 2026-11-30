@@ -5,25 +5,22 @@ from __future__ import annotations
 import getpass
 import logging
 import os
-import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, cast
-from urllib.parse import urljoin, urlparse
+from typing import Any
 
 import requests
-from bs4 import BeautifulSoup
 from tqdm.auto import tqdm
 
 from coralnet_scraper.models import DownloadResult, Failure, FailureCode
+from coralnet_scraper.parsers import parse_source_listing
 from coralnet_scraper.s3_io import key_exists, object_key_complete_marker
 
 logger = logging.getLogger(__name__)
 
 _SOURCE_LISTING_URL = "https://coralnet.ucsd.edu/source/about/"  # links every public source
 _LISTING_TIMEOUT_S = 50.0
-_SOURCE_PATH_RE = re.compile(r"/source/(\d+)/")
 CIRCUIT_BREAKER_THRESHOLD = 5  # consecutive outage failures that stop the run
 STOPPED_CIRCUIT_OPEN = "circuit_open"
 
@@ -55,18 +52,7 @@ def discover_public_source_ids(session: requests.Session) -> list[int]:
     """
     resp = session.get(_SOURCE_LISTING_URL, timeout=_LISTING_TIMEOUT_S)
     resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-    hrefs = [cast(str, a["href"]) for a in soup.find_all("a", href=True)]
-    links = sorted(
-        {
-            urljoin(_SOURCE_LISTING_URL, href)
-            for href in hrefs
-            if urlparse(urljoin(_SOURCE_LISTING_URL, href)).scheme in ("http", "https")
-        }
-    )
-    # Signed-in pages also link non-source pages under /source/, such as /source/new/.
-    matches = (_SOURCE_PATH_RE.fullmatch(urlparse(lk).path) for lk in links)
-    return sorted({int(m.group(1)) for m in matches if m})
+    return parse_source_listing(resp.text, _SOURCE_LISTING_URL)
 
 
 def load_coralnet_credentials() -> tuple[str, str]:

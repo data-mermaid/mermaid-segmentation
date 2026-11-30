@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import logging
-import re
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Any, cast
-
-from bs4 import BeautifulSoup
+from typing import Any
 
 from coralnet_scraper import s3_io
 from coralnet_scraper.errors import (
@@ -19,6 +16,7 @@ from coralnet_scraper.errors import (
     _retrying,
     _TotalChanged,
 )
+from coralnet_scraper.parsers import parse_browse_page
 from coralnet_scraper.progress import SourceProgress
 from coralnet_scraper.session import _PAGE_EXPORT_TIMEOUT, CoralNetSession, browse_page_url
 
@@ -28,8 +26,6 @@ _WALK_CHECKPOINT_EVERY_PAGES = 50  # save the walk's progress to _partial/walk.j
 _BROWSE_PROGRESS_EVERY = 10  # log walk progress every N pages
 _WALK_ATTEMPTS = 3
 _WALK_FILE = "walk.json"
-
-_IMAGE_HREF_PK = re.compile(r"/image/(\d+)(?:/|$)")
 
 
 @dataclass(frozen=True)
@@ -82,26 +78,6 @@ class _WalkProgress:
         """Return the progress saved as ``doc`` by :meth:`to_json`."""
         refs = {r["id"]: ImageRef(r["id"], r["name"], r["page"]) for r in doc["refs"]}
         return cls(refs, doc["last_page"], doc["page_size"], doc["complete"])
-
-
-def _parse_browse_thumbs(html: str) -> tuple[list[tuple[int, str]], str | None, bool]:
-    """Return a browse page's thumbnails, its "Next page" link and whether it has the export form.
-
-    Thumbnails are ``(image id, title)``. A thumbnail without an ``/image/<id>/`` link is
-    skipped; one without a title gets ``""``.
-    """
-    soup = BeautifulSoup(html, "html.parser")
-    thumbs = []
-    for wrapper in soup.find_all("span", class_="thumb_wrapper"):
-        link = wrapper.find("a")
-        match = _IMAGE_HREF_PK.search(cast(str, link.get("href", ""))) if link else None
-        if match:
-            img = wrapper.find("img")
-            thumbs.append((int(match.group(1)), cast(str, img.get("title", "")) if img else ""))
-    next_anchor = soup.find("a", title="Next page")
-    next_href = cast("str | None", next_anchor.get("href")) if next_anchor else None
-    has_form = soup.find("form", {"id": "export-annotations-prep-form"}) is not None
-    return thumbs, next_href, has_form
 
 
 def _check_walk_page(
@@ -228,14 +204,14 @@ class SourceWalker:
         while url is not None:
             response = self.auth.session.get(url, timeout=_PAGE_EXPORT_TIMEOUT)
             response.raise_for_status()
-            thumbs, next_rel, has_form = _parse_browse_thumbs(response.text)
-            if not has_form:
+            page = parse_browse_page(response.text)
+            if not page.has_export_form:
                 raise SessionExpired(
                     f"browse page {progress.last_page + 1} of source {source_id} has no export form"
                 )
-            _check_walk_page(progress, thumbs, has_next=next_rel is not None)
-            progress.add_page(thumbs)
-            url = urllib.parse.urljoin(url, next_rel) if next_rel else None
+            _check_walk_page(progress, page.thumbs, has_next=page.next_href is not None)
+            progress.add_page(page.thumbs)
+            url = urllib.parse.urljoin(url, page.next_href) if page.next_href else None
             if url is not None and progress.last_page % _WALK_CHECKPOINT_EVERY_PAGES == 0:
                 s3_io.write_json_s3(self.s3, bucket_name, key, progress.to_json())
             if progress.last_page % _BROWSE_PROGRESS_EVERY == 0:

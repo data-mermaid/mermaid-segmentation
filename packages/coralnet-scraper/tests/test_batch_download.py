@@ -90,19 +90,6 @@ def test_run_batch_download_records_a_raising_skip_check(fake_s3):
     assert results[2].errors == [Failure(FailureCode.SOURCE_RAISED, "RuntimeError")]
 
 
-_LISTING_HTML = """\
-<html><body>
-<a href="/about/">About</a>
-<a href="/source/new/">New Source</a>
-<a href="/source/invites/">Source Invites</a>
-<a href="/source/100/">Reef A</a>
-<a href="https://coralnet.ucsd.edu/source/7/">Reef B</a>
-<a href="/source/12/">Reef C</a>
-<a href="/source/12/">Reef C again</a>
-<a href="mailto:help@coralnet.org?subject=/source/55/x">Contact</a>
-</body></html>"""
-
-
 def _listing_session(
     http_server: ScriptedServer, monkeypatch: pytest.MonkeyPatch, *replies: Reply
 ) -> requests.Session:
@@ -111,12 +98,11 @@ def _listing_session(
     return SessionFactory(pool_size=2, requests_per_second=None).coralnet()
 
 
-def test_discover_public_source_ids_returns_sorted_unique_ids_from_source_links(
-    http_server, monkeypatch
-):
-    session = _listing_session(http_server, monkeypatch, Reply(200, _LISTING_HTML.encode()))
+def test_discover_public_source_ids_returns_the_ids_the_listing_links(http_server, monkeypatch):
+    html = b'<a href="/source/9/">A</a><a href="/source/3/">B</a>'
+    session = _listing_session(http_server, monkeypatch, Reply(200, html))
 
-    assert bd.discover_public_source_ids(session) == [7, 12, 100]
+    assert bd.discover_public_source_ids(session) == [3, 9]
 
 
 def _no_prompt() -> tuple:

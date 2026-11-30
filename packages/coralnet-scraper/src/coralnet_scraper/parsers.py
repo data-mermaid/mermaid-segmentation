@@ -6,9 +6,16 @@ import json
 import re
 from dataclasses import dataclass
 from typing import cast
+from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from bs4.element import Tag
+
+from coralnet_scraper.errors import ContentError
+
+IMAGE_HREF_ID = re.compile(r"/image/(\d+)(?:/|$)")
+_SOURCE_PATH_RE = re.compile(r"/source/(\d+)/")
+_EXPORT_FORM_ID = "export-annotations-prep-form"
 
 
 def parse_source_access(html: str) -> tuple[bool, str | None]:
@@ -153,8 +160,95 @@ def extract_csrf_token(html: str) -> str | None:
 def parse_export_annotations_prep_form(html: str) -> str | None:
     """Extract CSRF token from browse images export prep form."""
     soup = BeautifulSoup(html, "html.parser")
-    form = soup.find("form", {"id": "export-annotations-prep-form"})
+    form = soup.find("form", {"id": _EXPORT_FORM_ID})
     if not form:
         return None
     csrf = form.find("input", {"name": "csrfmiddlewaretoken"})
     return cast("str | None", csrf["value"]) if csrf else None
+
+
+@dataclass(frozen=True)
+class LabelsetRow:
+    """One label of a source's labelset page."""
+
+    label_id: str
+    name: str
+    short_code: str
+
+
+def parse_labelset(html: str) -> list[LabelsetRow]:
+    """Return the labels of a labelset page; rows without a label link are skipped.
+
+    Raises:
+        ContentError: If the page has no ``label-table``.
+    """
+    table = BeautifulSoup(html, "html.parser").find("table", {"id": "label-table"})
+    if table is None:
+        raise ContentError("Unable to find the label table")
+    labels = []
+    for row in table.find_all("tr")[1:]:
+        cells = row.find_all("td")
+        link = cells[0].find("a") if cells else None
+        if link and link.get("href"):
+            labels.append(
+                LabelsetRow(
+                    label_id=cast(str, link["href"]).split("/")[-2],
+                    name=link.get_text().strip(),
+                    short_code=cells[1].get_text().strip() if len(cells) > 1 else "",
+                )
+            )
+    return labels
+
+
+def parse_source_listing(html: str, base_url: str) -> list[int]:
+    """Return the sorted ids of the ``/source/<id>/`` pages the listing links, relative to ``base_url``."""
+    soup = BeautifulSoup(html, "html.parser")
+    hrefs = [cast(str, a["href"]) for a in soup.find_all("a", href=True)]
+    links = sorted(
+        {
+            urljoin(base_url, href)
+            for href in hrefs
+            if urlparse(urljoin(base_url, href)).scheme in ("http", "https")
+        }
+    )
+    # Signed-in pages also link non-source pages under /source/, such as /source/new/.
+    matches = (_SOURCE_PATH_RE.fullmatch(urlparse(lk).path) for lk in links)
+    return sorted({int(m.group(1)) for m in matches if m})
+
+
+def parse_original_image_src(html: str) -> str | None:
+    """Return the ``src`` of the original image on an image page, or None when absent."""
+    soup = BeautifulSoup(html, "html.parser")
+    originals = soup.select("div#original_image_container > img")
+    src = originals[0].attrs.get("src") if originals else None
+    return cast("str | None", src) if src else None
+
+
+@dataclass(frozen=True)
+class BrowsePage:
+    """A browse page: ``(image id, title)`` thumbnails, the Next link and the export form's presence."""
+
+    thumbs: list[tuple[int, str]]
+    next_href: str | None
+    has_export_form: bool
+
+
+def parse_browse_page(html: str) -> BrowsePage:
+    """Return a browse page's thumbnails, its "Next page" link and whether it has the export form.
+
+    A thumbnail without an ``/image/<id>/`` link is skipped; one without a title gets ``""``.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    thumbs = []
+    for wrapper in soup.find_all("span", class_="thumb_wrapper"):
+        link = wrapper.find("a")
+        match = IMAGE_HREF_ID.search(cast(str, link.get("href", ""))) if link else None
+        if match:
+            img = wrapper.find("img")
+            thumbs.append((int(match.group(1)), cast(str, img.get("title", "")) if img else ""))
+    next_anchor = soup.find("a", title="Next page")
+    return BrowsePage(
+        thumbs=thumbs,
+        next_href=cast("str | None", next_anchor.get("href")) if next_anchor else None,
+        has_export_form=soup.find("form", {"id": _EXPORT_FORM_ID}) is not None,
+    )

@@ -10,10 +10,9 @@ import time
 import urllib.parse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, cast
+from typing import Any
 
 import requests
-from bs4 import BeautifulSoup
 from PIL import Image
 
 from coralnet_scraper import s3_io
@@ -21,6 +20,7 @@ from coralnet_scraper.config import DEFAULT_PREFIX
 from coralnet_scraper.errors import ImageInvalid, UrlExpired, _retrying
 from coralnet_scraper.http import redact_url_query
 from coralnet_scraper.models import IMAGE_FAILURE_ATTR, FailureCode, ImageFailures
+from coralnet_scraper.parsers import parse_original_image_src
 from coralnet_scraper.session import _PAGE_GET_TIMEOUT, CoralNetSession
 from coralnet_scraper.walker import ImageRef
 
@@ -144,14 +144,12 @@ class ImageFetcher:
         url = urllib.parse.urljoin(self.auth.CORALNET_URL + "/", rel)
         r = session.get(url, timeout=_PAGE_GET_TIMEOUT)
         r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-        originals = soup.select("div#original_image_container > img")
-        src = originals[0].attrs.get("src") if originals else None
+        src = parse_original_image_src(r.text)
         if not src:
             raise ValueError(
                 f"CoralNet image {url}: couldn't find original image container (private source?)."
             )
-        return cast(str, src)
+        return src
 
     def download_image_to_s3(self, url: str, bucket_name: str, s3_key: str) -> int:
         """Download the original image at ``url``, validate it, and upload it to ``s3_key``.

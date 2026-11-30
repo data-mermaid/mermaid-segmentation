@@ -6,13 +6,12 @@ import importlib.metadata
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any, TypeVar, cast
+from typing import Any, TypeVar
 
 import boto3
 import pandas as pd
 import requests
 from botocore.config import Config as BotoConfig
-from bs4 import BeautifulSoup
 
 from coralnet_scraper import s3_io
 from coralnet_scraper.config import (
@@ -30,6 +29,7 @@ from coralnet_scraper.models import DownloadResult, Failure, FailureCode, ImageF
 from coralnet_scraper.parsers import (
     classifier_plot_data_from_source_html,
     parse_image_status_counts,
+    parse_labelset,
     parse_points_per_image,
     parse_source_access,
     parse_total_images_from_source_html,
@@ -206,29 +206,16 @@ class CoralNetDownloader:
         url = f"{self.auth.CORALNET_URL}/source/{source_id}/labelset/"
         response = self.session.get(url, timeout=_PAGE_GET_TIMEOUT)
         response.raise_for_status()
-        soup = BeautifulSoup(response.text, "html.parser")
-        table = soup.find("table", {"id": "label-table"})
-        if table is None:
-            raise RuntimeError("Unable to find the label table")
-        rows = table.find_all("tr")
-        if not rows or len(rows) <= 1:
-            logger.warning("No labelset rows for source %s", source_id)
-            return
-        label_ids, names, short_codes = [], [], []
-        for row in rows[1:]:
-            cells = row.find_all("td")
-            if not cells:
-                continue
-            link = cells[0].find("a")
-            if link and link.get("href"):
-                label_ids.append(cast(str, link["href"]).split("/")[-2])
-                names.append(link.get_text().strip())
-                short_codes.append(cells[1].get_text().strip() if len(cells) > 1 else "")
-        if not label_ids:
+        labels = parse_labelset(response.text)
+        if not labels:
             logger.warning("No labels found in labelset for source %s", source_id)
             return
         labelset_df = pd.DataFrame(
-            {"Label ID": label_ids, "Name": names, "Short Code": short_codes}
+            {
+                "Label ID": [label.label_id for label in labels],
+                "Name": [label.name for label in labels],
+                "Short Code": [label.short_code for label in labels],
+            }
         )
         key = s3_io.object_key_labelset_csv(s3_prefix, source_id)
         _upload_csv(self.s3, bucket_name, key, labelset_df)
