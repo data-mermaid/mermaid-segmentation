@@ -198,9 +198,7 @@ def _images_table(
 
 
 def _publishable() -> Publishable:
-    return Publishable(
-        root=Path("repo"), git=CLEAN_GIT, uv_lock_sha256=hashlib.sha256(b"lock-bytes").hexdigest()
-    )
+    return Publishable(git=CLEAN_GIT, uv_lock_sha256=hashlib.sha256(b"lock-bytes").hexdigest())
 
 
 def _upload_staged(client: FakeS3, stage_dir: Path) -> None:

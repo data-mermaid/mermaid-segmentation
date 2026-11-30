@@ -358,7 +358,6 @@ def publish_taxonomy_version(
     benthic_attributes: pa.Table | None = None,
 ) -> Pin:
     """Stage taxonomy ``mermaid-benthic`` and copy it into ``fake`` under the dataset bucket."""
-    repo = tmp_path / "repo"
     stage_dir = Path(tempfile.mkdtemp(dir=tmp_path))
     _, sha = stage_taxonomy(
         stage_dir,
@@ -379,7 +378,6 @@ def publish_taxonomy_version(
         etl_command="segdata taxonomy",
         source=SourceInfo(type="test", uri="s3://src/", revision="r1"),
         repo=Publishable(
-            root=repo,
             git=GitState(sha="abcdef1234567", dirty=False, pushed=True),
             uv_lock_sha256=hashlib.sha256(b"lock-bytes").hexdigest(),
         ),

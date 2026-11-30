@@ -132,7 +132,7 @@ class FixtureCache:
             etl_command="test",
             source=SOURCE,
             parents=parents,
-            repo=Publishable(root=self.repo_dir, git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+            repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
         )
         return Pin(name=name, version=version, manifest_sha256=sha)
 
@@ -149,7 +149,7 @@ class FixtureCache:
             etl_package="segdata-etl",
             etl_command="test",
             source=SOURCE,
-            repo=Publishable(root=self.repo_dir, git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+            repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
         )
         pin = Pin(name="mermaid-benthic", version=version, manifest_sha256=sha)
         manifest = self.cache_dir / BUCKET / "taxonomy" / pin.name / version / "manifest.json"

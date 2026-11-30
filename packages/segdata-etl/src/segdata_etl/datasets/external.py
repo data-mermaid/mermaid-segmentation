@@ -551,6 +551,7 @@ def read_external_inputs(args: argparse.Namespace, client: Any, dataset: str) ->
     """Check the tree is publishable, then read the taxonomy, ingest prefix and curated labels.
 
     Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
         PublishRefused: The git tree is dirty or unpushed, or the pinned taxonomy is not published.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)

@@ -474,9 +474,10 @@ def stage_features(
     """Stage feature set ``family`` of ``dataset`` and the ``copies.jsonl`` of its vectors.
 
     Raises:
-        PublishRefused: The set is already staged.
+        PublishRefused: The tree is dirty or unpushed, or the set is already staged.
         ManifestNotFound: No directory in ``dataset_dirs`` holds the dataset manifest.
         FeatureIndexInvalid: The index leaves images out without ``allow_missing``.
+        ObjectExists: A staged file exists with other bytes.
     """
     pin = stage_feature_set(
         stage_dir,

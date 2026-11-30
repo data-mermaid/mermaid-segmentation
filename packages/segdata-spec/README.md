@@ -79,7 +79,7 @@ Immutability:
 
 `stage.stage_feature_set(stage_dir, *, dataset_dirs, bucket, dataset, family, index, extractor, allow_missing=False, etl_package, etl_command, repo)` returns a `FeatureSetPin`. It writes `index.parquet` and then `manifest.json` to `<stage_dir>/<bucket>/datasets/<d>/<v>/features/<family>/`. `segdata promote` publishes those bytes unchanged. All checks run before the first file is written:
 
-- `repo` is a `git.Publishable`: the caller has proved the tree clean, pushed and locked. The manifest records the ETL provenance, as `stage_dataset` does.
+- `repo` is a `git.Publishable`. The stage refuses it when its git state is dirty or unpushed ([Guarantees](#guarantees)). The manifest records the ETL provenance, as `stage_dataset` does.
 - The dataset manifest is read from the first of `dataset_dirs` that holds it, else `ManifestNotFound`. It is verified against `dataset`, and `images.parquet` against the manifest. Pass the stage directory for a version staged alongside, or the cache that `sync_tables` filled for a published one.
 - `index` conforms to `FEATURE_INDEX_SCHEMA`, else `SchemaValidationError`.
 - The dataset's image store is `images/<store>/` in `bucket`, else `ValueError`.
@@ -138,10 +138,10 @@ sync(client, pins, cache_dir, bucket=bucket,
 Stage:
 
 - `stage_dataset` and `stage_taxonomy` write under `<stage_dir>/<bucket>/<key>`, the cache layout, and write nothing to S3.
-- Every file is write-once. An existing file with identical bytes counts as written, so a rerun after a partial stage adopts the tables already there; an existing file with other bytes raises `ObjectExists`.
+- Every file is write-once and created exclusively, so a concurrent writer cannot replace one. An existing file with identical bytes counts as written, so a rerun after a partial stage adopts the tables already there; an existing file with other bytes raises `ObjectExists`.
 - Table files are written first and `manifest.json` last. A version folder without a manifest is an incomplete stage.
-- The stage functions do not check the tree. They take a required keyword `repo: git.Publishable`, which `git.publishable_repo(start)` returns, or raises `PublishRefused` for a dirty tree (tracked files only), a `HEAD` that no remote branch contains, or a missing `uv.lock`. The manifest records the git SHA and the sha256 of `uv.lock` from it.
-- `stage_dataset` and `stage_taxonomy` do not refuse an already-staged version; the caller names the version and table files are write-once. `stage_feature_set` refuses a set that is already staged.
+- The stage functions take a required keyword `repo: git.Publishable`, which `git.publishable_repo(start)` returns. Before any file is written, they call `git.refuse_unpublished` on that `Publishable`'s recorded git state and raise `PublishRefused` for a dirty tree (tracked files only) or a `HEAD` that no remote branch contains. `publishable_repo` also raises it for a missing `uv.lock`. The manifest records the git SHA and the sha256 of `uv.lock` from it.
+- `stage_dataset`, `stage_taxonomy` and `stage_feature_set` raise `PublishRefused` before any file is written when the version or set directory already holds a `manifest.json` (`stage.refuse_if_staged`). A rerun after a partial stage, with tables but no manifest, still adopts the tables already there.
 - With `parents`, `stage_dataset` reads the first parent's manifest and tables from the first of `parent_dirs` that holds the manifest, checks them against the `ParentRef` and the manifest, and records the diff from that parent.
 - `stage_dataset(taxonomy=...)` records the taxonomy pin in the manifest's `taxonomy` field. Without it, `manifest.json` has no `taxonomy` key.
 - The same tables always serialize to the same bytes.
@@ -166,7 +166,7 @@ All derive from `errors.SegdataError`.
 | Class | Raised when |
 |---|---|
 | `DirtyTree` | `git.clean_git_state` finds tracked files that differ from `HEAD`, or an `inputs` path that is untracked or outside the repo. |
-| `PublishRefused` | `git.publishable_repo` finds a dirty or unpushed tree or a missing `uv.lock`, or `stage_feature_set` finds the set already staged. |
+| `PublishRefused` | `git.publishable_repo` finds a dirty or unpushed tree or a missing `uv.lock`. A stage function finds a dirty or unpushed `Publishable`, or a version or set whose directory already holds a `manifest.json`. |
 | `ObjectExists` | A write-once staged file exists with different bytes. |
 | `SchemaValidationError` | A table fails its schema, or the cross-table rules. Also a `ValueError`. |
 | `PinMismatch` | A manifest's sha256 differs from its pin, or a feature-set manifest differs from its sha256 or records another dataset manifest sha256. |

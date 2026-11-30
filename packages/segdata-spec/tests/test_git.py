@@ -16,7 +16,12 @@ from segdata_spec.git import (
 
 
 def _run(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)  # noqa: S603, S607
+    subprocess.run(  # noqa: S603
+        ["git", "-c", "commit.gpgsign=false", *args],  # noqa: S607
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+    )
 
 
 def _head(repo: Path) -> str:
@@ -111,7 +116,7 @@ def _repo_with_lock(tmp_path: Path) -> tuple[Path, str]:
     return work, hashlib.sha256(b"lock-bytes").hexdigest()
 
 
-def test_publishable_repo_returns_root_git_state_and_lock_hash_for_a_clean_pushed_repo(tmp_path):
+def test_publishable_repo_returns_git_state_and_lock_hash_for_a_clean_pushed_repo(tmp_path):
     work, lock = _repo_with_lock(tmp_path)
     nested = work / "pkg" / "src"
     nested.mkdir(parents=True)
@@ -119,7 +124,6 @@ def test_publishable_repo_returns_root_git_state_and_lock_hash_for_a_clean_pushe
     repo = publishable_repo(nested)
 
     assert isinstance(repo, Publishable)
-    assert repo.root == work
     assert (repo.git.dirty, repo.git.pushed) == (False, True)
     assert repo.git.sha == _head(work)
     assert repo.uv_lock_sha256 == lock

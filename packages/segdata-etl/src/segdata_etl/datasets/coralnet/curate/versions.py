@@ -154,6 +154,7 @@ def run(args: argparse.Namespace, *, source_client: Any) -> int:
     MERMAID LabelMapping API, whose digest and fetch time the manifest records.
 
     Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
         PublishRefused: The git tree is dirty or unpushed, or the taxonomy pin is not published
             in the bucket; nothing is staged.
         ValueError: A mapped ``benthic_attribute_id`` is absent from the pinned taxonomy;

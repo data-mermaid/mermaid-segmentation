@@ -96,7 +96,7 @@ def _stage(
 ):
     return stage_version(
         stage_dir,
-        repo=Publishable(root=repo_root, git=GIT, uv_lock_sha256="0" * 64),
+        repo=Publishable(git=GIT, uv_lock_sha256="0" * 64),
         client=client,
         dataset="ds",
         kind="points",

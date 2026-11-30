@@ -44,7 +44,7 @@ def _entry(pin: Pin, train: dict, sha: str | None = None) -> dict:
     }
 
 
-# The data section requires a taxonomy pin; training no longer opens it, so it is not cached.
+# The data section requires a taxonomy pin; training does not open it, so it is not cached.
 _TAXONOMY_PIN = {"version": "20260101-abc1234", "manifest_sha256": "0" * 64}
 
 
@@ -70,7 +70,7 @@ def _two_datasets(tmp_path: Path) -> tuple[Path, dict[str, Pin]]:
 
 
 def _config_for(
-    tmp_path: Path, cache_dir: Path, pins: dict[str, Pin], wrong_sha: frozenset[str] = frozenset()
+    tmp_path: Path, pins: dict[str, Pin], wrong_sha: frozenset[str] = frozenset()
 ) -> Path:
     entries = {
         name: _entry(pin, {"groups": "all"}, "0" * 64 if name in wrong_sha else None)
@@ -86,7 +86,7 @@ def _marker_file(cache_dir: Path, pin: Pin) -> Path:
 
 def test_synced_datasets_report_one_ok_line_each_and_exit_zero(tmp_path, capsys):
     cache_dir, pins = _two_datasets(tmp_path)
-    config = _config_for(tmp_path, cache_dir, pins)
+    config = _config_for(tmp_path, pins)
 
     code, lines = _run(config, cache_dir, capsys)
 
@@ -165,9 +165,7 @@ def _break_marker_bytes(cache_dir: Path, pin: Pin) -> bool:
 def test_a_broken_dataset_fails_while_the_good_one_is_still_checked(tmp_path, capsys, breakage):
     cache_dir, pins = _two_datasets(tmp_path)
     wrong_sha = breakage(cache_dir, pins["ds_x"])
-    config = _config_for(
-        tmp_path, cache_dir, pins, frozenset({"ds_x"}) if wrong_sha else frozenset()
-    )
+    config = _config_for(tmp_path, pins, frozenset({"ds_x"}) if wrong_sha else frozenset())
 
     code, lines = _run(config, cache_dir, capsys)
 

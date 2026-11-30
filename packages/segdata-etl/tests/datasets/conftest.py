@@ -97,7 +97,7 @@ def publish_fixture_taxonomy(client: Any, repo: Path) -> str:
         etl_package="segdata-etl",
         etl_command="segdata taxonomy",
         source=SourceInfo(type="mermaid-api", uri="https://api.test", revision="r1"),
-        repo=Publishable(root=repo, git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+        repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
     )
     root = stage_dir / DATASET_BUCKET
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
