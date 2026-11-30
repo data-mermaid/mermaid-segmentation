@@ -1,6 +1,6 @@
 # Regenerate the derived configs
 
-Three committed configs are built by scripts from `configs/data_config.yaml`, the synced data and `configs/class_to_concepts.csv`. This runbook rebuilds them after their inputs change. If you change an input and do not rebuild, the next run trains on the old values. Training refuses a label space whose dataset or taxonomy pins differ from the run's, or that lacks a label the run reads. CI checks the other inputs.
+Three committed configs are built by scripts from `configs/data_config.yaml`, the synced data and `configs/class_to_concepts.csv`. This runbook rebuilds them after their inputs change. If you change an input and do not rebuild, the next run trains on the old values. Training refuses a label space whose dataset or taxonomy pins differ from the run's, or that lacks a label the run reads. CI does not check the split files or the split selections in the data config.
 
 - [What to rebuild, and when](#what-to-rebuild-and-when)
 - [Before you start](#before-you-start)
@@ -20,7 +20,12 @@ Three committed configs are built by scripts from `configs/data_config.yaml`, th
 
 Both training configs (`configs/training_config_cbm_final.yaml` and `configs/training_config_cbm_final_hires.yaml`) point at the removal list, the source mask and `configs/label_spaces/cbm_final` (`training.label_space`).
 
-Each CSV has a `.meta.yaml` sidecar beside it. It records the inputs, the sha1 hash of the concept table (`concepts_csv_sha1`), the dataset versions and the full commit sha that built it (`git_sha`). To see whether a CSV is stale, compare its recorded inputs with the current files. A test in CI, `tests/configs/test_derived_configs.py`, checks each committed training config. For every `training.concept_removal` and `training.concept_source_mask` CSV it names, the sidecar's `concepts_csv_sha1` must match the file at that config's `training.concept_mapping_path`. A missing sidecar fails the test. For each training config that sets `training.label_space`, the test also checks that the label space's `label_keys_sha1` matches the config's label keys, that its sha1 of the concept table, removal list and source mask match the files the config names, and that its dataset and taxonomy pins equal those of `configs/data_config.yaml`.
+Each CSV has a `.meta.yaml` sidecar beside it. It records the inputs, the sha1 hash of the concept table (`concepts_csv_sha1`), the dataset versions and the full commit sha that built it (`git_sha`). To see whether a CSV is stale, compare its recorded inputs with the current files. A test in CI, `tests/configs/test_derived_configs.py`, checks every committed YAML under `configs/` that has a `training:` section. For each such config:
+
+- For every `training.concept_removal` and `training.concept_source_mask` CSV it names, the sidecar's `concepts_csv_sha1` must match the file at `training.concept_mapping_path`, and the dataset versions in the sidecar must equal the versions in `configs/data_config.yaml`. The removal list must count exactly the datasets that have a `train` selection there, and the source mask must name a dataset there that has a `train` selection. A missing sidecar fails the test.
+- For the label space of `training.label_space`, `label_keys_sha1` must match the label keys of the config. The sha1 of the concept table, removal list and source mask must match the files the config names. The dataset and taxonomy pins must equal those of `configs/data_config.yaml`.
+
+CI does not detect an edit to a split file such as `configs/splits/coralnet.csv`, or to a split selection in the data config. After such an edit, rebuild the configs that the table above lists for it.
 
 The CoralscapesV2 probe point sets are derived too. They belong to evaluation; see [Rebuild the probe point sets](evaluate-a-model.md#rebuild-the-probe-point-sets).
 
