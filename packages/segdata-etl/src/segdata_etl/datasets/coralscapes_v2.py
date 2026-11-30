@@ -14,8 +14,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from segdata_etl.common import hf_dense
-from segdata_etl.common.hf_dense import DenseSource, RowInfo
+from segdata_etl.datasets import hf_dense
+from segdata_etl.datasets.hf_dense import DenseSource, RowInfo
 
 DATASET = "coralscapes_v2"
 
