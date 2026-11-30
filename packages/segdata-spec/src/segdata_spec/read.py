@@ -12,7 +12,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from segdata_spec._marker import load_synced, marker_files
-from segdata_spec.errors import NotCached, NotSynced, PinMismatch
+from segdata_spec.errors import NotCached, NotSynced, PinMismatch, SchemaValidationError
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
     MANIFEST_NAME,
@@ -44,6 +44,7 @@ from segdata_spec.schema import (
     LABEL_COUNTS_TABLE,
     LABELS_TABLE,
     POINTS_TABLE,
+    validate_dataset_tables,
 )
 
 
@@ -162,12 +163,21 @@ def _require_marker_dir(cache_dir: Path, bucket: str, pin: Pin, resize: ResizeSp
 
 
 def _read_version(cache_dir: Path, bucket: str, pin: Pin) -> tuple[Manifest, dict[str, pa.Table]]:
-    """Return the cached manifest, re-verified against ``pin``, and the tables it lists."""
+    """Return the cached manifest, re-verified against ``pin``, and the tables it lists.
+
+    The tables are re-checked with :func:`~segdata_spec.schema.validate_dataset_tables`, so a
+    version staged before a rule existed is rejected on read.
+    """
     prefix = dataset_prefix(pin.name, pin.version)
     manifest = Manifest.model_validate_json(
         _read_pinned_manifest(cache_dir, bucket, prefix, pin.manifest_sha256)
     )
-    return manifest, _read_tables(cache_dir, bucket, prefix, manifest.files)
+    tables = _read_tables(cache_dir, bucket, prefix, manifest.files)
+    try:
+        validate_dataset_tables(manifest.kind, tables)
+    except SchemaValidationError as exc:
+        raise SchemaValidationError(f"{pin.name} {pin.version}: {exc}") from exc
+    return manifest, tables
 
 
 def _without_images(table: pa.Table, image_ids: frozenset[str]) -> pa.Table:
@@ -199,8 +209,9 @@ def open_version(
         NotCached: The manifest or a table it lists is not in the cache (also a
             ``FileNotFoundError``).
         PinMismatch: The cached manifest differs from ``pin``.
-        SchemaValidationError: With ``resize``, a point references an ``image_id`` absent from
-            ``images`` (also a ``ValueError``).
+        SchemaValidationError: The tables break a rule of
+            :func:`~segdata_spec.schema.validate_dataset_tables`, or, with ``resize``, a point
+            references an ``image_id`` absent from ``images`` (also a ``ValueError``).
     """
     marker = load_synced(_require_marker_dir(cache_dir, bucket, pin, resize))
     manifest, tables = _read_version(cache_dir, bucket, pin)
@@ -236,6 +247,8 @@ def open_tables(cache_dir: Path, bucket: str, pin: Pin) -> VersionTables:
         NotCached: The manifest or a table it lists is not in the cache (also a
             ``FileNotFoundError``).
         PinMismatch: The cached manifest differs from ``pin``.
+        SchemaValidationError: The tables break a rule of
+            :func:`~segdata_spec.schema.validate_dataset_tables` (also a ``ValueError``).
     """
     tables_dir = synced_marker_dir(cache_dir, TABLES_MARKER_ID, bucket, pin.name, pin.version)
     if not marker_files(tables_dir) and not synced_resize_ids(
