@@ -6,7 +6,6 @@ A CoralNet dataset group is ``s<source_id>``.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +13,6 @@ import pandas as pd
 import pyarrow as pa
 import yaml
 
-from segdata_spec.manifest import Pin
-from segdata_spec.read import DatasetVersion, open_version
-from segdata_spec.sync import require_published_taxonomy, sync
 from segdata_spec.taxonomy import roll_up
 
 
@@ -101,25 +97,3 @@ def read_class_subset(training_config: Path) -> set[str]:
 def file_sha256(path: Path) -> str:
     """Hex sha256 of a file's bytes."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def sync_tables(
-    client: Any,
-    pins: Mapping[str, Pin],
-    cache_dir: Path,
-    bucket: str,
-    taxonomy: Pin | None = None,
-) -> dict[str, DatasetVersion]:
-    """Sync the pinned versions' tables and the taxonomy, but no image; open the datasets.
-
-    A selection of no groups per dataset makes ``sync`` skip every image and mask.
-
-    Raises:
-        PublishRefused: ``taxonomy`` is given and its manifest is not published in ``bucket`` with
-            the pinned sha256, even when ``cache_dir`` holds it.
-    """
-    if taxonomy is not None:
-        require_published_taxonomy(client, bucket, taxonomy)
-    no_images: dict[str, list[str]] = {name: [] for name in pins}
-    sync(client, pins, cache_dir, bucket=bucket, selection=no_images, taxonomy=taxonomy)
-    return {name: open_version(cache_dir, bucket, pin) for name, pin in pins.items()}

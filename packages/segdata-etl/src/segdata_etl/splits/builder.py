@@ -42,12 +42,12 @@ from segdata_etl.splits.inputs import (
     read_class_subset,
     read_source_list,
     require_crc64nvme,
-    sync_tables,
 )
 from segdata_spec.git import GitState, clean_git_state
 from segdata_spec.manifest import Manifest, Pin
-from segdata_spec.read import open_taxonomy
+from segdata_spec.read import open_tables, open_taxonomy
 from segdata_spec.splits import read_split_file
+from segdata_spec.sync import require_published_taxonomy, sync_tables
 from segdata_spec.taxonomy import TAXONOMY_NAME, hierarchy_from_table, taxonomy_pin
 
 logger = logging.getLogger(__name__)
@@ -426,7 +426,11 @@ def run(args: argparse.Namespace, client: Any) -> int:
     """
     git = clean_git_state(Path(__file__).resolve().parent)
     datasets, taxonomy = _pins(args)
-    versions = sync_tables(client, datasets, args.cache_dir, args.bucket, taxonomy)
+    require_published_taxonomy(client, args.bucket, taxonomy)
+    sync_tables(client, datasets, args.cache_dir, bucket=args.bucket, taxonomy=taxonomy)
+    versions = {
+        name: open_tables(args.cache_dir, args.bucket, pin) for name, pin in datasets.items()
+    }
     curated = versions[DATASET]
     require_raw_parent(curated.manifest, datasets[RAW_DATASET])
     tax = open_taxonomy(args.cache_dir, args.bucket, taxonomy)
