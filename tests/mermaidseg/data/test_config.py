@@ -94,6 +94,21 @@ def test_split_files_map_datasets_that_have_one_to_repo_root_paths(tmp_path: Pat
     assert sync_plan(cfg, tmp_path).split_files == {"with": tmp_path / "splits/coralnet.csv"}
 
 
+def test_data_section_split_files_lists_the_entries_that_have_one_under_the_root(
+    tmp_path: Path,
+) -> None:
+    section = DataSection.model_validate(
+        {
+            "taxonomy": TAXONOMY,
+            "datasets": {
+                "without": _entry(train={"groups": "all"}),
+                "with": _entry(split_file="splits/coralnet.csv", train={"groups": "all"}),
+            },
+        }
+    )
+    assert section.split_files(tmp_path) == (tmp_path / "splits/coralnet.csv",)
+
+
 @pytest.mark.parametrize(
     "entry",
     [

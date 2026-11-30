@@ -75,11 +75,17 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     split: Split = args.split
 
+    section = DataSection.model_validate(load_section(args.data_config, "data"))
     git = clean_git_state(
-        Path(__file__).resolve().parent, inputs=(args.data_config, args.schema_config)
+        Path(__file__).resolve().parent,
+        inputs=(
+            args.data_config,
+            args.schema_config,
+            args.concepts,
+            *section.split_files(REPO_ROOT),
+        ),
     )
 
-    section = DataSection.model_validate(load_section(args.data_config, "data"))
     annotations, dataset_version = section_point_annotations(
         section, args.cache_dir, split, DATASET
     )

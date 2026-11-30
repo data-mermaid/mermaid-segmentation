@@ -113,6 +113,13 @@ def _inputs(tmp_path: Path, labels: list[dict[str, Any]], *, train: bool = True)
     }
 
 
+def _write_sidecars(inputs: dict[str, Any], *csvs: Path, sha1: str | None = None) -> None:
+    """Write each CSV's sidecar recording ``sha1``, by default the concept table's."""
+    recorded = sha1 or hashlib.sha1(inputs["concepts"].read_bytes()).hexdigest()
+    for csv in csvs:
+        meta_path(csv).write_text(yaml.safe_dump({"concepts_csv_sha1": recorded}))
+
+
 def _run(inputs: dict[str, Any], out: Path, *extra: str) -> None:
     script.main(
         [
@@ -260,12 +267,32 @@ def test_a_dirty_tree_refuses_before_any_output_is_written(tmp_path, monkeypatch
     assert not out.exists()
 
 
+@pytest.mark.parametrize("stale", ["removal", "mask"])
+def test_a_sidecar_built_from_another_concept_table_refuses_and_writes_nothing(tmp_path, stale):
+    inputs = _inputs(tmp_path, _LABELS)
+    removal, mask = tmp_path / "removal.csv", tmp_path / "mask.csv"
+    removal.write_text("concept\n")
+    mask.write_text("source_id,concept\n")
+    _write_sidecars(inputs, removal, mask)
+    stale_csv = {"removal": removal, "mask": mask}[stale]
+    _write_sidecars(inputs, stale_csv, sha1="0" * 40)
+    training = yaml.safe_load(inputs["training_config"].read_text())
+    training["training"].update(concept_removal=str(removal), concept_source_mask=str(mask))
+    inputs["training_config"].write_text(yaml.safe_dump(training))
+    out = tmp_path / "space"
+
+    with pytest.raises(ValueError, match=rf"{stale_csv}.*{'0' * 40}"):
+        _run(inputs, out)
+
+    assert not out.exists()
+
+
 def test_the_inputs_the_meta_pins_must_be_tracked_files(tmp_path, clean_tree):
     inputs = _inputs(tmp_path, _LABELS)
     removal, mask = tmp_path / "removal.csv", tmp_path / "mask.csv"
     removal.write_text("concept\n")
-    meta_path(removal).write_text("{}\n")
     mask.write_text("source_id,concept\n")
+    _write_sidecars(inputs, removal, mask)
     training = yaml.safe_load(inputs["training_config"].read_text())
     training["training"].update(concept_removal=str(removal), concept_source_mask=str(mask))
     inputs["training_config"].write_text(yaml.safe_dump(training))
@@ -284,6 +311,8 @@ def test_the_inputs_the_meta_pins_must_be_tracked_files(tmp_path, clean_tree):
         acknowledged,
         removal,
         mask,
+        meta_path(removal),
+        meta_path(mask),
     }
 
 
