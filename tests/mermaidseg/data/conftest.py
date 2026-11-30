@@ -6,7 +6,7 @@ import hashlib
 import io
 import tempfile
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,9 +20,7 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from segdata_spec import DATASET_BUCKET
-from segdata_spec._marker import SyncMarker, dump_marker
 from segdata_spec.git import GitState, Publishable
-from segdata_spec.layout import resize_id, synced_marker_dir
 from segdata_spec.manifest import (
     EtlInfo,
     FileEntry,
@@ -35,7 +33,6 @@ from segdata_spec.manifest import (
     manifest_sha256,
 )
 from segdata_spec.read import DatasetVersion, open_version
-from segdata_spec.resize import ResizeSpec
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
     LABEL_COUNTS_SCHEMA,
@@ -45,6 +42,7 @@ from segdata_spec.schema import (
     validate_dataset_tables,
 )
 from segdata_spec.stage import stage_taxonomy
+from segdata_spec.sync import write_sync_marker
 
 BUCKET = DATASET_BUCKET
 IMAGE_BUCKET = "img-bucket"
@@ -186,6 +184,7 @@ def write_version(
     label_counts: Sequence[tuple[str, int, int]] | None = None,
     name: str = "ds",
     version: str = VERSION,
+    groups: Collection[str] | None = None,
 ) -> tuple[Path, str, Pin]:
     """Write a dataset version into ``<tmp_path>/cache`` and return what ``open_version`` takes.
 
@@ -199,6 +198,7 @@ def write_version(
         label_counts: ``(image_id, label_id, n)`` rows; derived from the points or masks if omitted.
         name: Dataset name.
         version: Version string.
+        groups: Groups the sync marker records as synced; None marks every group.
 
     Returns:
         ``(cache_dir, bucket, pin)``.
@@ -255,17 +255,8 @@ def write_version(
     data = dump_manifest(manifest)
     (prefix / "manifest.json").write_bytes(data)
     pin = Pin(name=name, version=version, manifest_sha256=manifest_sha256(data))
-    write_sync_marker(cache_dir, BUCKET, pin)
+    write_sync_marker(cache_dir, BUCKET, pin, None, groups)
     return cache_dir, BUCKET, pin
-
-
-def write_sync_marker(
-    cache_dir: Path, bucket: str, pin: Pin, resize: ResizeSpec | None = None
-) -> None:
-    """Mark a hand-written cache version as synced with every group, as ``sync`` would."""
-    directory = synced_marker_dir(cache_dir, resize_id(resize), bucket, pin.name, pin.version)
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "marker.json").write_bytes(dump_marker(SyncMarker(resize, None)))
 
 
 def open_written(tmp_path: Path, **kwargs: Any) -> DatasetVersion:

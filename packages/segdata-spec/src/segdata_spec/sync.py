@@ -447,23 +447,32 @@ def _dataset_result(
     )
 
 
-def _write_marker(
+def write_sync_marker(
     cache_dir: Path,
     bucket: str,
     pin: Pin,
-    spec: ResizeSpec | None,
+    resize: ResizeSpec | None,
     groups: Collection[str] | None,
-    marker_id: str | None = None,
+    *,
+    namespace: str | None = None,
     skipped: frozenset[str] = frozenset(),
-) -> None:
-    """Write this sync's own marker file; markers are never read or rewritten here.
+) -> Path:
+    """Write a new sync marker file for ``pin`` into the cache; existing markers are untouched.
 
-    ``marker_id`` names the marker namespace; it defaults to the resize id of ``spec``.
+    The marker records ``resize``, the synced ``groups`` (None means all groups) and the
+    ``skipped`` image ids. ``namespace`` names the marker namespace and defaults to the
+    resize id of ``resize``.
+
+    Returns:
+        The path of the marker file written.
     """
-    namespace = marker_id or resize_id(spec)
-    directory = synced_marker_dir(cache_dir, namespace, bucket, pin.name, pin.version)
-    marker = SyncMarker(spec, None if groups is None else frozenset(groups), skipped)
-    _write_atomic(new_marker_path(directory), dump_marker(marker))
+    directory = synced_marker_dir(
+        cache_dir, namespace or resize_id(resize), bucket, pin.name, pin.version
+    )
+    marker = SyncMarker(resize, None if groups is None else frozenset(groups), skipped)
+    path = new_marker_path(directory)
+    _write_atomic(path, dump_marker(marker))
+    return path
 
 
 def _fetch_manifest(client: Any, cache_dir: Path, bucket: str, prefix: str, pin: Pin) -> bytes:
@@ -607,7 +616,7 @@ def sync_tables(
     _run_check_split(images, check_split)
     results: dict[str, DatasetSyncResult] = {}
     for name, pin in pins.items():
-        _write_marker(cache_dir, bucket, pin, None, (), TABLES_MARKER_ID)
+        write_sync_marker(cache_dir, bucket, pin, None, (), namespace=TABLES_MARKER_ID)
         results[name] = _dataset_result(pin, None)
     return SyncResult(datasets=results, taxonomy=taxonomy)
 
@@ -682,7 +691,7 @@ def sync(
             resize.get(name),
             workers,
         )
-        _write_marker(
+        write_sync_marker(
             cache_dir, bucket, pin, resize.get(name), selection.get(name), skipped=skipped
         )
         results[name] = _dataset_result(pin, resize.get(name), skipped)

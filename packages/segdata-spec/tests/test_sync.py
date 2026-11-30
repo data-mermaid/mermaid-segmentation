@@ -39,8 +39,9 @@ from segdata_spec.errors import (
     ManifestNotFound,
     PinMismatch,
 )
-from segdata_spec.layout import taxonomy_prefix
+from segdata_spec.layout import resize_id, synced_marker_dir, synced_resize_ids, taxonomy_prefix
 from segdata_spec.manifest import Pin
+from segdata_spec.read import open_version
 from segdata_spec.resize import ResizeSpec
 from segdata_spec.sync import (
     _IN_FLIGHT_PER_WORKER,
@@ -49,6 +50,7 @@ from segdata_spec.sync import (
     sync,
     sync_feature_set,
     sync_tables,
+    write_sync_marker,
 )
 
 PREFIX = f"datasets/ds/{VERSION}/"
@@ -728,3 +730,22 @@ def test_sync_feature_set_refuses_a_tampered_index_before_any_feature(fake_s3, t
         sync_feature_set(fake_s3, fpin, cache, bucket=BUCKET)
 
     assert _feature_gets(fake_s3) == []
+
+
+@pytest.mark.parametrize(
+    ("namespace", "resize_ids"),
+    [(None, ["original"]), ("tables", [])],
+    ids=["resize-namespace", "tables-namespace"],
+)
+def test_write_sync_marker_returns_the_marker_it_wrote(fake_s3, pin, cache, namespace, resize_ids):
+    sync_tables(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
+
+    path = write_sync_marker(cache, BUCKET, pin, None, {"a"}, namespace=namespace)
+
+    directory = synced_marker_dir(cache, namespace or resize_id(None), BUCKET, "ds", VERSION)
+    assert path.parent == directory
+    assert path.suffix == ".json"
+    assert path.is_file()
+    assert synced_resize_ids(cache, BUCKET, "ds", VERSION) == resize_ids
+    if namespace is None:
+        assert open_version(cache, BUCKET, pin).synced_groups == frozenset({"a"})
