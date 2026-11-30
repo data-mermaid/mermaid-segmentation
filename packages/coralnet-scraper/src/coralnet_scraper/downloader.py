@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import boto3
 import pandas as pd
@@ -25,7 +26,7 @@ from coralnet_scraper.config import (
 from coralnet_scraper.errors import ExportEmpty, WalkCountMismatch
 from coralnet_scraper.exporter import AnnotationExporter, _upload_csv
 from coralnet_scraper.images import ImageFetcher
-from coralnet_scraper.models import DownloadResult, ImageFailures
+from coralnet_scraper.models import DownloadResult, Failure, FailureCode, ImageFailures
 from coralnet_scraper.parsers import (
     classifier_plot_data_from_source_html,
     parse_image_status_counts,
@@ -44,6 +45,8 @@ _SOURCE_INACCESSIBLE_STATUS = 404  # a missing source overview; a 403 is a block
 _STATE_FILE = "state.json"
 _SCRAPER_VERSION = importlib.metadata.version("coralnet-scraper")
 
+_T = TypeVar("_T")
+
 
 def _image_list_frame(refs: list[ImageRef]) -> pd.DataFrame:
     """Return the ``image_list.csv`` frame of the walk; ``Image URL`` stays empty."""
@@ -54,18 +57,6 @@ def _image_list_frame(refs: list[ImageRef]) -> pd.DataFrame:
             "Image URL": pd.NA,
         }
     )
-
-
-def _image_failure_codes(failures: ImageFailures) -> list[str]:
-    """Return the error codes of a source's image failures."""
-    codes = []
-    if failures.missing_url > 0:
-        codes.append("images_missing_url")
-    if failures.upload_failed > 0:
-        codes.append("images_upload_failed")
-    if failures.skipped > 0:
-        codes.append("images_outage")
-    return codes
 
 
 class CoralNetDownloader:
@@ -164,7 +155,7 @@ class CoralNetDownloader:
         s3_prefix: str = DEFAULT_PREFIX,
         *,
         overview_html: str | None = None,
-    ) -> tuple[bool, int]:
+    ) -> None:
         """Upload the source's classifier history as ``metadata.csv``.
 
         Args:
@@ -173,85 +164,74 @@ class CoralNetDownloader:
             s3_prefix: Destination key prefix.
             overview_html: Already-fetched overview page; fetched when ``None``.
 
-        Returns:
-            ``(ok, total_images)`` where ``total_images`` is the website image count, or 0
-            when the step fails.
+        Raises:
+            Exception: If the overview fetch, parse or upload fails.
         """
-        try:
-            html = (
-                overview_html
-                if overview_html is not None
-                else self.auth.source_overview_html(source_id)
-            )
-            total_images = parse_total_images_from_source_html(html)
-            if total_images:
-                logger.info("Total images (website): %s", total_images)
+        html = (
+            overview_html
+            if overview_html is not None
+            else self.auth.source_overview_html(source_id)
+        )
+        total_images = parse_total_images_from_source_html(html)
+        if total_images:
+            logger.info("Total images (website): %s", total_images)
 
-            classifier_data = classifier_plot_data_from_source_html(html)
-            if not classifier_data:
-                logger.warning("No classifier metadata found for source %s", source_id)
-                return True, total_images
+        classifier_data = classifier_plot_data_from_source_html(html)
+        if not classifier_data:
+            logger.warning("No classifier metadata found for source %s", source_id)
+            return
 
-            meta_df = pd.DataFrame(
-                [[pt.get(k) for k in self._META_KEYS] for pt in classifier_data],
-                columns=list(self._META_COLS),
-            )
-            key = s3_io.object_key_metadata_csv(s3_prefix, source_id)
-            _upload_csv(self.s3, bucket_name, key, meta_df)
-            logger.info("Metadata saved s3://%s/%s", bucket_name, key)
-            return True, total_images
-        except Exception:
-            logger.exception("download_metadata failed source %s", source_id)
-            return False, 0
+        meta_df = pd.DataFrame(
+            [[pt.get(k) for k in self._META_KEYS] for pt in classifier_data],
+            columns=list(self._META_COLS),
+        )
+        key = s3_io.object_key_metadata_csv(s3_prefix, source_id)
+        _upload_csv(self.s3, bucket_name, key, meta_df)
+        logger.info("Metadata saved s3://%s/%s", bucket_name, key)
 
     def download_labelset(
         self, source_id: int, bucket_name: str, s3_prefix: str = DEFAULT_PREFIX
-    ) -> bool:
-        """Upload the source's labelset as ``labelset.csv``.
+    ) -> None:
+        """Upload the source's labelset as ``labelset.csv``; a source with no labels uploads none.
 
         Args:
             source_id: CoralNet source id.
             bucket_name: Destination S3 bucket.
             s3_prefix: Destination key prefix.
 
-        Returns:
-            True on success or when the source has no labels; False on failure.
+        Raises:
+            Exception: If the page fetch fails, the page has no label table, or the upload fails.
         """
-        try:
-            url = f"{self.auth.CORALNET_URL}/source/{source_id}/labelset/"
-            response = self.session.get(url, timeout=_PAGE_GET_TIMEOUT)
-            response.raise_for_status()
-            soup = BeautifulSoup(response.text, "html.parser")
-            table = soup.find("table", {"id": "label-table"})
-            if table is None:
-                raise RuntimeError("Unable to find the label table")
-            rows = table.find_all("tr")
-            if not rows or len(rows) <= 1:
-                logger.warning("No labelset rows for source %s", source_id)
-                return True
-            label_ids, names, short_codes = [], [], []
-            for row in rows[1:]:
-                cells = row.find_all("td")
-                if not cells:
-                    continue
-                link = cells[0].find("a")
-                if link and link.get("href"):
-                    label_ids.append(cast(str, link["href"]).split("/")[-2])
-                    names.append(link.get_text().strip())
-                    short_codes.append(cells[1].get_text().strip() if len(cells) > 1 else "")
-            if not label_ids:
-                logger.warning("No labels found in labelset for source %s", source_id)
-                return True
-            labelset_df = pd.DataFrame(
-                {"Label ID": label_ids, "Name": names, "Short Code": short_codes}
-            )
-            key = s3_io.object_key_labelset_csv(s3_prefix, source_id)
-            _upload_csv(self.s3, bucket_name, key, labelset_df)
-            logger.info("Labelset saved s3://%s/%s", bucket_name, key)
-            return True
-        except Exception:
-            logger.exception("download_labelset failed source %s", source_id)
-            return False
+        url = f"{self.auth.CORALNET_URL}/source/{source_id}/labelset/"
+        response = self.session.get(url, timeout=_PAGE_GET_TIMEOUT)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        table = soup.find("table", {"id": "label-table"})
+        if table is None:
+            raise RuntimeError("Unable to find the label table")
+        rows = table.find_all("tr")
+        if not rows or len(rows) <= 1:
+            logger.warning("No labelset rows for source %s", source_id)
+            return
+        label_ids, names, short_codes = [], [], []
+        for row in rows[1:]:
+            cells = row.find_all("td")
+            if not cells:
+                continue
+            link = cells[0].find("a")
+            if link and link.get("href"):
+                label_ids.append(cast(str, link["href"]).split("/")[-2])
+                names.append(link.get_text().strip())
+                short_codes.append(cells[1].get_text().strip() if len(cells) > 1 else "")
+        if not label_ids:
+            logger.warning("No labels found in labelset for source %s", source_id)
+            return
+        labelset_df = pd.DataFrame(
+            {"Label ID": label_ids, "Name": names, "Short Code": short_codes}
+        )
+        key = s3_io.object_key_labelset_csv(s3_prefix, source_id)
+        _upload_csv(self.s3, bucket_name, key, labelset_df)
+        logger.info("Labelset saved s3://%s/%s", bucket_name, key)
 
     def _load_state(
         self, source_id: int, bucket_name: str, s3_prefix: str, total_images: int
@@ -365,22 +345,24 @@ class CoralNetDownloader:
 
         Returns:
             ``ok`` with a skip flag for a skipped source; ``ok`` for a source that passed;
-            otherwise the verification failure codes, ``overview_total_missing``, or
-            ``cannot access source <id>: <reason>`` for a private or missing source, in
+            otherwise the verification failures, ``overview_total_missing``, or
+            ``source_inaccessible`` with the reason for a private or missing source, in
             ``errors``.
         """
         overview_html = self.auth.source_overview_html(source_id)
         accessible, reason = parse_source_access(overview_html)
         if not accessible:
             logger.error("Source %s not accessible: %s", source_id, reason)
-            return DownloadResult(False, errors=[f"cannot access source {source_id}: {reason}"])
+            return DownloadResult(
+                False, errors=[Failure(FailureCode.SOURCE_INACCESSIBLE, reason or "")]
+            )
         counts = parse_image_status_counts(overview_html)
         if counts.confirmed == 0:
             logger.info("Source %s has zero confirmed images on website; skipping", source_id)
             return DownloadResult(ok=True, skipped_no_confirmed=True)
         if counts.total_images is None:
             logger.error("Source %s: overview lists no image count", source_id)
-            return DownloadResult(False, errors=["overview_total_missing"])
+            return DownloadResult(False, errors=[Failure(FailureCode.OVERVIEW_TOTAL_MISSING)])
         if counts.total_images == 0:
             logger.info("Source %s reports zero images; skipping", source_id)
             return DownloadResult(ok=True, skipped_no_images=True)
@@ -423,7 +405,7 @@ class CoralNetDownloader:
                 gets no marker and keeps ``_partial/``.
 
         Returns:
-            The outcome, with failure codes in ``errors`` and per-kind image counts in
+            The outcome, with failures in ``errors`` and per-kind image counts in
             ``image_failures``. A failed walk or annotations export ends the download, as does
             a walk whose image count differs from the overview's
             (``walk_count_mismatch:<found>!=<total>``; the next run walks again). A failed
@@ -432,24 +414,28 @@ class CoralNetDownloader:
         sid = source_id
         logger.info("Downloading CoralNet source %s", sid)
         if not self.logged_in and not self.login():
-            return DownloadResult(False, errors=["login failed"])
+            return DownloadResult(False, errors=[Failure(FailureCode.LOGIN_FAILED)])
         try:
             overview_html = self.auth.source_overview_html(sid)
         except Exception as e:  # noqa: BLE001
             response = e.response if isinstance(e, requests.HTTPError) else None
             status = response.status_code if response is not None else None
             if status == 403:
-                return DownloadResult(False, errors=["overview_forbidden"])
+                return DownloadResult(False, errors=[Failure(FailureCode.OVERVIEW_FORBIDDEN)])
             if status == _SOURCE_INACCESSIBLE_STATUS:
-                return DownloadResult(False, errors=[f"cannot access source {sid}: HTTP {status}"])
+                return DownloadResult(
+                    False, errors=[Failure(FailureCode.SOURCE_INACCESSIBLE, f"HTTP {status}")]
+                )
             return DownloadResult(
                 False,
-                errors=[f"overview fetch failed: {type(e).__name__}: {e}"],
+                errors=[Failure(FailureCode.OVERVIEW_FETCH_FAILED, f"{type(e).__name__}: {e}")],
             )
         accessible, reason = parse_source_access(overview_html)
         if not accessible:
             logger.error("Source %s not accessible: %s", sid, reason)
-            return DownloadResult(False, errors=[f"cannot access source {sid}: {reason}"])
+            return DownloadResult(
+                False, errors=[Failure(FailureCode.SOURCE_INACCESSIBLE, reason or "")]
+            )
 
         counts = parse_image_status_counts(overview_html)
         if counts.confirmed == 0:
@@ -457,7 +443,7 @@ class CoralNetDownloader:
             return DownloadResult(ok=True, skipped_no_confirmed=True)
         if counts.total_images is None:
             logger.error("Source %s: overview lists no image count", sid)
-            return DownloadResult(False, errors=["overview_total_missing"])
+            return DownloadResult(False, errors=[Failure(FailureCode.OVERVIEW_TOTAL_MISSING)])
         if counts.total_images == 0:
             logger.info("Source %s reports zero images; skipping", sid)
             return DownloadResult(ok=True, skipped_no_images=True)
@@ -478,23 +464,51 @@ class CoralNetDownloader:
         s3_prefix: str,
         overview_html: str,
         state: dict[str, Any],
-    ) -> list[str]:
-        """Run the metadata and labelset stages not yet done; return their error codes."""
+    ) -> list[Failure]:
+        """Run the metadata and labelset stages not yet done; return their failures."""
+        stages: list[tuple[str, FailureCode, Callable[[], None]]] = [
+            (
+                "metadata",
+                FailureCode.METADATA_DOWNLOAD_FAILED,
+                lambda: self.download_metadata(
+                    source_id, bucket_name, s3_prefix, overview_html=overview_html
+                ),
+            ),
+            (
+                "labelset",
+                FailureCode.LABELSET_FAILED,
+                lambda: self.download_labelset(source_id, bucket_name, s3_prefix),
+            ),
+        ]
         errs = []
-        if "metadata" not in state["stages"]:
-            ok, _ = self.download_metadata(
-                source_id, bucket_name, s3_prefix, overview_html=overview_html
-            )
-            if ok:
-                self._finish_stage(source_id, bucket_name, s3_prefix, state, "metadata")
+        for stage, code, run in stages:
+            if stage in state["stages"]:
+                continue
+            result = self._run_stage(source_id, code, run)
+            if isinstance(result, Failure):
+                errs.append(result)
             else:
-                errs.append("metadata_download_failed")
-        if "labelset" not in state["stages"]:
-            if self.download_labelset(source_id, bucket_name, s3_prefix):
-                self._finish_stage(source_id, bucket_name, s3_prefix, state, "labelset")
-            else:
-                errs.append("labelset_failed")
+                self._finish_stage(source_id, bucket_name, s3_prefix, state, stage)
         return errs
+
+    def _run_stage(self, source_id: int, code: FailureCode, run: Callable[[], _T]) -> _T | Failure:
+        """Return what ``run`` returns, or the failure it raised, logged once.
+
+        An empty export and a walk count mismatch keep their own codes; any other exception
+        becomes ``code``.
+        """
+        try:
+            return run()
+        except ExportEmpty:
+            logger.warning("Source %s: empty export", source_id)
+            return Failure(FailureCode.EXPORT_EMPTY)
+        except WalkCountMismatch as e:
+            failure = Failure(FailureCode.WALK_COUNT_MISMATCH, f"{e.found}!={e.expected}")
+            logger.error("Source %s: %s", source_id, failure)
+            return failure
+        except Exception:
+            logger.exception("Source %s: %s", source_id, code)
+            return Failure(code)
 
     def _walk_and_list(
         self,
@@ -547,41 +561,42 @@ class CoralNetDownloader:
             source_id=sid, bucket_name=bucket_name, s3_prefix=s3_prefix, total_images=total_images
         )
         errs = self._download_details(sid, bucket_name, s3_prefix, overview_html, state)
-        try:
-            refs = self._walk_and_list(sid, bucket_name, s3_prefix, state)
-        except WalkCountMismatch as e:
-            logger.error("Source %s: %s", sid, e)
-            return DownloadResult(False, errors=[*errs, str(e)])
-        except Exception:
-            logger.exception("Source %s: browse walk failed", sid)
-            return DownloadResult(False, errors=[*errs, "image_list_failed"])
+        refs = self._run_stage(
+            sid,
+            FailureCode.IMAGE_LIST_FAILED,
+            lambda: self._walk_and_list(sid, bucket_name, s3_prefix, state),
+        )
+        if isinstance(refs, Failure):
+            return DownloadResult(False, errors=[*errs, refs])
         total_images = state["total_images"]
         if "export" not in state["stages"]:
-            try:
-                exported = self.exporter.download_annotations(
+            exported = self._run_stage(
+                sid,
+                FailureCode.ANNOTATIONS_FAILED,
+                lambda: self.exporter.download_annotations(
                     sid,
                     bucket_name,
                     s3_prefix,
                     refs=refs,
                     total_images=total_images,
                     points_per_image=parse_points_per_image(overview_html),
-                )
-            except ExportEmpty:
-                return DownloadResult(False, errors=[*errs, "export_empty"])
-            if not exported:
-                return DownloadResult(False, errors=[*errs, "annotations_failed"])
+                ),
+            )
+            if isinstance(exported, Failure):
+                return DownloadResult(False, errors=[*errs, exported])
             self._finish_stage(sid, bucket_name, s3_prefix, state, "export")
         image_failures = ImageFailures()
         if "images" not in state["stages"]:
             image_failures = self.images.download_missing_images(
                 refs, sid, bucket_name, s3_prefix, pinned=self._pinned_ids(sid)
             )
-            errs += _image_failure_codes(image_failures)
+            errs += image_failures.failures()
             if image_failures == ImageFailures():
                 self._finish_stage(sid, bucket_name, s3_prefix, state, "images")
         if errs:
             return DownloadResult(ok=False, errors=errs, image_failures=image_failures)
-        errs += self._verify_and_mark(sid, bucket_name, s3_prefix, total_images, prune, dry_run)
+        failure = self._verify_and_mark(sid, bucket_name, s3_prefix, total_images, prune, dry_run)
+        errs = [failure] if failure is not None else []
         return DownloadResult(ok=not errs, errors=errs, image_failures=image_failures)
 
     def _verify_and_mark(
@@ -592,15 +607,15 @@ class CoralNetDownloader:
         total_images: int,
         prune: bool,
         dry_run: bool,
-    ) -> list[str]:
+    ) -> Failure | None:
         """Verify the source and write its marker when it passes.
 
         With ``prune`` the orphan image objects go first (only logged under ``dry_run``).
         Under ``dry_run`` a passing source gets no marker and keeps ``_partial/``.
 
         Returns:
-            ``["verification_failed"]`` after discarding ``_partial/`` when verification
-            fails, else an empty list.
+            ``verification_failed`` after discarding ``_partial/`` when verification fails,
+            else None.
         """
         verification = verify_source(
             self.s3,
@@ -625,12 +640,14 @@ class CoralNetDownloader:
             )
         if not verification.ok:
             logger.error(
-                "Source %s failed verification: %s", source_id, ", ".join(verification.failures)
+                "Source %s failed verification: %s",
+                source_id,
+                ", ".join(map(str, verification.failures)),
             )
             s3_io.delete_prefix(self.s3, bucket_name, s3_io.partial_prefix(s3_prefix, source_id))
-            return ["verification_failed"]
+            return Failure(FailureCode.VERIFICATION_FAILED)
         if dry_run:
             logger.info("Source %s verified but left unmarked because of the dry run", source_id)
-            return []
+            return None
         self._mark_complete(source_id, bucket_name, s3_prefix, verification)
-        return []
+        return None

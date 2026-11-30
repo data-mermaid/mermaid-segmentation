@@ -59,6 +59,8 @@ class WalkCountMismatch(WalkIncomplete):
     def __init__(self, found: int, expected: int) -> None:
         """Record the walked ``found`` count and the overview's ``expected`` count."""
         super().__init__(f"walk_count_mismatch:{found}!={expected}")
+        self.found = found
+        self.expected = expected
 
 
 def _is_retryable(exc: BaseException) -> bool:

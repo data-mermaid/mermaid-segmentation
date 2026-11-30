@@ -214,7 +214,7 @@ class AnnotationExporter:
         refs: list[ImageRef],
         total_images: int,
         points_per_image: int | None = None,
-    ) -> bool:
+    ) -> None:
         """Export the source's annotations and upload them as ``annotations.csv``.
 
         Does not check for an existing ``annotations.csv`` on S3. Sources above
@@ -230,66 +230,56 @@ class AnnotationExporter:
             points_per_image: The overview's points per image; with ``total_images`` it
                 sizes the bulk ``export_prep`` timeout. ``None`` uses a default.
 
-        Returns:
-            True on success; False on failure, after logging the error. The export must
-            pass :func:`decode_export_csv`, name only images of ``refs`` and have rows when
-            one of them is Confirmed; an export that does not, after the attempts of
-            :meth:`_export_validated`, uploads nothing.
+        The export must pass :func:`decode_export_csv`, name only images of ``refs`` and have
+        rows when one of them is Confirmed; an export that does not, after the attempts of
+        :meth:`_export_validated`, uploads nothing.
 
         Raises:
             ExportEmpty: The export stays header-only although an image is Confirmed.
+            Exception: Any other export or upload failure; nothing is uploaded.
         """
-        try:
-            prep_timeout = export_prep_timeout_seconds(total_images, points_per_image)
-            serve_timeout = export_serve_timeout_seconds(total_images)
-            if total_images > 1000:
-                logger.info(
-                    "Source %s: %s images x %s points; export_prep timeout=%ss serve timeout=%ss",
-                    source_id,
-                    total_images,
-                    points_per_image or _DEFAULT_POINTS_PER_IMAGE,
-                    prep_timeout,
-                    serve_timeout,
-                )
-
-            if total_images > _PAGINATED_EXPORT_THRESHOLD:
-                logger.info(
-                    "Source %s: %s images (>%s threshold), using paginated export",
-                    source_id,
-                    total_images,
-                    _PAGINATED_EXPORT_THRESHOLD,
-                )
-                return self.download_annotations_paginated(
-                    source_id, bucket_name, s3_prefix, refs=refs
-                )
-
-            if points_per_image is None:
-                logger.info(
-                    "Source %s: no points per image on the overview; assuming %s",
-                    source_id,
-                    _DEFAULT_POINTS_PER_IMAGE,
-                )
-
-            df_annotations = self._export_validated(
-                self.auth.session,
+        prep_timeout = export_prep_timeout_seconds(total_images, points_per_image)
+        serve_timeout = export_serve_timeout_seconds(total_images)
+        if total_images > 1000:
+            logger.info(
+                "Source %s: %s images x %s points; export_prep timeout=%ss serve timeout=%ss",
                 source_id,
-                browse_page_url(self.auth.CORALNET_URL, source_id, 1),
-                {"image_select_type": "all", **_EXPORT_OPTIONS},
-                _export_names(refs),
-                prep_timeout=prep_timeout,
-                serve_timeout=serve_timeout,
-                require_rows=_needs_rows(refs),
+                total_images,
+                points_per_image or _DEFAULT_POINTS_PER_IMAGE,
+                prep_timeout,
+                serve_timeout,
             )
-            key = s3_io.object_key_annotation_csv(s3_prefix, source_id)
-            _upload_csv(self.s3, bucket_name, key, df_annotations)
-            logger.info("Annotations saved s3://%s/%s", bucket_name, key)
-            return True
-        except ExportEmpty:
-            logger.warning("download_annotations: empty export for source %s", source_id)
-            raise
-        except Exception:
-            logger.exception("download_annotations failed source %s", source_id)
-            return False
+
+        if total_images > _PAGINATED_EXPORT_THRESHOLD:
+            logger.info(
+                "Source %s: %s images (>%s threshold), using paginated export",
+                source_id,
+                total_images,
+                _PAGINATED_EXPORT_THRESHOLD,
+            )
+            self.download_annotations_paginated(source_id, bucket_name, s3_prefix, refs=refs)
+            return
+
+        if points_per_image is None:
+            logger.info(
+                "Source %s: no points per image on the overview; assuming %s",
+                source_id,
+                _DEFAULT_POINTS_PER_IMAGE,
+            )
+
+        df_annotations = self._export_validated(
+            self.auth.session,
+            source_id,
+            browse_page_url(self.auth.CORALNET_URL, source_id, 1),
+            {"image_select_type": "all", **_EXPORT_OPTIONS},
+            _export_names(refs),
+            prep_timeout=prep_timeout,
+            serve_timeout=serve_timeout,
+            require_rows=_needs_rows(refs),
+        )
+        key = s3_io.object_key_annotation_csv(s3_prefix, source_id)
+        _upload_csv(self.s3, bucket_name, key, df_annotations)
+        logger.info("Annotations saved s3://%s/%s", bucket_name, key)
 
     def download_annotations_paginated(
         self,
@@ -299,7 +289,7 @@ class AnnotationExporter:
         *,
         refs: list[ImageRef],
         page_workers: int | None = None,
-    ) -> bool:
+    ) -> None:
         """Export annotations one browse page at a time for large sources.
 
         Each page covers ~20 images and returns in 2-10 seconds, avoiding the
@@ -317,45 +307,36 @@ class AnnotationExporter:
             refs: The source's images from :meth:`walk_source`, with their browse pages.
             page_workers: Concurrent page round trips; ``None`` uses ``self.export_workers``.
 
-        Returns:
-            True on success; False on failure, after logging the error. Chunks of pages
-            that finished stay on S3.
+        Chunks of pages that finished stay on S3 when the export fails.
 
         Raises:
             ExportEmpty: A page export stays header-only although an image of it is Confirmed.
+            Exception: Any other export or upload failure.
         """
-        try:
-            pages = _refs_by_page(refs)
-            saved = self._saved_chunk_pages(source_id, bucket_name, s3_prefix, pages)
-            todo = {page: page_refs for page, page_refs in pages.items() if page not in saved}
-            logger.info(
-                "source %s: paginated export of %d pages, %d already saved",
-                source_id,
-                len(pages),
-                len(pages) - len(todo),
+        pages = _refs_by_page(refs)
+        saved = self._saved_chunk_pages(source_id, bucket_name, s3_prefix, pages)
+        todo = {page: page_refs for page, page_refs in pages.items() if page not in saved}
+        logger.info(
+            "source %s: paginated export of %d pages, %d already saved",
+            source_id,
+            len(pages),
+            len(pages) - len(todo),
+        )
+        if todo:
+            workers = page_workers if page_workers is not None else self.export_workers
+            self._export_pages_parallel(
+                source_id, bucket_name, s3_prefix, todo, max(1, min(workers, len(todo)))
             )
-            if todo:
-                workers = page_workers if page_workers is not None else self.export_workers
-                self._export_pages_parallel(
-                    source_id, bucket_name, s3_prefix, todo, max(1, min(workers, len(todo)))
-                )
-            combined = self._assemble_chunks(source_id, bucket_name, s3_prefix, list(pages), saved)
-            annotations_key = s3_io.object_key_annotation_csv(s3_prefix, source_id)
-            _upload_csv(self.s3, bucket_name, annotations_key, combined)
-            logger.info(
-                "source %s: %d annotation rows saved to s3://%s/%s",
-                source_id,
-                len(combined),
-                bucket_name,
-                annotations_key,
-            )
-            return True
-        except ExportEmpty:
-            logger.warning("download_annotations_paginated: empty export for source %s", source_id)
-            raise
-        except Exception:
-            logger.exception("download_annotations_paginated failed source %s", source_id)
-            return False
+        combined = self._assemble_chunks(source_id, bucket_name, s3_prefix, list(pages), saved)
+        annotations_key = s3_io.object_key_annotation_csv(s3_prefix, source_id)
+        _upload_csv(self.s3, bucket_name, annotations_key, combined)
+        logger.info(
+            "source %s: %d annotation rows saved to s3://%s/%s",
+            source_id,
+            len(combined),
+            bucket_name,
+            annotations_key,
+        )
 
     def _saved_chunk_pages(
         self,

@@ -36,7 +36,7 @@ from coralnet_scraper import downloader as downloader_mod
 from coralnet_scraper import walker as walker_mod
 from coralnet_scraper.downloader import CoralNetDownloader
 from coralnet_scraper.errors import ExportEmpty
-from coralnet_scraper.models import ImageFailures
+from coralnet_scraper.models import Failure, FailureCode, ImageFailures
 from coralnet_scraper.pin import RawPin
 from coralnet_scraper.verify import Verification
 
@@ -47,17 +47,47 @@ def _fixture(name: str) -> str:
     return (_FIXTURES / name).read_text(encoding="utf-8")
 
 
+_OUTAGE_CODES = {
+    "login_failed",
+    "overview_forbidden",
+    "overview_fetch_failed",
+    "overview_total_missing",
+    "image_list_failed",
+    "annotations_failed",
+    "images_outage",
+}
+
+
+@pytest.mark.parametrize("code", list(FailureCode), ids=str)
+def test_failure_code_is_an_outage_only_for_the_outage_codes(code):
+    assert code.is_outage is (code.value in _OUTAGE_CODES)
+
+
 @pytest.mark.parametrize(
-    ("failures", "codes"),
+    ("failure", "text"),
     [
-        (ImageFailures(missing_url=20, skipped=5), ["images_missing_url", "images_outage"]),
-        (ImageFailures(upload_failed=1), ["images_upload_failed"]),
+        (Failure(FailureCode.LOGIN_FAILED), "login_failed"),
+        (Failure(FailureCode.WALK_COUNT_MISMATCH, "5!=6"), "walk_count_mismatch:5!=6"),
+    ],
+    ids=["code-alone", "code-and-detail"],
+)
+def test_failure_reads_as_its_code_then_its_detail(failure, text):
+    assert str(failure) == text
+
+
+@pytest.mark.parametrize(
+    ("failures", "expected"),
+    [
+        (
+            ImageFailures(missing_url=2, upload_failed=0, skipped=1),
+            [Failure(FailureCode.IMAGES_MISSING_URL), Failure(FailureCode.IMAGES_OUTAGE)],
+        ),
         (ImageFailures(), []),
     ],
-    ids=["missing-url-and-outage", "upload-failed", "none"],
+    ids=["missing-url-and-outage", "none"],
 )
-def test_image_failure_codes_name_each_kind_of_failure(failures, codes):
-    assert downloader_mod._image_failure_codes(failures) == codes
+def test_image_failures_name_one_failure_per_kind_that_occurred(failures, expected):
+    assert failures.failures() == expected
 
 
 @pytest.mark.parametrize(
@@ -91,23 +121,21 @@ def test_download_source_skips_a_source_without_confirmed_images_or_images(
 def _failing_step_downloader(
     fake_s3, **overrides
 ) -> tuple[CoralNetDownloader, dict[str, MagicMock]]:
-    """A downloader whose steps succeed except those overridden; returns it with its mocks."""
+    """A downloader whose steps succeed except those overridden; returns it with its mocks.
+
+    An override is the exception its step raises.
+    """
     dl = CoralNetDownloader("u", "p", max_workers=2, s3=fake_s3)
     dl.auth.logged_in = True
-    defaults = {
-        "download_metadata": (True, 1234),
-        "download_labelset": True,
-        "download_annotations": True,
-    }
     mocks = {
-        name: MagicMock(return_value=overrides.get(name, default))
-        for name, default in defaults.items()
+        name: MagicMock(return_value=None, side_effect=overrides.get(name))
+        for name in ("download_metadata", "download_labelset", "download_annotations")
     }
     mocks["walk_source"] = MagicMock(
-        side_effect=lambda *args, total_images: (_refs({1: [1]}), total_images)
+        side_effect=overrides.get(
+            "walk_source", lambda *args, total_images: (_refs({1: [1]}), total_images)
+        )
     )
-    if "walk_source" in overrides and isinstance(overrides["walk_source"], Exception):
-        mocks["walk_source"].side_effect = overrides["walk_source"]
     owners = {
         "download_metadata": dl,
         "download_labelset": dl,
@@ -132,7 +160,7 @@ def test_download_source_returns_login_failed_when_login_fails(fake_s3):
         res = dl.download_source(1, bucket_name="b", s3_prefix="p")
 
     assert res.ok is False
-    assert res.errors == ["login failed"]
+    assert res.errors == [Failure(FailureCode.LOGIN_FAILED)]
     dl.auth.source_overview_html.assert_not_called()  # type: ignore[attr-defined]
 
 
@@ -143,7 +171,7 @@ def test_download_source_fails_when_the_overview_has_no_image_count(fake_s3):
     res = dl.download_source(1, bucket_name="b", s3_prefix="p")
 
     assert res.ok is False
-    assert res.errors == ["overview_total_missing"]
+    assert res.errors == [Failure(FailureCode.OVERVIEW_TOTAL_MISSING)]
     mocks["download_metadata"].assert_not_called()
     assert fake_s3.objects == {}
 
@@ -151,7 +179,7 @@ def test_download_source_fails_when_the_overview_has_no_image_count(fake_s3):
 @pytest.mark.parametrize(
     ("step", "failure", "code"),
     [
-        ("download_metadata", (False, 0), "metadata_download_failed"),
+        ("download_metadata", RuntimeError("boom"), FailureCode.METADATA_DOWNLOAD_FAILED),
     ],
 )
 def test_download_source_records_a_failed_step_and_still_runs_the_rest(
@@ -161,7 +189,7 @@ def test_download_source_records_a_failed_step_and_still_runs_the_rest(
     res = dl.download_source(1, bucket_name="b", s3_prefix="p")
 
     assert res.ok is False
-    assert code in res.errors
+    assert Failure(code) in res.errors
     mocks["download_annotations"].assert_called_once()
     dl.images.download_image_to_s3.assert_called_once()  # type: ignore[attr-defined]
 
@@ -171,7 +199,7 @@ def test_download_source_stops_when_the_walk_fails(fake_s3):
     res = dl.download_source(1, bucket_name="b", s3_prefix="p")
 
     assert res.ok is False
-    assert res.errors == ["image_list_failed"]
+    assert res.errors == [Failure(FailureCode.IMAGE_LIST_FAILED)]
     mocks["download_annotations"].assert_not_called()
 
 
@@ -183,21 +211,23 @@ def test_download_source_passes_the_overview_points_per_image_to_the_export(fake
 
 
 def test_download_source_stops_after_annotations_fail(fake_s3):
-    dl, mocks = _failing_step_downloader(fake_s3, download_annotations=False)
+    dl, mocks = _failing_step_downloader(fake_s3, download_annotations=RuntimeError("boom"))
     res = dl.download_source(1, bucket_name="b", s3_prefix="p")
 
     assert res.ok is False
-    assert res.errors == ["annotations_failed"]
+    assert res.errors == [Failure(FailureCode.ANNOTATIONS_FAILED)]
     dl.images.download_image_to_s3.assert_not_called()  # type: ignore[attr-defined]
 
 
-def test_download_source_reports_an_empty_export_apart_from_a_failed_one(fake_s3):
-    dl, mocks = _failing_step_downloader(fake_s3)
-    mocks["download_annotations"].side_effect = ExportEmpty("header-only")
+def test_download_source_reports_an_empty_export_apart_from_a_failed_one(fake_s3, caplog):
+    dl, _ = _failing_step_downloader(fake_s3)
+    del dl.exporter.download_annotations  # the real export, so its own logging is counted
+    dl.exporter._export_validated = MagicMock(side_effect=ExportEmpty("header-only"))  # type: ignore[method-assign]
     res = dl.download_source(1, bucket_name="b", s3_prefix="p")
 
     assert res.ok is False
-    assert res.errors == ["export_empty"]
+    assert res.errors == [Failure(FailureCode.EXPORT_EMPTY)]
+    assert len([r for r in caplog.records if "empty export" in r.getMessage()]) == 1
     dl.images.download_image_to_s3.assert_not_called()  # type: ignore[attr-defined]
 
 
@@ -211,14 +241,11 @@ let classifierPlotData = [{'x': 1, 'y': 0.5, 'nimages': 100, 'traintime': 12, \
 
 
 def _uploaded_metadata(dl: CoralNetDownloader, fake_s3) -> pd.DataFrame:
-    result = dl.download_metadata(
-        9, "b", "p", overview_html=_overview_html(1234) + _CLASSIFIER_SCRIPT
-    )
-    assert result == (True, 1234)
+    dl.download_metadata(9, "b", "p", overview_html=_overview_html(1234) + _CLASSIFIER_SCRIPT)
     return pd.read_csv(io.BytesIO(fake_s3.objects[("b", "p/s9/metadata.csv")]))
 
 
-def test_download_metadata_uploads_classifier_history_and_returns_total(fake_s3):
+def test_download_metadata_uploads_classifier_history(fake_s3):
     df = _uploaded_metadata(_downloader_on(fake_s3), fake_s3)
 
     assert df.columns.tolist() == [
@@ -233,12 +260,11 @@ def test_download_metadata_uploads_classifier_history_and_returns_total(fake_s3)
     assert df[columns].to_numpy().tolist() == [[1, 0.5, 100, 77], [2, 0.6, 200, 88]]
 
 
-def test_download_metadata_without_classifier_data_returns_total_and_uploads_nothing(fake_s3):
+def test_download_metadata_without_classifier_data_uploads_nothing(fake_s3):
     dl = _downloader_on(fake_s3)
 
-    result = dl.download_metadata(9, "b", "p", overview_html=_overview_html(1234))
+    dl.download_metadata(9, "b", "p", overview_html=_overview_html(1234))
 
-    assert result == (True, 1234)
     assert fake_s3.objects == {}
 
 
@@ -257,9 +283,8 @@ def test_download_labelset_uploads_label_ids_names_and_short_codes(fake_s3):
     dl = _downloader_on(fake_s3)
 
     with patch.object(dl.session, "get", return_value=_http_response(_LABEL_TABLE_HTML)) as get:
-        ok = dl.download_labelset(9, "b", "p")
+        dl.download_labelset(9, "b", "p")
 
-    assert ok is True
     assert get.call_args.args == ("https://coralnet.ucsd.edu/source/9/labelset/",)
     assert fake_s3.objects[("b", "p/s9/labelset.csv")].decode().splitlines() == [
         "Label ID,Name,Short Code",
@@ -269,26 +294,41 @@ def test_download_labelset_uploads_label_ids_names_and_short_codes(fake_s3):
 
 
 @pytest.mark.parametrize(
-    ("html", "status", "expected_ok"),
+    "html",
     [
-        ("<html><body>No table</body></html>", 200, False),
-        ('<table id="label-table"><tr><th>Name</th></tr></table>', 200, True),
-        (
-            '<table id="label-table"><tr><th>Name</th></tr><tr><td>No link</td></tr></table>',
-            200,
-            True,
-        ),
-        (_LABEL_TABLE_HTML, 500, False),
+        '<table id="label-table"><tr><th>Name</th></tr></table>',
+        '<table id="label-table"><tr><th>Name</th></tr><tr><td>No link</td></tr></table>',
     ],
-    ids=["no-table", "header-only", "no-linked-labels", "http-500"],
+    ids=["header-only", "no-linked-labels"],
 )
-def test_download_labelset_uploads_nothing_without_labels(fake_s3, html, status, expected_ok):
+def test_download_labelset_uploads_nothing_without_labels(fake_s3, html):
     dl = _downloader_on(fake_s3)
 
-    with patch.object(dl.session, "get", return_value=_http_response(html, status)):
-        ok = dl.download_labelset(9, "b", "p")
+    with patch.object(dl.session, "get", return_value=_http_response(html)):
+        dl.download_labelset(9, "b", "p")
 
-    assert ok is expected_ok
+    assert fake_s3.objects == {}
+
+
+@pytest.mark.parametrize(
+    ("html", "status", "error"),
+    [
+        ("<html><body>No table</body></html>", 200, RuntimeError),
+        (_LABEL_TABLE_HTML, 500, requests.HTTPError),
+    ],
+    ids=["no-table", "http-500"],
+)
+def test_download_labelset_raises_and_uploads_nothing_when_the_page_fails(
+    fake_s3, html, status, error
+):
+    dl = _downloader_on(fake_s3)
+
+    with (
+        patch.object(dl.session, "get", return_value=_http_response(html, status)),
+        pytest.raises(error),
+    ):
+        dl.download_labelset(9, "b", "p")
+
     assert fake_s3.objects == {}
 
 
@@ -299,15 +339,17 @@ def test_an_overview_outage_fails_with_one_overview_fetch_failure(http_server, f
     res = dl.download_source(1, bucket_name="b", s3_prefix="p")
 
     assert res.ok is False
-    assert len(res.errors) == 1
-    assert res.errors[0].startswith("overview fetch failed")
+    assert [f.code for f in res.errors] == [FailureCode.OVERVIEW_FETCH_FAILED]
     assert len(http_server.requests_to("/source/1/")) == 6  # one fetch: 1 try + 5 retries
     assert fake_s3.objects == {}
 
 
 @pytest.mark.parametrize(
     ("status", "errors"),
-    [(403, ["overview_forbidden"]), (404, ["cannot access source 1: HTTP 404"])],
+    [
+        (403, [Failure(FailureCode.OVERVIEW_FORBIDDEN)]),
+        (404, [Failure(FailureCode.SOURCE_INACCESSIBLE, "HTTP 404")]),
+    ],
 )
 def test_an_overview_answering_403_or_404_fails_with_its_code_and_is_not_retried(
     http_server, fake_s3, status, errors
@@ -330,7 +372,7 @@ def test_a_permission_denied_overview_fails_without_writing(http_server, fake_s3
     res = dl.download_source(1, bucket_name="b", s3_prefix="p")
 
     assert res.ok is False
-    assert res.errors == ["cannot access source 1: Permission denied"]
+    assert res.errors == [Failure(FailureCode.SOURCE_INACCESSIBLE, "Permission denied")]
     assert fake_s3.objects == {}
 
 
@@ -391,7 +433,7 @@ def _first_run_failing_the_export(server: ScriptedServer, fake_s3, pages: list[l
     _script_source(server, pages)
     server.script(_PREP, Reply(500))
     res = _site_downloader(server, fake_s3).download_source(1, bucket_name="b", s3_prefix="p")
-    assert res.errors == ["annotations_failed"]
+    assert res.errors == [Failure(FailureCode.ANNOTATIONS_FAILED)]
     server.script(_PREP, Reply(200, b'{"session_data_timestamp": "t1"}'))
     server.received.clear()
 
@@ -429,13 +471,13 @@ def test_a_failed_verification_writes_no_marker_and_discards_partial_state(
     http_server, fake_s3, monkeypatch
 ):
     _script_source(http_server, [[1, 2]])
-    failed = Verification(failures=["image_missing:1"])
+    failed = Verification(failures=[Failure(FailureCode.IMAGE_OBJECTS_MISSING, "1")])
     monkeypatch.setattr(downloader_mod, "verify_source", lambda *a, **k: failed)
 
     res = _site_downloader(http_server, fake_s3).download_source(1, "b", "p")
 
     assert res.ok is False
-    assert res.errors == ["verification_failed"]
+    assert res.errors == [Failure(FailureCode.VERIFICATION_FAILED)]
     assert ("b", _MARKER) not in fake_s3.objects
     assert not [k for k in _keys(fake_s3) if k.startswith(_PARTIAL)]
 
@@ -449,8 +491,8 @@ def test_a_failed_image_keeps_partial_state_and_a_rerun_fetches_only_that_image(
     res = _site_downloader(http_server, fake_s3).download_source(1, "b", "p")
 
     assert res.ok is False
-    assert "images_upload_failed" in res.errors
-    assert "verification_failed" not in res.errors
+    assert Failure(FailureCode.IMAGES_UPLOAD_FAILED) in res.errors
+    assert Failure(FailureCode.VERIFICATION_FAILED) not in res.errors
     assert ("b", _MARKER) not in fake_s3.objects
     assert f"{_PARTIAL}state.json" in _keys(fake_s3)
 
@@ -472,7 +514,7 @@ def test_a_failed_labelset_writes_no_marker_even_when_the_source_verifies(http_s
 
     res = _site_downloader(http_server, fake_s3).download_source(1, "b", "p")
 
-    assert res.errors == ["labelset_failed"]
+    assert res.errors == [Failure(FailureCode.LABELSET_FAILED)]
     assert ("b", _MARKER) not in fake_s3.objects
     state = json.loads(fake_s3.objects[("b", f"{_PARTIAL}state.json")])
     assert state["stages"] == ["metadata", "walk", "export", "images"]
@@ -546,7 +588,10 @@ def test_verify_existing_writes_no_marker_for_a_source_that_fails(http_server, f
     res = _site_downloader(http_server, fake_s3).verify_existing(1, "b", "p")
 
     assert res.ok is False
-    assert res.errors == ["annotations_missing", "image_list_missing"]
+    assert res.errors == [
+        Failure(FailureCode.ANNOTATIONS_MISSING),
+        Failure(FailureCode.IMAGE_LIST_MISSING),
+    ]
     assert ("b", _MARKER) not in fake_s3.objects
 
 
@@ -578,7 +623,7 @@ def test_verify_existing_fails_a_source_whose_overview_lists_no_total(http_serve
     res = _site_downloader(http_server, fake_s3).verify_existing(1, "b", "p")
 
     assert res.ok is False
-    assert res.errors == ["overview_total_missing"]
+    assert res.errors == [Failure(FailureCode.OVERVIEW_TOTAL_MISSING)]
 
 
 def test_verify_existing_reports_a_permission_denied_source_as_inaccessible(http_server, fake_s3):
@@ -587,7 +632,7 @@ def test_verify_existing_reports_a_permission_denied_source_as_inaccessible(http
     res = _site_downloader(http_server, fake_s3).verify_existing(1, "b", "p")
 
     assert res.ok is False
-    assert res.errors == ["cannot access source 1: Permission denied"]
+    assert res.errors == [Failure(FailureCode.SOURCE_INACCESSIBLE, "Permission denied")]
     assert fake_s3.objects == {}
 
 
@@ -617,7 +662,7 @@ def test_a_walk_short_of_the_overview_total_on_every_attempt_is_walked_again_on_
 
     res = _site_downloader(http_server, fake_s3).download_source(1, "b", "p")
 
-    assert (res.ok, res.errors) == (False, ["walk_count_mismatch:2!=3"])
+    assert (res.ok, res.errors) == (False, [Failure(FailureCode.WALK_COUNT_MISMATCH, "2!=3")])
     assert http_server.requests_to(_PREP) == []
     assert len(http_server.requests_to(_page_path(1))) == walker_mod._WALK_ATTEMPTS
     assert ("b", "p/s1/image_list.csv") not in fake_s3.objects
@@ -638,7 +683,7 @@ def test_a_walk_short_of_the_overview_total_on_every_attempt_is_walked_again_on_
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_prune_deletes_nothing_when_verification_fails(http_server, fake_s3, monkeypatch, dry_run):
     _script_source(http_server, [[1]])
-    failed = Verification(failures=["image_missing:1"])
+    failed = Verification(failures=[Failure(FailureCode.IMAGE_OBJECTS_MISSING, "1")])
     monkeypatch.setattr(downloader_mod, "verify_source", lambda *a, **k: failed)
     fake_s3.put("b", "p/s1/images/99.jpg", b"OLD")
 
@@ -646,7 +691,7 @@ def test_prune_deletes_nothing_when_verification_fails(http_server, fake_s3, mon
         1, "b", "p", prune=True, dry_run=dry_run
     )
 
-    assert res.errors == ["verification_failed"]
+    assert res.errors == [Failure(FailureCode.VERIFICATION_FAILED)]
     assert ("delete", "p/s1/images/99.jpg") not in fake_s3.events
     assert ("b", "p/s1/images/99.jpg") in fake_s3.objects
     assert not [k for _, k in fake_s3.objects if k.startswith("p/s1/_partial/")]

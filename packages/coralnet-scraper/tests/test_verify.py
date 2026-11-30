@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from coralnet_scraper.models import Failure, FailureCode
 from coralnet_scraper.verify import orphan_image_keys, verify_source
 
 _LIST_KEY = "p/s1/image_list.csv"
@@ -98,7 +99,7 @@ def test_each_failure_blocks_the_source(fake_s3, store_kwargs, expected_total, f
     v = _verify(fake_s3, expected_total)
 
     assert v.ok is False
-    assert v.failures == failures
+    assert [str(f) for f in v.failures] == failures
 
 
 def test_orphan_image_keys_returns_only_numeric_ids_missing_from_the_list(fake_s3):
@@ -120,7 +121,7 @@ def test_a_zero_byte_image_object_counts_as_missing(fake_s3):
 
     v = _verify(fake_s3)
 
-    assert v.failures == ["image_objects_missing:1"]
+    assert v.failures == [Failure(FailureCode.IMAGE_OBJECTS_MISSING, "1")]
 
 
 @pytest.mark.parametrize(
@@ -172,7 +173,7 @@ def test_a_zero_byte_object_fails_even_when_pinned(fake_s3):
 
     v = _verify_pinned(fake_s3, {12})
 
-    assert v.failures == ["image_objects_missing:1"]
+    assert v.failures == [Failure(FailureCode.IMAGE_OBJECTS_MISSING, "1")]
     assert v.stats["pinned_images"] == 0
 
 

@@ -40,7 +40,7 @@ from coralnet_scraper.config import (
     get_prefix,
 )
 from coralnet_scraper.downloader import CoralNetDownloader
-from coralnet_scraper.models import DownloadResult
+from coralnet_scraper.models import IMAGE_FAILURE_ATTR, DownloadResult, Failure, FailureCode
 from coralnet_scraper.pin import RawPin, load_raw_pin
 from segdata_spec.errors import SegdataError
 
@@ -51,37 +51,30 @@ _MIN_LISTING_RATIO = 0.95  # a listing below this share of the previous one stop
 DEFAULT_BREAKER_COOLDOWN_S = 600.0  # pause after a circuit-breaker trip before probing
 _SOURCE_PREFIX = re.compile(r"/s(\d+)/$")
 
-_IMAGE_COUNT_ATTR = {
-    "images_missing_url": "missing_url",
-    "images_upload_failed": "upload_failed",
-    "images_outage": "skipped",
-}
-
 
 def _summarize_failures(results: dict[int, DownloadResult]) -> list[str]:
     """Return the failure summary lines, or an empty list when no source failed.
 
-    The first line is the number of failed sources. One line follows per error kind, kinds
-    sorted, listing the failed source ids sorted. Image kinds read
-    ``kind: 202 (14 images), 303 (2 images)``; other kinds read ``kind: [101, 404]``.
+    The first line is the number of failed sources. One line follows per failure code, codes
+    sorted, listing the failed source ids sorted. Image codes read
+    ``code: 202 (14 images), 303 (2 images)``; other codes read ``code: [101, 404]``.
     """
     failed = {sid: res for sid, res in results.items() if not res.ok}
     if not failed:
         return []
-    by_kind: dict[str, list[int]] = {}
+    by_code: dict[FailureCode, list[int]] = {}
     for sid in sorted(failed):
-        for kind in failed[sid].errors:
-            by_kind.setdefault(kind, []).append(sid)
+        for failure in failed[sid].errors:
+            by_code.setdefault(failure.code, []).append(sid)
     lines = [f"Failed to download {len(failed)} source(s)"]
-    for kind in sorted(by_kind):
-        attr = _IMAGE_COUNT_ATTR.get(kind)
-        if attr is None:
-            lines.append(f"{kind}: {by_kind[kind]}")
+    for code in sorted(by_code):
+        if code not in IMAGE_FAILURE_ATTR:
+            lines.append(f"{code}: {by_code[code]}")
             continue
         items = [
-            f"{sid} ({getattr(failed[sid].image_failures, attr)} images)" for sid in by_kind[kind]
+            f"{sid} ({failed[sid].image_failures.count(code)} images)" for sid in by_code[code]
         ]
-        lines.append(f"{kind}: {', '.join(items)}")
+        lines.append(f"{code}: {', '.join(items)}")
     return lines
 
 
@@ -116,7 +109,7 @@ def _build_run_report(
         "duration_s": round((finished_at - started_at).total_seconds(), 3),
         "transport": transport,
         "sources": {
-            str(sid): {"ok": res.ok, "errors": list(res.errors)}
+            str(sid): {"ok": res.ok, "errors": [str(f) for f in res.errors]}
             for sid, res in outcome.results.items()
         },
         "skipped": {
@@ -381,7 +374,7 @@ def _verify_existing(
     Returns:
         1 when any source fails verification, else 0. Each failure is logged as an error.
     """
-    failed: dict[int, list[str]] = {}
+    failed: dict[int, list[Failure]] = {}
     for sid in ids:
         if s3_io.key_exists(s3, bucket, s3_io.object_key_complete_marker(prefix, sid)):
             continue
@@ -389,7 +382,7 @@ def _verify_existing(
             result = downloader.verify_existing(sid, bucket, prefix)
         except Exception as e:
             logger.exception("Source %s: verification raised", sid)
-            failed[sid] = [type(e).__name__]
+            failed[sid] = [Failure(FailureCode.SOURCE_RAISED, type(e).__name__)]
             continue
         if result.skipped_no_confirmed or result.skipped_no_images:
             reason = "no confirmed images" if result.skipped_no_confirmed else "no images"
@@ -397,7 +390,7 @@ def _verify_existing(
         elif not result.ok:
             failed[sid] = result.errors
     for sid in sorted(failed):
-        logger.error("Source %s not verified: %s", sid, ", ".join(failed[sid]))
+        logger.error("Source %s not verified: %s", sid, ", ".join(map(str, failed[sid])))
     return 1 if failed else 0
 
 
