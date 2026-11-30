@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import logging
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -152,12 +150,3 @@ def add_subcommands(sub: Any) -> None:
     )
     p_raw.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
     p_raw.set_defaults(func=lambda args: _run_raw(p_raw, args))
-
-
-def configure_logging(verbose: bool) -> None:
-    """Log to stdout at INFO, or DEBUG when ``verbose``."""
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        stream=sys.stdout,
-    )
