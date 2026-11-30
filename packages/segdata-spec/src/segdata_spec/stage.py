@@ -27,7 +27,7 @@ from segdata_spec.errors import (
     SchemaValidationError,
 )
 from segdata_spec.features import check_index, extractor_identity, feature_store_name
-from segdata_spec.git import Publishable
+from segdata_spec.git import Publishable, refuse_unpublished
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
     MANIFEST_NAME,
@@ -94,28 +94,36 @@ def _file_entries(
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
-    """Write ``data`` to ``path`` through a temporary file in the same directory."""
+    """Write ``data`` to ``path`` through a temporary file in the same directory, never replacing.
+
+    Raises:
+        FileExistsError: ``path`` exists; it is left untouched.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        os.replace(tmp, path)
-    except BaseException:
+        os.link(tmp, path)
+    finally:
         Path(tmp).unlink(missing_ok=True)
-        raise
 
 
 def _write_new(path: Path, data: bytes) -> None:
     """Write ``data`` once; an existing file with identical bytes counts as already written."""
-    if path.is_file():
+    try:
+        _atomic_write(path, data)
+    except FileExistsError:
         if path.read_bytes() != data:
-            raise ObjectExists(f"{path} already exists with different bytes")
-        return
-    _atomic_write(path, data)
+            raise ObjectExists(f"{path} already exists with different bytes") from None
 
 
-def _refuse_if_staged(version_dir: Path) -> None:
+def refuse_if_staged(version_dir: Path) -> None:
+    """Refuse a version directory that already holds a manifest.
+
+    Raises:
+        PublishRefused: ``version_dir`` holds a manifest.
+    """
     if (version_dir / MANIFEST_NAME).exists():
         raise PublishRefused(f"{version_dir / MANIFEST_NAME} is already staged")
 
@@ -127,6 +135,7 @@ def _write_version(version_dir: Path, blobs: Mapping[str, bytes], manifest_bytes
 
 
 def _etl_info(package: str, command: str, repo: Publishable) -> EtlInfo:
+    refuse_unpublished(repo.git)
     return EtlInfo(
         package=package,
         command=command,
@@ -281,6 +290,7 @@ def stage_dataset(
 
     Raises:
         SchemaValidationError: A table fails its schema or the cross-table rules.
+        PublishRefused: The version is already staged, or ``repo`` is dirty or unpushed.
         ManifestNotFound: No directory in ``parent_dirs`` holds the first parent's manifest.
         PinMismatch: The first parent's manifest differs from its ``ParentRef``.
         ChecksumMismatch: A parent table differs from the parent manifest.
@@ -290,6 +300,7 @@ def stage_dataset(
     validate_dataset_tables(kind, conformed)
     blobs = {name: table_bytes(table) for name, table in conformed.items()}
     version_dir = cache_path(stage_dir, bucket, dataset_prefix(dataset, version))
+    refuse_if_staged(version_dir)
     diff = None
     if parents:
         diff = compute_diff(_parent_tables(parent_dirs, bucket, parents[0]), conformed)
@@ -332,6 +343,7 @@ def stage_taxonomy(
 
     Raises:
         SchemaValidationError: A table is missing, unknown or fails its schema.
+        PublishRefused: The version is already staged, or ``repo`` is dirty or unpushed.
         ObjectExists: A staged table already exists with different bytes; the manifest is then not written.
     """
     missing = sorted(set(TAXONOMY_TABLES) - set(tables))
@@ -340,6 +352,7 @@ def stage_taxonomy(
     conformed = _conform_all(tables, TAXONOMY_TABLES)
     blobs = {table_name: table_bytes(table) for table_name, table in conformed.items()}
     version_dir = cache_path(stage_dir, bucket, taxonomy_prefix(name, version))
+    refuse_if_staged(version_dir)
     manifest = TaxonomyManifest(
         schema_version=1,
         name=name,
@@ -382,7 +395,7 @@ def stage_feature_set(
     Raises:
         ValueError: ``extractor`` lacks an identity key, ``family`` is not a key segment, or the
             dataset's image store is not ``images/<segment>/`` in ``bucket``.
-        PublishRefused: The set's manifest is already staged.
+        PublishRefused: The set's manifest is already staged, or ``repo`` is dirty or unpushed.
         ManifestNotFound: No directory in ``dataset_dirs`` holds the dataset manifest.
         PinMismatch: The dataset manifest differs from ``dataset``.
         ChecksumMismatch: The dataset's ``images.parquet`` differs from its manifest.
@@ -410,7 +423,7 @@ def stage_feature_set(
     missing = check_index(
         conformed, set(images.column("image_id").to_pylist()), allow_missing, store, family
     )
-    _refuse_if_staged(set_dir)
+    refuse_if_staged(set_dir)
     index_bytes = table_bytes(conformed)
     set_manifest = FeatureSetManifest(
         schema_version=1,

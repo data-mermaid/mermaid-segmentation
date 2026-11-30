@@ -41,7 +41,7 @@ def stage(tmp_path: Path) -> Path:
         etl_package="segdata-etl",
         etl_command="segdata taxonomy",
         source=SourceInfo(type="test", uri="https://api.test", revision="r1"),
-        repo=Publishable(root=repo, git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+        repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
     )
     return tmp_path / "stage"
 

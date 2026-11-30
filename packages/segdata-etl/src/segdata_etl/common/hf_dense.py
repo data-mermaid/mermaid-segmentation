@@ -329,6 +329,7 @@ def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int
     ``client`` is the real S3 client; it is only read, to keep the version clear of the bucket.
 
     Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
         ValueError: No shard matches, a stray parquet sits in the shard directory, image ids
             collide, or the curated map disagrees with the vocabulary.
         ObjectConflict: A staged file exists with other bytes.

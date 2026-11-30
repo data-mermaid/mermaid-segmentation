@@ -821,6 +821,7 @@ def run_raw(args: argparse.Namespace) -> int:
     """Stage a new ``coralnet-raw`` version and its copy plan; print its version and sha256.
 
     Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
         PublishRefused: The git tree is dirty or unpushed, or ``uv.lock`` is missing.
         ValueError: ``MERMAID_CORALNET_BUCKET`` is unset.
         PinMismatch: The staged or synced parent's manifest differs from its pin.

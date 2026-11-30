@@ -433,6 +433,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     """Stage a MERMAID points dataset version and its copy plan under ``args.stage_dir``.
 
     Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
         ValueError: Only one of the parent flags is given, or a URI is not ``s3://``.
         AnnotationsChanged: The annotations parquet was replaced during the read.
         SourceChanged: A source image or vector was replaced between its HEAD and its read.

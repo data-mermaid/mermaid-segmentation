@@ -190,7 +190,7 @@ def _stage_raw(stage_dir: Path, version: str, repo: Path) -> Pin:
         etl_package="segdata-etl",
         etl_command="test",
         source=RAW_SOURCE,
-        repo=Publishable(root=repo, git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+        repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
     )
     return Pin(name="coralnet-raw", version=version, manifest_sha256=sha)
 
@@ -274,7 +274,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
         etl_package="segdata-etl",
         etl_command="test",
         source=RAW_SOURCE,
-        repo=Publishable(root=repo, git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+        repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
     )
     _upload_staged(s3, seed)
     s3.calls.clear()
