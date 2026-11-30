@@ -162,7 +162,7 @@ Sync:
 
 ## Errors
 
-Data, cache and publish problems raise a subclass of `errors.SegdataError`. A mistake in a caller's own argument raises a plain `ValueError`. A subclass that stands in for a builtin error also derives from it, so an existing `except ValueError` or `except FileNotFoundError` still catches it.
+Data, cache and publish problems raise a subclass of `errors.SegdataError`. A mistake in a caller's own argument raises a plain `ValueError`. Key and path guards, such as a key segment check or a key that would leave the cache, also raise `ValueError`, whatever the value's source, including a manifest. A subclass that stands in for a builtin error also derives from it, so an existing `except ValueError` or `except FileNotFoundError` still catches it.
 
 | Class | Raised when |
 |---|---|

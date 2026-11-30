@@ -3,7 +3,9 @@
 Data, cache and publish problems raise a :class:`SegdataError` subclass; callers catch
 :class:`SegdataError`. A subclass that replaces a built-in error also derives from it, so an
 existing ``except ValueError`` or ``except FileNotFoundError`` still catches it. A mistake in a
-caller's own argument raises a plain ``ValueError``.
+caller's own argument raises a plain ``ValueError``. Key and path guards, such as a key
+segment check or a key that would leave the cache, also raise ``ValueError``, whatever the
+value's source, including a manifest.
 """
 
 from __future__ import annotations
