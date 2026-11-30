@@ -34,6 +34,7 @@ CLASSES_CSV = "classes.csv"
 CONCEPTS_CSV = "concepts.csv"
 SOURCE_LABELS_CSV = "source_labels.csv"
 META_YAML = "label_space.meta.yaml"
+LABEL_SPACE_FILES = (CLASSES_CSV, CONCEPTS_CSV, SOURCE_LABELS_CSV, META_YAML)
 
 CLASS_COLUMNS = ["class_id", "name", "kind", "mermaid_benthic_attribute_id"]
 CONCEPT_COLUMNS = ["channel_id", "name", "rank"]
@@ -289,8 +290,13 @@ def resolve_label_space(
         The label space, with an empty ``meta``.
 
     Raises:
-        ValueError: A train group is not in its dataset.
+        ValueError: ``tables`` is empty, ``class_subset`` is unset or empty, or a train group is
+            not in its dataset.
     """
+    if not tables:
+        raise ValueError("a label space requires at least one dataset")
+    if not training_cfg.class_subset:
+        raise ValueError("a label space requires training.class_subset")
     names = sorted(dict.fromkeys(str(label).lower() for label in training_cfg.class_subset))
     class_id = {name: i for i, name in enumerate(names, start=1)}
     hierarchy = hierarchy_from_table(benthic_attributes)
@@ -328,23 +334,39 @@ def _write_tables(directory: Path, space: LabelSpace) -> None:
     space.classes.to_csv(directory / CLASSES_CSV, index=False)
     space.concepts.to_csv(directory / CONCEPTS_CSV, index=False)
     space.source_labels.to_csv(directory / SOURCE_LABELS_CSV, index=False)
-    (directory / META_YAML).write_text(yaml.safe_dump(space.meta, sort_keys=False))
+
+
+def _write_meta(directory: Path, meta: dict) -> None:
+    (directory / META_YAML).write_text(yaml.safe_dump(meta, sort_keys=False))
 
 
 def write_label_space(directory: Path, space: LabelSpace) -> None:
     """Write ``classes.csv``, ``concepts.csv``, ``source_labels.csv`` and the meta YAML.
 
-    The files are written in place, creating ``directory`` if needed. Other files of an existing
-    ``directory``, such as ``acknowledged.csv``, are left as they are. Call
+    The files are written in place, creating ``directory`` if needed. The meta YAML is removed
+    first and written last, so a killed write leaves no ``label_space.meta.yaml`` and nothing
+    reads the directory until ``scripts/build_label_space.py`` is rerun. Other files of an
+    existing ``directory``, such as ``acknowledged.csv``, are left as they are. Call
     :func:`check_label_space_tables` first; the write does not validate.
     """
     directory.mkdir(parents=True, exist_ok=True)
+    (directory / META_YAML).unlink(missing_ok=True)
     _write_tables(directory, space)
+    _write_meta(directory, space.meta)
 
 
 def _read_table(directory: Path, file: str, columns: list[str]) -> pd.DataFrame:
-    """Read one CSV with empty cells as ``''``; its integer columns become ``int64``."""
-    df = pd.read_csv(directory / file, dtype=str, keep_default_na=False)[columns]
+    """Read one CSV with empty cells as ``''``; its integer columns become ``int64``.
+
+    Raises:
+        ValueError: A column of ``columns`` is missing.
+    """
+    path = directory / file
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    missing = [c for c in columns if c not in df.columns]
+    if missing:
+        raise ValueError(f"{path} is missing columns {missing}")
+    df = df[columns]
     return df.astype(dict.fromkeys(_INT_COLUMNS[file], "int64"))
 
 
@@ -412,8 +434,16 @@ def check_label_space_tables(space: LabelSpace) -> None:
 
 
 def read_label_space_meta(directory: Path) -> dict:
-    """Read the provenance of the label space in ``directory``."""
-    return yaml.safe_load((directory / META_YAML).read_text())
+    """Read the provenance of the label space in ``directory``.
+
+    Raises:
+        ValueError: ``label_space.meta.yaml`` is not a mapping.
+    """
+    path = directory / META_YAML
+    meta = yaml.safe_load(path.read_text())
+    if not isinstance(meta, dict):
+        raise ValueError(f"{path} is not a YAML mapping")
+    return meta
 
 
 def read_label_space(directory: Path) -> LabelSpace:
@@ -423,7 +453,7 @@ def read_label_space(directory: Path) -> LabelSpace:
     :func:`check_label_space_tables`).
 
     Raises:
-        KeyError: A table misses a column.
+        ValueError: A table misses a column, or the meta YAML is not a mapping.
     """
     classes = _read_table(directory, CLASSES_CSV, CLASS_COLUMNS)
     concepts = _read_table(directory, CONCEPTS_CSV, CONCEPT_COLUMNS)

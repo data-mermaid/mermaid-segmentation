@@ -101,7 +101,7 @@ The build refuses, and writes nothing, in these cases:
 - A row of `acknowledged.csv` matches no case. This includes a row for a label that drops to background, which is never a missing-concept case. The error says `stale acknowledgement`.
 - A row of `acknowledged.csv` has a `kind` that is not a case kind, or an empty `reason`.
 
-Before it writes, the build runs `check_label_space_tables`: `class_id` is 0..n-1 and `channel_id` is 1..n in row order, each dataset of `source_labels.csv` has one version, no `(dataset, version, label_id)` repeats, and every class and concept that `source_labels.csv` names is in its table. A failed check writes nothing. The build writes the four files in place; other files in `--out`, such as `acknowledged.csv`, stay. `tests/configs/test_derived_configs.py` runs the same check on every committed label space.
+Before it writes, the build runs `check_label_space_tables`: `class_id` is 0..n-1 and `channel_id` is 1..n in row order, each dataset of `source_labels.csv` has one version, no `(dataset, version, label_id)` repeats, and every class and concept that `source_labels.csv` names is in its table. A failed check writes nothing. The build writes the four files in place; other files in `--out`, such as `acknowledged.csv`, stay. A killed write leaves no `label_space.meta.yaml`, and nothing reads the directory until you run the build again. `tests/configs/test_derived_configs.py` runs the same check on every committed label space.
 
 Commit the whole directory, `acknowledged.csv` included.
 

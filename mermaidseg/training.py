@@ -23,10 +23,7 @@ from mermaidseg.data.factory import build_datasets
 from mermaidseg.dataset_reconciliation.artifact_meta import meta_path
 from mermaidseg.dataset_reconciliation.concept_source_mask import attach_source_rows
 from mermaidseg.dataset_reconciliation.label_space import (
-    CLASSES_CSV,
-    CONCEPTS_CSV,
-    META_YAML,
-    SOURCE_LABELS_CSV,
+    LABEL_SPACE_FILES,
 )
 from mermaidseg.export import write_sidecar
 from mermaidseg.inference.bundle import sha256_file
@@ -167,13 +164,12 @@ def make_shuffled_loader(
 
 # The run's copy of its label space, inside the run directory.
 _RUN_LABEL_SPACE = "label_space"
-_LABEL_SPACE_FILES = (CLASSES_CSV, CONCEPTS_CSV, SOURCE_LABELS_CSV, META_YAML)
 _ACKNOWLEDGED_CSV = "acknowledged.csv"
 
 
 def _label_space_files(source: Path) -> list[Path]:
     """The generated files of the label space ``source``, then ``acknowledged.csv`` if present."""
-    files = [source / name for name in _LABEL_SPACE_FILES]
+    files = [source / name for name in LABEL_SPACE_FILES]
     acknowledged = source / _ACKNOWLEDGED_CSV
     return files + [acknowledged] if acknowledged.is_file() else files
 

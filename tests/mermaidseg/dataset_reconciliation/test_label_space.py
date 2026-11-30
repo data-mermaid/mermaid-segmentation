@@ -347,6 +347,31 @@ def test_a_rank_value_removed_to_not_given_leaves_that_ranks_channels_zero(
     assert source_to_concepts[1].tolist() == [2, 1, 2, 1, 2, 1, 1, 2, 2, 1, 1, 0, 0, 1, 2, 1]
 
 
+@pytest.mark.parametrize("subset", [None, []], ids=["none", "empty"])
+def test_resolve_refuses_an_unset_or_empty_class_subset(
+    tmp_path: Path, subset: list | None
+) -> None:
+    with pytest.raises(ValueError, match=r"training\.class_subset"):
+        resolve_label_space(
+            {"coralnet": _tables(tmp_path, [_label(1, "a", None)])},
+            _TAXONOMY,
+            SimpleNamespace(class_subset=subset, label_roll_up=False),
+            _schema(tmp_path),
+            train_groups={},
+        )
+
+
+def test_resolve_refuses_no_datasets(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="at least one dataset"):
+        resolve_label_space(
+            {},
+            _TAXONOMY,
+            SimpleNamespace(class_subset=["Sand"], label_roll_up=False),
+            _schema(tmp_path),
+            train_groups={},
+        )
+
+
 # ---------- write_label_space / read_label_space ----------
 
 
@@ -485,6 +510,52 @@ def test_read_label_space_meta_returns_the_meta(tmp_path: Path) -> None:
     (directory / "label_space.meta.yaml").write_text("concepts_csv_sha1: abc\nname: tiny\n")
 
     assert read_label_space_meta(directory) == {"concepts_csv_sha1": "abc", "name": "tiny"}
+
+
+def test_a_killed_write_leaves_no_meta_file_and_the_directory_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    space = _round_trip_space(tmp_path)
+    directory = tmp_path / "space"
+    write_label_space(directory, space)
+    real_to_csv = pd.DataFrame.to_csv
+    calls = []
+
+    def killed_on_third(self: pd.DataFrame, *args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 3:
+            raise OSError("killed")
+        return real_to_csv(self, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", killed_on_third)
+
+    with pytest.raises(OSError, match="killed"):
+        write_label_space(directory, space)
+
+    assert not (directory / "label_space.meta.yaml").exists()
+    with pytest.raises(FileNotFoundError):
+        read_label_space(directory)
+
+
+def test_read_label_space_meta_refuses_an_empty_file_naming_the_path(tmp_path: Path) -> None:
+    directory = tmp_path / "space"
+    directory.mkdir()
+    (directory / "label_space.meta.yaml").write_text("")
+
+    with pytest.raises(ValueError, match="label_space.meta.yaml is not a YAML mapping"):
+        read_label_space_meta(directory)
+
+
+def test_read_label_space_refuses_a_table_missing_a_column_naming_path_and_column(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "space"
+    write_label_space(directory, _round_trip_space(tmp_path))
+    classes = pd.read_csv(directory / "classes.csv").drop(columns=["kind"])
+    classes.to_csv(directory / "classes.csv", index=False)
+
+    with pytest.raises(ValueError, match=r"classes\.csv is missing columns \['kind'\]"):
+        read_label_space(directory)
 
 
 # ---------- check_label_space ----------
