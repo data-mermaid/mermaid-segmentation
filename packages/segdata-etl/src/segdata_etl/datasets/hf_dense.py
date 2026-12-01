@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import re
+import shlex
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -24,19 +25,28 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfApi, hf_hub_download
 from PIL import Image
 
+from segdata_etl.common.cli_flags import pin_command_parts, pin_flags
 from segdata_etl.common.copy_plan import ImageHeader, StagedFile, stage_bytes
+from segdata_etl.common.labels import (
+    TaxonomyNameIndex,
+    label_mapping_record,
+    load_taxonomy,
+    resolve_taxonomy_name,
+    taxonomy_name_index,
+    taxonomy_pin_from_args,
+)
 from segdata_etl.common.s3_objects import (
     EXTENSIONS,
     image_size,
     md5_hex,
     sniff_media_type,
 )
-from segdata_etl.common.stage import stage_version
+from segdata_etl.common.stage import DEFAULT_CACHE_DIR, stage_version
 from segdata_etl.label_maps.curated import curated_source, load_curated
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
-from segdata_spec.manifest import ImageStore, LabelMapping, SourceInfo
+from segdata_spec.manifest import ImageStore, SourceInfo
 from segdata_spec.s3 import crc64nvme_b64
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
@@ -92,12 +102,19 @@ class DenseSource:
         return image_prefix(self.dataset)
 
 
-def add_revision_argument(parser: argparse.ArgumentParser, source: DenseSource) -> None:
-    """Add ``--revision``, defaulting to the revision pinned in code."""
+def add_build_arguments(parser: argparse.ArgumentParser, source: DenseSource) -> None:
+    """Add ``--revision``, the required taxonomy pin and ``--cache-dir`` every dense build shares."""
     parser.add_argument(
         "--revision",
         default=source.revision,
         help="Hugging Face revision to stage (default: %(default)s)",
+    )
+    pin_flags(parser, "taxonomy-", "the mermaid-benthic taxonomy")
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=DEFAULT_CACHE_DIR,
+        help="Where the taxonomy is synced (default: %(default)s)",
     )
 
 
@@ -148,7 +165,7 @@ class MaskInvalid(ValueError):
 def label_pixel_counts(
     mask: bytes, size: tuple[int, int], vocab_ids: Collection[int]
 ) -> dict[int, int]:
-    """Count mask pixels per native label, excluding 0.
+    """Count mask pixels per native label, excluding 0; the check both dense builds share.
 
     The mask must match ``size`` (width, height), have a mode whose pixel values are label ids, and
     hold only ids in ``vocab_ids`` or 0.
@@ -160,7 +177,8 @@ def label_pixel_counts(
         decoded = Image.open(io.BytesIO(mask))
         if decoded.size != size:
             raise MaskInvalid(
-                f"mask is {decoded.size[0]}x{decoded.size[1]}, image is {size[0]}x{size[1]}"
+                f"mask size {decoded.size[0]}x{decoded.size[1]} differs from image size "
+                f"{size[0]}x{size[1]}"
             )
         if decoded.mode not in _ID_MODES:
             raise MaskInvalid(f"mask mode {decoded.mode} does not hold label ids")
@@ -229,11 +247,21 @@ def _bytes_of(cell: Mapping[str, Any] | None) -> bytes:
     return (cell or {}).get("bytes") or b""
 
 
-def labels_table(vocab: Mapping[int, str], curated: pa.Table) -> tuple[pa.Table, int]:
-    """Join the vocabulary to the curated map on ``label_id``; return the table and the mapped count.
+def _resolve_target(target: str | None, index: TaxonomyNameIndex) -> tuple[str | None, str | None]:
+    """Return the taxonomy ``(id, canonical name)`` of ``target``, or ``(None, target)`` if absent."""
+    match = resolve_taxonomy_name(target, index) if target is not None else None
+    return match if match else (None, target)
+
+
+def labels_table(vocab: Mapping[int, str], curated: pa.Table, attributes: pa.Table) -> pa.Table:
+    """Join the vocabulary to the curated map on ``label_id`` and resolve targets in the taxonomy.
+
+    A target found in ``attributes``, ignoring case, takes its canonical name and id; one not found
+    keeps the curated value with a null id.
 
     Raises:
         ValueError: A curated row names a label the vocabulary does not, or spells it differently.
+        AmbiguousTaxonomyName: A curated target matches more than one taxonomy name, ignoring case.
     """
     curated_rows = {r["label_id"]: r for r in curated.to_pylist()}
     for label_id, row in curated_rows.items():
@@ -242,22 +270,25 @@ def labels_table(vocab: Mapping[int, str], curated: pa.Table) -> tuple[pa.Table,
                 f"curated label {label_id} is named {row['name']!r}; "
                 f"the vocabulary has {vocab.get(label_id)!r}"
             )
+    index = taxonomy_name_index(attributes)
     ids = sorted(vocab)
-    targets = [
-        curated_rows[i]["mermaid_benthic_attribute"] if i in curated_rows else None for i in ids
+    resolved = [
+        _resolve_target(
+            curated_rows[i]["mermaid_benthic_attribute"] if i in curated_rows else None, index
+        )
+        for i in ids
     ]
-    table = pa.table(
+    return pa.table(
         {
             "label_id": ids,
             "name": [vocab[i] for i in ids],
-            "mermaid_benthic_attribute_id": [None] * len(ids),
-            "mermaid_benthic_attribute": targets,
+            "mermaid_benthic_attribute_id": [attr_id for attr_id, _ in resolved],
+            "mermaid_benthic_attribute": [name for _, name in resolved],
             "mermaid_growth_form": [None] * len(ids),
             "mapping_source": ["curated"] * len(ids),
         },
         schema=LABELS_SCHEMA,
     )
-    return table, sum(t is not None for t in targets)
 
 
 def label_counts_table(counts: Sequence[tuple[str, int, int]]) -> pa.Table:
@@ -273,7 +304,17 @@ def label_counts_table(counts: Sequence[tuple[str, int, int]]) -> pa.Table:
 
 
 def _command_line(source: DenseSource, args: argparse.Namespace) -> str:
-    return f"segdata build {source.dataset} --stage-dir {args.stage_dir} --revision {args.revision}"
+    parts = [
+        "segdata",
+        "build",
+        source.dataset,
+        "--stage-dir",
+        str(args.stage_dir),
+        "--revision",
+        args.revision,
+        *pin_command_parts(args, "taxonomy-"),
+    ]
+    return shlex.join(parts)
 
 
 @dataclass
@@ -332,27 +373,36 @@ def _stage_shard(
 def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int:
     """Stage a dense dataset version from ``args.revision`` under ``args.stage_dir``.
 
-    ``client`` is the real S3 client; it is only read, to keep the version clear of the bucket.
+    ``client`` is the real S3 client; it is only read, to keep the version clear of the bucket and
+    to check and sync the pinned taxonomy.
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
         ValueError: No shard matches, a stray parquet sits in the shard directory, image ids
             collide, or the curated map disagrees with the vocabulary.
+        AmbiguousTaxonomyName: A curated target matches two taxonomy names that differ only in case.
         ObjectConflict: A staged file exists with other bytes.
-        PublishRefused: The git tree is dirty or unpushed.
+        PublishRefused: The git tree is dirty or unpushed, or the pinned taxonomy is not published.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
+    pin = taxonomy_pin_from_args(args)
+    taxonomy = load_taxonomy(client, DATASET_BUCKET, pin, cache_dir=args.cache_dir)
     shards = _shards_or_raise(_list_repo_files(source.repo, args.revision), source)
     vocab_path = hf_hub_download(
         source.repo, source.vocab_file, repo_type="dataset", revision=args.revision
     )
     vocab = source.parse_vocab(Path(vocab_path).read_bytes())
-    labels, n_mapped = labels_table(vocab, load_curated(source.dataset, root=CURATED_ROOT))
+    labels = labels_table(
+        vocab,
+        load_curated(source.dataset, key="label_id", root=CURATED_ROOT),
+        taxonomy.benthic_attributes,
+    )
     ids = source.assign_ids(read_infos(source, shards, args.revision))
     out = _Staged()
     for name, split in shards:
         local = hf_hub_download(source.repo, name, repo_type="dataset", revision=args.revision)
         _stage_shard(source, args.stage_dir, local, split, ids, vocab.keys(), out)
+    mapping_file = curated_source(source.dataset, root=CURATED_ROOT)
     dropped = {"image_unreadable_header": out.unreadable, "mask_invalid": out.mask_invalid}
     stage_version(
         args.stage_dir,
@@ -374,12 +424,10 @@ def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int
             citation=source.citation,
             license=source.license,
         ),
-        label_mapping=LabelMapping(
-            source="curated",
-            sha256=curated_source(source.dataset, root=CURATED_ROOT).sha256,
-            n_labels=len(vocab),
-            n_mapped=n_mapped,
+        label_mapping=label_mapping_record(
+            labels, sha256=mapping_file.sha256, path=mapping_file.path, git_sha=repo.git.sha
         ),
+        taxonomy=pin,
         dropped=dropped,
         uploads=out.files,
     )

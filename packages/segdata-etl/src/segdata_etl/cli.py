@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sys
 from collections.abc import Sequence
 from dataclasses import fields
 from pathlib import Path
@@ -44,8 +45,9 @@ from .splits.builder import SplitParams
 DEFAULT_WORKERS = 16
 WORKDIR_ROOT = Path("outputs") / "external-datasets"
 
-# Each dataset module exports ``add_arguments(parser, *, workdir)`` and ``run(args, client) -> int``; its
-# module name is the subcommand. Adding a dataset is one entry here.
+# Each ingest module exports ``add_arguments(parser, *, workdir)`` and ``run(args, client) -> int``; its
+# module name is the ``segdata ingest`` subcommand. A new ingest dataset needs an entry here and, when
+# it has a versioned build, one in _EXTERNAL_BUILDS.
 DATASET_MODULES: tuple[ModuleType, ...] = (
     catlin_seaview,
     moorea_labeled_corals,
@@ -54,7 +56,7 @@ DATASET_MODULES: tuple[ModuleType, ...] = (
 )
 
 # Uniform-format builds stage a version under ``--stage-dir``; each module has the same contract as
-# DATASET_MODULES. Adding one is one entry here.
+# DATASET_MODULES, and its module name is the ``segdata build`` subcommand. Adding one is one entry here.
 UNIFORM_MODULES: tuple[ModuleType, ...] = (mermaid, coralscapes_v2, ucsd_mosaics)
 
 
@@ -294,6 +296,15 @@ def build_parser(
     return parser
 
 
+def _configure_logging(verbose: bool) -> None:
+    """Log to stderr so stdout carries only the machine-readable report lines."""
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse ``argv`` and run the chosen CoralNet stage or external dataset pipeline.
 
@@ -301,13 +312,9 @@ def main(argv: list[str] | None = None) -> int:
         The exit code of the chosen pipeline.
     """
     args = build_parser().parse_args(argv)
+    _configure_logging(getattr(args, "verbose", False))
     if hasattr(args, "func"):
-        coralnet_commands.configure_logging(args.verbose)
         return int(args.func(args))
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
     return int(args.run(args, _client_for(args)))
 
 

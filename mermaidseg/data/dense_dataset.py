@@ -17,9 +17,10 @@ from segdata_spec.read import DatasetVersion
 def build_lut(label_ids: Iterable[int], max_label_id: int, offset: int) -> NDArray[np.int32]:
     """Return an int32 table mapping each native ``label_id`` in ``label_ids`` to ``offset + id``.
 
-    0, and an id up to ``max_label_id`` that is not in ``label_ids``, map to 0.
+    0 maps to 0, and an id up to ``max_label_id`` that is not in ``label_ids`` maps to -1.
     """
-    lut = np.zeros(max_label_id + 1, dtype=np.int32)
+    lut = np.full(max_label_id + 1, -1, dtype=np.int32)
+    lut[0] = 0
     for label_id in label_ids:
         lut[label_id] = offset + label_id
     return lut
@@ -56,5 +57,13 @@ class DenseDataset(VersionDataset):
         return [self.version.image_path(row), self.version.mask_path(row)]
 
     def _read_mask(self, row: Mapping[str, Any], image_shape: tuple[int, int]) -> NDArray[np.int32]:
-        native = read_label_mask(self.version.mask_path(row), len(self._lut))
-        return self._lut[native]
+        path = self.version.mask_path(row)
+        native = read_label_mask(path, len(self._lut))
+        mapped = self._lut[native]
+        unknown = mapped < 0
+        if unknown.any():
+            bad = [int(v) for v in np.unique(native[unknown])[:10]]
+            raise ValueError(
+                f"mask {path} has label_ids {bad} that are not label_ids of labels.parquet"
+            )
+        return mapped

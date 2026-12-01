@@ -11,6 +11,7 @@ from segdata_etl.common.s3_objects import (
     make_s3_client,
     put_new,
     sniff_media_type,
+    split_s3_uri,
 )
 
 from .conftest import jpeg_bytes, png_bytes
@@ -19,6 +20,25 @@ SRC = "src-bucket"
 DST = "dst-bucket"
 SRC_KEY = "raw/a.jpg"
 DST_KEY = "datasets/ds/v1/images/a.jpg"
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("s3://b/k", ("b", "k")),
+        ("S3://b/k", ("b", "k")),
+        ("s3://b//k", ("b", "k")),
+        ("s3://b/k/x.parquet", ("b", "k/x.parquet")),
+    ],
+)
+def test_split_s3_uri_returns_bucket_and_key(uri, expected):
+    assert split_s3_uri(uri) == expected
+
+
+@pytest.mark.parametrize("uri", ["s3://b", "s3://b/", "http://b/k"])
+def test_split_s3_uri_rejects_a_uri_without_an_s3_bucket_and_key(uri):
+    with pytest.raises(ValueError, match="not an s3:// object URI"):
+        split_s3_uri(uri)
 
 
 @pytest.mark.parametrize(

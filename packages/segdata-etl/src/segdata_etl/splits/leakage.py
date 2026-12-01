@@ -14,9 +14,11 @@ from typing import Any
 
 import pandas as pd
 
-from segdata_etl.splits.inputs import require_crc64nvme, sync_tables
+from segdata_etl.splits.inputs import require_crc64nvme
 from segdata_spec.manifest import Pin
+from segdata_spec.read import open_tables
 from segdata_spec.splits import read_split_file
+from segdata_spec.sync import sync_tables
 
 DATASET = "coralnet"
 IMAGE_KEY = ["crc64nvme", "size"]
@@ -144,7 +146,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
     """
     split_table = read_split_file(args.split_file).to_pandas()
     pin = Pin(name=DATASET, version=args.version, manifest_sha256=args.manifest_sha256)
-    version = sync_tables(client, {DATASET: pin}, args.cache_dir, args.bucket)[DATASET]
+    sync_tables(client, {DATASET: pin}, args.cache_dir, bucket=args.bucket)
+    version = open_tables(args.cache_dir, args.bucket, pin)
     images = version.images.to_pandas()
     listed = images[images["group"].isin(split_table["group"])]
     require_crc64nvme(listed["group"], listed["crc64nvme"])

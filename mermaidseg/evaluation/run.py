@@ -19,6 +19,7 @@ import torch
 
 from mermaidseg.data.config import DataSection, Split, SplitSelection, entry_split_groups
 from mermaidseg.data.factory import load_benthic_hierarchy, open_dataset_version
+from mermaidseg.dataset_reconciliation.concept_removal import concept_removal_list
 from mermaidseg.dataset_reconciliation.label_space import read_label_space_meta
 from mermaidseg.evaluation.coralscapes_probe import (
     CORALSCAPES39,
@@ -53,7 +54,7 @@ from mermaidseg.inference.bundle import MODEL_JSON, ModelBundle, load_bundle
 from mermaidseg.inference.predictor import CBMPredictor
 from mermaidseg.io import REPO_ROOT, load_section, resolve_repo_path
 from mermaidseg.model.meta import resolve_amp_dtype
-from mermaidseg.run_setup import check_input_sha1, concept_removal_list
+from mermaidseg.run_setup import check_input_sha1
 
 logger = logging.getLogger(__name__)
 
