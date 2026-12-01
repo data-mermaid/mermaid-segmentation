@@ -23,7 +23,7 @@ from mermaidseg.export import write_sidecar
 from mermaidseg.inference.bundle import MODEL_JSON
 from mermaidseg.io import REPO_ROOT, ConfigDict
 from mermaidseg.model.eval import Evaluator
-from mermaidseg.model.meta import next_epoch_from_checkpoint, records_train_metrics
+from mermaidseg.model.meta import records_train_metrics
 from mermaidseg.model.models import MODEL_CLASSES
 from tests.conftest import (
     CBM_CONCEPT_VALUE2ID,
@@ -120,15 +120,6 @@ def _images_labels(n: int) -> tuple[torch.Tensor, torch.Tensor]:
     images = torch.randn(n, 3, *IMAGE_SIZE, generator=generator)
     labels = torch.ones(n, *IMAGE_SIZE, dtype=torch.long)
     return images, labels
-
-
-@pytest.mark.parametrize(
-    ("epoch_complete", "expected"),
-    [(True, 4), (False, 3)],
-    ids=["epoch-boundary-starts-next-epoch", "mid-epoch-continues-same-epoch"],
-)
-def test_next_epoch_from_checkpoint(epoch_complete, expected):
-    assert next_epoch_from_checkpoint({"epoch": 3, "epoch_complete": epoch_complete}) == expected
 
 
 @pytest.mark.parametrize("name", [None, "float16"])

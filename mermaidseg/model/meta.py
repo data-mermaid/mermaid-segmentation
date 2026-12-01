@@ -115,26 +115,6 @@ def resolve_amp_dtype(dtype_config: Any) -> torch.dtype:
     raise ValueError(f"Unsupported mixed_precision_dtype={dtype_config!r}; expected 'bfloat16'.")
 
 
-def next_epoch_from_checkpoint(checkpoint: dict[str, Any]) -> int:
-    """Return the epoch index a resumed run should start at.
-
-    An epoch-boundary checkpoint (``epoch_complete`` true) resumes at ``epoch + 1``. A
-    mid-epoch ``model_step*`` checkpoint (``epoch_complete`` false) continues the saved epoch.
-    """
-    if checkpoint["epoch_complete"]:
-        return int(checkpoint["epoch"]) + 1
-    return int(checkpoint["epoch"])
-
-
-def restore_warmup_progress(meta_model: Any, checkpoint: dict[str, Any]) -> None:
-    """Restore how many warmup steps have already run."""
-    meta_model._warmup_iters_completed = int(checkpoint["warmup_iters_completed"])
-    # LinearLR is chainable: its next factor depends on last_epoch, which the optimizer's
-    # restored LR already reflects.
-    if meta_model.warmup_scheduler is not None:
-        meta_model.warmup_scheduler.last_epoch = meta_model._warmup_iters_completed
-
-
 @dataclass
 class _EpochTally:
     """Host wall times and sample counts summed over one training epoch."""
@@ -185,6 +165,7 @@ class MetaModel:
             mapping global source IDs to target label IDs.
         source_to_concepts_lookup: Float tensor of shape ``(N+1, C)``.
         concept_value2id: Maps concept names and values to IDs.
+        warmup_iters_completed: Warmup steps run so far; a checkpoint saves and restores it.
         resuming_within_epoch: True after loading a mid-epoch step checkpoint.
     """
 
@@ -202,6 +183,7 @@ class MetaModel:
     source_to_target_lookup: torch.Tensor
     source_to_concepts_lookup: torch.Tensor
     concept_value2id: dict[str, dict[str, list[int]]]
+    warmup_iters_completed: int
     resuming_within_epoch: bool
 
     def __init__(
@@ -357,7 +339,7 @@ class MetaModel:
         scheduler_cls = lookup_class(SCHEDULER_CLASSES, "scheduler", scheduler_cfg.pop("type"))
         self.scheduler = scheduler_cls(self.optimizer, **scheduler_cfg)
         self.warmup_iters = warmup_iters
-        self._warmup_iters_completed = 0
+        self.warmup_iters_completed = 0
         self.warmup_scheduler: torch.optim.lr_scheduler.LinearLR | None
         if warmup_iters > 0:
             self.warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
@@ -370,14 +352,14 @@ class MetaModel:
 
     def _step_warmup_scheduler(self) -> None:
         """Step the linear LR warmup once per training iteration."""
-        if self.warmup_scheduler is None or self._warmup_iters_completed >= self.warmup_iters:
+        if self.warmup_scheduler is None or self.warmup_iters_completed >= self.warmup_iters:
             return
         self.warmup_scheduler.step()
-        self._warmup_iters_completed += 1
+        self.warmup_iters_completed += 1
 
     def _step_iteration_scheduler(self) -> None:
         """Step an iteration-level schedule once per optimizer step, after warmup."""
-        if self.warmup_iters > 0 and self._warmup_iters_completed < self.warmup_iters:
+        if self.warmup_iters > 0 and self.warmup_iters_completed < self.warmup_iters:
             return
         self.scheduler.step()
 
@@ -788,7 +770,7 @@ class MetaModel:
         # Decay starts on the update after warmup finishes. Stepping both on the
         # warmup boundary would consume a decay step while the LR is still rising.
         warmup_done = (
-            self.warmup_scheduler is None or self._warmup_iters_completed >= self.warmup_iters
+            self.warmup_scheduler is None or self.warmup_iters_completed >= self.warmup_iters
         )
         step_applied = self._apply_accumulated_step()
         if step_applied:

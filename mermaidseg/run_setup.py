@@ -37,19 +37,6 @@ from mermaidseg.model.meta import MetaModel
 
 DEFAULT_SCHEMA_CONFIG = REPO_ROOT / "configs" / "data_config.yaml"
 
-# Keys `write_checkpoint` writes that a weights-only load and a resume read.
-MODEL_CHECKPOINT_KEYS = ("model_state_dict", "lineage")
-RESUME_CHECKPOINT_KEYS = (
-    "model_state_dict",
-    "optimizer_state_dict",
-    "scheduler_state_dict",
-    "warmup_iters_completed",
-    "global_step",
-    "epoch",
-    "epoch_complete",
-    "lineage",
-)
-
 
 def concept_mapping_path(training_cfg: Any) -> str:
     """The resolved ``concept_mapping_path`` of the training config."""
@@ -230,28 +217,6 @@ def build_meta_model(
         concept_value2id=registry.concept_value2id,
         model=model,
     )
-
-
-def read_checkpoint(path: str | Path, required_keys: Sequence[str]) -> dict:
-    """Load a checkpoint onto the CPU with ``weights_only=True`` and check its keys.
-
-    Raises:
-        RuntimeError: If the file cannot be loaded or lacks a required key; the message names
-            ``path``.
-    """
-    try:
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    except Exception as err:
-        raise RuntimeError(f"cannot load checkpoint {str(path)!r}: {err}") from err
-    missing = [key for key in required_keys if key not in checkpoint]
-    if missing:
-        raise RuntimeError(f"checkpoint {str(path)!r} is missing required keys {missing}")
-    return checkpoint
-
-
-def load_model_weights(meta_model: MetaModel, checkpoint: dict) -> None:
-    """Load the model weights of a loaded ``checkpoint`` into ``meta_model``, strictly."""
-    meta_model.model.load_state_dict(checkpoint["model_state_dict"], strict=True)
 
 
 def write_resolved_config(cfg: Any, run_dir: str | Path) -> None:

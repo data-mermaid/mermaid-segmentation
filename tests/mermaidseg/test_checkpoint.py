@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import os
+import pickle
 from typing import Any
 
+import albumentations as A
 import numpy as np
 import pytest
 import torch
 
-from mermaidseg.checkpoint import checkpoint_dir, prune_rolling_checkpoints, write_checkpoint
-from tests.conftest import FakeMetaModel
+from mermaidseg.checkpoint import (
+    MODEL_CHECKPOINT_KEYS,
+    RESUME_CHECKPOINT_KEYS,
+    checkpoint_dir,
+    prune_rolling_checkpoints,
+    read_checkpoint,
+    restore_training_state,
+    write_checkpoint,
+)
+from mermaidseg.io import ConfigDict
+from tests.conftest import FakeMetaModel, cbm_test_config
 
 LINEAGE = {"git_sha": "abc", "git_dirty": False}
 
@@ -81,7 +92,7 @@ class TestWriteCheckpoint:
     def test_step_checkpoint_carries_resume_state(self, tmp_path, make_config):
         meta = FakeMetaModel(run_name="step-ckpt")
         meta.global_step = 25000
-        meta._warmup_iters_completed = 4000
+        meta.warmup_iters_completed = 4000
         path = tmp_path / "step-ckpt" / "model_step25000"
         _write(path, meta, make_config(), epoch=0, epoch_complete=False)
         assert path.is_file()
@@ -195,3 +206,93 @@ class TestPruneRollingCheckpoints:
 
     def test_a_missing_directory_is_ignored(self, tmp_path):
         prune_rolling_checkpoints(tmp_path / "absent", keep_name="model_preempt1")
+
+
+class TestReadCheckpoint:
+    def test_refuses_a_checkpoint_that_pickles_a_compose_naming_the_file(self, tmp_path):
+        path = tmp_path / "ckpt.pt"
+        torch.save(
+            {
+                "config": {"transform": A.Compose([A.HorizontalFlip()])},
+                "model_state_dict": torch.nn.Linear(2, 2).state_dict(),
+                "lineage": LINEAGE,
+            },
+            path,
+        )
+        with pytest.raises(RuntimeError, match="ckpt.pt") as excinfo:
+            read_checkpoint(path, MODEL_CHECKPOINT_KEYS)
+        assert isinstance(excinfo.value.__cause__, pickle.UnpicklingError)
+
+    def test_names_the_file_and_the_missing_key(self, tmp_path):
+        path = tmp_path / "ckpt.pt"
+        torch.save({"config": {}}, path)
+        with pytest.raises(RuntimeError, match="ckpt.pt.*model_state_dict"):
+            read_checkpoint(path, MODEL_CHECKPOINT_KEYS)
+
+
+def _warmup_config() -> ConfigDict:
+    config = cbm_test_config()
+    config.training.scheduler.update(
+        type="LinearLR",
+        start_factor=1.0,
+        end_factor=0.1,
+        total_iters=20,
+        warmup_iters=10,
+        warmup_start_factor=0.01,
+    )
+    return config
+
+
+def _lr_after_steps(meta, steps: int) -> list[float]:
+    """Run ``steps`` optimizer steps with the trainer's scheduler order; return each LR."""
+    lrs = []
+    for _ in range(steps):
+        meta.optimizer.step()
+        meta._step_warmup_scheduler()
+        meta._step_iteration_scheduler()
+        lrs.append(meta.optimizer.param_groups[0]["lr"])
+    return lrs
+
+
+class TestRestoreTrainingState:
+    def test_restores_the_resume_state_of_a_mid_epoch_checkpoint(self, make_meta_model, tmp_path):
+        saved = make_meta_model(cbm_test_config(), run_name="resume-ok")
+        saved.global_step = 7
+        saved.warmup_iters_completed = 5
+        name, param = next(
+            (n, p) for n, p in saved.model.named_parameters() if p.is_floating_point()
+        )
+        param.data += 1.0
+        path = tmp_path / "ckpt.pt"
+        _write(path, saved, cbm_test_config(), epoch=2, epoch_complete=False)
+
+        meta = make_meta_model(cbm_test_config(), run_name="resume-ok")
+        start_epoch = restore_training_state(meta, read_checkpoint(path, RESUME_CHECKPOINT_KEYS))
+        assert start_epoch == 2
+        assert meta.global_step == 7
+        assert meta.warmup_iters_completed == 5
+        assert meta.resuming_within_epoch is True
+        torch.testing.assert_close(meta.model.state_dict()[name], saved.model.state_dict()[name])
+
+    def test_an_epoch_boundary_checkpoint_starts_the_next_epoch(
+        self, minimal_config, make_meta_model, tmp_path
+    ):
+        meta = make_meta_model(minimal_config, run_name="resume-boundary")
+        path = tmp_path / "ckpt.pt"
+        _write(path, meta, minimal_config, epoch=3, epoch_complete=True)
+
+        start_epoch = restore_training_state(meta, read_checkpoint(path, RESUME_CHECKPOINT_KEYS))
+        assert start_epoch == 4
+        assert meta.resuming_within_epoch is False
+
+    def test_resumed_mid_warmup_lr_matches_the_uninterrupted_run(self, make_meta_model, tmp_path):
+        continuous = _lr_after_steps(make_meta_model(_warmup_config(), run_name="continuous"), 16)
+
+        first = make_meta_model(_warmup_config(), run_name="first-half")
+        _lr_after_steps(first, 5)
+        path = tmp_path / "ckpt.pt"
+        _write(path, first, _warmup_config(), epoch=0, epoch_complete=False)
+
+        resumed = make_meta_model(_warmup_config(), run_name="second-half")
+        restore_training_state(resumed, read_checkpoint(path, RESUME_CHECKPOINT_KEYS))
+        assert _lr_after_steps(resumed, 11) == pytest.approx(continuous[5:])

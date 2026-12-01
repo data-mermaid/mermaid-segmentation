@@ -66,7 +66,7 @@ class FakeMetaModel:
         self.device = "cpu"
         self.device_type = "cpu"
         self.global_step = 0
-        self._warmup_iters_completed = 0
+        self.warmup_iters_completed = 0
         self.model = nn.Linear(4, num_classes)
         self.optimizer = torch.optim.SGD(self.model.parameters(), lr=0.01)
         self.scheduler = torch.optim.lr_scheduler.StepLR(self.optimizer, step_size=1)

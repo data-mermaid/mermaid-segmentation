@@ -17,6 +17,7 @@ from typing import Any
 import torch
 from safetensors.torch import save_file
 
+from mermaidseg.checkpoint import EXPORT_CHECKPOINT_KEYS, read_checkpoint
 from mermaidseg.dataset_reconciliation.label_space import LABEL_SPACE_FILES
 from mermaidseg.inference.bundle import (
     MODEL_JSON,
@@ -27,7 +28,6 @@ from mermaidseg.inference.bundle import (
     sha256_file,
 )
 from mermaidseg.inference.preprocess import CHANNEL_ORDER, INTERPOLATION
-from mermaidseg.run_setup import read_checkpoint
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ManifestNotFound, PinMismatch
 from segdata_spec.git import on_remote
@@ -290,10 +290,7 @@ def export_bundle(
     _require_empty_out_dir(out_dir)
     _require_parent_exists(out_dir)
     label_space_source = checkpoint.parent / LABEL_SPACE_DIR
-    ckpt = read_checkpoint(
-        checkpoint,
-        required_keys=("config", "model_state_dict", "epoch", "global_step", "lineage"),
-    )
+    ckpt = read_checkpoint(checkpoint, EXPORT_CHECKPOINT_KEYS)
     _require_clean_tree(ckpt["lineage"])
     _require_pushed_commit(ckpt["lineage"], Path.cwd() if repo_dir is None else Path(repo_dir))
     _require_pinned_manifests(ckpt["lineage"], s3_client)
