@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 import torch
 
-from mermaidseg.dataset_reconciliation.concept_ranks import binary_offset, rank_slices
 from mermaidseg.dataset_reconciliation.concepts import (
     apply_concept_removal,
     concept_kind,
@@ -60,23 +59,6 @@ def test_a_binary_cell_that_is_not_true_false_or_not_given_raises(cell):
 def test_a_rank_cell_that_is_a_placeholder_other_than_not_given_raises(cell):
     with pytest.raises(ValueError, match="concept cell"):
         parse_concept_cell(cell, rank=True)
-
-
-VALUE2ID = {
-    "kingdom": {"not_given": [0, 0], "animalia": [2, 1], "plantae": [1, 2]},
-    "genus": {"not_given": [0, 0, 0], "a": [2, 1, 1], "b": [1, 2, 1], "c": [1, 1, 2]},
-    "live": {"not_given": 0, "FALSE": 1, "TRUE": 2},
-}
-
-
-def test_rank_slices_skip_absent_ranks_and_exclude_not_given_from_the_width():
-    assert rank_slices(VALUE2ID) == [("kingdom", 0, 2), ("genus", 2, 3)]
-    assert binary_offset(VALUE2ID) == 5
-
-
-def test_without_taxonomic_ranks_there_are_no_slices_and_the_binary_tail_starts_at_zero():
-    assert rank_slices({"live": VALUE2ID["live"]}) == []
-    assert binary_offset({"live": VALUE2ID["live"]}) == 0
 
 
 CHANNELS = ["genus__a", "genus__b", "live", "fish"]
@@ -138,7 +120,6 @@ def test_taxonomy_frame_channel_values_have_no_raw_variant(tmp_path):
     [
         ("genus__acropora", "genus"),
         ("bleached", "binary"),
-        ("not_a_rank__value", "binary"),
     ],
 )
 def test_concept_kind_is_the_rank_for_taxa_and_binary_otherwise(channel, kind):

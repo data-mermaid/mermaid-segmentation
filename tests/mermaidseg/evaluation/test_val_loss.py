@@ -181,7 +181,8 @@ class _Harness:
             source_to_concepts=torch.tensor([[0.0], [1.0], [0.5]]),
         )
         schema = SimpleNamespace(
-            channel_id2name=lambda: {1: "bleached"}, binary_names=lambda: ["bleached"]
+            channel_id2name=lambda: {1: "bleached"},
+            layout=SimpleNamespace(binary_names=("bleached",)),
         )
 
         def build_loss(loss_cfg, concept_value2id):
@@ -376,7 +377,7 @@ def test_val_loss_refuses_a_bundle_whose_metadata_has_no_label_space_key(tmp_pat
 def _cbm_scoring_config(schema) -> ConfigDict:
     """The CBM run config as ``evaluate_val_loss`` scores it: 0.5/0.5 reduction, named binaries."""
     cfg = cbm_mask_config()
-    cfg.training.loss.binary_concept_names = schema.binary_names()
+    cfg.training.loss.binary_concept_names = list(schema.layout.binary_names)
     cfg.training.padding = 0
     return cfg
 
@@ -452,7 +453,7 @@ def test_val_loss_matches_the_meta_model_validation_loss_on_the_same_batch(
     assert {key: overall[key] for key in shared} == pytest.approx(shared, rel=1e-6)
     # Scoring adds one multi_hot/<name> term per binary channel on top of them.
     assert {key for key in overall if key not in shared} == {
-        f"multi_hot/{name}" for name in cbm_schema.binary_names()
+        f"multi_hot/{name}" for name in cbm_schema.layout.binary_names
     }
 
 

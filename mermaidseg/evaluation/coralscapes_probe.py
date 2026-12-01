@@ -56,6 +56,7 @@ from numpy.typing import NDArray
 from tqdm import tqdm
 
 from mermaidseg.data.dense_read import read_label_mask, read_rgb
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode
 from mermaidseg.dataset_reconciliation.concepts import parse_concept_cell, read_class_to_concepts
 from mermaidseg.evaluation.gt_mapping import build_concept_lookup
 from mermaidseg.evaluation.hierarchical import HierarchicalScore
@@ -82,7 +83,11 @@ _SPLIT_GROUPS = {"val": "validation", "test": "test"}
 PROBE_GROUP = "train"
 _TILE = 1024
 _SVM_STRIP_ROWS = 128
-_CODE_OF_CELL = {"not_given": 0, "false": 1, "true": 2}
+_CODE_OF_CELL = {
+    "not_given": ConceptCode.NOT_GIVEN,
+    "false": ConceptCode.FALSE,
+    "true": ConceptCode.TRUE,
+}
 
 
 # Native CoralscapesV2 class ids; equal to the coralscapes_v2 version's labels.parquet ids.
@@ -555,7 +560,7 @@ def build_coralscapes_concept_codes(csv_path: str | Path, concept: str) -> NDArr
         n_true += cell == "true"
         n_false += cell == "false"
         n_not_given += cell == "not_given"
-    if int(codes[0]) != 0:
+    if int(codes[0]) != ConceptCode.NOT_GIVEN:
         raise RuntimeError(f"label id 0 must stay {concept} code 0 (unannotated, not a class)")
     logger.info(
         "CoralscapesV2 %s codes: %d TRUE, %d FALSE, %d not_given (label 0 is unannotated)",

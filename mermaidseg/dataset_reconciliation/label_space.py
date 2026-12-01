@@ -23,7 +23,11 @@ import yaml
 
 from mermaidseg.config import to_plain_dict
 from mermaidseg.dataset_reconciliation.artifact_meta import select_groups
-from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
+from mermaidseg.dataset_reconciliation.concept_ranks import (
+    ConceptCode,
+    ConceptLayout,
+    split_channel,
+)
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema, concept_label_key
 from segdata_spec.read import VersionTables
 from segdata_spec.taxonomy import hierarchy_from_table, roll_up
@@ -71,9 +75,6 @@ _LABEL_KEY_FIELDS = (
 
 _CHECKED_RANKS = frozenset({"family", "genus", "species"})
 
-_TRUE = 2
-_FALSE = 1
-
 
 def _split_names(cell: str) -> list[str]:
     return cell.split(";") if cell else []
@@ -114,12 +115,9 @@ class LabelSpace:
             offsets[d] + int(i) for d, i in zip(labels["dataset"], labels["label_id"], strict=True)
         ]
         size = max(global_ids, default=0) + 1
-        channel = {name: i for i, name in enumerate(self.concepts["name"])}
-        rank_channels: dict[str, list[int]] = {}
-        for name, rank in zip(self.concepts["name"], self.concepts["rank"], strict=True):
-            if rank:
-                rank_channels.setdefault(rank, []).append(channel[name])
-        rank_of = dict(zip(self.concepts["name"], self.concepts["rank"], strict=True))
+        layout = ConceptLayout.from_channel_names(self.concepts["name"])
+        channel = {name: i for i, name in enumerate(layout.channel_names)}
+        rank_channels = {r.rank: list(range(r.start, r.stop)) for r in layout.ranks}
 
         targets = np.zeros(size, dtype=np.int64)
         concepts = np.zeros((size, len(channel)), dtype=np.float32)
@@ -132,12 +130,12 @@ class LabelSpace:
         ):
             targets[gid] = class_id
             true_names = _split_names(true)
-            for rank in {rank_of[name] for name in true_names} - {""}:
-                concepts[gid, rank_channels[rank]] = _FALSE
+            for rank in {r for r, _ in map(split_channel, true_names) if r is not None}:
+                concepts[gid, rank_channels[rank]] = ConceptCode.FALSE
             for name in true_names:
-                concepts[gid, channel[name]] = _TRUE
+                concepts[gid, channel[name]] = ConceptCode.TRUE
             for name in _split_names(false):
-                concepts[gid, channel[name]] = _FALSE
+                concepts[gid, channel[name]] = ConceptCode.FALSE
         return torch.from_numpy(targets), torch.from_numpy(concepts)
 
 
@@ -180,18 +178,18 @@ def _classes_table(names: list[str], benthic_attributes: pa.Table) -> pd.DataFra
 def _concepts_table(schema: ConceptSchema) -> pd.DataFrame:
     rows = []
     for i, name in enumerate(schema.channel_names, start=1):
-        rank, sep, _ = name.partition("__")
-        rows.append((i, name, rank if sep and rank in TAXONOMIC_CONCEPTS else ""))
+        rank, _ = split_channel(name)
+        rows.append((i, name, rank or ""))
     return pd.DataFrame(rows, columns=CONCEPT_COLUMNS)
 
 
 def _concept_cells(row: np.ndarray, channel_names: list[str], ranks: list[str]) -> tuple[str, str]:
     """``(concepts, false_concepts)`` of one concept row: true channels, false binary channels."""
-    true = [name for name, code in zip(channel_names, row, strict=True) if code == _TRUE]
+    true = [name for name, code in zip(channel_names, row, strict=True) if code == ConceptCode.TRUE]
     false = [
         name
         for name, rank, code in zip(channel_names, ranks, row, strict=True)
-        if code == _FALSE and not rank
+        if code == ConceptCode.FALSE and not rank
     ]
     return ";".join(true), ";".join(false)
 
@@ -486,7 +484,7 @@ def _rank_disagreements(
     target_root = _lineage(target, hierarchy)[-1]
     found = []
     for name in _split_names(concepts):
-        rank, _, raw = name.partition("__")
+        rank, raw = split_channel(name)
         value = raw.lower()
         if rank not in _CHECKED_RANKS or value not in hierarchy:
             continue

@@ -32,6 +32,7 @@ from mermaidseg.dataset_reconciliation.artifact_meta import (
     select_groups,
     source_id_of_group,
 )
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema, concept_keys
 from mermaidseg.dataset_reconciliation.concepts import concept_kind
 from mermaidseg.io import REPO_ROOT
@@ -99,9 +100,9 @@ def concept_coverage(
     counts = counts.reset_index(drop=True)
     keys = pd.MultiIndex.from_frame(counts[["dataset", "label"]].astype(str))
     key_codes, key_values = pd.factorize(keys)
-    # Key x channel: 1 where the (dataset, label) row of the schema is True (2).
+    # Key x channel: 1 where the (dataset, label) row of the schema is TRUE.
     true_rows = np.stack(
-        [schema.row_for(ds, label) == 2 for ds, label in key_values]
+        [schema.row_for(ds, label) == ConceptCode.TRUE for ds, label in key_values]
         or [np.zeros(schema.num_channels, bool)]
     )
     K = sp.csr_matrix(true_rows.astype(np.float64))
