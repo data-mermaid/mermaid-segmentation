@@ -14,9 +14,7 @@ from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.dataset_reconciliation.concepts import (
     DEFAULT_CLASS_TO_CONCEPTS_CSV,
     apply_concept_removal,
-    binary_value2id,
     encode_concept_channels_from_df,
-    rank_value2id,
     read_class_to_concepts,
 )
 
@@ -62,7 +60,6 @@ class ConceptSchema:
     """
 
     channel_names: tuple[str, ...]
-    concept_value2id: dict[str, dict]
     num_channels: int
     row_by_key: dict[tuple[str, str], np.ndarray]
 
@@ -85,7 +82,7 @@ class ConceptSchema:
         df_run = df[df["source_dataset_source"].isin(sources_lower)].reset_index(drop=True)
         removed_concepts = list(dict.fromkeys(removed_concepts))
         if removed_concepts:
-            _, full_channels, _ = encode_concept_channels_from_df(df_run)
+            _, full_channels = encode_concept_channels_from_df(df_run)
             not_channels = sorted(set(removed_concepts) - set(full_channels))
             if not_channels:
                 raise ValueError(
@@ -93,7 +90,7 @@ class ConceptSchema:
                 )
             df_run = apply_concept_removal(df_run, removed_concepts)
 
-        encoded_df, channel_names, concept_value2id = encode_concept_channels_from_df(df_run)
+        encoded_df, channel_names = encode_concept_channels_from_df(df_run)
 
         if removed_concepts:
             expected = [c for c in full_channels if c not in set(removed_concepts)]
@@ -115,7 +112,6 @@ class ConceptSchema:
 
         return cls(
             channel_names=tuple(channel_names),
-            concept_value2id=concept_value2id,
             num_channels=len(channel_names),
             row_by_key=row_by_key,
         )
@@ -124,20 +120,17 @@ class ConceptSchema:
     def from_label_space(cls, space: LabelSpace) -> ConceptSchema:
         """Build the schema of a label space's ``concepts`` table.
 
-        The channels, their order and ``concept_value2id`` are those :meth:`from_csv` gives for
-        the inputs the label space was resolved from. ``row_by_key`` is empty: the per-label
-        rows come from :meth:`LabelSpace.lookups`.
+        The channels and their order are those :meth:`from_csv` gives for the inputs the label
+        space was resolved from. ``row_by_key`` is empty: the per-label rows come from
+        :meth:`LabelSpace.lookups`.
+
+        Raises:
+            ValueError: The channel names do not form a valid :class:`ConceptLayout`.
         """
         names = [str(name) for name in space.concepts["name"]]
-        layout = ConceptLayout.from_channel_names(names)
-        concept_value2id: dict[str, dict] = {
-            rank.rank: rank_value2id(rank.values) for rank in layout.ranks
-        }
-        for name in layout.binary_names:
-            concept_value2id[name] = binary_value2id()
+        ConceptLayout.from_channel_names(names)
         return cls(
             channel_names=tuple(names),
-            concept_value2id=concept_value2id,
             num_channels=len(names),
             row_by_key={},
         )

@@ -469,5 +469,5 @@ def _run_params(config: Any, meta_model: MetaModel) -> dict[str, Any]:
             )
     params["model_type"] = meta_model.__class__.__name__
     params["framework"] = "pytorch"
-    params["num_concepts"] = int(meta_model.num_concepts)
+    params["num_concepts"] = meta_model.concept_layout.num_channels
     return params

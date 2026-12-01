@@ -466,7 +466,7 @@ def test_make_tracker_passes_the_mlflow_experiment_name(mlflow_store):
 # ===================================================================
 class TestLoggerInit:
     def test_run_metadata_reaches_the_tracker(self, make_config, fake_tracker):
-        meta = FakeMetaModel(run_name="meta-run", num_classes=3, num_concepts=5)
+        meta = FakeMetaModel(run_name="meta-run", num_classes=3)
         config = make_config()
         _, tracker = _logger(make_config, meta, id2label={0: "ignore", 1: "coral"})
 

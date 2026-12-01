@@ -387,8 +387,7 @@ def cbm_meta(make_meta_model, schema: ConceptSchema):
         cbm_mask_config(),
         run_name="cbm-mask",
         num_classes=3,
-        num_concepts=schema.num_channels,
-        concept_value2id=schema.concept_value2id,
+        concept_layout=schema.layout,
         source_to_concepts_lookup=source_lookup(schema),
     )
 

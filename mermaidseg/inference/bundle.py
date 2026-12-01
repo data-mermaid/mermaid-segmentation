@@ -21,9 +21,11 @@ MODEL_JSON = "model.json"
 WEIGHTS = "weights.safetensors"
 WEIGHTS_SHA256 = "weights_sha256"
 _HASH_CHUNK_BYTES = 1024 * 1024
-# Renaming the model class or any ``architecture.kwargs`` key, or changing their meaning, requires
-# a SCHEMA_VERSION bump: delivered bundles are rebuilt from these names.
-# tests/mermaidseg/test_model_json_contract.py enforces this against
+# Bundles are rebuilt from the model class name and the ``architecture.kwargs`` keys, a contract
+# with the bundle's consumers (AGENTS.md 6.8). Before the first deployment, a kwargs change edits
+# them and v{SCHEMA_VERSION}.json in place and SCHEMA_VERSION stays 1. After it, a kwargs change
+# bumps SCHEMA_VERSION and adds v{N+1}.json, coordinated with the consumers.
+# tests/mermaidseg/test_model_json_contract.py checks them against
 # tests/mermaidseg/fixtures/model_json_architecture/v{SCHEMA_VERSION}.json.
 SCHEMA_VERSION = 1
 TASK = "segmentation_cbm"
@@ -118,8 +120,6 @@ def load_bundle(path: str | Path, device: torch.device | str) -> ModelBundle:
 
     The encoder is built from ``architecture.encoder_config`` and the weights come from
     ``weights.safetensors`` with a strict state-dict match, so no hub access is needed.
-    The model reads only the outer keys of ``concept_value2id``: the rank names and the binary
-    concept names. The inner keys of each entry are not part of the contract.
 
     Raises:
         ValueError: ``schema_version``, ``task``, ``weights``, ``preprocessing.channel_order`` or

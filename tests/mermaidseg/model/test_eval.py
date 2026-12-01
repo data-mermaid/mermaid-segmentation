@@ -2,24 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 import torch
 
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.model.eval import Evaluator
 
-# Channels: kingdom (2), then the binary concepts bleached and sand. Taxonomic values are
-# per-level id lists; binary values are ints.
-CONCEPT_VALUE2ID: dict[str, dict[Any, Any]] = {
-    "kingdom": {"not_given": [0, 0], "a": [2, 1], "b": [1, 2]},
-    "bleached": {"not_given": 0, "FALSE": 1, "TRUE": 2},
-    "sand": {"not_given": 0, "FALSE": 1, "TRUE": 2},
-}
+# Channels: kingdom (2), then the binary concepts bleached and sand.
+CONCEPT_LAYOUT = ConceptLayout.from_channel_names(["kingdom__a", "kingdom__b", "bleached", "sand"])
 
 
 def _evaluator() -> Evaluator:
-    return Evaluator(num_classes=3, device="cpu", concept_value2id=CONCEPT_VALUE2ID)
+    return Evaluator(num_classes=3, device="cpu", concept_layout=CONCEPT_LAYOUT)
 
 
 def _batch(
@@ -76,9 +70,7 @@ def test_a_label_row_without_a_true_code_is_not_given_for_the_rank_accuracy():
     evaluator = Evaluator(
         num_classes=3,
         device="cpu",
-        concept_value2id={
-            "kingdom": {"not_given": [0, 0, 0], "a": [2, 1, 1], "b": [1, 2, 1], "c": [1, 1, 2]}
-        },
+        concept_layout=ConceptLayout.from_channel_names(["kingdom__a", "kingdom__b", "kingdom__c"]),
     )
     # Pixels are columns: (1,2,1) is class 1, (0,0,0) is not given, (1,0,1) and (1,1,1) hold no
     # TRUE code. The prediction is class 1 on every pixel, right only on the first.

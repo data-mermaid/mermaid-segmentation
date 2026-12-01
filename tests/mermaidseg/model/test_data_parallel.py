@@ -19,7 +19,7 @@ from mermaidseg.model.data_parallel import (
     shard_targets,
 )
 from mermaidseg.model.models import ConceptBottleneckOutput
-from tests.conftest import CBM_CONCEPT_VALUE2ID, IMAGE_SIZE, NUM_CLASSES
+from tests.conftest import CBM_CONCEPT_LAYOUT, IMAGE_SIZE, NUM_CLASSES
 from tests.mermaidseg.conftest import cbm_meta, concept_keep, source_lookup
 
 _NUM_SOURCE = 9
@@ -139,7 +139,7 @@ def test_train_epoch_scores_every_nth_microbatch(
         }
     )
     meta = make_meta_model(cfg)
-    evaluator = Evaluator(num_classes=4, device="cpu", concept_value2id=CBM_CONCEPT_VALUE2ID)
+    evaluator = Evaluator(num_classes=4, device="cpu", concept_layout=CBM_CONCEPT_LAYOUT)
     calls = []
     original_update = Evaluator.update
 

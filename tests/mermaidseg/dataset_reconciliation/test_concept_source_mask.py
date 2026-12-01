@@ -17,7 +17,6 @@ from mermaidseg.dataset_reconciliation.concept_source_mask import (
 )
 from tests.mermaidseg.conftest import concept_table
 
-ENC = {"not_given": 0, False: 1, True: 2}
 # Channels: one taxonomic rank (genus, 2 channels) and two binary concepts.
 CHANNELS = ("genus__acropora", "genus__porites", "bleached", "branching")
 LABELS = {  # label -> (genus one-hot as 1/2, bleached, branching)
@@ -32,11 +31,6 @@ LABELS = {  # label -> (genus one-hot as 1/2, bleached, branching)
 def _schema() -> ConceptSchema:
     return ConceptSchema(
         channel_names=CHANNELS,
-        concept_value2id={
-            "genus": {"not_given": 0, "acropora": 1, "porites": 2},
-            "bleached": ENC,
-            "branching": ENC,
-        },
         num_channels=len(CHANNELS),
         row_by_key={("coralnet", name): np.array(row, np.float32) for name, row in LABELS.items()},
     )

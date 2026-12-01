@@ -221,13 +221,12 @@ def build_meta_model(
     return MetaModel(
         run_name=cfg.run_name,
         num_classes=registry.num_target_classes,
-        num_concepts=registry.num_concepts,
         device=device,
         model_kwargs=cfg.model.copy(),
         training_kwargs=cfg.training.copy(),
         source_to_target_lookup=registry.source_to_target,
         source_to_concepts_lookup=registry.source_to_concepts,
-        concept_value2id=registry.concept_value2id,
+        concept_layout=registry.layout,
         model=model,
     )
 

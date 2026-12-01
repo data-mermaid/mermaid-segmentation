@@ -24,18 +24,18 @@ class Evaluator:
         self,
         num_classes: int,
         device: str | torch.device,
-        concept_value2id: dict[str, dict[str, list[int]]],
+        concept_layout: ConceptLayout,
     ) -> None:
         """Build the accuracy and per-concept accuracy metrics on the target device.
 
         Args:
             num_classes: Number of output (target) classes.
             device: Device metrics tensors are moved to.
-            concept_value2id: Concept name to value-to-id mapping.
+            concept_layout: Rank slices and binary tail of the concept channels.
         """
         self.device = device
         self.num_classes = num_classes
-        self.concept_layout = ConceptLayout.from_concept_value2id(concept_value2id)
+        self.concept_layout = concept_layout
         self._binary_accuracy_metrics: dict[str, Metric] = {}
 
         self._accuracy = Accuracy(

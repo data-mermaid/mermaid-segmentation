@@ -13,7 +13,7 @@ from torch import nn
 from mermaidseg.io import ConfigDict
 from mermaidseg.model.meta import MetaModel
 from mermaidseg.model.models import ConceptBottleneckOutput
-from tests.conftest import CBM_CONCEPT_VALUE2ID, NUM_CLASSES, cbm_concept_lookup
+from tests.conftest import CBM_CONCEPT_LAYOUT, NUM_CLASSES, cbm_concept_lookup
 
 
 class FixedOutputsModel(nn.Module):
@@ -66,9 +66,8 @@ def fixed_meta_model(minimal_config: ConfigDict) -> FixedMetaFactory:
                 cfg.training[key].update(value)
             else:
                 cfg.training[key] = value
-        meta_kwargs.setdefault("concept_value2id", CBM_CONCEPT_VALUE2ID)
+        meta_kwargs.setdefault("concept_layout", CBM_CONCEPT_LAYOUT)
         meta_kwargs.setdefault("source_to_concepts_lookup", cbm_concept_lookup())
-        meta_kwargs.setdefault("num_concepts", num_concepts)
         meta_kwargs.setdefault("source_to_target_lookup", torch.arange(NUM_CLASSES))
         return MetaModel(
             run_name="fixed",

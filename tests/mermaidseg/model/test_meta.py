@@ -18,7 +18,7 @@ from torch.utils.data import DataLoader, TensorDataset
 import mermaidseg.model.meta as meta_module
 import mermaidseg.model.models as models_module
 import mermaidseg.model.taxonomy_loss as taxonomy_loss_module
-from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
+from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS, ConceptLayout
 from mermaidseg.export import write_sidecar
 from mermaidseg.inference.bundle import MODEL_JSON
 from mermaidseg.io import REPO_ROOT, ConfigDict
@@ -26,7 +26,7 @@ from mermaidseg.model.eval import Evaluator
 from mermaidseg.model.meta import next_epoch_from_checkpoint, records_train_metrics
 from mermaidseg.model.models import MODEL_CLASSES
 from tests.conftest import (
-    CBM_CONCEPT_VALUE2ID,
+    CBM_CONCEPT_LAYOUT,
     CBM_NUM_CONCEPTS,
     IMAGE_SIZE,
     NUM_CLASSES,
@@ -177,6 +177,27 @@ def test_cpu_train_step_without_mixed_precision_does_not_autocast(minimal_config
     assert seen["enabled"] is False
 
 
+def test_model_kwargs_carry_rank_widths_in_layout_order_and_the_binary_count(minimal_config):
+    layout = ConceptLayout.from_channel_names(
+        ["kingdom__a", "kingdom__b", "class__a", "class__b", "class__c", "bleached"]
+    )
+    cfg = _standard_cfg(minimal_config)
+    meta = meta_module.MetaModel(
+        run_name="layout-widths",
+        num_classes=NUM_CLASSES,
+        model_kwargs=cfg.model,
+        training_kwargs=cfg.training,
+        device="cpu",
+        source_to_target_lookup=torch.arange(NUM_CLASSES),
+        source_to_concepts_lookup=torch.zeros(NUM_CLASSES, 6),
+        concept_layout=layout,
+        model=torch.nn.Linear(1, 1),
+    )
+
+    assert meta.model_kwargs["rank_widths"] == [2, 3]
+    assert meta.model_kwargs["num_binary"] == 1
+
+
 def test_cuda_bf16_check_targets_the_model_device_without_emulation(minimal_config, monkeypatch):
     support_kwargs: list[dict] = []
     entered_devices: list[torch.device] = []
@@ -197,13 +218,12 @@ def test_cuda_bf16_check_targets_the_model_device_without_emulation(minimal_conf
         meta_module.MetaModel(
             run_name="no-bf16-device",
             num_classes=NUM_CLASSES,
-            num_concepts=CBM_NUM_CONCEPTS,
             model_kwargs=cfg.model,
             training_kwargs=cfg.training,
             device=torch.device("cuda:1"),
             source_to_target_lookup=torch.arange(NUM_CLASSES),
             source_to_concepts_lookup=cbm_concept_lookup(),
-            concept_value2id=CBM_CONCEPT_VALUE2ID,
+            concept_layout=CBM_CONCEPT_LAYOUT,
         )
     assert support_kwargs == [{"including_emulation": False}]
     assert entered_devices == [torch.device("cuda:1")]
@@ -557,9 +577,7 @@ def test_validation_epoch_averages_the_batch_losses_and_their_components(fixed_m
     meta = fixed_meta_model(
         class_logits=[0.0, math.log(3.0), 0.0, 0.0], training={"iterations_per_val_epoch": 2}
     )
-    evaluator = Evaluator(
-        num_classes=NUM_CLASSES, device="cpu", concept_value2id=CBM_CONCEPT_VALUE2ID
-    )
+    evaluator = Evaluator(num_classes=NUM_CLASSES, device="cpu", concept_layout=CBM_CONCEPT_LAYOUT)
 
     val_loss, metrics = meta.validation_epoch(_label_batches(1, 2), evaluator)
 
@@ -976,7 +994,7 @@ def test_every_rank_joins_the_log_reduction_when_only_rank_zero_has_a_logger(
 
 
 def test_consume_metric_shards_scores_each_shard_in_order_and_releases_its_maps(fixed_meta_model):
-    evaluator = Evaluator(num_classes=3, device="cpu", concept_value2id=CBM_CONCEPT_VALUE2ID)
+    evaluator = Evaluator(num_classes=3, device="cpu", concept_layout=CBM_CONCEPT_LAYOUT)
     meta = fixed_meta_model()
     concepts = torch.zeros(1, CBM_NUM_CONCEPTS, 1, 2)
     # Class scores per pixel: shard one predicts [1, 2], shard two [0, 0].
