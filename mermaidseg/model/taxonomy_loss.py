@@ -49,7 +49,7 @@ def _tree_channel_index(taxonomy: TaxonomyTree, rank: str, names: tuple[str, ...
 
 def build_parent_matrices(
     taxonomy: TaxonomyTree,
-    concept_value2id: dict[str, dict[str, list[int]]],
+    concept_layout: ConceptLayout,
 ) -> dict[tuple[int, int], torch.Tensor]:
     """Build ``A_{r->r+1}`` in ``{0, 1}^{C_r x C_{r+1}}`` for every adjacent pair of rank indices.
 
@@ -62,7 +62,7 @@ def build_parent_matrices(
     class stays coherent across ranks; ``none`` is still never a child of a real taxon, otherwise a
     coarse animal label (fish: animalia -> none) could be satisfied by predicting it.
     """
-    ranks = ConceptLayout.from_concept_value2id(concept_value2id).ranks
+    ranks = concept_layout.ranks
     matrices = {}
     for r, (coarse, fine) in enumerate(pairwise(ranks)):
         incidence = torch.from_numpy(
@@ -116,23 +116,21 @@ class TaxonomicCoherenceLoss(torch.nn.Module):
     def __init__(
         self,
         taxonomy: TaxonomyTree,
-        concept_value2id: dict[str, dict[str, list[int]]],
+        concept_layout: ConceptLayout,
         stop_grad_coarse: bool = True,
     ) -> None:
         """Build the parent matrices and class-group buffers for each adjacent rank pair.
 
         Args:
             taxonomy: Parent-child structure shared with the hierarchical metrics.
-            concept_value2id: Concept name -> value -> channel mapping.
+            concept_layout: Rank slices of the concept channels.
             stop_grad_coarse: Detach the coarse head's distribution in each KL pair.
         """
         super().__init__()
         self.stop_grad_coarse = stop_grad_coarse
-        self.slices: tuple[RankSlice, ...] = ConceptLayout.from_concept_value2id(
-            concept_value2id
-        ).ranks
+        self.slices: tuple[RankSlice, ...] = concept_layout.ranks
 
-        matrices = build_parent_matrices(taxonomy, concept_value2id)
+        matrices = build_parent_matrices(taxonomy, concept_layout)
         for r, _ in enumerate(pairwise(self.slices)):
             parents = matrices[(r, r + 1)]
             coarse_keep = parents.any(dim=1)
@@ -226,7 +224,7 @@ class TaxonomicLoss(torch.nn.Module):
     Args:
         taxonomy: Parent-child structure from ``build_taxonomy_tree`` over ``class_to_concepts.csv``,
             the same tree the hierarchical metrics use.
-        concept_value2id: Concept name -> value -> channel mapping.
+        concept_layout: Rank slices of the concept channels.
         kl_weight: Weight ``lambda`` of :class:`TaxonomicCoherenceLoss`. Zero turns the term off.
         kl_stop_grad_coarse: Detach the coarse head's distribution in each KL pair.
     """
@@ -234,7 +232,7 @@ class TaxonomicLoss(torch.nn.Module):
     def __init__(
         self,
         taxonomy: TaxonomyTree,
-        concept_value2id: dict[str, dict[str, list[int]]],
+        concept_layout: ConceptLayout,
         kl_weight: float = 0.0,
         kl_stop_grad_coarse: bool = True,
     ) -> None:
@@ -247,7 +245,7 @@ class TaxonomicLoss(torch.nn.Module):
         if kl_weight > 0:
             self.coherence_loss = TaxonomicCoherenceLoss(
                 taxonomy,
-                concept_value2id,
+                concept_layout,
                 stop_grad_coarse=kl_stop_grad_coarse,
             )
 
@@ -276,7 +274,7 @@ class TaxonomicLoss(torch.nn.Module):
 
 
 def build_taxonomic_loss(
-    training_cfg: Mapping[str, Any], concept_value2id: dict[str, dict[str, list[int]]]
+    training_cfg: Mapping[str, Any], concept_layout: ConceptLayout
 ) -> TaxonomicLoss | None:
     """The taxonomic term of the ``training`` section, or None when it adds nothing.
 
@@ -284,7 +282,7 @@ def build_taxonomic_loss(
 
     Args:
         training_cfg: The ``training`` config section.
-        concept_value2id: Concept name -> value -> channel mapping of the run's registry.
+        concept_layout: Rank slices of the run's concept channels.
     """
     section = training_cfg.get("taxonomic_loss")
     if section is None or not section["kl_weight"] > 0:
@@ -295,4 +293,4 @@ def build_taxonomic_loss(
         resolve_repo_path(training_cfg["concept_mapping_path"]),
         ambiguity_policy=kwargs.pop("ambiguity_policy"),
     )
-    return TaxonomicLoss(taxonomy, concept_value2id, **kwargs)
+    return TaxonomicLoss(taxonomy, concept_layout, **kwargs)

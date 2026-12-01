@@ -522,7 +522,7 @@ def run(args: argparse.Namespace) -> None:
     evaluator = Evaluator(
         num_classes=registry.num_target_classes,
         device=device,
-        concept_value2id=registry.concept_value2id,
+        concept_layout=registry.layout,
     )
     # -- 5. Train (run lifecycle managed by `with`) ---------------------------
     # The logger config's `tracker` key selects the backend. Under torchrun only rank 0 has a

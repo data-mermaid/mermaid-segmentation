@@ -17,7 +17,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
+from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS, ConceptLayout
 from mermaidseg.io import ConfigDict
 
 
@@ -32,11 +32,11 @@ NUM_CLASSES = 4
 IMAGE_SIZE = (56, 56)
 
 # Two values per taxonomic rank plus one binary concept: 2 * 6 + 1 channels.
-CBM_CONCEPT_VALUE2ID = {
-    **{rank: {"not_given": [0, 0], "a": [2, 1], "b": [1, 2]} for rank in TAXONOMIC_CONCEPTS},
-    "bleached": {"not_given": 0, False: 1, True: 2},
-}
-CBM_NUM_CONCEPTS = 2 * len(TAXONOMIC_CONCEPTS) + 1
+CBM_CONCEPT_NAMES = [f"{rank}__{value}" for rank in TAXONOMIC_CONCEPTS for value in ("a", "b")] + [
+    "bleached"
+]
+CBM_CONCEPT_LAYOUT = ConceptLayout.from_channel_names(CBM_CONCEPT_NAMES)
+CBM_NUM_CONCEPTS = len(CBM_CONCEPT_NAMES)
 
 
 def cbm_concept_lookup() -> torch.Tensor:
@@ -58,11 +58,11 @@ class FakeMetaModel:
         self,
         run_name: str = "test-run",
         num_classes: int = 3,
-        num_concepts: int = CBM_NUM_CONCEPTS,
+        concept_layout: ConceptLayout = CBM_CONCEPT_LAYOUT,
     ):
         self.run_name = run_name
         self.num_classes = num_classes
-        self.num_concepts = num_concepts
+        self.concept_layout = concept_layout
         self.device = "cpu"
         self.device_type = "cpu"
         self.global_step = 0
@@ -253,8 +253,8 @@ def mock_dinov3_encoder(monkeypatch):
 def make_meta_model(mock_dinov3_encoder):
     """Factory that builds a real concept-bottleneck MetaModel with a mocked encoder.
 
-    The concept layout defaults to ``CBM_CONCEPT_VALUE2ID`` and ``cbm_concept_lookup``;
-    pass ``num_concepts``, ``concept_value2id`` and ``source_to_concepts_lookup`` to override.
+    The concept layout defaults to ``CBM_CONCEPT_LAYOUT`` and ``cbm_concept_lookup``;
+    pass ``concept_layout`` and ``source_to_concepts_lookup`` to override.
     """
     from mermaidseg.model.meta import MetaModel
 
@@ -269,9 +269,8 @@ def make_meta_model(mock_dinov3_encoder):
         import mermaidseg.model.models
 
         mock_dinov3_encoder(mermaidseg.model.models)
-        extra_kwargs.setdefault("num_concepts", CBM_NUM_CONCEPTS)
         extra_kwargs.setdefault("source_to_target_lookup", torch.arange(NUM_CLASSES))
-        extra_kwargs.setdefault("concept_value2id", CBM_CONCEPT_VALUE2ID)
+        extra_kwargs.setdefault("concept_layout", CBM_CONCEPT_LAYOUT)
         extra_kwargs.setdefault("source_to_concepts_lookup", cbm_concept_lookup())
         return MetaModel(
             run_name=run_name,

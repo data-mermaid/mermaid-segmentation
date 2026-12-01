@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 
@@ -90,6 +90,11 @@ class ConceptLayout:
     binary_names: tuple[str, ...]
     binary_offset: int
 
+    @property
+    def num_channels(self) -> int:
+        """Number of concept channels, rank and binary."""
+        return len(self.channel_names)
+
     @classmethod
     def from_channel_names(cls, names: Iterable[str]) -> ConceptLayout:
         """Build the layout of the ordered channel ``names``.
@@ -114,26 +119,6 @@ class ConceptLayout:
             binary_names=channel_names[offset:],
             binary_offset=offset,
         )
-
-    @classmethod
-    def from_concept_value2id(cls, concept_value2id: Mapping[str, Mapping]) -> ConceptLayout:
-        """Build the layout of a model's nested ``concept_value2id``.
-
-        The channels are ``rank__value`` for each value of each rank key other than
-        ``not_given``, then the binary keys. Only the keys are read.
-
-        Raises:
-            ValueError: As :meth:`from_channel_names`.
-        """
-        names = [
-            f"{rank}__{value}"
-            for rank, values in concept_value2id.items()
-            if rank in TAXONOMIC_CONCEPTS
-            for value in values
-            if value != "not_given"
-        ]
-        names += [key for key in concept_value2id if key not in TAXONOMIC_CONCEPTS]
-        return cls.from_channel_names(names)
 
 
 def _rank_slices(rank_channels: Sequence[tuple[str, str]]) -> tuple[RankSlice, ...]:

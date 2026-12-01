@@ -11,16 +11,16 @@ import torch
 import mermaidseg.model.models as models_module
 from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
 from mermaidseg.model.models import ConceptBottleneckDPTLoRADINOv3, DPTHead
-from tests.conftest import CBM_CONCEPT_VALUE2ID, CBM_NUM_CONCEPTS, IMAGE_SIZE
+from tests.conftest import IMAGE_SIZE
 
 
 def _model_kwargs(base_encoder: Any, **extra: Any) -> dict[str, Any]:
     return {
         "base_encoder": base_encoder,
         "num_classes": 4,
-        "num_concepts": CBM_NUM_CONCEPTS,
         "input_size": IMAGE_SIZE,
-        "concept_value2id": CBM_CONCEPT_VALUE2ID,
+        "rank_widths": [2] * len(TAXONOMIC_CONCEPTS),
+        "num_binary": 1,
         "concept_feature_dim": 8,
         "detach_concepts": True,
         "out_indices": None,
@@ -162,39 +162,31 @@ def test_explicit_out_indices_are_kept_and_must_match_the_stage_count(mock_dinov
         ConceptBottleneckDPTLoRADINOv3(**_model_kwargs(encoder, out_indices=[1, 3]))
 
 
-@pytest.mark.parametrize(
-    ("n_ranks", "binary_keys"),
-    [
-        (len(TAXONOMIC_CONCEPTS), {"not_given": 0, "FALSE": 1, "TRUE": 2}),
-        (2, {"not_given": 0, "FALSE": 1, "TRUE": 2}),
-        (2, {"not_given": 0, "False": 1, "True": 2}),  # keys of a bundle exported from JSON
-        (2, {"not_given": 0, False: 1, True: 2}),  # legacy in-memory mappings
-    ],
-    ids=["every_rank", "skipped_ranks", "stringified_bool_keys", "bool_keys"],
-)
-def test_concept_activation_is_a_softmax_per_rank_and_a_sigmoid_on_the_binary_tail(
-    mock_dinov3_encoder, n_ranks, binary_keys
+def test_concept_head_is_as_wide_as_the_rank_widths_plus_the_binary_channels(
+    mock_dinov3_encoder,
 ):
-    # With two ranks, kingdom and genus are present and phylum through family are skipped.
-    present = ["kingdom", "genus"] if n_ranks == 2 else TAXONOMIC_CONCEPTS
-    value2id = {
-        **{rank: {"not_given": [0, 0], "a": [2, 1], "b": [1, 2]} for rank in present},
-        "bleached": binary_keys,
-    }
     model = ConceptBottleneckDPTLoRADINOv3(
-        **_model_kwargs(
-            mock_dinov3_encoder(models_module),
-            concept_value2id=value2id,
-            num_concepts=2 * n_ranks + 1,
-        )
+        **_model_kwargs(mock_dinov3_encoder(models_module), rank_widths=[2, 3], num_binary=2)
     )
-    # Rank i scores its two channels (ln(i + 2), 0), so its softmax is ((i + 2) / (i + 3), 1 / (i + 3)).
-    ranks = [[math.log(i + 2), 0.0] for i in range(n_ranks)]
-    logits = torch.tensor([value for rank in ranks for value in rank] + [math.log(3.0)])
+
+    assert model.concept_proj.out_channels == 7
+    assert model.concept_classifier.in_channels == 7
+
+
+def test_concept_activation_is_a_softmax_per_rank_and_a_sigmoid_on_the_binary_tail(
+    mock_dinov3_encoder,
+):
+    model = ConceptBottleneckDPTLoRADINOv3(
+        **_model_kwargs(mock_dinov3_encoder(models_module), rank_widths=[2, 3], num_binary=2)
+    )
+    # Rank 0 is channels 0-1, rank 1 is channels 2-4, the binary tail is channels 5-6.
+    logits = torch.tensor(
+        [math.log(3.0), 0.0, math.log(2.0), 0.0, 0.0, math.log(3.0), -math.log(3.0)]
+    )
 
     activated = model.concept_outputs_activation(logits.reshape(1, -1, 1, 1))
 
-    expected = [p for i in range(n_ranks) for p in ((i + 2) / (i + 3), 1 / (i + 3))] + [0.75]
+    expected = [0.75, 0.25, 0.5, 0.25, 0.25, 0.75, 0.25]
     assert activated.flatten().tolist() == pytest.approx(expected, rel=1e-6)
 
 

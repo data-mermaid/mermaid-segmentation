@@ -3,7 +3,7 @@
 Provides the rank-incidence and tree-distance matrices used by the hierarchical metrics.
 
 Matrices are indexed in the model's channel order, which
-``concepts.generate_taxonomic_binary_id_mapping`` defines as the sorted unique values of a rank
+``concepts.encode_concept_channels_from_df`` defines as the sorted unique values of a rank
 without ``not_given``.
 
 ``not_given`` (rank unknown) is not a channel. ``none`` (not an organism, e.g. "Rock") is a channel
@@ -108,7 +108,7 @@ def load_taxonomy_frame(
 def channel_values(df: pd.DataFrame, rank: str) -> list[str]:
     """Channel values for ``rank``, in the model's channel order.
 
-    Mirrors ``concepts.generate_taxonomic_binary_id_mapping`` exactly: sorted unique values with
+    Mirrors ``concepts.encode_concept_channels_from_df`` exactly: sorted unique values with
     ``not_given`` removed. ``none`` is retained -- it is a real channel.
     """
     return sorted(v for v in df[rank].dropna().unique() if v != NOT_GIVEN)

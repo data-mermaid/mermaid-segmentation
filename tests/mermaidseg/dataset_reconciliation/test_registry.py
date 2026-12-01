@@ -27,7 +27,7 @@ def test_registry_reads_classes_and_concepts_from_the_label_space(label_space_ru
     assert registry.num_target_classes == 3
     assert registry.concept_id2name[1] == "kingdom__animalia"
     assert registry.concept_id2name[17] == "bleached"
-    assert len(registry.concept_id2name) == registry.num_concepts == 17
+    assert len(registry.concept_id2name) == registry.layout.num_channels == 17
     assert registry.dataset_offsets == {"coralscapes_v2": 0, "pacific_labeled_corals": 2}
     assert registry.global_id2source == {
         1: ("coralscapes_v2", "acropora"),

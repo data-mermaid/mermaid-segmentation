@@ -213,7 +213,7 @@ def evaluate_val_loss(
     # Scoring builds no taxonomic term.
     step = build_step(
         model,
-        build_loss(cfg.training.loss, registry.concept_value2id),
+        build_loss(cfg.training.loss, registry.layout),
         None,
         registry.source_to_target,
         registry.source_to_concepts,

@@ -193,7 +193,6 @@ def test_coverage_rules():
     base = source_mask_schema()
     schema = ConceptSchema(
         channel_names=base.channel_names,
-        concept_value2id=base.concept_value2id,
         num_channels=base.num_channels,
         row_by_key={
             **base.row_by_key,

@@ -152,94 +152,32 @@ def encode_concept_row(row: Mapping[str, object], channel_names: Sequence[str]) 
     return out
 
 
-def generate_taxonomic_binary_id_mapping(
-    df: pd.DataFrame, taxonomic_col: str
-) -> dict[str, list[int]] | None:
-    """Generate binary-style encodings for a taxonomic rank.
-
-    Every value for a rank except ``not_given`` becomes one column; ``none`` is a value like any
-    other. ``not_given`` maps to all zeros, and each value maps to 2 in its own column and 1 in the
-    others.
-    """
-    concrete_values = sorted(
-        {parse_concept_cell(value, rank=True) for value in df[taxonomic_col].dropna().unique()}
-        - {"not_given"}
-    )
-    if not concrete_values:
-        return None
-    return rank_value2id(concrete_values)
-
-
-def rank_value2id(values: Sequence[str]) -> dict[str, list[int]]:
-    """``concept_value2id`` entry of a rank whose channels hold ``values``, in channel order.
-
-    ``not_given`` is all ``NOT_GIVEN``; each value is ``TRUE`` in its own channel and ``FALSE`` in
-    the others.
-    """
-    width = len(values)
-    mapping: dict[str, list[int]] = {"not_given": [int(ConceptCode.NOT_GIVEN)] * width}
-    for index, value in enumerate(values):
-        mapping[value] = [
-            int(ConceptCode.TRUE if i == index else ConceptCode.FALSE) for i in range(width)
-        ]
-    return mapping
-
-
-def generate_binary_concept_id_mapping(
-    df: pd.DataFrame, taxonomic_col: str
-) -> dict[str, int] | None:
-    """Generate the ``not_given`` / ``FALSE`` / ``TRUE`` codes of a binary concept column.
-
-    A column holding both true and false values maps ``not_given`` to 0, false to 1 and true to 2.
-    Any other column is not a meaningful concept and has no mapping.
-    """
-    cells = {parse_concept_cell(value, rank=False) for value in df[taxonomic_col].dropna().unique()}
-    if {"true", "false"} <= cells:
-        return binary_value2id()
-    return None
-
-
-def binary_value2id() -> dict[str, int]:
-    """``concept_value2id`` entry of a binary concept: its ``not_given``/``FALSE``/``TRUE`` codes."""
-    return {
-        "not_given": int(ConceptCode.NOT_GIVEN),
-        "FALSE": int(ConceptCode.FALSE),
-        "TRUE": int(ConceptCode.TRUE),
-    }
-
-
 def encode_concept_channels_from_df(
     df_mapping: pd.DataFrame,
-) -> tuple[pd.DataFrame, list[str], dict[str, dict]]:
+) -> tuple[pd.DataFrame, list[str]]:
     """Encode concept channels from a mapping DataFrame.
 
     Channel widths are derived from ``df_mapping`` alone (not from a registry
-    subset), so the same DataFrame always yields the same layout.
+    subset), so the same DataFrame always yields the same layout. Each rank gets one channel
+    ``rank__value`` per value of the rank except ``not_given`` (``none`` is a value like any other), then each binary concept column holding
+    both true and false cells gets one channel.
 
     Returns:
         encoded_df: meta columns plus one column per concept channel.
         channel_names: ordered channel column names.
-        concept_value2id: structure expected by loss/model slicing.
     """
     meta = df_mapping[["source_dataset_source", "source_label_class_name"]].copy()
     channel_names: list[str] = []
-    concept_value2id: dict[str, dict] = {}
 
     for col in TAXONOMIC_CONCEPTS:
-        taxonomic_binary_mapping = generate_taxonomic_binary_id_mapping(df_mapping, col)
-        if taxonomic_binary_mapping is None:
-            continue
-        concept_value2id[col] = taxonomic_binary_mapping
-        channel_names.extend(
-            f"{col}__{value}" for value in taxonomic_binary_mapping if value != "not_given"
-        )
+        cells = {parse_concept_cell(v, rank=True) for v in df_mapping[col].dropna().unique()}
+        channel_names.extend(f"{col}__{value}" for value in sorted(cells - {"not_given"}))
 
     for col in MORPHOLOGIC_CONCEPTS + HEALTH_CONCEPTS + NONCORAL_CONCEPTS:
         if col not in df_mapping.columns:
             continue
-        binary_mapping = generate_binary_concept_id_mapping(df_mapping, col)
-        if binary_mapping is not None:
-            concept_value2id[col] = binary_mapping
+        cells = {parse_concept_cell(v, rank=False) for v in df_mapping[col].dropna().unique()}
+        if {"true", "false"} <= cells:
             channel_names.append(col)
 
     rows = [encode_concept_row(row, channel_names) for row in df_mapping.to_dict("records")]
@@ -247,7 +185,7 @@ def encode_concept_channels_from_df(
     encoded_df = pd.concat(
         [meta, pd.DataFrame(codes, columns=channel_names, index=df_mapping.index)], axis=1
     )
-    return encoded_df, channel_names, concept_value2id
+    return encoded_df, channel_names
 
 
 def source_labels_to_concepts(

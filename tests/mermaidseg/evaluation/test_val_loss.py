@@ -13,6 +13,7 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from mermaidseg.data.config import DataSection, SplitSelection
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.dataset_reconciliation.label_space import LABEL_SPACE_FILES
 from mermaidseg.evaluation import val_loss
 from mermaidseg.evaluation.val_loss import (
@@ -176,7 +177,7 @@ class _Harness:
         # Source ids 0, 1, 2 -> target classes 0, 1, 1 and concept values 0, 1, 0.5.
         registry = SimpleNamespace(
             target_id2label={1: "sand"},
-            concept_value2id={"bleached": {"not_given": 0}},
+            layout=ConceptLayout.from_channel_names(["bleached"]),
             source_to_target=torch.tensor([0, 1, 1]),
             source_to_concepts=torch.tensor([[0.0], [1.0], [0.5]]),
         )
@@ -185,8 +186,8 @@ class _Harness:
             layout=SimpleNamespace(binary_names=("bleached",)),
         )
 
-        def build_loss(loss_cfg, concept_value2id):
-            self.loss_args = (loss_cfg, concept_value2id)
+        def build_loss(loss_cfg, concept_layout):
+            self.loss_args = (loss_cfg, concept_layout)
             return self.loss
 
         monkeypatch.setattr(val_loss, "_bundle_config", lambda *_a: self.cfg)
@@ -310,7 +311,7 @@ def test_val_loss_overrides_the_run_config_for_scoring(tmp_path, monkeypatch):
         0.75,
     )
     assert cfg.training.loss.binary_concept_names == ["bleached"]
-    assert harness.loss_args == (cfg.training.loss, {"bleached": {"not_given": 0}})
+    assert harness.loss_args == (cfg.training.loss, ConceptLayout.from_channel_names(["bleached"]))
     assert harness.build_args["cache_dir"] == Path("/the/cache")
     assert harness.build_args["image_ids"] == {("ds", "val"): ["i1"]}
     assert result["settings"] == {
@@ -390,14 +391,14 @@ def _run_real_val_loss(monkeypatch, tmp_path, schema, model, dataset, **kwargs):
     cfg = _cbm_scoring_config(schema)
     registry = SimpleNamespace(
         target_id2label={1: "acropora", 2: "porites"},
-        concept_value2id=schema.concept_value2id,
+        layout=schema.layout,
         source_to_target=torch.arange(NUM_CLASSES),
         source_to_concepts=source_lookup(schema),
     )
     seen: list[torch.Tensor] = []
 
-    def recording_build_loss(loss_cfg, concept_value2id):
-        loss = build_loss(loss_cfg, concept_value2id)
+    def recording_build_loss(loss_cfg, concept_layout):
+        loss = build_loss(loss_cfg, concept_layout)
         forward = loss.forward
 
         def record(outputs, target_labels, concept_logits, target_concepts):

@@ -112,7 +112,7 @@ class ConceptBottleneckLoss(torch.nn.Module):
 
     def __init__(
         self,
-        concept_value2id: dict[str, dict[str, list[int]]],
+        concept_layout: ConceptLayout,
         *,
         ignore_index: int,
         lambda_weight: float,
@@ -125,7 +125,7 @@ class ConceptBottleneckLoss(torch.nn.Module):
         """Build the classification loss and store the concept-loss settings.
 
         Args:
-            concept_value2id: Concept name to value-to-id mapping.
+            concept_layout: Rank slices and binary tail of the concept channels.
             class_loss: Loss class used for classification.
             ignore_index: Target value that is ignored and does not contribute to the input
                 gradient for the classification loss.
@@ -143,7 +143,7 @@ class ConceptBottleneckLoss(torch.nn.Module):
         self.binary_concept_names = binary_concept_names
         self.ignore_index = ignore_index
         self.lambda_weight = lambda_weight
-        self.concept_layout = ConceptLayout.from_concept_value2id(concept_value2id)
+        self.concept_layout = concept_layout
         self.per_pixel_loss_weight = per_pixel_loss_weight
         self.per_image_loss_weight = per_image_loss_weight
         self.taxonomic_label_smoothing = taxonomic_label_smoothing
@@ -229,21 +229,19 @@ LOSS_CLASSES: dict[str, type[ConceptBottleneckLoss]] = {
 }
 
 
-def build_loss(
-    loss_cfg: Mapping[str, Any], concept_value2id: dict[str, dict[str, list[int]]]
-) -> ConceptBottleneckLoss:
+def build_loss(loss_cfg: Mapping[str, Any], concept_layout: ConceptLayout) -> ConceptBottleneckLoss:
     """The loss that ``training.loss`` names, over the run's concept layout.
 
     Args:
         loss_cfg: The ``training.loss`` section: ``type`` plus the loss class's keyword
             arguments. It is not modified.
-        concept_value2id: Concept name to value-to-id mapping, used unless ``loss_cfg``
-            sets its own.
+        concept_layout: Rank slices and binary tail of the run's concept channels, used
+            unless ``loss_cfg`` sets its own.
 
     Raises:
         ValueError: If ``type`` is not a key of ``LOSS_CLASSES``.
     """
     loss_kwargs = dict(loss_cfg)
     loss_cls = lookup_class(LOSS_CLASSES, "loss", loss_kwargs.pop("type"))
-    loss_kwargs.setdefault("concept_value2id", concept_value2id)
+    loss_kwargs.setdefault("concept_layout", concept_layout)
     return loss_cls(**loss_kwargs)

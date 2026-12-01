@@ -62,7 +62,6 @@ class SourceLabelRegistry:
     source_to_concepts: torch.Tensor
     global_id2source: dict[int, tuple[str, str]]
     dataset_offsets: dict[str, int]
-    concept_value2id: dict[str, dict]
     layout: ConceptLayout
     concept_id2name: dict[int, str]
     concept_name2id: dict[str, int]
@@ -110,7 +109,6 @@ class SourceLabelRegistry:
         self.num_target_classes = len(self.target_id2label) + 1  # +1 for background
 
         schema = ConceptSchema.from_label_space(space)
-        self.concept_value2id = schema.concept_value2id
         self.layout = schema.layout
         self.concept_id2name = {
             int(channel_id): name
@@ -119,11 +117,6 @@ class SourceLabelRegistry:
             )
         }
         self.concept_name2id = {v: k for k, v in self.concept_id2name.items()}
-
-    @property
-    def num_concepts(self) -> int:
-        """Number of concept channels."""
-        return int(self.source_to_concepts.shape[1])
 
     @property
     def num_global_source_classes(self) -> int:

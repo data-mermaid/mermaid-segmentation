@@ -12,17 +12,10 @@ from tests.mermaidseg.conftest import (
 )
 from tests.mermaidseg.data.conftest import VERSION
 
-_BINARY = {"not_given": 0, "FALSE": 1, "TRUE": 2}
-
 
 def _schema(channels: tuple[str, ...]) -> ConceptSchema:
     return ConceptSchema(
         channel_names=channels,
-        concept_value2id={
-            "genus": {"not_given": [0, 0], "acropora": [2, 1], "porites": [1, 2]},
-            "bleached": _BINARY,
-            "branching": _BINARY,
-        },
         num_channels=len(channels),
         row_by_key={},
     )
@@ -61,6 +54,5 @@ def test_a_schema_from_the_label_space_matches_the_schema_from_its_concept_table
     schema = ConceptSchema.from_label_space(space)
 
     assert schema.channel_names == from_csv.channel_names
-    assert schema.concept_value2id == from_csv.concept_value2id
     assert schema.num_channels == from_csv.num_channels
     assert schema.layout == from_csv.layout
