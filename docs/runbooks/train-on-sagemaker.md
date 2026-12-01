@@ -2,7 +2,7 @@
 
 This runbook trains the final model as SageMaker training jobs. SageMaker is the backup to [Slurm](train-on-slurm.md). It runs the same `scripts/train.py` with the same training arguments as `slurm/launch_final.sh`, except that the run YAMLs log to MLflow (`--logger-config configs/logger_config_sagemaker.yaml`).
 
-SageMaker jobs are on-demand and do not resume. If a job fails, launch it again from the start.
+SageMaker jobs are on-demand. If a job stops or fails after it wrote a checkpoint, [resume it](#resume-a-stopped-or-failed-job) from its latest checkpoint.
 
 Before it starts the trainer, the job entrypoint runs `scripts/sync_data.py` with the run's `--data-config` into `/opt/ml/cache`. The job downloads and verifies the pinned dataset versions from `mermaid-ic-datasets` on each start. Training then reads only that cache. The job is online, so it downloads the Hugging Face encoder at start.
 
@@ -13,6 +13,7 @@ Before it starts the trainer, the job entrypoint runs `scripts/sync_data.py` wit
 - [Launch cbm_final](#launch-cbm_final)
 - [Launch the 768 px fine-tune](#launch-the-768-px-fine-tune)
 - [Follow a job](#follow-a-job)
+- [Resume a stopped or failed job](#resume-a-stopped-or-failed-job)
 - [Get the checkpoints](#get-the-checkpoints)
 
 ## Before you start
@@ -138,6 +139,25 @@ The job log shows the sync output, one line per dataset, before training starts.
 
 If you stop a multi-GPU job, the MLflow run can stay `RUNNING`. See [docker/jobs/README.md](../../docker/jobs/README.md) for why.
 
+## Resume a stopped or failed job
+
+A resume starts a new job that continues the run from its latest checkpoint. Use it after a job is stopped, fails, or hits its time limit.
+
+1. Wait until the job is `Stopped` or `Failed` (`make sm-status JOB=<name>`).
+2. Submit the resume with the same run YAML:
+
+   ```bash
+   make sm-launch SM_RUN_CONFIG=<run YAML> RESUME_FROM_JOB=<stopped or failed job name>
+   ```
+
+The launcher refuses a resume when:
+
+- the source job is still running, stopping or `Completed`;
+- the run YAML's `train.run_name` or `train.args` differ from the source job's;
+- the source job wrote no `model_step*` or `model_preempt*` checkpoint (launch the run again from the start).
+
+The new job writes to the source job's checkpoint prefix, so SageMaker restores those checkpoints when the job starts. The entrypoint then passes the latest to the trainer with `--checkpoint`: `model_final` first, then the largest step. The trainer refuses a checkpoint whose data pins differ from the run's. The image may differ from the source job's, so a fix can be merged and built before the resume. The entrypoint writes a rolling `model_preempt*` checkpoint every 2,000 updates, as Slurm does, so a resume loses at most 2,000 updates.
+
 ## Get the checkpoints
 
 Checkpoints sync to:
@@ -145,5 +165,7 @@ Checkpoints sync to:
 ```text
 s3://$SM_STAGING_BUCKET/runs/<job>/checkpoints/model_checkpoints/<run>/
 ```
+
+A resumed job writes to the prefix of the first job of the run, not to its own `runs/<job>/`.
 
 The directory holds `model_step*`, `model_final`, `model.json`, `config.yaml` and the `label_space/` copy. Download the checkpoint you want together with `model.json` and `label_space/`, then [export it](export-a-model.md). The `git_sha` in `model.json` and the saved `config.yaml` record what the job ran.

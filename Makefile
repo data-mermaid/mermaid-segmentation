@@ -8,9 +8,11 @@ SM_RUN_CONFIG ?= sagemaker/runs/cbm_final.yaml
 SM_ENV_VARS = SM_ROLE_ARN SM_STAGING_BUCKET SM_ECR_REGISTRY HF_TOKEN_SECRET_ID \
 	SM_MLFLOW_TRACKING_ARN SM_AWS_PROFILE
 SM_AWS_ENV = AWS_PROFILE=$(SM_AWS_PROFILE) AWS_DEFAULT_REGION=us-east-1
-# Pass INIT_FROM_JOB=<training-job-name> for a run YAML that sets train.init_weights.
+# Pass INIT_FROM_JOB=<training-job-name> for a run YAML that sets train.init_weights, or
+# RESUME_FROM_JOB=<training-job-name> to resume a stopped or failed job of the same run YAML.
 SM_LAUNCH = uv run python -m scripts.sagemaker.launch --run-config $(SM_RUN_CONFIG) \
-	$(if $(INIT_FROM_JOB),--init-from-job $(INIT_FROM_JOB),)
+	$(if $(INIT_FROM_JOB),--init-from-job $(INIT_FROM_JOB),) \
+	$(if $(RESUME_FROM_JOB),--resume-from-job $(RESUME_FROM_JOB),)
 
 sm-require-env:
 	@missing=""; for v in $(SM_ENV_VARS); do \

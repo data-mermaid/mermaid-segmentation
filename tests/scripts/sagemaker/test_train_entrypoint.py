@@ -72,7 +72,7 @@ def test_trainer_argv_matches_the_slurm_launcher(repo, job, name, ngpu):
     assert _without_owned(ours, "--logger-config") == _without_owned(slurm_argv)
     # The Slurm harness runs 1 GPU and 32 CPUs; the values the substrate owns agree there.
     same_host = build_trainer_argv(config.train, ngpu=1, cpus=32, python="py")
-    for flag in ("--nccl-timeout-min", "--num-workers"):
+    for flag in ("--nccl-timeout-min", "--num-workers", "--preempt-checkpoint-every-steps"):
         assert launchers._arg(same_host, flag) == launchers._arg(slurm_argv, flag) is not None
     ours_init = launchers._arg(ours, "--init-weights")
     if slurm_init is None:
@@ -122,6 +122,56 @@ def test_init_weights_point_into_the_init_channel():
     )
     assert launchers._arg(argv, "--init-weights") == "/opt/ml/input/data/init/model_step300000"
     assert argv.index("--init-weights") < argv.index("--batch-size")
+
+
+def test_a_resume_checkpoint_replaces_the_init_weights():
+    argv = build_trainer_argv(
+        _train(init_weights="model_checkpoints/cbm_final/model_final"),
+        ngpu=1,
+        cpus=32,
+        python="py",
+        resume_from=Path("/opt/ml/checkpoints/model_checkpoints/r/model_step20000"),
+    )
+    assert launchers._arg(argv, "--checkpoint") == (
+        "/opt/ml/checkpoints/model_checkpoints/r/model_step20000"
+    )
+    assert "--init-weights" not in argv
+
+
+# ---------- latest_checkpoint ----------
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        pytest.param(["model.json", "config.yaml"], None, id="only-run-files"),
+        pytest.param(
+            ["model_step100", "model_step25", "model_preempt60"],
+            "model_step100",
+            id="largest-step-not-largest-name",
+        ),
+        pytest.param(
+            ["model_step20000", "model_preempt22000"], "model_preempt22000", id="preempt-after-step"
+        ),
+        pytest.param(
+            ["model_step100", "model_step200.partial", ".model_final.partial"],
+            "model_step100",
+            id="partial-files-ignored",
+        ),
+        pytest.param(["model_step300", "model_final"], "model_final", id="final-first"),
+    ],
+)
+def test_latest_checkpoint_picks_final_then_the_largest_step(tmp_path, files, expected):
+    for name in files:
+        (tmp_path / name).touch()
+
+    found = entrypoint.latest_checkpoint(tmp_path)
+
+    assert found == (None if expected is None else tmp_path / expected)
+
+
+def test_latest_checkpoint_of_a_missing_run_dir_is_none(tmp_path):
+    assert entrypoint.latest_checkpoint(tmp_path / "model_checkpoints" / "r") is None
 
 
 @pytest.mark.parametrize("flag", ["--num-workers", "--init-weights"])
@@ -350,6 +400,21 @@ def test_main_without_the_init_file_raises_listing_the_init_channel(tmp_path, mo
         entrypoint.main([])
 
     assert execs == []
+
+
+def test_main_resumes_from_the_restored_checkpoint_without_the_init_file(tmp_path, monkeypatch):
+    execs = _stub_main(tmp_path, monkeypatch, ngpu=4, run="cbm_final_res768")
+    monkeypatch.setenv(BUILD_GIT_SHA_ENV, "abc123")
+    monkeypatch.setattr(entrypoint, "INIT_DIR", tmp_path / "no-init-channel")
+    run_dir = tmp_path / "out" / "model_checkpoints" / "cbm_final_res768"
+    run_dir.mkdir(parents=True)
+    (run_dir / "model_step10000").touch()
+
+    entrypoint.main([])
+
+    assert len(execs) == 1
+    assert launchers._arg(execs[0], "--checkpoint") == str(run_dir / "model_step10000")
+    assert "--init-weights" not in execs[0]
 
 
 def _record_exec_context(monkeypatch):

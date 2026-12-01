@@ -6,6 +6,8 @@ with the same trainer command the Slurm job runs:
     python scripts/train.py --run-name RUN ... <train.args>
 
 with ``python -m torch.distributed.run`` in front when the instance has more than one GPU.
+When the checkpoint channel already holds the run's checkpoints, the trainer resumes from the
+latest one with ``--checkpoint`` (see ``latest_checkpoint``).
 The secret named by ``HF_TOKEN_SECRET_ID`` is fetched from Secrets Manager and exported as
 ``HF_TOKEN``.
 
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -24,6 +27,7 @@ from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from mermaidseg.checkpoint import checkpoint_dir
 from mermaidseg.lineage import BUILD_GIT_SHA_ENV
 from scripts.sagemaker.run_config import TrainConfig, load_run_config
 
@@ -54,6 +58,37 @@ SECRET_ENV = {
 
 # Cores kept for the main processes; the rest are split over the ranks (as train.sbatch).
 _RESERVED_CPUS = 4
+
+# Updates between rolling model_preempt checkpoints, as slurm/train.sbatch: a resume loses at
+# most this many updates.
+PREEMPT_CHECKPOINT_EVERY_STEPS = 2000
+
+FINAL_CHECKPOINT = "model_final"
+# Interval and rolling preempt checkpoints; the number is the global step.
+_STEP_CHECKPOINT_RE = re.compile(r"model_(?:step|preempt)(\d+)")
+
+
+def checkpoint_step(name: str) -> int | None:
+    """Return the global step of a ``model_step{N}`` or ``model_preempt{N}`` file name, else None."""
+    match = _STEP_CHECKPOINT_RE.fullmatch(name)
+    return int(match.group(1)) if match else None
+
+
+def latest_checkpoint(run_dir: Path) -> Path | None:
+    """Return the checkpoint a run in ``run_dir`` resumes from, or None if it has none.
+
+    ``model_final`` comes first; otherwise the step checkpoint with the largest step. Step
+    numbers decide rather than file times, because SageMaker restores the checkpoint channel
+    with new modification times. ``.partial`` files from an interrupted save never match.
+    """
+    if (run_dir / FINAL_CHECKPOINT).is_file():
+        return run_dir / FINAL_CHECKPOINT
+    steps = {
+        step: path
+        for path in run_dir.glob("model_*")
+        if (step := checkpoint_step(path.name)) is not None and path.is_file()
+    }
+    return steps[max(steps)] if steps else None
 
 
 def find_run_yaml(config_dir: Path) -> Path:
@@ -122,7 +157,9 @@ def _owned_flags_in(args: Sequence[str]) -> list[str]:
     return [arg for arg in args if arg.split("=", 1)[0] in OWNED_FLAGS]
 
 
-def build_trainer_argv(train: TrainConfig, ngpu: int, cpus: int, python: str) -> list[str]:
+def build_trainer_argv(
+    train: TrainConfig, ngpu: int, cpus: int, python: str, resume_from: Path | None = None
+) -> list[str]:
     """Build the trainer command for a run, as slurm/train.sbatch builds PIPELINE.
 
     Args:
@@ -130,6 +167,8 @@ def build_trainer_argv(train: TrainConfig, ngpu: int, cpus: int, python: str) ->
         ngpu: GPUs on the instance; more than one runs DDP under torchrun.
         cpus: CPUs on the instance.
         python: Python interpreter to run.
+        resume_from: The run's own checkpoint to resume from. It replaces ``--init-weights``,
+            as in slurm/train.sbatch.
 
     Returns:
         The full argv, starting with ``python``.
@@ -152,13 +191,15 @@ def build_trainer_argv(train: TrainConfig, ngpu: int, cpus: int, python: str) ->
         "--nccl-timeout-min",
         "30",
         "--preempt-checkpoint-every-steps",
-        "0",
+        str(PREEMPT_CHECKPOINT_EVERY_STEPS),
         "--output-dir",
         str(OUTPUT_DIR),
         "--cache-dir",
         str(CACHE_DIR),
     ]
-    if train.init_weights is not None:
+    if resume_from is not None:
+        pipeline += ["--checkpoint", str(resume_from)]
+    elif train.init_weights is not None:
         pipeline += ["--init-weights", str(INIT_DIR / Path(train.init_weights).name)]
     pipeline += train.args
     if ngpu > 1:
@@ -268,14 +309,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     import torch
 
     ngpu = torch.cuda.device_count()
-    command = build_trainer_argv(train, ngpu, os.cpu_count() or 0, sys.executable)
+    # A job launched with --resume-from-job, or restarted by SageMaker, finds the run's
+    # checkpoints already restored into the checkpoint channel.
+    resume_from = latest_checkpoint(checkpoint_dir(OUTPUT_DIR, train.run_name))
+    command = build_trainer_argv(train, ngpu, os.cpu_count() or 0, sys.executable, resume_from)
 
     if not os.environ.get(BUILD_GIT_SHA_ENV):
         raise ValueError(
             f"{BUILD_GIT_SHA_ENV} is not set: the image has no .git, so lineage would record "
             "an unknown or dirty tree and export would refuse the finished run"
         )
-    _require_init_file(train)
+    if resume_from is None:
+        _require_init_file(train)
+    else:
+        print(f"[sagemaker] resuming {train.run_name} from {resume_from}", flush=True)
     sync_argv = build_sync_argv(train, sys.executable)
     env = trainer_env(train, ngpu)
     import boto3

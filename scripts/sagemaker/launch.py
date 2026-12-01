@@ -5,10 +5,14 @@ as the job's ``config`` channel and submits the job. It does not wait for the jo
 
 Before it uploads or submits anything, a real launch pins ``job.image`` to its ECR digest and,
 for a run with ``--init-from-job``, checks that the source job is ``Completed`` and that the
-init checkpoint exists in the staging bucket. Any failure exits before an upload.
+init checkpoint exists in the staging bucket. For ``--resume-from-job``, it checks that the
+source job is ``Stopped`` or ``Failed``, ran the same ``run_name`` and ``train.args``, and has
+a step checkpoint. The new job then writes to the source's checkpoint URI, so SageMaker
+restores those checkpoints and the entrypoint resumes from the latest. Any failure exits
+before an upload.
 
-    python -m scripts.sagemaker.launch --run-config PATH [--init-from-job JOB]
-        [--check | --dry-run]
+    python -m scripts.sagemaker.launch --run-config PATH
+        [--init-from-job JOB | --resume-from-job JOB] [--check | --dry-run]
 
 ``--check`` validates only and needs no environment. ``--dry-run`` also builds and prints the
 request without calling AWS; it prints the image as a tag URI. Account values, including the
@@ -28,6 +32,8 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
+
+import yaml
 
 from mermaidseg.io import build_train_parser, check_train_args, resolve_repo_path
 from scripts.sagemaker import train_entrypoint
@@ -88,6 +94,12 @@ def make_run_id(prefix: str) -> str:
     return run_id
 
 
+def _check_job_name(flag: str, job: str) -> None:
+    """Raise ValueError unless ``job`` is a valid SageMaker job name."""
+    if not _is_job_name(job):
+        raise ValueError(f"{flag} {job!r} is not a valid SageMaker job name")
+
+
 def _check_init_from_job(cfg: RunConfig, init_from_job: str | None) -> None:
     """Raise ValueError unless ``train.init_weights`` and ``--init-from-job`` come together."""
     if (cfg.train.init_weights is None) != (init_from_job is None):
@@ -95,8 +107,8 @@ def _check_init_from_job(cfg: RunConfig, init_from_job: str | None) -> None:
             "train.init_weights and --init-from-job must be given together: "
             f"init_weights={cfg.train.init_weights!r}, --init-from-job={init_from_job!r}"
         )
-    if init_from_job is not None and not _is_job_name(init_from_job):
-        raise ValueError(f"--init-from-job {init_from_job!r} is not a valid SageMaker job name")
+    if init_from_job is not None:
+        _check_job_name("--init-from-job", init_from_job)
 
 
 def _raise_parse_error(message: str) -> NoReturn:
@@ -126,18 +138,27 @@ def _missing_config_paths(namespace: argparse.Namespace) -> list[str]:
     return [path for path in paths if not resolve_repo_path(path).exists()]
 
 
-def validate_run(cfg: RunConfig, init_from_job: str | None) -> None:
+def validate_run(
+    cfg: RunConfig, init_from_job: str | None, resume_from_job: str | None = None
+) -> None:
     """Check offline that a run YAML would start the trainer.
 
     Args:
         cfg: The run YAML.
         init_from_job: The TrainingJob whose checkpoints hold ``train.init_weights``.
+        resume_from_job: The stopped or failed TrainingJob of this run to resume, never given
+            with ``init_from_job``. A resume loads the run's own checkpoint, so
+            ``train.init_weights`` needs no ``init_from_job`` then.
 
     Raises:
-        ValueError: If ``init_weights`` and ``init_from_job`` are not given together, the job
-            name is invalid, the trainer rejects ``train.args``, or a config file is missing.
+        ValueError: If ``init_weights`` and ``init_from_job`` are not given together outside
+            a resume, a job name is invalid, the trainer rejects ``train.args``, or a config
+            file is missing.
     """
-    _check_init_from_job(cfg, init_from_job)
+    if resume_from_job is not None:
+        _check_job_name("--resume-from-job", resume_from_job)
+    else:
+        _check_init_from_job(cfg, init_from_job)
     missing = _missing_config_paths(_parse_trainer_args(cfg))
     if missing:
         raise ValueError(f"config files not found in the repository: {missing}")
@@ -229,6 +250,77 @@ def _check_init_source(
         raise ValueError(f"init checkpoint s3://{bucket}/{key} is not readable: {code}") from exc
 
 
+_RESUMABLE_STATUSES = ("Stopped", "Failed")
+
+
+def _split_s3_uri(uri: str) -> tuple[str, str]:
+    """Return the bucket and key prefix of an ``s3://bucket/prefix`` URI."""
+    bucket, _, prefix = uri.removeprefix("s3://").partition("/")
+    return bucket, prefix
+
+
+def _list_names(s3: Any, bucket: str, prefix: str) -> list[str]:
+    """Return the keys under ``prefix``, relative to it."""
+    names = []
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+        names += [obj["Key"][len(prefix) :] for obj in page.get("Contents", [])]
+    return names
+
+
+def _source_run_config(s3: Any, bucket: str, job: str) -> RunConfig:
+    """Return the run YAML a job was launched with, from its uploaded ``config`` channel."""
+    prefix = f"runs/{job}/config/"
+    names = _list_names(s3, bucket, prefix)
+    if len(names) != 1:
+        raise ValueError(f"s3://{bucket}/{prefix} holds {names}, not one run YAML")
+    body = s3.get_object(Bucket=bucket, Key=prefix + names[0])["Body"].read()
+    return RunConfig.model_validate(yaml.safe_load(body))
+
+
+def _resume_checkpoint_uri(
+    sagemaker: Any, s3: Any, bucket: str, resume_from_job: str, cfg: RunConfig
+) -> str:
+    """Check that a job can be resumed by ``cfg`` and return its checkpoint S3 URI.
+
+    A resumed job writes to the source job's checkpoint URI, so a chain of resumes keeps one
+    checkpoint directory.
+
+    Raises:
+        ValueError: If the job cannot be described, is not stopped or failed, ran a different
+            ``run_name`` or ``train.args``, or has no step checkpoint of the run.
+    """
+    from botocore.exceptions import ClientError
+
+    try:
+        source = sagemaker.describe_training_job(TrainingJobName=resume_from_job)
+    except ClientError as exc:
+        code = exc.response["Error"]["Code"]
+        raise ValueError(f"cannot describe --resume-from-job {resume_from_job!r}: {code}") from exc
+    status = source["TrainingJobStatus"]
+    if status not in _RESUMABLE_STATUSES:
+        raise ValueError(
+            f"--resume-from-job {resume_from_job!r} is {status}; only a Stopped or Failed job "
+            "is resumed"
+        )
+    launched = _source_run_config(s3, bucket, resume_from_job).train
+    for field in ("run_name", "args"):
+        if getattr(launched, field) != getattr(cfg.train, field):
+            raise ValueError(
+                f"--resume-from-job {resume_from_job!r} ran train.{field}="
+                f"{getattr(launched, field)!r}, not {getattr(cfg.train, field)!r}"
+            )
+    uri: str = source["CheckpointConfig"]["S3Uri"]
+    ckpt_bucket, prefix = _split_s3_uri(uri)
+    run_prefix = f"{prefix}model_checkpoints/{cfg.train.run_name}/"
+    names = _list_names(s3, ckpt_bucket, run_prefix)
+    if not any(train_entrypoint.checkpoint_step(name) is not None for name in names):
+        raise ValueError(
+            f"s3://{ckpt_bucket}/{run_prefix} has no step checkpoint to resume from; "
+            "launch the run again from the start"
+        )
+    return uri
+
+
 def _s3_channel(name: str, uri: str) -> dict[str, Any]:
     """Return a fully replicated S3Prefix input channel."""
     return {
@@ -244,7 +336,11 @@ def _s3_channel(name: str, uri: str) -> dict[str, Any]:
 
 
 def build_request(
-    cfg: RunConfig, job_name: str, env: Mapping[str, str], init_from_job: str | None
+    cfg: RunConfig,
+    job_name: str,
+    env: Mapping[str, str],
+    init_from_job: str | None,
+    checkpoint_uri: str | None = None,
 ) -> dict[str, Any]:
     """Build the CreateTrainingJob keyword arguments for a run.
 
@@ -252,7 +348,10 @@ def build_request(
         cfg: The run YAML.
         job_name: The TrainingJob name.
         env: The launch variables, as ``read_env`` returns them.
-        init_from_job: The TrainingJob whose checkpoints hold ``train.init_weights``.
+        init_from_job: The TrainingJob whose checkpoints hold ``train.init_weights``; None
+            mounts no init channel.
+        checkpoint_uri: The checkpoint S3 URI of the job a resume continues; None gives the
+            job its own ``runs/<job>/checkpoints/``.
 
     Returns:
         Keyword arguments of boto3's ``create_training_job``.
@@ -262,8 +361,8 @@ def build_request(
     """
     runs = f"s3://{env['SM_STAGING_BUCKET']}/runs"
     channels = [_s3_channel("config", f"{runs}/{job_name}/config/")]
-    if cfg.train.init_weights is not None:
-        key = _init_checkpoint_key(str(init_from_job), cfg.train.init_weights)
+    if init_from_job is not None and cfg.train.init_weights is not None:
+        key = _init_checkpoint_key(init_from_job, cfg.train.init_weights)
         init_uri = f"s3://{env['SM_STAGING_BUCKET']}/{key}"
         channels.append(_s3_channel("init", init_uri))
     return {
@@ -281,7 +380,7 @@ def build_request(
         "StoppingCondition": {"MaxRuntimeInSeconds": cfg.job.max_runtime_hours * 3600},
         "OutputDataConfig": {"S3OutputPath": f"{runs}/{job_name}/output/"},
         "CheckpointConfig": {
-            "S3Uri": f"{runs}/{job_name}/checkpoints/",
+            "S3Uri": checkpoint_uri or f"{runs}/{job_name}/checkpoints/",
             "LocalPath": str(train_entrypoint.OUTPUT_DIR),
         },
         "InputDataConfig": channels,
@@ -320,11 +419,15 @@ def _submit(
     cfg: RunConfig,
     env: Mapping[str, str],
     init_from_job: str | None,
+    resume_from_job: str | None = None,
 ) -> None:
-    """Check the image and init source, upload the run YAML, then create the TrainingJob.
+    """Check the image and the init or resume source, upload the run YAML, then create the job.
+
+    A resume takes the source job's checkpoint URI for ``CheckpointConfig``.
 
     Raises:
-        ValueError: If the image or the init source check fails; nothing is uploaded then.
+        ValueError: If the image, init source or resume source check fails; nothing is
+            uploaded then.
     """
     import boto3
 
@@ -341,6 +444,10 @@ def _submit(
         **request,
         "AlgorithmSpecification": {**request["AlgorithmSpecification"], "TrainingImage": image},
     }
+    if resume_from_job is not None:
+        uri = _resume_checkpoint_uri(sagemaker, s3, bucket, resume_from_job, cfg)
+        pinned["CheckpointConfig"] = {**request["CheckpointConfig"], "S3Uri": uri}
+        print(f"Resuming {resume_from_job}: checkpoints {uri}")
     s3.upload_file(str(run_config), bucket, f"runs/{job_name}/config/{run_config.name}")
     sagemaker.create_training_job(**pinned)
     print(f"Submitted TrainingJob {job_name}")
@@ -354,10 +461,16 @@ def _parse_cli(argv: Sequence[str] | None) -> argparse.Namespace:
         description="Launch a SageMaker TrainingJob for a run YAML.", allow_abbrev=False
     )
     parser.add_argument("--run-config", required=True, type=Path, help="path of the run YAML")
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--init-from-job",
         default=None,
         help="TrainingJob whose checkpoints hold train.init_weights",
+    )
+    source.add_argument(
+        "--resume-from-job",
+        default=None,
+        help="stopped or failed TrainingJob of this run to resume from its latest checkpoint",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="validate the run YAML and stop")
@@ -379,19 +492,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_cli(argv)
     try:
         cfg = load_run_config(args.run_config)
-        validate_run(cfg, args.init_from_job)
+        validate_run(cfg, args.init_from_job, args.resume_from_job)
         if args.check:
             print(f"OK: {args.run_config}")
             return 0
         env = read_env(os.environ)
-        request = build_request(cfg, make_run_id(cfg.job.name_prefix), env, args.init_from_job)
+        # A dry run makes no AWS call, so it shows the source job's own checkpoint URI; a real
+        # launch reads the URI from the source job, which differs after a chain of resumes.
+        checkpoint_uri = (
+            f"s3://{env['SM_STAGING_BUCKET']}/runs/{args.resume_from_job}/checkpoints/"
+            if args.resume_from_job is not None
+            else None
+        )
+        request = build_request(
+            cfg, make_run_id(cfg.job.name_prefix), env, args.init_from_job, checkpoint_uri
+        )
     except ValueError as exc:
         sys.exit(f"ERROR: {exc}")
     if args.dry_run:
         print(json.dumps(request, indent=2))
         return 0
     try:
-        _submit(args.run_config, request, cfg, env, args.init_from_job)
+        _submit(args.run_config, request, cfg, env, args.init_from_job, args.resume_from_job)
     except ValueError as exc:
         sys.exit(f"ERROR: {exc}")
     return 0
