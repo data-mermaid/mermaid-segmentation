@@ -85,16 +85,18 @@ def _mermaidseg_imports(path: Path) -> set[str]:
     return names
 
 
+def _module_file(name: str) -> Path:
+    base = _ROOT.joinpath(*name.split("."))
+    return base.with_suffix(".py") if base.with_suffix(".py").is_file() else base / "__init__.py"
+
+
 def _reachable_modules(start: list[str]) -> set[str]:
     """Return the ``mermaidseg`` modules reachable from ``start`` through imports and parents."""
     seen: set[str] = set()
     todo = list(start)
     while todo:
         name = todo.pop()
-        base = _ROOT.joinpath(*name.split("."))
-        path = (
-            base.with_suffix(".py") if base.with_suffix(".py").is_file() else base / "__init__.py"
-        )
+        path = _module_file(name)
         if name in seen or not path.is_file():
             continue
         seen.add(name)
@@ -124,7 +126,9 @@ def test_the_model_package_reaches_no_concept_source_mask_code():
 )
 def test_the_label_space_builder_reaches_no_training_engine(start):
     reached = _reachable_modules(start)
+    third_party = set().union(*(_imported_top_levels(_module_file(m)) for m in reached))
 
+    assert not third_party & {"transformers", "peft"}
     assert "mermaidseg.dataset_reconciliation.concept_removal" in reached
     assert not {
         m

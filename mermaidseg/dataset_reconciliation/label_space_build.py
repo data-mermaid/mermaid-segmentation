@@ -104,7 +104,7 @@ def build_label_space(
         for name, entry in section.datasets.items()
         if entry.train is not None
     }
-    mapping_path = str(resolve_repo_path(training_cfg.concept_mapping_path))
+    mapping_path = resolve_repo_path(training_cfg.concept_mapping_path)
     for key, artifact in (
         ("concept_removal", "concept removal"),
         ("concept_source_mask", "concept source mask"),
@@ -133,7 +133,7 @@ def build_label_space(
         {
             "data_version": data_version(section),
             "label_keys_sha1": label_keys_sha1(training_cfg),
-            **concept_sidecar_meta(data_config, Path(mapping_path), schema_config, git_sha),
+            **concept_sidecar_meta(data_config, mapping_path, schema_config, git_sha),
             "training_config": repo_relative(training_config),
             **_file_fields("concept_removal", _optional_path(training_cfg["concept_removal"])),
             **_file_fields(
