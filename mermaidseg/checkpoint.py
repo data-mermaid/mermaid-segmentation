@@ -142,6 +142,8 @@ def read_checkpoint(path: str | Path, required_keys: Sequence[str]) -> dict:
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     except Exception as err:
         raise RuntimeError(f"cannot load checkpoint {str(path)!r}: {err}") from err
+    if not isinstance(checkpoint, dict):
+        raise RuntimeError(f"checkpoint {str(path)!r} is not a dict")
     missing = [key for key in required_keys if key not in checkpoint]
     if missing:
         raise RuntimeError(f"checkpoint {str(path)!r} is missing required keys {missing}")

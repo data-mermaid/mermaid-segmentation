@@ -229,6 +229,12 @@ class TestReadCheckpoint:
         with pytest.raises(RuntimeError, match="ckpt.pt.*model_state_dict"):
             read_checkpoint(path, MODEL_CHECKPOINT_KEYS)
 
+    def test_names_the_file_when_it_holds_a_bare_tensor(self, tmp_path):
+        path = tmp_path / "ckpt.pt"
+        torch.save(torch.zeros(1), path)
+        with pytest.raises(RuntimeError, match="ckpt.pt"):
+            read_checkpoint(path, MODEL_CHECKPOINT_KEYS)
+
 
 def _warmup_config() -> ConfigDict:
     config = cbm_test_config()
@@ -296,3 +302,16 @@ class TestRestoreTrainingState:
         resumed = make_meta_model(_warmup_config(), run_name="second-half")
         restore_training_state(resumed, read_checkpoint(path, RESUME_CHECKPOINT_KEYS))
         assert _lr_after_steps(resumed, 11) == pytest.approx(continuous[5:])
+
+    def test_resumed_post_warmup_lr_matches_the_uninterrupted_run(self, make_meta_model, tmp_path):
+        continuous = _lr_after_steps(make_meta_model(_warmup_config(), run_name="continuous"), 18)
+
+        first = make_meta_model(_warmup_config(), run_name="first-half")
+        _lr_after_steps(first, 12)
+        path = tmp_path / "ckpt.pt"
+        _write(path, first, _warmup_config(), epoch=0, epoch_complete=False)
+
+        resumed = make_meta_model(_warmup_config(), run_name="second-half")
+        restore_training_state(resumed, read_checkpoint(path, RESUME_CHECKPOINT_KEYS))
+        assert resumed.scheduler.state_dict() == first.scheduler.state_dict()
+        assert _lr_after_steps(resumed, 6) == pytest.approx(continuous[12:])
