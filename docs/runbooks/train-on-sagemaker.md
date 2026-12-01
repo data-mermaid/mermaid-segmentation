@@ -156,7 +156,7 @@ The launcher refuses a resume when:
 - the run YAML's `train.run_name` or `train.args` differ from the source job's;
 - the source job wrote no `model_step*` or `model_preempt*` checkpoint (launch the run again from the start).
 
-The new job writes to the source job's checkpoint prefix, so SageMaker restores those checkpoints when the job starts. The entrypoint then passes the latest to the trainer with `--checkpoint`: `model_final` first, then the largest step. The trainer refuses a checkpoint whose data pins differ from the run's. The image may differ from the source job's, so a fix can be merged and built before the resume. The resumed run loses the updates after its last `model_step*`, up to `checkpoint_every_steps` of the training config.
+The new job writes to the source job's checkpoint prefix, so SageMaker restores those checkpoints when the job starts. The entrypoint then passes the latest to the trainer with `--checkpoint`: `model_final` first, then the largest step. The trainer refuses a checkpoint whose data pins differ from the run's. The image may differ from the source job's, so a fix can be merged and built before the resume. The entrypoint writes a rolling `model_preempt*` checkpoint every 2,000 updates, as Slurm does, so a resume loses at most 2,000 updates.
 
 ## Get the checkpoints
 

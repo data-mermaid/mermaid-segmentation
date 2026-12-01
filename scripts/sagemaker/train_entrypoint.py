@@ -59,6 +59,10 @@ SECRET_ENV = {
 # Cores kept for the main processes; the rest are split over the ranks (as train.sbatch).
 _RESERVED_CPUS = 4
 
+# Updates between rolling model_preempt checkpoints, as slurm/train.sbatch: a resume loses at
+# most this many updates.
+PREEMPT_CHECKPOINT_EVERY_STEPS = 2000
+
 FINAL_CHECKPOINT = "model_final"
 # Interval and rolling preempt checkpoints; the number is the global step.
 _STEP_CHECKPOINT_RE = re.compile(r"model_(?:step|preempt)(\d+)")
@@ -187,7 +191,7 @@ def build_trainer_argv(
         "--nccl-timeout-min",
         "30",
         "--preempt-checkpoint-every-steps",
-        "0",
+        str(PREEMPT_CHECKPOINT_EVERY_STEPS),
         "--output-dir",
         str(OUTPUT_DIR),
         "--cache-dir",

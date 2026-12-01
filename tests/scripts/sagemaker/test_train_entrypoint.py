@@ -72,7 +72,7 @@ def test_trainer_argv_matches_the_slurm_launcher(repo, job, name, ngpu):
     assert _without_owned(ours, "--logger-config") == _without_owned(slurm_argv)
     # The Slurm harness runs 1 GPU and 32 CPUs; the values the substrate owns agree there.
     same_host = build_trainer_argv(config.train, ngpu=1, cpus=32, python="py")
-    for flag in ("--nccl-timeout-min", "--num-workers"):
+    for flag in ("--nccl-timeout-min", "--num-workers", "--preempt-checkpoint-every-steps"):
         assert launchers._arg(same_host, flag) == launchers._arg(slurm_argv, flag) is not None
     ours_init = launchers._arg(ours, "--init-weights")
     if slurm_init is None:
