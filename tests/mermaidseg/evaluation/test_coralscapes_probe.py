@@ -93,7 +93,8 @@ def test_an_unparseable_cell_of_a_coralscapes_class_raises(tmp_path: Path):
     path = tmp_path / "unparseable.csv"
     frame.to_csv(path, index=False)
     with pytest.raises(
-        RuntimeError, match=rf"'sand' in {re.escape(str(path))}: invalid binary concept cell"
+        RuntimeError,
+        match=rf"'sand' in {re.escape(str(path))}: bleached: invalid binary concept cell 'maybe'",
     ):
         build_coralscapes_concept_table(path, _full_concept_names())
 

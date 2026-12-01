@@ -522,7 +522,8 @@ def build_coralscapes_concept_table(
 
     Rows are encoded by ``encode_concept_row`` in ``concept_names`` order. Row 0 is all
     zeros: that slot is unannotated mask pixels, not a class lookup, and it is not the
-    class named ``background``.
+    class named ``background``. Duplicate rows of a class are compared on this model's
+    encoded channels, so rows that differ only in a column without a channel are accepted.
 
     Args:
         csv_path: ``class_to_concepts.csv`` holding the ``coralscapes_v2`` rows.
@@ -532,7 +533,10 @@ def build_coralscapes_concept_table(
         An ``(NUM_CLASSES + 1, len(concept_names))`` table indexed by native class id.
 
     Raises:
-        RuntimeError: A reported binary concept in ``concept_names`` has no CSV column,
+        KeyError: The CSV lacks a key column.
+        RuntimeError: ``read_class_to_concepts`` validates every row of the table, not only
+            the Coralscapes rows, and its ``ValueError`` is re-raised as ``RuntimeError``
+            naming the path. A reported binary concept in ``concept_names`` has no CSV column,
             or a native class has no row (a missing row is not ``not_given``),
             has an unparseable cell, or has duplicate rows that encode differently.
     """
