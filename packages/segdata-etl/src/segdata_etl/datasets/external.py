@@ -22,7 +22,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from segdata_etl.common import versions
-from segdata_etl.common.cli_flags import pin_command_parts, pin_flags, pin_values
+from segdata_etl.common.cli_flags import pin_command_parts, pin_flags
 from segdata_etl.common.copy_plan import (
     ImageHeader,
     ImageOutcome,
@@ -43,6 +43,7 @@ from segdata_etl.common.labels import (
     load_taxonomy,
     resolve_taxonomy_name,
     taxonomy_name_index,
+    taxonomy_pin_from_args,
 )
 from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import (
@@ -59,7 +60,7 @@ from segdata_etl.label_maps.curated import curated_source, load_curated
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable, publishable_repo
 from segdata_spec.layout import image_prefix
-from segdata_spec.manifest import LabelMapping, Pin, SourceInfo
+from segdata_spec.manifest import LabelMapping, SourceInfo
 from segdata_spec.read import Taxonomy
 from segdata_spec.s3 import crc64nvme_b64, norm_etag
 from segdata_spec.schema import (
@@ -68,7 +69,6 @@ from segdata_spec.schema import (
     POINTS_SCHEMA,
     DatasetTables,
 )
-from segdata_spec.taxonomy import TAXONOMY_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -448,11 +448,6 @@ def _ingested_copy_plan(
     )
 
 
-def _taxonomy_pin(args: argparse.Namespace) -> Pin:
-    version, sha = pin_values(args, "taxonomy-")
-    return Pin.model_validate({"name": TAXONOMY_NAME, "version": version, "manifest_sha256": sha})
-
-
 def build_command(dataset: str, args: argparse.Namespace) -> str:
     """Reconstruct ``segdata build <dataset>`` from the options that shape the version."""
     parts = ["segdata", "build", dataset, "--stage-dir", str(args.stage_dir)]
@@ -512,7 +507,7 @@ def publish_version(
         source=source,
         label_mapping=label_mapping,
         dropped=_with_unreadable(dropped, probe),
-        taxonomy=_taxonomy_pin(args),
+        taxonomy=taxonomy_pin_from_args(args),
         copies=_ingested_copy_plan(rows, probe, ingested=ingested, dataset=dataset),
         uploads=uploads,
     )
@@ -544,11 +539,7 @@ def read_external_inputs(args: argparse.Namespace, client: Any, dataset: str) ->
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
     taxonomy = load_taxonomy(
-        client,
-        DATASET_BUCKET,
-        version=args.taxonomy_version,
-        manifest_sha256=args.taxonomy_manifest_sha256,
-        cache_dir=args.cache_dir,
+        client, DATASET_BUCKET, taxonomy_pin_from_args(args), cache_dir=args.cache_dir
     )
     ingested = read_ingested(client, dataset, bucket=args.ingest_bucket)
     curated = load_curated(dataset, key="name")

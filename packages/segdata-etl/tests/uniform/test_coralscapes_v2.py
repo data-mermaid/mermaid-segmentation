@@ -20,6 +20,7 @@ from segdata_etl import cli
 from segdata_etl.common.labels import load_taxonomy
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
+from segdata_spec.taxonomy import taxonomy_pin
 
 from .conftest import jpeg_bytes, png_bytes
 from .hf_helpers import image_col, install_hub, mask_png, publish_taxonomy
@@ -217,8 +218,7 @@ def test_a_taxonomy_pin_cached_but_not_published_refuses_the_build(monkeypatch, 
     load_taxonomy(
         s3,
         DATASET_BUCKET,
-        version="20261101-1234567",
-        manifest_sha256=sha,
+        taxonomy_pin("20261101-1234567", sha),
         cache_dir=tmp_path / "cache",
     )
     s3.objects.clear()

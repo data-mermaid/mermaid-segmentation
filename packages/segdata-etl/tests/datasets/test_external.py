@@ -15,6 +15,7 @@ from segdata_etl.datasets import external
 from segdata_etl.label_maps.curated import CURATED_SCHEMA
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
+from segdata_spec.taxonomy import taxonomy_pin
 
 from .conftest import TAXONOMY_VERSION, publish_fixture_taxonomy
 
@@ -182,15 +183,11 @@ def _published_taxonomy(tmp_path: Path) -> tuple[FakeS3, str]:
 def test_load_taxonomy_refuses_a_pin_that_is_cached_but_not_published(tmp_path: Path) -> None:
     s3, sha = _published_taxonomy(tmp_path)
     cache = tmp_path / "cache"
-    load_taxonomy(
-        s3, DATASET_BUCKET, version=TAXONOMY_VERSION, manifest_sha256=sha, cache_dir=cache
-    )
+    load_taxonomy(s3, DATASET_BUCKET, taxonomy_pin(TAXONOMY_VERSION, sha), cache_dir=cache)
     s3.objects.clear()
 
     with pytest.raises(PublishRefused, match=f"{TAXONOMY_VERSION} is not published"):
-        load_taxonomy(
-            s3, DATASET_BUCKET, version=TAXONOMY_VERSION, manifest_sha256=sha, cache_dir=cache
-        )
+        load_taxonomy(s3, DATASET_BUCKET, taxonomy_pin(TAXONOMY_VERSION, sha), cache_dir=cache)
 
 
 def test_load_taxonomy_refuses_a_published_manifest_other_than_the_pin(tmp_path: Path) -> None:
@@ -200,7 +197,6 @@ def test_load_taxonomy_refuses_a_published_manifest_other_than_the_pin(tmp_path:
         load_taxonomy(
             s3,
             DATASET_BUCKET,
-            version=TAXONOMY_VERSION,
-            manifest_sha256="0" * 64,
+            taxonomy_pin(TAXONOMY_VERSION, "0" * 64),
             cache_dir=tmp_path / "cache",
         )

@@ -1,4 +1,4 @@
-"""Argparse registration and logging setup for ``segdata build coralnet``, free of heavy imports."""
+"""Argparse registration for ``segdata build coralnet``, free of heavy imports."""
 
 from __future__ import annotations
 

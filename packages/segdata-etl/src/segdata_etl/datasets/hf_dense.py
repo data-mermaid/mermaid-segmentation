@@ -25,7 +25,7 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfApi, hf_hub_download
 from PIL import Image
 
-from segdata_etl.common.cli_flags import pin_command_parts, pin_flags, pin_values
+from segdata_etl.common.cli_flags import pin_command_parts, pin_flags
 from segdata_etl.common.copy_plan import ImageHeader, StagedFile, stage_bytes
 from segdata_etl.common.labels import (
     TaxonomyNameIndex,
@@ -33,6 +33,7 @@ from segdata_etl.common.labels import (
     load_taxonomy,
     resolve_taxonomy_name,
     taxonomy_name_index,
+    taxonomy_pin_from_args,
 )
 from segdata_etl.common.s3_objects import (
     EXTENSIONS,
@@ -45,7 +46,7 @@ from segdata_etl.label_maps.curated import curated_source, load_curated
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
-from segdata_spec.manifest import ImageStore, Pin, SourceInfo
+from segdata_spec.manifest import ImageStore, SourceInfo
 from segdata_spec.s3 import crc64nvme_b64
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
@@ -53,7 +54,6 @@ from segdata_spec.schema import (
     LABELS_SCHEMA,
     DatasetTables,
 )
-from segdata_spec.taxonomy import taxonomy_pin
 
 logger = logging.getLogger(__name__)
 
@@ -303,11 +303,6 @@ def label_counts_table(counts: Sequence[tuple[str, int, int]]) -> pa.Table:
     )
 
 
-def _taxonomy_pin(args: argparse.Namespace) -> Pin:
-    version, sha = pin_values(args, "taxonomy-")
-    return taxonomy_pin(str(version), str(sha))
-
-
 def _command_line(source: DenseSource, args: argparse.Namespace) -> str:
     parts = [
         "segdata",
@@ -385,18 +380,13 @@ def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
         ValueError: No shard matches, a stray parquet sits in the shard directory, image ids
             collide, or the curated map disagrees with the vocabulary.
+        AmbiguousTaxonomyName: A curated target matches two taxonomy names that differ only in case.
         ObjectConflict: A staged file exists with other bytes.
         PublishRefused: The git tree is dirty or unpushed, or the pinned taxonomy is not published.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
-    pin = _taxonomy_pin(args)
-    taxonomy = load_taxonomy(
-        client,
-        DATASET_BUCKET,
-        version=pin.version,
-        manifest_sha256=pin.manifest_sha256,
-        cache_dir=args.cache_dir,
-    )
+    pin = taxonomy_pin_from_args(args)
+    taxonomy = load_taxonomy(client, DATASET_BUCKET, pin, cache_dir=args.cache_dir)
     shards = _shards_or_raise(_list_repo_files(source.repo, args.revision), source)
     vocab_path = hf_hub_download(
         source.repo, source.vocab_file, repo_type="dataset", revision=args.revision

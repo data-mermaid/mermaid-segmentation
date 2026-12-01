@@ -19,6 +19,7 @@ from typing import Any
 import pyarrow as pa
 
 from segdata_etl.common.cli_flags import pin_command_parts, pin_values
+from segdata_etl.common.labels import taxonomy_pin_from_args
 from segdata_etl.common.stage import stage_version
 from segdata_etl.datasets.coralnet.curate.build import curate
 from segdata_etl.label_maps.coralnet_api import (
@@ -32,7 +33,6 @@ from segdata_spec.manifest import ImageStore, LabelMapping, Manifest, ParentRef,
 from segdata_spec.read import VersionTables, open_tables, open_taxonomy
 from segdata_spec.schema import DatasetTables
 from segdata_spec.sync import require_published_taxonomy, sync_tables
-from segdata_spec.taxonomy import TAXONOMY_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -116,16 +116,9 @@ def _pin(args: argparse.Namespace, prefix: str, name: str) -> Pin:
     )
 
 
-def _taxonomy_pin(args: argparse.Namespace) -> Pin:
-    version, manifest_sha256 = pin_values(args, "taxonomy-")
-    return Pin.model_validate(
-        {"name": TAXONOMY_NAME, "version": version, "manifest_sha256": manifest_sha256}
-    )
-
-
 def _curate(args: argparse.Namespace, client: Any, bucket: str, config_dir: Path) -> CuratedVersion:
     raw_pin = _pin(args, "raw", RAW_DATASET)
-    tax_pin = _taxonomy_pin(args)
+    tax_pin = taxonomy_pin_from_args(args)
     require_published_taxonomy(client, bucket, tax_pin)
     sync_tables(client, {RAW_DATASET: raw_pin}, args.cache_dir, bucket=bucket, taxonomy=tax_pin)
     tax = open_taxonomy(args.cache_dir, bucket, tax_pin)
@@ -188,6 +181,6 @@ def run(args: argparse.Namespace, *, source_client: Any) -> int:
         extra_parent_dirs=(args.cache_dir,),
         label_mapping=built.label_mapping,
         dropped=built.dropped,
-        taxonomy=_taxonomy_pin(args),
+        taxonomy=taxonomy_pin_from_args(args),
     )
     return 0
