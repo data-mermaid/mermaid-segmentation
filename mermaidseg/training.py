@@ -16,7 +16,16 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import ConcatDataset, DataLoader
 
-from mermaidseg.checkpoint import checkpoint_dir, prune_rolling_checkpoints, write_checkpoint
+from mermaidseg.checkpoint import (
+    MODEL_CHECKPOINT_KEYS,
+    RESUME_CHECKPOINT_KEYS,
+    checkpoint_dir,
+    load_model_weights,
+    prune_rolling_checkpoints,
+    read_checkpoint,
+    restore_training_state,
+    write_checkpoint,
+)
 from mermaidseg.config import to_plain_dict
 from mermaidseg.data.config import DataSection
 from mermaidseg.data.factory import build_datasets
@@ -40,16 +49,12 @@ from mermaidseg.model.distributed import (
 )
 from mermaidseg.model.epoch import run_train_val_epoch
 from mermaidseg.model.eval import Evaluator
-from mermaidseg.model.meta import MetaModel, next_epoch_from_checkpoint, restore_warmup_progress
+from mermaidseg.model.meta import MetaModel
 from mermaidseg.run_setup import (
-    MODEL_CHECKPOINT_KEYS,
-    RESUME_CHECKPOINT_KEYS,
     build_meta_model,
     build_registry,
     check_env,
-    load_model_weights,
     load_run_concept_source_mask,
-    read_checkpoint,
     write_resolved_config,
 )
 from mermaidseg.seeding import make_worker_seeder, seed_everything
@@ -89,34 +94,6 @@ def print0(dist_ctx: DistContext, *args: Any, **kwargs: Any) -> None:
     """
     if dist_ctx.is_main:
         print(*args, **kwargs)
-
-
-def load_training_checkpoint(
-    meta_model: MetaModel,
-    checkpoint: dict,
-    dist_ctx: DistContext,
-    *,
-    load_optimizer: bool = True,
-) -> int:
-    """Load model weights and, when resuming, optimizer and scheduler state from ``checkpoint``.
-
-    ``load_optimizer=False`` keeps the freshly constructed optimizer and schedule
-    (hi-res fine-tune from cooled weights).
-    """
-    load_model_weights(meta_model, checkpoint)
-
-    if not load_optimizer:
-        return 0
-
-    # The state tensors are on the CPU; `optimizer.load_state_dict` casts them to each param's
-    # device. The model was loaded in place (same Parameter objects the optimizer references).
-    meta_model.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-    meta_model.scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
-    restore_warmup_progress(meta_model, checkpoint)
-    meta_model.global_step = int(checkpoint["global_step"])
-    # A mid-epoch model_step* file sets epoch_complete false and continues this epoch.
-    meta_model.resuming_within_epoch = not bool(checkpoint["epoch_complete"])
-    return next_epoch_from_checkpoint(checkpoint)
 
 
 def _read_run_checkpoint(args: argparse.Namespace) -> dict | None:
@@ -482,7 +459,7 @@ def run(args: argparse.Namespace) -> None:
     init_weights = args.init_weights
     if init_weights:
         assert checkpoint_data is not None
-        load_training_checkpoint(meta_model, checkpoint_data, dist_ctx, load_optimizer=False)
+        load_model_weights(meta_model, checkpoint_data)
         # Optimizer and warmup were built with the training config before the load.
         # Leave them alone: a cooled source has LR 0 and Adam moments we do not want.
         fresh_lrs = [group["lr"] for group in meta_model.optimizer.param_groups]
@@ -495,7 +472,7 @@ def run(args: argparse.Namespace) -> None:
         print0(dist_ctx, f"Re-seeded RNG to {seed} for the new run's data order")
     elif checkpoint:
         assert checkpoint_data is not None
-        start_epoch = load_training_checkpoint(meta_model, checkpoint_data, dist_ctx)
+        start_epoch = restore_training_state(meta_model, checkpoint_data)
         print0(dist_ctx, f"Loaded checkpoint {checkpoint!r}; resuming at epoch {start_epoch}")
         if start_epoch >= int(cfg.training.epochs):
             print0(

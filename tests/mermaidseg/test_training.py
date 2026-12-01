@@ -38,7 +38,6 @@ from mermaidseg.inference.preprocess import IMAGENET_MEAN, IMAGENET_STD
 from mermaidseg.io import ConfigDict, build_train_parser, load_section, resolve_repo_path
 from mermaidseg.lineage import data_version
 from mermaidseg.model.distributed import DistContext
-from mermaidseg.run_setup import RESUME_CHECKPOINT_KEYS, read_checkpoint
 from mermaidseg.training import (
     _assemble_train_datasets,
     _check_label_space_copy,
@@ -46,12 +45,11 @@ from mermaidseg.training import (
     _encoder_config,
     _lineage_params,
     _sigterm_raises_system_exit,
-    load_training_checkpoint,
     make_shuffled_loader,
     seed_run,
 )
 from segdata_spec import stage as segdata_stage
-from tests.conftest import cbm_test_config, dinov3_encoder_mocker
+from tests.conftest import dinov3_encoder_mocker
 from tests.mermaidseg.conftest import write_test_label_space
 from tests.mermaidseg.data.conftest import ImageSpec, write_taxonomy, write_version
 
@@ -691,60 +689,6 @@ def _resume_checkpoint(meta) -> dict[str, Any]:
         "metrics": {},
         "scheduler_state_dict": meta.scheduler.state_dict(),
     }
-
-
-def test_load_training_checkpoint_restores_the_resume_state(
-    minimal_config, make_meta_model, tmp_path
-):
-    meta = make_meta_model(minimal_config, run_name="resume-ok")
-    path = tmp_path / "ckpt.pt"
-    torch.save(_resume_checkpoint(meta), path)
-    start_epoch = load_training_checkpoint(
-        meta, read_checkpoint(path, RESUME_CHECKPOINT_KEYS), DistContext()
-    )
-    assert start_epoch == 2
-    assert meta.global_step == 7
-    assert meta._warmup_iters_completed == 5
-    assert meta.resuming_within_epoch is True
-
-
-def _warmup_config() -> ConfigDict:
-    minimal_config = cbm_test_config()
-    minimal_config.training.scheduler.update(
-        type="LinearLR",
-        start_factor=1.0,
-        end_factor=0.1,
-        total_iters=20,
-        warmup_iters=10,
-        warmup_start_factor=0.01,
-    )
-    return minimal_config
-
-
-def _lr_after_steps(meta, steps: int) -> list[float]:
-    """Run ``steps`` optimizer steps with the trainer's scheduler order; return each LR."""
-    lrs = []
-    for _ in range(steps):
-        meta.optimizer.step()
-        meta._step_warmup_scheduler()
-        meta._step_iteration_scheduler()
-        lrs.append(meta.optimizer.param_groups[0]["lr"])
-    return lrs
-
-
-def test_resumed_mid_warmup_lr_matches_the_uninterrupted_run(make_meta_model, tmp_path):
-    continuous = _lr_after_steps(make_meta_model(_warmup_config(), run_name="continuous"), 16)
-
-    first = make_meta_model(_warmup_config(), run_name="first-half")
-    _lr_after_steps(first, 5)
-    checkpoint = _resume_checkpoint(first)
-    checkpoint["warmup_iters_completed"] = first._warmup_iters_completed
-    path = tmp_path / "ckpt.pt"
-    torch.save(checkpoint, path)
-
-    resumed = make_meta_model(_warmup_config(), run_name="second-half")
-    load_training_checkpoint(resumed, read_checkpoint(path, RESUME_CHECKPOINT_KEYS), DistContext())
-    assert _lr_after_steps(resumed, 11) == pytest.approx(continuous[5:])
 
 
 def test_run_rejects_a_bad_checkpoint_before_building_datasets(monkeypatch, tmp_path):
@@ -1396,7 +1340,7 @@ def test_relaunch_into_a_run_dir_with_a_differing_label_space_copy_is_refused_be
     (run_dir / "label_space" / "classes.csv").write_text("edited after the first run")
     (run_dir / "model.json").unlink()
     loaded: list[Any] = []
-    monkeypatch.setattr(training, "load_training_checkpoint", lambda *a, **k: loaded.append(a))
+    monkeypatch.setattr(training, "restore_training_state", lambda *a, **k: loaded.append(a))
 
     with pytest.raises(ValueError, match="differs from the configured label space"):
         training.run(_smoke_args(tmp_path, output_dir, cache_dir, epochs=2, checkpoint=checkpoint))

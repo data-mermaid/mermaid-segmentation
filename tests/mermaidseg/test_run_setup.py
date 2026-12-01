@@ -1,16 +1,13 @@
-"""Run-setup helpers: checkpoint reads, weight loading and the resolved config."""
+"""Run-setup helpers: the registry, the concept inputs and the resolved config."""
 
 from __future__ import annotations
 
-import pickle
 import re
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
-import albumentations as A
 import pytest
-import torch
 import yaml
 
 from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1, meta_path
@@ -18,10 +15,8 @@ from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.label_space import META_YAML
 from mermaidseg.io import ConfigDict
 from mermaidseg.run_setup import (
-    MODEL_CHECKPOINT_KEYS,
     build_registry,
     load_run_concept_source_mask,
-    read_checkpoint,
     write_resolved_config,
 )
 from tests.mermaidseg.conftest import (
@@ -46,32 +41,6 @@ def test_resolved_config_yaml_holds_the_overridden_values(tmp_path):
         "training": {"grad_accum_steps": 4, "concept_mapping_path": "/abs/map.csv"},
         "model": {"input_size": [56, 56]},
     }
-
-
-def _save_checkpoint(path: Path, state_dict: dict, config: dict | None = None) -> Path:
-    torch.save(
-        {"config": config or {}, "model_state_dict": state_dict, "lineage": {"git_sha": "abc"}},
-        path,
-    )
-    return path
-
-
-def test_read_checkpoint_refuses_a_checkpoint_that_pickles_a_compose_naming_the_file(tmp_path):
-    path = _save_checkpoint(
-        tmp_path / "ckpt.pt",
-        torch.nn.Linear(2, 2).state_dict(),
-        {"transform": A.Compose([A.HorizontalFlip()])},
-    )
-    with pytest.raises(RuntimeError, match="ckpt.pt") as excinfo:
-        read_checkpoint(path, MODEL_CHECKPOINT_KEYS)
-    assert isinstance(excinfo.value.__cause__, pickle.UnpicklingError)
-
-
-def test_read_checkpoint_names_the_file_and_the_missing_key(tmp_path):
-    path = tmp_path / "ckpt.pt"
-    torch.save({"config": {}}, path)
-    with pytest.raises(RuntimeError, match="ckpt.pt.*model_state_dict"):
-        read_checkpoint(path, MODEL_CHECKPOINT_KEYS)
 
 
 @pytest.mark.parametrize("path", [None])
