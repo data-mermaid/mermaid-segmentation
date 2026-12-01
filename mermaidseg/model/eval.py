@@ -5,10 +5,7 @@ from torchmetrics.classification import Accuracy
 from torchmetrics.metric import Metric
 
 from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode, ConceptLayout
-from mermaidseg.model.concept_metrics import (
-    map_taxonomy_predictions_to_dense,
-    map_taxonomy_to_dense,
-)
+from mermaidseg.model.concept_metrics import dense_rank_targets
 
 
 class Evaluator:
@@ -59,7 +56,7 @@ class Evaluator:
         for rank in self.concept_layout.ranks:
             self.concept_metric_dict[f"accuracy/{rank.rank}"] = Accuracy(
                 task="multiclass",
-                num_classes=rank.width + 2,
+                num_classes=rank.width + 1,
                 ignore_index=0,
             ).to(self.device)
         for concept in self.concept_layout.binary_names:
@@ -103,12 +100,11 @@ class Evaluator:
             concept_labels_order = concept_labels[:, rank.start : rank.stop, ...]
             concept_outputs_order = concept_outputs[:, rank.start : rank.stop, ...]
 
-            concept_labels_order = map_taxonomy_to_dense(concept_labels_order)
-            concept_outputs_order = map_taxonomy_predictions_to_dense(concept_outputs_order)
+            # Dense ids: 0 is not_given (ignored by the metric), d >= 1 is channel d - 1.
+            dense_target = dense_rank_targets(concept_labels_order)
+            dense_pred = concept_outputs_order.argmax(dim=1) + 1
 
-            self.concept_metric_dict[f"accuracy/{rank.rank}"].update(
-                concept_outputs_order, concept_labels_order
-            )
+            self.concept_metric_dict[f"accuracy/{rank.rank}"].update(dense_pred, dense_target)
 
         tail = self.concept_layout.binary_offset
         concept_labels_binary = concept_labels[:, tail:, ...]

@@ -182,7 +182,8 @@ class TaxonomicRankAccuracy:
 
     Concept channels use ``0=not_given, 1=inactive, 2=active``. A pixel is
     *given* at this rank if any channel in the rank slice equals 2. The GT class
-    is the channel holding the 2; the prediction is the argmax over the same
+    is the channel holding the 2 (the rule of ``model.concept_metrics.rank_targets``, kept in
+    numpy here so the accumulators stay picklable); the prediction is the argmax over the same
     channels of the model's (per-rank softmax) probabilities.
 
     Each scope has its own GT taxon x predicted taxon confusion matrix:
