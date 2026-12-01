@@ -85,16 +85,18 @@ def _mermaidseg_imports(path: Path) -> set[str]:
     return names
 
 
+def _module_file(name: str) -> Path:
+    base = _ROOT.joinpath(*name.split("."))
+    return base.with_suffix(".py") if base.with_suffix(".py").is_file() else base / "__init__.py"
+
+
 def _reachable_modules(start: list[str]) -> set[str]:
     """Return the ``mermaidseg`` modules reachable from ``start`` through imports and parents."""
     seen: set[str] = set()
     todo = list(start)
     while todo:
         name = todo.pop()
-        base = _ROOT.joinpath(*name.split("."))
-        path = (
-            base.with_suffix(".py") if base.with_suffix(".py").is_file() else base / "__init__.py"
-        )
+        path = _module_file(name)
         if name in seen or not path.is_file():
             continue
         seen.add(name)
@@ -115,9 +117,54 @@ def test_the_model_package_reaches_no_concept_source_mask_code():
 
 
 @pytest.mark.parametrize(
+    "start",
+    [
+        ["mermaidseg.dataset_reconciliation.label_space_build"],
+        sorted(_mermaidseg_imports(_ROOT / "scripts" / "build_label_space.py")),
+    ],
+    ids=["label_space_build", "build_label_space-script"],
+)
+def test_the_label_space_builder_reaches_no_training_engine(start):
+    reached = _reachable_modules(start)
+    third_party = set().union(*(_imported_top_levels(_module_file(m)) for m in reached))
+
+    assert not third_party & {"transformers", "peft"}
+    assert "mermaidseg.dataset_reconciliation.concept_removal" in reached
+    assert not {
+        m
+        for m in reached
+        if m.startswith(
+            (
+                "mermaidseg.model",
+                "mermaidseg.training",
+                "mermaidseg.run_setup",
+                "mermaidseg.inference.predictor",
+            )
+        )
+    }
+
+
+@pytest.mark.parametrize(
     ("source_dir", "exclude"),
     [(_ETL_PKG, _ETL_PKG / "datasets" / "coralnet")],
     ids=["etl-only-coralnet-may-import-scraper"],
 )
 def test_scraper_imports_confined_to_etl_coralnet(source_dir, exclude):
     assert _violations([source_dir], "coralnet_scraper", exclude) == []
+
+
+def test_the_model_package_does_not_import_inference():
+    assert _violations_of_module(_ROOT / "mermaidseg" / "model", "mermaidseg.inference") == []
+
+
+def _violations_of_module(source_dir: Path, forbidden: str) -> list[str]:
+    """Return the files under ``source_dir`` that import ``forbidden`` or a submodule of it."""
+    found = []
+    assert any(source_dir.rglob("*.py")), source_dir
+    for path in sorted(source_dir.rglob("*.py")):
+        if any(
+            name == forbidden or name.startswith(forbidden + ".")
+            for name in _mermaidseg_imports(path)
+        ):
+            found.append(str(path.relative_to(_ROOT)))
+    return found

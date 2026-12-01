@@ -12,7 +12,7 @@ from torch import nn
 from mermaidseg.config import RunConfig, TrainingConfig
 from mermaidseg.model.meta import MetaModel
 from mermaidseg.model.models import ConceptBottleneckOutput
-from tests.conftest import CBM_CONCEPT_VALUE2ID, NUM_CLASSES, cbm_concept_lookup
+from tests.conftest import CBM_CONCEPT_LAYOUT, NUM_CLASSES, cbm_concept_lookup
 
 
 class FixedOutputsModel(nn.Module):
@@ -54,7 +54,7 @@ def fixed_meta_model(minimal_config: RunConfig) -> FixedMetaFactory:
         **meta_kwargs: Any,
     ) -> MetaModel:
         logits = torch.tensor(class_logits if class_logits is not None else [0.0] * NUM_CLASSES)
-        num_concepts = int(cbm_concept_lookup().shape[1])
+        num_concepts = meta_kwargs.get("concept_layout", CBM_CONCEPT_LAYOUT).num_channels
         model = FixedOutputsModel(
             logits.reshape(1, -1, 1, 1).expand(1, -1, 1, 2),
             torch.zeros(1, num_concepts, 1, 2),
@@ -62,9 +62,8 @@ def fixed_meta_model(minimal_config: RunConfig) -> FixedMetaFactory:
         merged = minimal_config.training.model_dump()
         for key, value in (training or {}).items():
             merged[key] = {**merged[key], **value} if isinstance(value, dict) else value
-        meta_kwargs.setdefault("concept_value2id", CBM_CONCEPT_VALUE2ID)
+        meta_kwargs.setdefault("concept_layout", CBM_CONCEPT_LAYOUT)
         meta_kwargs.setdefault("source_to_concepts_lookup", cbm_concept_lookup())
-        meta_kwargs.setdefault("num_concepts", num_concepts)
         meta_kwargs.setdefault("source_to_target_lookup", torch.arange(NUM_CLASSES))
         return MetaModel(
             run_name="fixed",

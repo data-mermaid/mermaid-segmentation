@@ -10,17 +10,17 @@ import time
 import urllib.parse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, cast
+from typing import Any
 
 import requests
-from bs4 import BeautifulSoup
 from PIL import Image
 
 from coralnet_scraper import s3_io
 from coralnet_scraper.config import DEFAULT_PREFIX
 from coralnet_scraper.errors import ImageInvalid, UrlExpired, _retrying
 from coralnet_scraper.http import redact_url_query
-from coralnet_scraper.models import ImageFailures
+from coralnet_scraper.models import IMAGE_FAILURE_ATTR, FailureCode, ImageFailures
+from coralnet_scraper.parsers import parse_original_image_src
 from coralnet_scraper.session import _PAGE_GET_TIMEOUT, CoralNetSession
 from coralnet_scraper.walker import ImageRef
 
@@ -112,11 +112,11 @@ def _read_image_body(resp: requests.Response, deadline: float) -> io.BytesIO:
     return buf
 
 
-def _next_image_streak(streak: int, outcome: str) -> int:
-    """Return the failed-image streak after ``outcome``: reset by ok, unchanged by skipped."""
-    if outcome == "ok":
+def _next_image_streak(streak: int, outcome: FailureCode | None) -> int:
+    """Return the failed-image streak after ``outcome``: reset by ok, unchanged by not tried."""
+    if outcome is None:
         return 0
-    return streak if outcome == "skipped" else streak + 1
+    return streak if outcome is FailureCode.IMAGES_OUTAGE else streak + 1
 
 
 class ImageFetcher:
@@ -144,14 +144,12 @@ class ImageFetcher:
         url = urllib.parse.urljoin(self.auth.CORALNET_URL + "/", rel)
         r = session.get(url, timeout=_PAGE_GET_TIMEOUT)
         r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-        originals = soup.select("div#original_image_container > img")
-        src = originals[0].attrs.get("src") if originals else None
+        src = parse_original_image_src(r.text)
         if not src:
             raise ValueError(
                 f"CoralNet image {url}: couldn't find original image container (private source?)."
             )
-        return cast(str, src)
+        return src
 
     def download_image_to_s3(self, url: str, bucket_name: str, s3_key: str) -> int:
         """Download the original image at ``url``, validate it, and upload it to ``s3_key``.
@@ -187,36 +185,43 @@ class ImageFetcher:
 
     def _download_image(
         self, ref: ImageRef, bucket_name: str, s3_key: str, stop: threading.Event
-    ) -> str:
+    ) -> FailureCode | None:
         """Resolve and download one image as one retried unit, so an expired URL is resolved again.
 
         ``stop`` is checked before each attempt: set before the first, the image is not tried;
         set later, it is not retried.
 
         Returns:
-            ``"ok"``, ``"skipped"`` when ``stop`` was set before the first attempt, or the
-            failure kind of the last attempt: ``"missing_url"`` when its view page gave no
-            URL, ``"upload_failed"`` when the download or upload failed.
+            None on success, ``images_outage`` when ``stop`` was set before the first attempt,
+            or the failure of the last attempt: ``images_missing_url`` when its view page gave
+            no URL, ``images_upload_failed`` when the download or upload failed.
         """
-        stage = "missing_url"
+        stage = FailureCode.IMAGES_MISSING_URL
         tried = False
         try:
             for attempt in _retrying(_IMAGE_ATTEMPTS):
                 if stop.is_set():
                     if not tried:
-                        return "skipped"
-                    logger.warning("Image %s failed (%s), stage stopped", ref.id, stage)
+                        return FailureCode.IMAGES_OUTAGE
+                    logger.warning(
+                        "Image %s failed (%s), stage stopped", ref.id, IMAGE_FAILURE_ATTR[stage]
+                    )
                     return stage
                 tried = True
                 with attempt:
-                    stage = "missing_url"
+                    stage = FailureCode.IMAGES_MISSING_URL
                     url = self._resolve_one_image_url(ref.view_path)
-                    stage = "upload_failed"
+                    stage = FailureCode.IMAGES_UPLOAD_FAILED
                     self.download_image_to_s3(url, bucket_name, s3_key)
         except Exception as e:  # noqa: BLE001 - counted as the image's failure kind
-            logger.warning("Image %s failed (%s): %s", ref.id, stage, redact_url_query(str(e)))
+            logger.warning(
+                "Image %s failed (%s): %s",
+                ref.id,
+                IMAGE_FAILURE_ATTR[stage],
+                redact_url_query(str(e)),
+            )
             return stage
-        return "ok"
+        return None
 
     def download_images(
         self,
@@ -243,7 +248,7 @@ class ImageFetcher:
         Raises:
             KeyboardInterrupt: After cancelling the images not yet started.
         """
-        outcomes: Counter[str] = Counter()
+        outcomes: Counter[FailureCode | None] = Counter()
         stop = threading.Event()
         streak = 0
         logger.info(
@@ -283,12 +288,8 @@ class ImageFetcher:
                 stop.set()
                 executor.shutdown(wait=False, cancel_futures=True)
                 raise
-        logger.info("Uploaded %s/%s images for source %s", outcomes["ok"], len(refs), source_id)
-        return ImageFailures(
-            missing_url=outcomes["missing_url"],
-            upload_failed=outcomes["upload_failed"],
-            skipped=outcomes["skipped"],
-        )
+        logger.info("Uploaded %s/%s images for source %s", outcomes[None], len(refs), source_id)
+        return ImageFailures(**{attr: outcomes[code] for code, attr in IMAGE_FAILURE_ATTR.items()})
 
     def download_missing_images(
         self,
@@ -307,8 +308,7 @@ class ImageFetcher:
         Returns:
             The failure counts of :meth:`download_images`.
         """
-        images_prefix = f"{s3_io.source_prefix(s3_prefix, source_id)}images/"
-        sizes = s3_io.object_sizes(self.s3, bucket_name, images_prefix)
+        sizes = s3_io.object_sizes(self.s3, bucket_name, s3_io.images_prefix(s3_prefix, source_id))
         stored = {key for key, size in sizes.items() if size > 0}
 
         def key_of(r: ImageRef) -> str:

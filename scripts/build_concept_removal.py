@@ -24,6 +24,7 @@ from pathlib import Path
 import yaml
 
 from mermaidseg.dataset_reconciliation.artifact_meta import (
+    DEFAULT_SCHEMA_CONFIG,
     concept_sidecar_meta,
     meta_path,
     repo_relative,
@@ -37,7 +38,6 @@ from mermaidseg.dataset_reconciliation.concept_removal import (
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.concepts import DEFAULT_CLASS_TO_CONCEPTS_CSV
 from mermaidseg.io import REPO_ROOT, load_section
-from mermaidseg.run_setup import DEFAULT_SCHEMA_CONFIG
 from segdata_spec.git import clean_git_state
 
 

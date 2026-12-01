@@ -18,9 +18,12 @@ from itertools import pairwise
 import torch
 
 from mermaidseg.config import TrainingConfig
-from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS, rank_slices
+from mermaidseg.dataset_reconciliation.concept_ranks import (
+    TAXONOMIC_CONCEPTS,
+    ConceptLayout,
+    RankSlice,
+)
 from mermaidseg.dataset_reconciliation.taxonomy_tree import (
-    NONE_TAXON,
     TaxonomyTree,
     build_rank_incidence,
     build_taxonomy_tree,
@@ -30,17 +33,7 @@ from mermaidseg.model.concept_metrics import reduce_masked_loss
 logger = logging.getLogger(__name__)
 
 
-def taxonomic_rank_slices(
-    concept_value2id: dict[str, dict[str, list[int]]],
-) -> list[tuple[str, int, list[str]]]:
-    """Return ``(rank, channel_offset, class_names)`` for each taxonomic rank, in order."""
-    return [
-        (rank, offset, [v for v in concept_value2id[rank] if v != "not_given"])
-        for rank, offset, _ in rank_slices(concept_value2id)
-    ]
-
-
-def _tree_channel_index(taxonomy: TaxonomyTree, rank: str, names: list[str]) -> list[int]:
+def _tree_channel_index(taxonomy: TaxonomyTree, rank: str, names: tuple[str, ...]) -> list[int]:
     """Tree channel index of each model channel ``names`` at ``rank``, matched by class name."""
     index = taxonomy.index_of(rank)
     missing = [name for name in names if name not in index]
@@ -54,7 +47,7 @@ def _tree_channel_index(taxonomy: TaxonomyTree, rank: str, names: list[str]) -> 
 
 def build_parent_matrices(
     taxonomy: TaxonomyTree,
-    concept_value2id: dict[str, dict[str, list[int]]],
+    concept_layout: ConceptLayout,
 ) -> dict[tuple[int, int], torch.Tensor]:
     """Build ``A_{r->r+1}`` in ``{0, 1}^{C_r x C_{r+1}}`` for every adjacent pair of rank indices.
 
@@ -67,15 +60,17 @@ def build_parent_matrices(
     class stays coherent across ranks; ``none`` is still never a child of a real taxon, otherwise a
     coarse animal label (fish: animalia -> none) could be satisfied by predicting it.
     """
-    slices = taxonomic_rank_slices(concept_value2id)
+    ranks = concept_layout.ranks
     matrices = {}
-    for r, ((coarse, _, names_c), (fine, _, names_f)) in enumerate(pairwise(slices)):
-        incidence = torch.from_numpy(build_rank_incidence(taxonomy, coarse, fine)).T.float()
-        rows = _tree_channel_index(taxonomy, coarse, names_c)
-        cols = _tree_channel_index(taxonomy, fine, names_f)
+    for r, (coarse, fine) in enumerate(pairwise(ranks)):
+        incidence = torch.from_numpy(
+            build_rank_incidence(taxonomy, coarse.rank, fine.rank)
+        ).T.float()
+        rows = _tree_channel_index(taxonomy, coarse.rank, coarse.values)
+        cols = _tree_channel_index(taxonomy, fine.rank, fine.values)
         parents = incidence[rows][:, cols].contiguous()
-        if NONE_TAXON in names_c and NONE_TAXON in names_f:
-            parents[names_c.index(NONE_TAXON), names_f.index(NONE_TAXON)] = 1.0
+        if coarse.none_index is not None and fine.none_index is not None:
+            parents[coarse.none_index, fine.none_index] = 1.0
         matrices[(r, r + 1)] = parents
     return matrices
 
@@ -119,21 +114,21 @@ class TaxonomicCoherenceLoss(torch.nn.Module):
     def __init__(
         self,
         taxonomy: TaxonomyTree,
-        concept_value2id: dict[str, dict[str, list[int]]],
+        concept_layout: ConceptLayout,
         stop_grad_coarse: bool = True,
     ) -> None:
         """Build the parent matrices and class-group buffers for each adjacent rank pair.
 
         Args:
             taxonomy: Parent-child structure shared with the hierarchical metrics.
-            concept_value2id: Concept name -> value -> channel mapping.
+            concept_layout: Rank slices of the concept channels.
             stop_grad_coarse: Detach the coarse head's distribution in each KL pair.
         """
         super().__init__()
         self.stop_grad_coarse = stop_grad_coarse
-        self.slices = taxonomic_rank_slices(concept_value2id)
+        self.slices: tuple[RankSlice, ...] = concept_layout.ranks
 
-        matrices = build_parent_matrices(taxonomy, concept_value2id)
+        matrices = build_parent_matrices(taxonomy, concept_layout)
         for r, _ in enumerate(pairwise(self.slices)):
             parents = matrices[(r, r + 1)]
             coarse_keep = parents.any(dim=1)
@@ -145,7 +140,7 @@ class TaxonomicCoherenceLoss(torch.nn.Module):
             self.register_buffer(f"groups_{r}", groups / groups.sum(dim=0, keepdim=True))
 
     def _pair_name(self, r: int) -> str:
-        return f"{self.slices[r][0]}->{self.slices[r + 1][0]}"
+        return f"{self.slices[r].rank}->{self.slices[r + 1].rank}"
 
     def _warn_defects(
         self,
@@ -154,7 +149,7 @@ class TaxonomicCoherenceLoss(torch.nn.Module):
         coarse_keep: torch.Tensor,
         fine_keep: torch.Tensor,
     ) -> None:
-        coarse_names, fine_names = self.slices[r][2], self.slices[r + 1][2]
+        coarse_names, fine_names = self.slices[r].values, self.slices[r + 1].values
         defects = {
             "coarse classes without children (excluded)": [
                 coarse_names[i] for i in (~coarse_keep).nonzero().flatten().tolist()
@@ -177,9 +172,9 @@ class TaxonomicCoherenceLoss(torch.nn.Module):
         keep: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Logits of rank ``r``, restricted to the ``keep`` classes (copied only if needed)."""
-        _, offset, names = self.slices[r]
-        logits = concept_logits[:, offset : offset + len(names)]
-        if keep is None or keep.numel() == len(names):
+        rank = self.slices[r]
+        logits = concept_logits[:, rank.start : rank.stop]
+        if keep is None or keep.numel() == rank.width:
             return logits
         return logits[:, keep]
 
@@ -227,7 +222,7 @@ class TaxonomicLoss(torch.nn.Module):
     Args:
         taxonomy: Parent-child structure from ``build_taxonomy_tree`` over ``class_to_concepts.csv``,
             the same tree the hierarchical metrics use.
-        concept_value2id: Concept name -> value -> channel mapping.
+        concept_layout: Rank slices of the concept channels.
         kl_weight: Weight ``lambda`` of :class:`TaxonomicCoherenceLoss`. Zero turns the term off.
         kl_stop_grad_coarse: Detach the coarse head's distribution in each KL pair.
     """
@@ -235,7 +230,7 @@ class TaxonomicLoss(torch.nn.Module):
     def __init__(
         self,
         taxonomy: TaxonomyTree,
-        concept_value2id: dict[str, dict[str, list[int]]],
+        concept_layout: ConceptLayout,
         kl_weight: float = 0.0,
         kl_stop_grad_coarse: bool = True,
     ) -> None:
@@ -248,7 +243,7 @@ class TaxonomicLoss(torch.nn.Module):
         if kl_weight > 0:
             self.coherence_loss = TaxonomicCoherenceLoss(
                 taxonomy,
-                concept_value2id,
+                concept_layout,
                 stop_grad_coarse=kl_stop_grad_coarse,
             )
 
@@ -277,7 +272,7 @@ class TaxonomicLoss(torch.nn.Module):
 
 
 def build_taxonomic_loss(
-    training_cfg: TrainingConfig, concept_value2id: dict[str, dict[str, list[int]]]
+    training_cfg: TrainingConfig, concept_layout: ConceptLayout
 ) -> TaxonomicLoss | None:
     """The taxonomic term of the ``training`` section, or None when it adds nothing.
 
@@ -285,7 +280,7 @@ def build_taxonomic_loss(
 
     Args:
         training_cfg: The ``training`` config section.
-        concept_value2id: Concept name -> value -> channel mapping of the run's registry.
+        concept_layout: Rank slices of the run's concept channels.
     """
     section = training_cfg.taxonomic_loss
     if not section.kl_weight > 0:
@@ -296,7 +291,7 @@ def build_taxonomic_loss(
     )
     return TaxonomicLoss(
         taxonomy,
-        concept_value2id,
+        concept_layout,
         kl_weight=section.kl_weight,
         kl_stop_grad_coarse=section.kl_stop_grad_coarse,
     )

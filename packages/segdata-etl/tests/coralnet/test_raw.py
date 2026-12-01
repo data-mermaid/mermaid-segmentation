@@ -19,6 +19,7 @@ import pytest
 from PIL import Image
 from s3_fake import FakeS3, crc64nvme, md5_hex, quoted_etag
 
+from coralnet_scraper.s3_io import MarkerParent
 from segdata_etl import cli, promote
 from segdata_etl.datasets.coralnet import raw
 from segdata_etl.datasets.coralnet.io import make_csv_reader_s3
@@ -175,7 +176,7 @@ def _build(
     tmp_path: Path,
     build: raw.BuildTables | None = None,
     parent_images: pa.Table | None = None,
-    pinned_sources: Mapping[int, Mapping[str, Any]] | None = None,
+    pinned_sources: Mapping[int, MarkerParent] | None = None,
 ) -> raw.RawTables:
     return raw.build_raw(
         source,
@@ -412,7 +413,7 @@ def test_a_not_found_image_the_parent_holds_in_a_pinned_source_is_carried(
 ) -> None:
     build = _build_with_unlisted_image("not_found", None, None)
 
-    result = _build(source, tmp_path, build, _parent_holding(CARRIED_ROW), {1: PIN})
+    result = _build(source, tmp_path, build, _parent_holding(CARRIED_ROW), {1: MarkerParent(**PIN)})
 
     assert result.dropped["carried_from_parent"] == 1
     assert result.carried == {"30"}
@@ -425,7 +426,7 @@ def test_a_not_found_image_the_parent_lacks_in_a_pinned_source_is_lost(
     build = _build_with_unlisted_image("not_found", None, None)
 
     with pytest.raises(raw.PinnedImageLost, match=r"not_found: 1 images.*\[1\]") as exc:
-        _build(source, tmp_path, build, _parent_holding(other), {1: PIN})
+        _build(source, tmp_path, build, _parent_holding(other), {1: MarkerParent(**PIN)})
 
     assert "s1 marker records coralnet-raw@v1 (manifest_sha256 abc)" in str(exc.value)
 
@@ -436,7 +437,13 @@ def test_an_unlisted_image_the_parent_lacks_in_a_pinned_source_is_lost(
     other = {**CARRIED_ROW, "image_id": "31", "key": "s1/31.jpg"}
 
     with pytest.raises(raw.PinnedImageLost, match=r"source_missing: 1 images.*\[1\]") as exc:
-        _build(source, tmp_path, _build_with_unlisted_image(), _parent_holding(other), {1: PIN})
+        _build(
+            source,
+            tmp_path,
+            _build_with_unlisted_image(),
+            _parent_holding(other),
+            {1: MarkerParent(**PIN)},
+        )
 
     assert "s1 marker records coralnet-raw@v1 (manifest_sha256 abc)" in str(exc.value)
 
@@ -712,13 +719,14 @@ def test_a_checkpointed_row_whose_source_changed_is_probed_again(
     assert (row["etag"], row["crc64nvme"]) == (md5_hex(changed), crc64nvme(changed))
 
 
-def test_source_listings_follow_continuation_tokens_across_pages() -> None:
+@pytest.mark.parametrize("listed_prefix", [PREFIX, f"/{PREFIX}/"])
+def test_source_listings_follow_continuation_tokens_across_pages(listed_prefix: str) -> None:
     s3 = FakeS3(page_size=2)
     source_keys = [_key(1, str(n)) for n in range(5)]
     for key in source_keys:
         s3.put(SRC, key, PNG)
 
-    etags = raw._list_source_etags(s3, SRC, PREFIX, 1)
+    etags = raw._list_source_etags(s3, SRC, listed_prefix, 1)
 
     assert etags == dict.fromkeys(source_keys, quoted_etag(PNG))
 

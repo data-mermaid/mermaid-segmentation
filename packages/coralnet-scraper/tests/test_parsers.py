@@ -6,11 +6,19 @@ from pathlib import Path
 
 import pytest
 
+from coralnet_scraper.errors import ContentError
 from coralnet_scraper.parsers import (
+    IMAGE_HREF_ID,
+    BrowsePage,
+    LabelsetRow,
+    parse_browse_page,
     parse_export_annotations_prep_form,
     parse_image_status_counts,
+    parse_labelset,
+    parse_original_image_src,
     parse_points_per_image,
     parse_source_access,
+    parse_source_listing,
     parse_total_images_from_source_html,
 )
 
@@ -108,3 +116,61 @@ def test_parse_points_per_image_reads_each_method(method, points):
 )
 def test_parse_points_per_image_is_none_when_unknown(html):
     assert parse_points_per_image(html) is None
+
+
+def test_parse_labelset_returns_ids_names_and_short_codes():
+    assert parse_labelset(_fixture("labelset.html")) == [
+        LabelsetRow("101", "Acropora", "ACR"),
+        LabelsetRow("42", "Turf algae", "TA"),
+        LabelsetRow("7", "No code", ""),
+    ]
+
+
+def test_parse_labelset_returns_nothing_for_a_header_only_table():
+    assert parse_labelset(_fixture("labelset_empty.html")) == []
+
+
+def test_parse_labelset_raises_without_a_label_table():
+    with pytest.raises(ContentError, match="label table"):
+        parse_labelset("<html><body>No table</body></html>")
+
+
+def test_parse_source_listing_returns_sorted_unique_source_ids_only():
+    html = _fixture("source_listing.html")
+
+    assert parse_source_listing(html, "https://coralnet.ucsd.edu/source/about/") == [7, 12, 100]
+
+
+def test_parse_original_image_src_returns_the_image_source():
+    assert (
+        parse_original_image_src(_fixture("image_view.html"))
+        == "https://bucket.s3.amazonaws.com/original/abc.jpg"
+    )
+
+
+def test_parse_original_image_src_is_none_without_the_container():
+    assert parse_original_image_src("<html><body>No permission.</body></html>") is None
+
+
+def test_parse_browse_page_returns_thumbs_next_link_and_form_flag():
+    assert parse_browse_page(_fixture("browse_page.html")) == BrowsePage(
+        thumbs=[(5, "a.jpg - Confirmed"), (6, ""), (7, "c.jpg")],
+        next_href="?page=2",
+        has_export_form=True,
+    )
+
+
+def test_parse_browse_page_without_form_or_next_link():
+    html = '<span class="thumb_wrapper"><a href="/image/5/view/"><img title="a"/></a></span>'
+
+    assert parse_browse_page(html) == BrowsePage([(5, "a")], None, False)
+
+
+@pytest.mark.parametrize(
+    ("href", "image_id"),
+    [("/image/12/view/", "12"), ("/image/12", "12"), ("/image/12x/", None)],
+)
+def test_image_href_id_matches_whole_numeric_segments(href, image_id):
+    match = IMAGE_HREF_ID.search(href)
+
+    assert (match.group(1) if match else None) == image_id

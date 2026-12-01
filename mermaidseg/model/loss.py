@@ -8,8 +8,8 @@ import torch.nn.functional as F
 from mermaidseg.config import LossConfig, lookup_class
 from mermaidseg.dataset_reconciliation.concept_ranks import (
     TAXONOMIC_CONCEPTS,
-    binary_offset,
-    rank_slices,
+    ConceptCode,
+    ConceptLayout,
 )
 from mermaidseg.model.concept_metrics import (
     calculate_multi_hot_concept_loss,
@@ -19,18 +19,18 @@ from mermaidseg.model.concept_metrics import (
 
 
 def iter_concept_slices(
-    concept_value2id: dict[str, dict[str, list[int]]],
+    layout: ConceptLayout,
     concept_labels: torch.Tensor,
     concept_outputs: torch.Tensor,
 ) -> Iterator[tuple[str, torch.Tensor, torch.Tensor]]:
     """Yield (name, labels_slice, outputs_slice) per taxonomic rank and for the binary tail."""
-    for concept, offset, width in rank_slices(concept_value2id):
+    for rank in layout.ranks:
         yield (
-            concept,
-            concept_labels[:, offset : offset + width, ...],
-            concept_outputs[:, offset : offset + width, ...],
+            rank.rank,
+            concept_labels[:, rank.start : rank.stop, ...],
+            concept_outputs[:, rank.start : rank.stop, ...],
         )
-    tail = binary_offset(concept_value2id)
+    tail = layout.binary_offset
     yield (
         "multi_hot",
         concept_labels[:, tail:, ...],
@@ -55,8 +55,8 @@ def binary_concept_losses(
         raise ValueError(
             f"{len(names)} binary concept names for {concept_logits.shape[1]} channels"
         )
-    mask = concept_labels.gt(0).to(concept_logits.dtype)
-    targets = torch.clamp(concept_labels - 1, 0.01, 0.99)
+    mask = concept_labels.ne(ConceptCode.NOT_GIVEN).to(concept_logits.dtype)
+    targets = torch.clamp(concept_labels - ConceptCode.FALSE, 0.01, 0.99)
     per_element = F.binary_cross_entropy_with_logits(concept_logits, targets, reduction="none")
     sums = (per_element * mask).flatten(2).sum(dim=2)
     counts = mask.flatten(2).sum(dim=2)
@@ -111,7 +111,7 @@ class ConceptBottleneckLoss(torch.nn.Module):
 
     def __init__(
         self,
-        concept_value2id: dict[str, dict[str, list[int]]],
+        concept_layout: ConceptLayout,
         *,
         ignore_index: int,
         lambda_weight: float,
@@ -124,7 +124,7 @@ class ConceptBottleneckLoss(torch.nn.Module):
         """Build the classification loss and store the concept-loss settings.
 
         Args:
-            concept_value2id: Concept name to value-to-id mapping.
+            concept_layout: Rank slices and binary tail of the concept channels.
             class_loss: Loss class used for classification.
             ignore_index: Target value that is ignored and does not contribute to the input
                 gradient for the classification loss.
@@ -142,7 +142,7 @@ class ConceptBottleneckLoss(torch.nn.Module):
         self.binary_concept_names = binary_concept_names
         self.ignore_index = ignore_index
         self.lambda_weight = lambda_weight
-        self.concept_value2id = concept_value2id
+        self.concept_layout = concept_layout
         self.per_pixel_loss_weight = per_pixel_loss_weight
         self.per_image_loss_weight = per_image_loss_weight
         self.taxonomic_label_smoothing = taxonomic_label_smoothing
@@ -188,7 +188,7 @@ class ConceptBottleneckLoss(torch.nn.Module):
         )
 
         for name, labels_slice, outputs_slice in iter_concept_slices(
-            self.concept_value2id, concept_labels, concept_logits
+            self.concept_layout, concept_labels, concept_logits
         ):
             if name == "multi_hot":
                 slice_loss = calculate_multi_hot_concept_loss(
@@ -230,7 +230,7 @@ LOSS_CLASSES: dict[str, type[ConceptBottleneckLoss]] = {
 
 def build_loss(
     loss_cfg: LossConfig,
-    concept_value2id: dict[str, dict[str, list[int]]],
+    concept_layout: ConceptLayout,
     *,
     binary_concept_names: list[str] | None = None,
 ) -> ConceptBottleneckLoss:
@@ -239,7 +239,7 @@ def build_loss(
     Args:
         loss_cfg: The ``training.loss`` section: ``type`` plus the loss class's keyword
             arguments.
-        concept_value2id: Concept name to value-to-id mapping.
+        concept_layout: Rank slices and binary tail of the run's concept channels.
         binary_concept_names: Names of the binary channels, for per-channel loss components.
 
     Raises:
@@ -247,4 +247,4 @@ def build_loss(
     """
     loss_kwargs = loss_cfg.model_dump(exclude={"type"})
     loss_cls = lookup_class(LOSS_CLASSES, "loss", loss_cfg.type)
-    return loss_cls(concept_value2id, binary_concept_names=binary_concept_names, **loss_kwargs)
+    return loss_cls(concept_layout, binary_concept_names=binary_concept_names, **loss_kwargs)

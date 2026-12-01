@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from mermaidseg.config import RunConfig, TrainingConfig
 from mermaidseg.data.config import DataSection, SplitSelection
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.dataset_reconciliation.label_space import LABEL_SPACE_FILES
 from mermaidseg.evaluation import val_loss
 from mermaidseg.evaluation.val_loss import (
@@ -153,16 +154,17 @@ class _Harness:
         # Source ids 0, 1, 2 -> target classes 0, 1, 1 and concept values 0, 1, 0.5.
         registry = SimpleNamespace(
             target_id2label={1: "sand"},
-            concept_value2id={"bleached": {"not_given": 0}},
+            layout=ConceptLayout.from_channel_names(["bleached"]),
             source_to_target=torch.tensor([0, 1, 1]),
             source_to_concepts=torch.tensor([[0.0], [1.0], [0.5]]),
         )
         schema = SimpleNamespace(
-            channel_id2name=lambda: {1: "bleached"}, binary_names=lambda: ["bleached"]
+            channel_id2name=lambda: {1: "bleached"},
+            layout=SimpleNamespace(binary_names=("bleached",)),
         )
 
-        def build_loss(loss_cfg, concept_value2id, *, binary_concept_names=None):
-            self.loss_args = (loss_cfg, concept_value2id, binary_concept_names)
+        def build_loss(loss_cfg, concept_layout, *, binary_concept_names=None):
+            self.loss_args = (loss_cfg, concept_layout, binary_concept_names)
             return self.loss
 
         def build_datasets(section, cache_dir, **kwargs):
@@ -285,7 +287,11 @@ def test_val_loss_overrides_the_run_config_for_scoring(tmp_path, monkeypatch):
         0.25,
         0.75,
     )
-    assert harness.loss_args == (training.loss, {"bleached": {"not_given": 0}}, ["bleached"])
+    assert harness.loss_args == (
+        training.loss,
+        ConceptLayout.from_channel_names(["bleached"]),
+        ["bleached"],
+    )
     assert harness.build_args["input_size"] == [8, 8]
     assert harness.build_args["cache_dir"] == Path("/the/cache")
     assert harness.build_args["image_ids"] == {("ds", "val"): ["i1"]}
@@ -378,15 +384,15 @@ def _run_real_val_loss(monkeypatch, tmp_path, schema, model, dataset, **kwargs):
     cfg = _cbm_scoring_config()
     registry = SimpleNamespace(
         target_id2label={1: "acropora", 2: "porites"},
-        concept_value2id=schema.concept_value2id,
+        layout=schema.layout,
         source_to_target=torch.arange(NUM_CLASSES),
         source_to_concepts=source_lookup(schema),
     )
     seen: list[torch.Tensor] = []
 
-    def recording_build_loss(loss_cfg, concept_value2id, *, binary_concept_names=None):
-        assert binary_concept_names == schema.binary_names()
-        loss = build_loss(loss_cfg, concept_value2id, binary_concept_names=binary_concept_names)
+    def recording_build_loss(loss_cfg, concept_layout, *, binary_concept_names=None):
+        assert binary_concept_names == list(schema.layout.binary_names)
+        loss = build_loss(loss_cfg, concept_layout, binary_concept_names=binary_concept_names)
         forward = loss.forward
 
         def record(outputs, target_labels, concept_logits, target_concepts):
@@ -442,7 +448,7 @@ def test_val_loss_matches_the_meta_model_validation_loss_on_the_same_batch(
     assert {key: overall[key] for key in shared} == pytest.approx(shared, rel=1e-6)
     # Scoring adds one multi_hot/<name> term per binary channel on top of them.
     assert {key for key in overall if key not in shared} == {
-        f"multi_hot/{name}" for name in cbm_schema.binary_names()
+        f"multi_hot/{name}" for name in cbm_schema.layout.binary_names
     }
 
 

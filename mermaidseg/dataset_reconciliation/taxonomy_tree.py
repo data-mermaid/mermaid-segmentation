@@ -3,7 +3,7 @@
 Provides the rank-incidence and tree-distance matrices used by the hierarchical metrics.
 
 Matrices are indexed in the model's channel order, which
-``concepts.generate_taxonomic_binary_id_mapping`` defines as the sorted unique values of a rank
+``concepts.encode_concept_channels_from_df`` defines as the sorted unique values of a rank
 without ``not_given``.
 
 ``not_given`` (rank unknown) is not a channel. ``none`` (not an organism, e.g. "Rock") is a channel
@@ -24,7 +24,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
+from mermaidseg.dataset_reconciliation.concept_ranks import NONE_TAXON, TAXONOMIC_CONCEPTS
 from mermaidseg.dataset_reconciliation.concepts import (
     DEFAULT_CLASS_TO_CONCEPTS_CSV,
     read_class_to_concepts,
@@ -37,9 +37,6 @@ RANKS: tuple[str, ...] = tuple(TAXONOMIC_CONCEPTS)
 
 #: Rank is unknown for this label. Not a channel; never a node.
 NOT_GIVEN = "not_given"
-
-#: Label is not an organism. Is a channel, but is not a taxon.
-NONE_TAXON = "none"
 
 #: How to treat a fine-rank taxon that has more than one parent:
 #:
@@ -111,7 +108,7 @@ def load_taxonomy_frame(
 def channel_values(df: pd.DataFrame, rank: str) -> list[str]:
     """Channel values for ``rank``, in the model's channel order.
 
-    Mirrors ``concepts.generate_taxonomic_binary_id_mapping`` exactly: sorted unique values with
+    Mirrors ``concepts.encode_concept_channels_from_df`` exactly: sorted unique values with
     ``not_given`` removed. ``none`` is retained -- it is a real channel.
     """
     return sorted(v for v in df[rank].dropna().unique() if v != NOT_GIVEN)

@@ -1,11 +1,10 @@
-"""Configuration loading, merging, and command-line overrides for training runs."""
+"""Repository paths, configuration loading and merging, and the training command line."""
 
 import argparse
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
-import albumentations as A
 import yaml
 
 from mermaidseg.config import (
@@ -16,14 +15,12 @@ from mermaidseg.config import (
     ModelConfig,
     RunConfig,
     TrainingConfig,
-    lookup_class,
     validate_section,
 )
 from mermaidseg.config import (
     resolve_repo_path as resolve_repo_path,
 )
 from mermaidseg.data.config import DataSection
-from mermaidseg.inference.preprocess import CV2_INTERPOLATION, IMAGENET_MEAN, IMAGENET_STD
 
 
 def _read_mapping(config_path: str | Path) -> dict[str, Any]:
@@ -167,42 +164,6 @@ def update_config_with_args(config: RunConfig, args: argparse.Namespace) -> RunC
     return config
 
 
-AUGMENTATION_CLASSES: dict[str, type[A.BasicTransform]] = {
-    "SmallestMaxSize": A.SmallestMaxSize,
-    "RandomResizedCrop": A.RandomResizedCrop,
-    "HorizontalFlip": A.HorizontalFlip,
-    "VerticalFlip": A.VerticalFlip,
-    "ColorJitter": A.ColorJitter,
-}
-
-
-def _normalize() -> A.Normalize:
-    return A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD)
-
-
-def compile_transform(spec: Mapping[str, Mapping[str, Any]]) -> A.Compose:
-    """Compile a train split's ``transform`` spec (augmentation name -> kwargs) into a ``Compose``.
-
-    ``Normalize`` with the ImageNet statistics is always appended last; a spec cannot set it.
-
-    Raises:
-        ValueError: If a name is not in :data:`AUGMENTATION_CLASSES`.
-    """
-    transforms = [
-        lookup_class(AUGMENTATION_CLASSES, "augmentation", name)(**params)
-        for name, params in spec.items()
-    ]
-    return A.Compose([*transforms, _normalize()])
-
-
-def build_eval_transform(input_size: Sequence[int]) -> A.Compose:
-    """Return the val/test transform: ``Resize`` to ``input_size`` (height, width), then Normalize."""
-    height, width = int(input_size[0]), int(input_size[1])
-    return A.Compose(
-        [A.Resize(height=height, width=width, interpolation=CV2_INTERPOLATION, p=1), _normalize()]
-    )
-
-
 def apply_resolution(spec: Any, resolution: int) -> Any:
     """Set every ``RandomResizedCrop`` size in a raw spec.
 
@@ -247,7 +208,7 @@ def setup_config(
     schema (:func:`load_section`).
 
     ``resolution`` sets the square train crop (:func:`apply_resolution`) and ``model.input_size``,
-    which sizes the val/test resize (:func:`build_eval_transform`).
+    which sizes the val/test resize (:func:`mermaidseg.data.transforms.build_eval_transform`).
 
     Raises:
         ValueError: If a section's path is missing from ``config_path_dict``, or a file is

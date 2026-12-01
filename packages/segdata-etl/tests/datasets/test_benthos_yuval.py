@@ -34,8 +34,7 @@ PREFIX = "external_validation_datasets/benthos_yuval/"
 CLASSES = {"unlabeled": 0, "algae": 1, "coral": 3, "sand": 4}
 # RS24/0_0 holds {0: 5, 1: 7, 3: 4} pixels.
 MASK_RS24_0_0 = np.array([[0, 0, 0, 0], [0, 1, 1, 1], [1, 1, 1, 1], [3, 3, 3, 3]])
-# An RGB mask: channel 0 is the label, the other channels hold colours.
-MASK_CR_0_0 = np.stack([np.full((3, 3), 3), np.full((3, 3), 200), np.full((3, 3), 90)], axis=-1)
+MASK_CR_0_0 = np.full((3, 3), 3)
 # (site, stem) -> (image width, image height, mask array)
 TILES = {
     ("RS24", "0_0"): (4, 4, MASK_RS24_0_0),
@@ -180,8 +179,15 @@ def test_build_stages_a_dense_version_counting_mask_pixels_without_unlabeled(
         ({("RS24", "0_4"): np.full((2, 4), 2)}, ANNOTATIONS, r"RS24_0_4.*\[2\]"),
         ({}, [a for a in ANNOTATIONS if a[:3] != ("RS24", "0_0", "coral")], "RS24_0_0.*labels"),
         ({("RS24", "0_4"): None}, ANNOTATIONS, "labels/RS24/0_4.png"),
+        ({("RS24", "0_4"): np.ones((2, 4, 3), dtype=np.uint8)}, ANNOTATIONS, "RS24_0_4.*mode RGB"),
     ],
-    ids=["size-differs", "value-not-a-label", "labels-disagree-with-parquet", "mask-missing"],
+    ids=[
+        "size-differs",
+        "value-not-a-label",
+        "labels-disagree-with-parquet",
+        "mask-missing",
+        "rgb-mask",
+    ],
 )
 def test_build_refuses_a_bad_mask_before_staging(
     repo: Path,

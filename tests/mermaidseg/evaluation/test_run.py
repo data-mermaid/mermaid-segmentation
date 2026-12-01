@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +21,7 @@ from mermaidseg.dataset_reconciliation.label_space import META_YAML
 from mermaidseg.evaluation import metrics, point_sources, run
 from mermaidseg.evaluation.run import EvalOptions, run_evaluations
 from mermaidseg.export import LABEL_SPACE_FILES
-from mermaidseg.inference.bundle import MODEL_JSON, load_bundle
+from mermaidseg.inference.bundle import load_bundle
 from mermaidseg.io import REPO_ROOT
 from tests.conftest import cbm_test_config
 from tests.mermaidseg.conftest import deployable_lineage, export_ckpt, repo_with_origin
@@ -481,21 +480,6 @@ def test_a_failed_eval_is_recorded_and_the_remaining_ones_run(
     assert summary["pacific"] == _POOLED_RESULT
     markdown = (tmp_path / "out" / "summary.md").read_text()
     assert "## coralnet_val: ERROR - RuntimeError: boom" in markdown
-
-
-def test_a_concept_name_count_that_differs_from_the_models_channels_is_rejected(
-    calls, bundle_dir, tmp_path, cache, data_config
-):
-    bundle = tmp_path / "bundle_extra_concept"
-    shutil.copytree(bundle_dir, bundle)
-    model_json = bundle / MODEL_JSON
-    metadata = json.loads(model_json.read_text())
-    metadata["concept_id2name"]["999"] = "phantom"
-    model_json.write_text(json.dumps(metadata))
-
-    with pytest.raises(ValueError, match="concept names but the model has"):
-        _run(bundle, tmp_path, cache, data_config, evals=["val_loss"])
-    assert calls.never("val_loss")
 
 
 @pytest.mark.parametrize("name", ["coralnet", "pacific", "coralscapes"])

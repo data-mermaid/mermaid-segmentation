@@ -26,6 +26,7 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
 from mermaidseg.data.point_dataset import PointDataset
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.evaluation.gt_mapping import (
     ClassLookup,
     ConceptLookup,
@@ -35,7 +36,6 @@ from mermaidseg.evaluation.gt_mapping import (
 from mermaidseg.evaluation.hierarchical import HIER_HEADLINE_KEYS, HierarchicalScore
 from mermaidseg.evaluation.metrics import (
     REPORTED_BINARY_CONCEPTS,
-    ConceptLayout,
     MetricBundle,
     concept_block_from_binary,
 )
@@ -333,7 +333,7 @@ def run_point_evaluation(
         logger.info("[%s] DEBUG: limited to <=%d images per unit", eval_name, max_images_per_unit)
 
     num_classes = max(id2label.keys()) + 1
-    layout = ConceptLayout.from_concept_names(concept_names)
+    layout = ConceptLayout.from_channel_names(concept_names)
 
     # Compute unmapped-label reports in the main process (worker copies of the
     # lookups would not propagate their runtime `.unmapped` sets back here).

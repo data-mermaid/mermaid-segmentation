@@ -19,7 +19,11 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from mermaidseg.dataset_reconciliation.artifact_meta import meta_path, repo_relative
+from mermaidseg.dataset_reconciliation.artifact_meta import (
+    DEFAULT_SCHEMA_CONFIG,
+    meta_path,
+    repo_relative,
+)
 from mermaidseg.dataset_reconciliation.label_space import (
     CLASSES_CSV,
     CONCEPTS_CSV,
@@ -32,7 +36,6 @@ from mermaidseg.dataset_reconciliation.label_space_build import (
     summarize_label_space,
 )
 from mermaidseg.io import REPO_ROOT, load_section, resolve_repo_path
-from mermaidseg.run_setup import DEFAULT_SCHEMA_CONFIG
 from segdata_spec.git import clean_git_state
 
 

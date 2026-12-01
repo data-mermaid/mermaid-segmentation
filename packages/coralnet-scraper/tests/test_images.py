@@ -97,24 +97,6 @@ def test_a_success_resets_the_image_failure_streak():
     assert failures.skipped == 0
 
 
-_ORIGINAL_IMAGE_PAGE = (
-    '<html><body><div id="original_image_container">'
-    '<img src="https://bucket.s3.amazonaws.com/original/abc.jpg"/></div></body></html>'
-)
-
-
-def test_resolve_one_image_url_returns_the_original_image_src():
-    dl = CoralNetDownloader("u", "p")
-
-    with patch.object(
-        requests.Session, "get", return_value=_http_response(_ORIGINAL_IMAGE_PAGE)
-    ) as get:
-        url = dl.images._resolve_one_image_url("/image/5/view/")
-
-    assert url == "https://bucket.s3.amazonaws.com/original/abc.jpg"
-    assert get.call_args.args == ("https://coralnet.ucsd.edu/image/5/view/",)
-
-
 def test_resolve_one_image_url_raises_when_the_page_has_no_original_image():
     dl = CoralNetDownloader("u", "p")
     private_page = "<html><body>You don't have permission to view this image.</body></html>"

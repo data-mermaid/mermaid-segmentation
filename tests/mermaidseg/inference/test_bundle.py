@@ -122,3 +122,15 @@ def test_load_rejects_a_foreign_preprocessing_key(bundle_dir, tmp_path, key, for
     (copied / MODEL_JSON).write_text(json.dumps(metadata))
     with pytest.raises(ValueError, match=key):
         load_bundle(copied, "cpu")
+
+
+def test_load_refuses_rank_widths_that_disagree_with_the_concept_names(bundle_dir, tmp_path):
+    copied = tmp_path / "copy"
+    shutil.copytree(bundle_dir, copied)
+    metadata = json.loads((copied / MODEL_JSON).read_text())
+    widths = metadata["architecture"]["kwargs"]["rank_widths"]
+    # Same total width, so only the layout check can tell.
+    widths[0], widths[1] = widths[0] + 1, widths[1] - 1
+    (copied / MODEL_JSON).write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="rank_widths"):
+        load_bundle(copied, "cpu")

@@ -5,10 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.evaluation.metrics import (
     BinaryConceptStats,
     ClassConfusion,
-    ConceptLayout,
     MetricBundle,
     TaxonomicRankAccuracy,
     concept_block_from_binary,
@@ -50,28 +50,8 @@ def test_binary_concept_stats_matches_sklearn():
     assert after["n_not_given"] == per["n_not_given"] + 5
 
 
-def test_concept_layout_groups_ranks_and_binary_channels_by_index():
-    names = [
-        "kingdom__animalia",
-        "kingdom__none",
-        "class__hexacorallia",
-        "class__none",
-        "live",
-        "sand",
-    ]
-    layout = ConceptLayout.from_concept_names(names)
-    assert layout.taxo == [("kingdom", [0, 1], 1), ("class", [2, 3], 1)]
-    assert layout.binary_names == ["live", "sand"]
-    assert layout.binary_indices == [4, 5]
-
-
-def test_concept_layout_without_a_none_channel_has_no_none_index():
-    layout = ConceptLayout.from_concept_names(["kingdom__animalia", "kingdom__plantae", "live"])
-    assert layout.taxo == [("kingdom", [0, 1], None)]
-
-
 def test_metric_bundle_to_dict_reports_class_taxonomic_and_binary_values():
-    layout = ConceptLayout.from_concept_names(["kingdom__animalia", "kingdom__none", "live"])
+    layout = ConceptLayout.from_channel_names(["kingdom__animalia", "kingdom__none", "live"])
     bundle = MetricBundle.create(num_classes=3, layout=layout)
     bundle.update(
         np.array([1, 2, 1]),
@@ -158,7 +138,7 @@ def test_binary_stats_merge_sums_unannotated_counts():
 
 def test_bundle_merge_pools_class_taxonomic_and_binary_counts():
     names = ["kingdom__animalia", "kingdom__none", "live"]
-    layout = ConceptLayout.from_concept_names(names)
+    layout = ConceptLayout.from_channel_names(names)
     a = MetricBundle.create(4, layout)
     b = MetricBundle.create(4, layout)
     a.update(

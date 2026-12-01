@@ -7,6 +7,7 @@ import json
 import pytest
 from s3_fake import FakeS3
 
+from coralnet_scraper.s3_io import MarkerParent
 from segdata_etl.datasets.coralnet.markers import pinned_parents
 
 BUCKET = "src"
@@ -25,7 +26,7 @@ def test_only_a_source_whose_marker_has_a_parent_key_is_pinned() -> None:
 
     pinned = pinned_parents(s3, BUCKET, PREFIX, [1, 2, 3], workers=2)
 
-    assert pinned == {1: PIN}
+    assert pinned == {1: MarkerParent(**PIN)}
 
 
 def test_a_malformed_marker_raises_naming_its_source() -> None:

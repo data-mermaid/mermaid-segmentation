@@ -14,6 +14,7 @@ from mermaidseg.dataset_reconciliation.artifact_meta import (
     read_sidecar,
     repo_relative,
 )
+from mermaidseg.dataset_reconciliation.concept_removal import concept_removal_list
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.label_space import (
     ACK_COLUMNS,
@@ -25,7 +26,6 @@ from mermaidseg.dataset_reconciliation.label_space import (
 )
 from mermaidseg.io import REPO_ROOT, load_section, resolve_repo_path
 from mermaidseg.lineage import data_version
-from mermaidseg.run_setup import concept_removal_list
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.manifest import Pin
 from segdata_spec.read import open_tables, open_taxonomy

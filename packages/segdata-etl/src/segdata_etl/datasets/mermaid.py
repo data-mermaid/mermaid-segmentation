@@ -14,18 +14,19 @@ import hashlib
 import io
 import json
 import logging
+import shlex
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
 
+from segdata_etl.common.cli_flags import half_pin_error, pin_command_parts, pin_flags
 from segdata_etl.common.copy_plan import (
     ImageHeader,
     ImageOutcome,
@@ -38,7 +39,7 @@ from segdata_etl.common.featurevector import (
     read_extractor_spec,
     stage_features,
 )
-from segdata_etl.common.s3_objects import EXTENSIONS
+from segdata_etl.common.s3_objects import EXTENSIONS, split_s3_uri
 from segdata_etl.common.stage import stage_version
 from segdata_etl.common.versions import bare_fingerprints
 from segdata_spec import DATASET_BUCKET
@@ -98,10 +99,7 @@ def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
         required=True,
         help="YYYY-MM-DD; keep annotations updated through the end of this day (UTC), inclusive",
     )
-    parser.add_argument("--parent-version", default=None, help="Staged version to reuse rows from")
-    parser.add_argument(
-        "--parent-manifest-sha256", default=None, help="Manifest sha256 of --parent-version"
-    )
+    pin_flags(parser, "parent-", "the parent version to reuse rows from", required=False)
     parser.add_argument(
         "--feature-family",
         default=DEFAULT_FEATURE_FAMILY,
@@ -120,20 +118,13 @@ def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
     )
 
 
-def _split_uri(uri: str) -> tuple[str, str]:
-    parsed = urlparse(uri)
-    if parsed.scheme != "s3" or not parsed.netloc or not parsed.path.strip("/"):
-        raise ValueError(f"not an s3:// object URI: {uri!r}")
-    return parsed.netloc, parsed.path.lstrip("/")
-
-
 def read_annotations(client: Any, uri: str) -> AnnotationsFile:
     """HEAD the parquet, then GET exactly that version.
 
     Raises:
         AnnotationsChanged: The object was replaced between the HEAD and the GET.
     """
-    bucket, key = _split_uri(uri)
+    bucket, key = split_s3_uri(uri)
     head = client.head_object(Bucket=bucket, Key=key)
     etag = head["ETag"]
     try:
@@ -367,8 +358,9 @@ def load_parent_labels(stage_dir: Path, version: str | None) -> pa.Table | None:
 
 
 def _parent_refs(args: argparse.Namespace) -> list[ParentRef]:
-    if (args.parent_version is None) != (args.parent_manifest_sha256 is None):
-        raise ValueError("--parent-version and --parent-manifest-sha256 go together")
+    error = half_pin_error(args, "parent-")
+    if error:
+        raise ValueError(error)
     if args.parent_version is None:
         return []
     return [
@@ -382,19 +374,27 @@ def _parent_refs(args: argparse.Namespace) -> list[ParentRef]:
 
 def _command_line(args: argparse.Namespace) -> str:
     parts = [
-        "segdata build mermaid",
-        f"--stage-dir {args.stage_dir}",
-        f"--annotations-uri {args.annotations_uri}",
-        f"--annotation-date-cutoff {args.annotation_date_cutoff}",
+        "segdata",
+        "build",
+        "mermaid",
+        "--stage-dir",
+        str(args.stage_dir),
+        "--annotations-uri",
+        str(args.annotations_uri),
+        "--annotation-date-cutoff",
+        str(args.annotation_date_cutoff),
     ]
     if args.parent_version is not None:
-        parts.append(f"--parent-version {args.parent_version}")
-        parts.append(f"--parent-manifest-sha256 {args.parent_manifest_sha256}")
-    parts.append(f"--feature-family {args.feature_family}")
-    parts.append(f"--extractor-spec {args.extractor_spec}")
+        parts += pin_command_parts(args, "parent-")
+    parts += [
+        "--feature-family",
+        str(args.feature_family),
+        "--extractor-spec",
+        str(args.extractor_spec),
+    ]
     if args.allow_missing_features:
         parts.append("--allow-missing-features")
-    return " ".join(parts)
+    return shlex.join(parts)
 
 
 def _probe_all(

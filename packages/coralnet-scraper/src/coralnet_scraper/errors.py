@@ -48,9 +48,8 @@ class _TotalChanged(WalkIncomplete):
     """The overview's image count changed while the walk ran."""
 
     def __init__(self, total: int) -> None:
-        """Record the overview's new image count ``total``."""
+        """Build the message from the overview's new image count ``total``."""
         super().__init__(f"overview image count changed to {total} during the walk")
-        self.total = total
 
 
 class WalkCountMismatch(WalkIncomplete):
@@ -59,6 +58,8 @@ class WalkCountMismatch(WalkIncomplete):
     def __init__(self, found: int, expected: int) -> None:
         """Record the walked ``found`` count and the overview's ``expected`` count."""
         super().__init__(f"walk_count_mismatch:{found}!={expected}")
+        self.found = found
+        self.expected = expected
 
 
 def _is_retryable(exc: BaseException) -> bool:

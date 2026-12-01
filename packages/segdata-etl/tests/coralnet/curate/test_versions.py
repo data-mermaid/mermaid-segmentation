@@ -412,6 +412,29 @@ def test_an_api_attribute_absent_from_the_taxonomy_is_refused_and_stages_nothing
     assert not world.coralnet_dir().exists()
 
 
+def test_a_taxonomy_cached_but_not_published_is_refused_before_any_put(world: World) -> None:
+    _, cached_sha = stage_taxonomy(
+        world.cache,
+        bucket=DATASET_BUCKET,
+        name="mermaid-benthic",
+        version="20261105-4444444",
+        tables=_taxonomy_tables(),
+        etl_package="segdata-etl",
+        etl_command="test",
+        source=RAW_SOURCE,
+        repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+    )
+    unpublished = Pin(
+        name="mermaid-benthic", version="20261105-4444444", manifest_sha256=cached_sha
+    )
+
+    with pytest.raises(PublishRefused, match="not published"):
+        world.run(("raw-", world.raw), ("taxonomy-", unpublished))
+
+    assert world.s3.ops("put") == []
+    assert not world.coralnet_dir().exists()
+
+
 def test_packaged_config_holds_both_curate_inputs() -> None:
     with resources.as_file(versions.PACKAGED_CONFIG) as config_dir:
         blacklist = pd.read_parquet(config_dir / "image_blacklist.parquet")

@@ -7,6 +7,7 @@ import math
 import pytest
 import torch
 
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.model.concept_metrics import calculate_multi_hot_concept_loss
 from mermaidseg.model.loss import (
     ConceptBottleneckLoss,
@@ -16,6 +17,7 @@ from mermaidseg.model.loss import (
 )
 
 NAMES = ["bleached", "anthropogenic", "sand"]
+BINARY_ONLY = ConceptLayout.from_channel_names(NAMES)
 WEIGHTS = {"per_pixel_loss_weight": 0.5, "per_image_loss_weight": 0.5}
 LN2 = math.log(2.0)
 LN3 = math.log(3.0)
@@ -48,9 +50,9 @@ def test_concept_bottleneck_loss_reports_the_breakdown_only_when_named():
     logits, labels = _batch()
     outputs = torch.randn(3, 5, 4, 4)
     targets = torch.randint(0, 5, (3, 4, 4))
-    plain = ConceptBottleneckLoss({}, ignore_index=0, lambda_weight=1.0, **WEIGHTS)
+    plain = ConceptBottleneckLoss(BINARY_ONLY, ignore_index=0, lambda_weight=1.0, **WEIGHTS)
     named = ConceptBottleneckLoss(
-        {}, ignore_index=0, lambda_weight=1.0, binary_concept_names=NAMES, **WEIGHTS
+        BINARY_ONLY, ignore_index=0, lambda_weight=1.0, binary_concept_names=NAMES, **WEIGHTS
     )
     total_plain, plain_components = plain(outputs, targets, logits, labels)
     total_named, named_components = named(outputs, targets, logits, labels)
@@ -88,24 +90,20 @@ def test_masked_cross_entropy_of_a_partial_mask_blends_the_masked_means():
 
 LN4_3 = math.log(4.0 / 3.0)
 # Concept layout: kingdom (2 channels), class (2 channels), then one binary channel.
-RANKS = {
-    "kingdom": {"not_given": [0, 0], "a": [2, 1], "b": [1, 2]},
-    "class": {"not_given": [0, 0], "a": [2, 1], "b": [1, 2]},
-}
-CONCEPT_VALUE2ID = {**RANKS, "bleached": {"not_given": 0, "FALSE": 1, "TRUE": 2}}
+CONCEPT_LAYOUT = ConceptLayout.from_channel_names(
+    ["kingdom__a", "kingdom__b", "class__a", "class__b", "bleached"]
+)
 
 
 def test_iter_concept_slices_offsets_skip_absent_ranks_and_end_with_the_binary_tail():
-    value2id = {
-        "kingdom": {"not_given": [0, 0], "a": [2, 1], "b": [1, 2]},
-        "class": {"not_given": [0, 0, 0], "a": [2, 1, 1], "b": [1, 2, 1], "c": [1, 1, 2]},
-        "bleached": {"not_given": 0, "FALSE": 1, "TRUE": 2},
-    }
+    layout = ConceptLayout.from_channel_names(
+        ["kingdom__a", "kingdom__b", "class__a", "class__b", "class__c", "bleached"]
+    )
     # Channel c holds the constant c, so a slice shows which channels it covers.
     labels = torch.arange(7.0).reshape(1, 7, 1, 1)
     outputs = labels + 100
 
-    slices = list(iter_concept_slices(value2id, labels, outputs))
+    slices = list(iter_concept_slices(layout, labels, outputs))
 
     assert [name for name, _, _ in slices] == ["kingdom", "class", "multi_hot"]
     assert [labels_slice.flatten().tolist() for _, labels_slice, _ in slices] == [
@@ -152,7 +150,7 @@ def test_concept_bottleneck_loss_scales_ranks_by_rank_count_and_concepts_by_lamb
 ):
     binary = LN4 - 0.01 * LN3
     criterion = ConceptBottleneckLoss(
-        CONCEPT_VALUE2ID, ignore_index=0, lambda_weight=0.5, **WEIGHTS, **smoothing_kwargs
+        CONCEPT_LAYOUT, ignore_index=0, lambda_weight=0.5, **WEIGHTS, **smoothing_kwargs
     )
 
     total, components = criterion(**_one_pixel_case())
@@ -171,7 +169,7 @@ def test_concept_bottleneck_loss_breakdown_names_each_present_rank_and_binary_ch
     one_pixel["concept_logits"] = torch.zeros(1, 5, 1, 1)
     one_pixel["concept_labels"] = torch.tensor([[[[2.0]], [[1.0]], [[2.0]], [[1.0]], [[2.0]]]])
     criterion = ConceptBottleneckLoss(
-        CONCEPT_VALUE2ID,
+        CONCEPT_LAYOUT,
         ignore_index=0,
         lambda_weight=1.0,
         binary_concept_names=["bleached"],

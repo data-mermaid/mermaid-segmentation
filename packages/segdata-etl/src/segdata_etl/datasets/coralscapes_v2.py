@@ -14,8 +14,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from segdata_etl.common import hf_dense
-from segdata_etl.common.hf_dense import DenseSource, RowInfo
+from segdata_etl.datasets import hf_dense
+from segdata_etl.datasets.hf_dense import DenseSource, RowInfo
 
 DATASET = "coralscapes_v2"
 
@@ -60,9 +60,9 @@ SOURCE = DenseSource(
 
 
 def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Add the ``--revision`` flag; ``workdir`` is unused because the build stages under ``--stage-dir``."""
+    """Add ``--revision``, the taxonomy pin and ``--cache-dir``; ``workdir`` is unused because the build stages under ``--stage-dir``."""
     del workdir
-    hf_dense.add_revision_argument(parser, SOURCE)
+    hf_dense.add_build_arguments(parser, SOURCE)
 
 
 def run(args: argparse.Namespace, client: Any) -> int:

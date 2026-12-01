@@ -209,8 +209,8 @@ def evaluate_val_loss(
         model,
         build_loss(
             cfg.training.loss,
-            registry.concept_value2id,
-            binary_concept_names=schema.binary_names(),
+            registry.layout,
+            binary_concept_names=list(schema.layout.binary_names),
         ),
         None,
         registry.source_to_target,

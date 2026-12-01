@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -80,3 +81,35 @@ def test_delete_keys_raises_naming_the_first_failed_key_and_the_count(fake_s3):
 
     with pytest.raises(RuntimeError, match=r"p/b.*AccessDenied.*2|2.*p/b.*AccessDenied"):
         s3_io.delete_keys(fake_s3, "b", ["p/a", "p/b", "p/c"])
+
+
+def test_a_chunk_key_round_trips_to_its_page():
+    key = s3_io.partial_chunk_key("pfx", 5, 12)
+    assert key == "pfx/s5/_partial/page-12.csv"
+    assert s3_io.chunk_page(key) == 12
+
+
+@pytest.mark.parametrize("key", ["pfx/s5/_partial/state.json", "pfx/s5/_partial/page-x.csv"])
+def test_chunk_page_is_none_for_a_key_that_is_not_a_chunk(key):
+    assert s3_io.chunk_page(key) is None
+
+
+def test_source_id_of_prefix_reads_a_source_folder():
+    assert s3_io.source_id_of_prefix("pfx/s42/") == 42
+
+
+@pytest.mark.parametrize("folder", ["pfx/_runs/", "pfx/s42x/"])
+def test_source_id_of_prefix_is_none_for_any_other_folder(folder):
+    assert s3_io.source_id_of_prefix(folder) is None
+
+
+def test_images_prefix_strips_the_base_prefix_slashes():
+    assert s3_io.images_prefix("/pfx/", 5) == "pfx/s5/images/"
+
+
+def test_run_report_and_source_listing_keys():
+    started = datetime(2026, 11, 30, 1, 2, 3, tzinfo=UTC)
+    assert s3_io.run_report_key("pfx", started, "ab12cd34") == (
+        "pfx/_runs/20261130T010203Z-ab12cd34.json"
+    )
+    assert s3_io.discovered_source_ids_key("pfx") == "pfx/_meta/discovered_source_ids.json"

@@ -22,7 +22,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from segdata_etl.common import versions
-from segdata_etl.common.cli_flags import pin_command_parts, pin_flags, pin_values
+from segdata_etl.common.cli_flags import pin_command_parts, pin_flags
 from segdata_etl.common.copy_plan import (
     ImageHeader,
     ImageOutcome,
@@ -38,7 +38,13 @@ from segdata_etl.common.ingested import (
     read_ingested,
     source_info,
 )
-from segdata_etl.common.labels import resolve_taxonomy_name, taxonomy_name_index
+from segdata_etl.common.labels import (
+    label_mapping_record,
+    load_taxonomy,
+    resolve_taxonomy_name,
+    taxonomy_name_index,
+    taxonomy_pin_from_args,
+)
 from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import (
     EXTENSIONS,
@@ -50,12 +56,12 @@ from segdata_etl.common.stage import (
     DEFAULT_CACHE_DIR,
     stage_version,
 )
-from segdata_etl.label_maps.curated import CuratedSource, curated_source, load_curated
+from segdata_etl.label_maps.curated import curated_source, load_curated
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable, publishable_repo
 from segdata_spec.layout import image_prefix
-from segdata_spec.manifest import LabelMapping, Pin, SourceInfo
-from segdata_spec.read import Taxonomy, open_taxonomy
+from segdata_spec.manifest import LabelMapping, SourceInfo
+from segdata_spec.read import Taxonomy
 from segdata_spec.s3 import crc64nvme_b64, norm_etag
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
@@ -63,8 +69,6 @@ from segdata_spec.schema import (
     POINTS_SCHEMA,
     DatasetTables,
 )
-from segdata_spec.sync import require_published_taxonomy, sync
-from segdata_spec.taxonomy import TAXONOMY_NAME, taxonomy_pin
 
 logger = logging.getLogger(__name__)
 
@@ -120,20 +124,6 @@ def add_build_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def load_taxonomy(
-    client: Any, bucket: str, *, version: str, manifest_sha256: str, cache_dir: Path
-) -> Taxonomy:
-    """Check the pinned ``mermaid-benthic`` taxonomy is published in ``bucket``, sync it and open it.
-
-    Raises:
-        PublishRefused: The pinned taxonomy manifest is not published in ``bucket``.
-    """
-    pin = taxonomy_pin(version, manifest_sha256)
-    require_published_taxonomy(client, bucket, pin)
-    sync(client, {}, cache_dir, bucket=bucket, taxonomy=pin)
-    return open_taxonomy(cache_dir, bucket, pin)
-
-
 def build_labels(classes: Mapping[str, int], curated: pa.Table, attributes: pa.Table) -> pa.Table:
     """Build ``labels.parquet`` from ``classes.json``, the curated map and taxonomy attributes.
 
@@ -167,21 +157,6 @@ def build_labels(classes: Mapping[str, int], curated: pa.Table, attributes: pa.T
             }
         )
     return pa.Table.from_pylist(rows, schema=LABELS_SCHEMA)
-
-
-def label_mapping_record(labels: pa.Table, info: CuratedSource, *, git_sha: str) -> LabelMapping:
-    """Describe the curated mapping of ``labels`` for the manifest."""
-    targets = labels.column("mermaid_benthic_attribute").to_pylist()
-    ids = labels.column("mermaid_benthic_attribute_id").to_pylist()
-    return LabelMapping(
-        source="curated",
-        sha256=info.sha256,
-        path=info.path,
-        git_ref=git_sha,
-        n_labels=labels.num_rows,
-        n_mapped=sum(target is not None for target in targets),
-        n_unresolved=sum(t is not None and i is None for t, i in zip(targets, ids, strict=True)),
-    )
 
 
 def build_points(annotations: pd.DataFrame, classes: Mapping[str, int]) -> pa.Table:
@@ -473,11 +448,6 @@ def _ingested_copy_plan(
     )
 
 
-def _taxonomy_pin(args: argparse.Namespace) -> Pin:
-    version, sha = pin_values(args, "taxonomy-")
-    return Pin.model_validate({"name": TAXONOMY_NAME, "version": version, "manifest_sha256": sha})
-
-
 def build_command(dataset: str, args: argparse.Namespace) -> str:
     """Reconstruct ``segdata build <dataset>`` from the options that shape the version."""
     parts = ["segdata", "build", dataset, "--stage-dir", str(args.stage_dir)]
@@ -537,7 +507,7 @@ def publish_version(
         source=source,
         label_mapping=label_mapping,
         dropped=_with_unreadable(dropped, probe),
-        taxonomy=_taxonomy_pin(args),
+        taxonomy=taxonomy_pin_from_args(args),
         copies=_ingested_copy_plan(rows, probe, ingested=ingested, dataset=dataset),
         uploads=uploads,
     )
@@ -569,14 +539,10 @@ def read_external_inputs(args: argparse.Namespace, client: Any, dataset: str) ->
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
     taxonomy = load_taxonomy(
-        client,
-        DATASET_BUCKET,
-        version=args.taxonomy_version,
-        manifest_sha256=args.taxonomy_manifest_sha256,
-        cache_dir=args.cache_dir,
+        client, DATASET_BUCKET, taxonomy_pin_from_args(args), cache_dir=args.cache_dir
     )
     ingested = read_ingested(client, dataset, bucket=args.ingest_bucket)
-    curated = load_curated(dataset)
+    curated = load_curated(dataset, key="name")
     return ExternalInputs(
         repo=repo,
         taxonomy=taxonomy,
@@ -606,6 +572,7 @@ def build_point_dataset(
     """
     inputs = read_external_inputs(args, client, dataset)
     ingested, labels = inputs.ingested, inputs.labels
+    mapping_file = curated_source(dataset)
     points = build_points(ingested.annotations.assign(annotator="default"), ingested.classes)
     images = ingested_images(ingested.objects, group_folder_identity)
     require_same_ids(
@@ -625,7 +592,10 @@ def build_point_dataset(
         label_counts=versions.count_labels(points),
         source=inputs.source,
         label_mapping=label_mapping_record(
-            labels, curated_source(dataset), git_sha=inputs.repo.git.sha
+            labels,
+            sha256=mapping_file.sha256,
+            path=mapping_file.path,
+            git_sha=inputs.repo.git.sha,
         ),
         dropped=dropped,
         repo=inputs.repo,

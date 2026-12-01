@@ -16,7 +16,6 @@ from mermaidseg.dataset_reconciliation.label_space import META_YAML
 from mermaidseg.run_setup import (
     build_meta_model,
     build_registry,
-    concept_removal_list,
     load_run_concept_source_mask,
     write_resolved_config,
 )
@@ -51,10 +50,6 @@ def test_build_meta_model_without_a_run_name_raises():
     assert cfg.run_name is None
     with pytest.raises(ValueError, match="run_name is unset"):
         build_meta_model(cfg, SimpleNamespace(), "cpu")  # type: ignore[arg-type]
-
-
-def test_concept_removal_list_is_empty_without_a_removal_file():
-    assert concept_removal_list(training_config(concept_removal="")) == []
 
 
 def test_no_concept_source_mask_path_loads_no_mask():

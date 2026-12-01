@@ -61,7 +61,7 @@ Every run flag is safe to repeat: running the same command again after a failure
 
 | Command | Effect |
 |---|---|
-| `coralnet-scrape verify-existing [--source-ids <ids>]` | Verifies each source that has no marker against CoralNet's live image count, and writes the marker for each source that passes. Without `--source-ids`, it checks every discovered source that has no marker. Reports `cannot access source <id>: Permission denied` or `... Source does not exist` for a private or missing source, and `overview_total_missing` for a source whose overview page shows no image count. A source with zero Confirmed images or zero images is logged as `Source <id> skipped: no confirmed images` or `... no images`, gets no marker, and does not fail the command. With `--parent-version` and `--parent-manifest-sha256`, an image that has no scrape object and that the pinned version holds counts as present. Reads no CoralNet credentials and does not log in. |
+| `coralnet-scrape verify-existing [--source-ids <ids>]` | Verifies each source that has no marker against CoralNet's live image count, and writes the marker for each source that passes. Without `--source-ids`, it checks every discovered source that has no marker. Reports the overview failures like the normal run: `source_inaccessible:Permission denied`, `source_inaccessible:Source does not exist` or `source_inaccessible:HTTP 404` for a private or missing source, `overview_forbidden`, `overview_fetch_failed:<exception class>: <message>`, and `overview_total_missing` for a source whose overview page shows no image count. A source with zero Confirmed images or zero images is logged as `Source <id> skipped: no confirmed images` or `... no images`, gets no marker, and does not fail the command. With `--parent-version` and `--parent-manifest-sha256`, an image that has no scrape object and that the pinned version holds counts as present. Reads no CoralNet credentials and does not log in. |
 | `coralnet-scrape invalidate --source-ids <ids>` | Deletes the marker and `_partial/` of the listed sources. |
 | `coralnet-scrape invalidate --all --yes` | Deletes the marker and `_partial/` of every source. The next plain run exports every source again. Without `--yes` or `--dry-run`, `--all` exits with code 2. |
 | `coralnet-scrape invalidate --changed` | Deletes the marker and `_partial/` of each marked source whose live CoralNet image count differs from the count in its marker. |
@@ -73,23 +73,24 @@ There is no `--force` flag.
 
 The run logs in to CoralNet, discovers the public source ids from `https://coralnet.ucsd.edu/source/about/`, and downloads each source. A failed login ends the run with exit code 1. CoralNet overview pages are public, so `verify-existing` and `invalidate` do not log in.
 
-An exception inside one source, in the skip check or the download, is logged and recorded under its exception class name. The run continues with the next source.
+An exception inside one source, in the skip check or the download, is logged and recorded as `source_raised:<exception class>`. The run continues with the next source.
 
-A source fails when:
+A failure is written as `code` or `code:detail`, in the run report (`sources[*].errors`), the `verify-existing` log and the end-of-run summary. A source fails when:
 
 - any of its images had no image URL (`images_missing_url`) or failed to upload (`images_upload_failed`). These still fail the source and set exit code 1, but do not count toward the [circuit breaker](#retries-and-circuit-breaker);
-- the metadata, labelset, or image list step failed, or the annotations export failed (`annotations_failed`);
+- the metadata step failed (`metadata_download_failed`) or the labelset step failed (`labelset_failed`). These failures do not count toward the [circuit breaker](#retries-and-circuit-breaker);
+- the image list step failed (`image_list_failed`) or the annotations export failed (`annotations_failed`). Both count toward the circuit breaker;
 - the last [browse walk attempt](#retries-and-circuit-breaker) found a different number of images than the overview reports (`walk_count_mismatch:<found>!=<total>`). Only the saved walk is discarded and the next run walks again. The export and the images are not attempted. This failure does not count toward the circuit breaker;
-- the source is not accessible (`cannot access source <id>: <reason>`). The reason is `Permission denied` or `Source does not exist`, from the page CoralNet serves with status 200, or `HTTP 404`. `verify-existing` reports the two status-200 reasons too. This failure does not count toward the [circuit breaker](#retries-and-circuit-breaker);
+- the source is not accessible (`source_inaccessible:<reason>`). The reason is `Permission denied` or `Source does not exist`, from the page CoralNet serves with status 200, or `HTTP 404`. This failure does not count toward the [circuit breaker](#retries-and-circuit-breaker);
 - the overview request returned HTTP 403 (`overview_forbidden`). This failure counts toward the circuit breaker;
 - the annotations export has no rows although an image is Confirmed, after its retries (`export_empty`). This failure does not count toward the [circuit breaker](#retries-and-circuit-breaker);
 - verification of the source failed (`verification_failed`, with the [codes](#verification));
 - the overview page shows no "Total images" count (`overview_total_missing`; `verify-existing` reports it too). This failure counts toward the circuit breaker;
-- CoralNet login failed for the source (`login failed`);
-- the source overview page could not be fetched (`overview fetch failed: <exception class>: <message>`, for 5xx responses, timeouts and connection errors). This failure counts toward the circuit breaker;
-- an exception was raised for it, as above.
+- CoralNet login failed for the source (`login_failed`). This failure counts toward the circuit breaker;
+- the source overview page could not be fetched (`overview_fetch_failed:<exception class>: <message>`, for 5xx responses, timeouts and connection errors). This failure counts toward the circuit breaker;
+- an exception was raised for it (`source_raised:<exception class>`, as above). This failure counts toward the circuit breaker.
 
-At the end the run logs a summary at error level: the number of failed sources, then one line per error kind with the sorted source ids. Image kinds give the image count per source, for example `images_missing_url: 202 (14 images)`.
+At the end the run logs a summary at error level: the number of failed sources, then one line per failure code with the sorted source ids, for example `source_inaccessible: [11, 12]`. The line holds no detail. Image codes give the image count per source instead, for example `images_missing_url: 202 (14 images)`.
 
 Exit code:
 
@@ -131,7 +132,7 @@ The scraper accepts a response only when its content is valid. A status of 200 i
 
   The image unit repeats the resolve step, so an expired pre-signed URL is resolved again. Waits are 5 to 120 s with jitter. There is no cap on total retry time. A page-level walk failure resumes from the last walk checkpoint. A count mismatch redoes the walk. These retries sit on top of the transport retries above, so one image can make up to about 4 × 6 requests. The first bulk `export_prep` read timeout is sized from the estimated annotation rows: the overview's image count times its points per image (100 when the overview gives none), at 250 rows/s plus 120 s, within 300 to 7200 s. After an `export_prep` read timeout, the next attempt waits an extra 60 s, because CoralNet may still be building the export. Once one page export fails, the other pages make no further attempts.
 - **Image-stage stop.** After 20 images in a row fail, the scraper skips the remaining queued images and the source gets `images_outage`.
-- **Circuit breaker.** After 5 consecutive outage-type failures the breaker trips. Outage-type failures are a raised exception, `login failed`, `overview fetch failed …`, `overview_forbidden`, `overview_total_missing`, `annotations_failed`, `image_list_failed` and `images_outage`. Other failed sources, for example `cannot access source <id>: <reason>`, `export_empty`, `verification_failed` or image failures, neither count toward the streak nor reset it. A source that is ok resets it. A source skipped because it is complete neither counts toward the streak nor resets it.
+- **Circuit breaker.** After 5 consecutive outage-type failures the breaker trips. Outage-type failures are a raised exception (`source_raised`), `login_failed`, `overview_fetch_failed`, `overview_forbidden`, `overview_total_missing`, `annotations_failed`, `image_list_failed` and `images_outage`. Other failed sources, for example `source_inaccessible`, `metadata_download_failed`, `labelset_failed`, `export_empty`, `verification_failed` or image failures, neither count toward the streak nor reset it. A source that is ok resets it. A source skipped because it is complete neither counts toward the streak nor resets it.
 
   After a trip the run logs `Circuit breaker tripped: …` and waits `--breaker-cooldown` seconds (default 600) before the next source it does not skip as complete. That source is the probe:
 

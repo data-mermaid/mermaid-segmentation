@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from mermaidseg.config import REPO_ROOT, TrainingConfig
-from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
+from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS, ConceptLayout
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.concepts import (
     DEFAULT_CLASS_TO_CONCEPTS_CSV,
@@ -49,11 +49,10 @@ def _encode(classes: list[str], value: str | None) -> list[int]:
     return [2 if c == value else 1 for c in classes]
 
 
-def _concept_value2id(ranks: dict[str, list[str]]) -> dict[str, dict[str, list[int]]]:
-    return {
-        rank: {"not_given": _encode(classes, None), **{c: _encode(classes, c) for c in classes}}
-        for rank, classes in ranks.items()
-    }
+def _layout(ranks: dict[str, list[str]]) -> ConceptLayout:
+    return ConceptLayout.from_channel_names(
+        f"{rank}__{value}" for rank, classes in ranks.items() for value in classes
+    )
 
 
 def _concept_row(ranks: dict[str, list[str]], path: tuple[str | None, ...]) -> list[int]:
@@ -89,7 +88,7 @@ PIXEL_C = ("scleractinia", None, None)
 
 
 def test_ancestor_matrix_family_to_genus():
-    ancestor = build_parent_matrices(_tree(RANKS, PATHS), _concept_value2id(RANKS))
+    ancestor = build_parent_matrices(_tree(RANKS, PATHS), _layout(RANKS))
     expected = torch.tensor(
         [
             [1, 1, 1, 0, 0, 0, 0],
@@ -105,20 +104,18 @@ def test_ancestor_matrix_family_to_genus():
 def test_none_is_not_a_descendant_of_concrete_taxa():
     ranks = {"order": ["alcyonacea", "none"], "family": ["alcyoniidae", "none"]}
     paths = [("alcyonacea", "alcyoniidae"), ("alcyonacea", "none"), ("none", "none")]
-    ancestor = build_parent_matrices(_tree(ranks, paths), _concept_value2id(ranks))
+    ancestor = build_parent_matrices(_tree(ranks, paths), _layout(ranks))
     assert ancestor[(0, 1)].tolist() == [[1, 0], [0, 1]]
 
 
 def test_parent_matrices_from_class_to_concepts():
     """The real CSV maps onto the run's concept channels, with Turbinaria split by lineage."""
     sources = {"benthos_yuval", "catlin_seaview", "coralnet", "coralscapes_v2", "mermaid"}
-    value2id = ConceptSchema.from_csv(
-        DEFAULT_CLASS_TO_CONCEPTS_CSV, sources=sources
-    ).concept_value2id
-    matrices = build_parent_matrices(build_taxonomy_tree(DEFAULT_CLASS_TO_CONCEPTS_CSV), value2id)
+    layout = ConceptSchema.from_csv(DEFAULT_CLASS_TO_CONCEPTS_CSV, sources=sources).layout
+    matrices = build_parent_matrices(build_taxonomy_tree(DEFAULT_CLASS_TO_CONCEPTS_CSV), layout)
 
-    families = [v for v in value2id["family"] if v != "not_given"]
-    genera = [v for v in value2id["genus"] if v != "not_given"]
+    ranks = {rank.rank: list(rank.values) for rank in layout.ranks}
+    families, genera = ranks["family"], ranks["genus"]
     family_genus = matrices[(4, 5)]
     assert family_genus.shape == (len(families), len(genera))
     assert family_genus[families.index("acroporidae"), genera.index("acropora")] == 1
@@ -137,14 +134,14 @@ def test_parent_matrices_from_class_to_concepts():
 
 def test_channels_missing_from_tree_raise():
     with pytest.raises(ValueError, match="missing from the taxonomy tree"):
-        build_parent_matrices(_tree(RANKS, PATHS[:-1]), _concept_value2id(RANKS))  # no sinularia
+        build_parent_matrices(_tree(RANKS, PATHS[:-1]), _layout(RANKS))  # no sinularia
 
 
 # --- KL coherence loss -------------------------------------------------------------------------
 
 
 def _coherence(**kwargs) -> TaxonomicCoherenceLoss:
-    return TaxonomicCoherenceLoss(_tree(RANKS, PATHS), _concept_value2id(RANKS), **kwargs)
+    return TaxonomicCoherenceLoss(_tree(RANKS, PATHS), _layout(RANKS), **kwargs)
 
 
 def _logits(order, family, genus, num_pixels: int = 1, dtype=torch.float32) -> torch.Tensor:
@@ -188,7 +185,7 @@ def test_kl_gradients_follow_stop_grad():
 def test_kl_matches_naive_probability_sum():
     torch.manual_seed(0)
     logits = torch.randn(1, 12, 1, 3)
-    ancestor = build_parent_matrices(_tree(RANKS, PATHS), _concept_value2id(RANKS))
+    ancestor = build_parent_matrices(_tree(RANKS, PATHS), _layout(RANKS))
     order, family, genus = (
         logits[0, s, 0].softmax(dim=0) for s in (slice(0, 2), slice(2, 5), slice(5, 12))
     )
@@ -220,7 +217,7 @@ def test_coherence_handles_taxonomy_defects(caplog):
         (None, "orphan"),
     ]
     with caplog.at_level(logging.WARNING):
-        loss = TaxonomicCoherenceLoss(_tree(ranks, paths), _concept_value2id(ranks))
+        loss = TaxonomicCoherenceLoss(_tree(ranks, paths), _layout(ranks))
     for name in ("fungiidae", "orphan", "lithophyllum"):
         assert name in caplog.text
     torch.testing.assert_close(loss.groups_0, torch.tensor([[1.0, 0.0], [0.0, 0.5], [0.0, 0.5]]))
@@ -234,7 +231,7 @@ def test_coherence_handles_taxonomy_defects(caplog):
 def test_taxonomic_loss_scales_kl_term():
     concept_logits = _logits(ORDER_PROBS, FAMILY_PROBS, GENUS_PROBS)
     target_labels = _no_labels()
-    loss = TaxonomicLoss(_tree(RANKS, PATHS), _concept_value2id(RANKS), kl_weight=0.5)
+    loss = TaxonomicLoss(_tree(RANKS, PATHS), _layout(RANKS), kl_weight=0.5)
     total, components = loss(concept_logits, target_labels)
 
     kl = (KL_ORDER_FAMILY + KL_FAMILY_GENUS) / len(TAXONOMIC_CONCEPTS)
@@ -244,7 +241,7 @@ def test_taxonomic_loss_scales_kl_term():
 
 def test_taxonomic_loss_disabled_is_zero():
     concept_logits, _ = _pixels([PIXEL_A, PIXEL_B, PIXEL_C])
-    loss = TaxonomicLoss(_tree(RANKS, PATHS), _concept_value2id(RANKS))
+    loss = TaxonomicLoss(_tree(RANKS, PATHS), _layout(RANKS))
     total, components = loss(concept_logits, torch.tensor([[[1, 2, 2]]]))
 
     assert loss.coherence_loss is None
@@ -264,7 +261,7 @@ def _training_cfg(kl_weight: float) -> TrainingConfig:
 
 @pytest.mark.parametrize("kl_weight", [0, -0.1])
 def test_build_taxonomic_loss_returns_none_for_a_non_positive_weight(kl_weight):
-    assert build_taxonomic_loss(_training_cfg(kl_weight), _concept_value2id(RANKS)) is None
+    assert build_taxonomic_loss(_training_cfg(kl_weight), _layout(RANKS)) is None
 
 
 def test_build_taxonomic_loss_builds_the_loss_from_the_repo_mapping(monkeypatch):
@@ -275,7 +272,7 @@ def test_build_taxonomic_loss_builds_the_loss_from_the_repo_mapping(monkeypatch)
         return _tree(RANKS, PATHS)
 
     monkeypatch.setattr(taxonomy_loss_module, "build_taxonomy_tree", _build_tree)
-    loss = build_taxonomic_loss(_training_cfg(0.5), _concept_value2id(RANKS))
+    loss = build_taxonomic_loss(_training_cfg(0.5), _layout(RANKS))
 
     assert isinstance(loss, TaxonomicLoss)
     assert loss.kl_weight == 0.5

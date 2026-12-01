@@ -19,7 +19,7 @@ from mermaidseg.config import RunConfig, TrainingConfig
 from mermaidseg.data.base import VersionDataset
 from mermaidseg.data.config import DataSection
 from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1
-from mermaidseg.dataset_reconciliation.concept_removal import load_concept_removal
+from mermaidseg.dataset_reconciliation.concept_removal import concept_removal_list
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.concept_source_mask import (
     ConceptSourceMask,
@@ -31,19 +31,9 @@ from mermaidseg.dataset_reconciliation.label_space import (
     read_label_space_meta,
 )
 from mermaidseg.dataset_reconciliation.registry import SourceLabelRegistry
-from mermaidseg.io import REPO_ROOT, resolve_repo_path
+from mermaidseg.io import resolve_repo_path
 from mermaidseg.lineage import data_version
 from mermaidseg.model.meta import MetaModel
-
-DEFAULT_SCHEMA_CONFIG = REPO_ROOT / "configs" / "data_config.yaml"
-
-
-def concept_removal_list(training_cfg: TrainingConfig) -> list[str]:
-    """Channel names listed by ``training.concept_removal`` (a CSV path), or none."""
-    path = training_cfg.concept_removal
-    if not path:
-        return []
-    return load_concept_removal(resolve_repo_path(path))
 
 
 def check_input_sha1(
@@ -212,13 +202,12 @@ def build_meta_model(
     return MetaModel(
         run_name=cfg.run_name,
         num_classes=registry.num_target_classes,
-        num_concepts=registry.num_concepts,
         device=device,
         model_kwargs=cfg.model,
         training_kwargs=cfg.training,
         source_to_target_lookup=registry.source_to_target,
         source_to_concepts_lookup=registry.source_to_concepts,
-        concept_value2id=registry.concept_value2id,
+        concept_layout=registry.layout,
         model=model,
     )
 

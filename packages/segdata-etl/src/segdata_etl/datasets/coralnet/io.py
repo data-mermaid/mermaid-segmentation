@@ -138,27 +138,8 @@ def write_parquet_deterministic(
     )
 
 
-def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
-    """Split ``s3://bucket/key`` into ``(bucket, key)``.
-
-    Raises:
-        ValueError: If ``s3_uri`` does not start with ``s3://``.
-    """
-    if not s3_uri.startswith("s3://"):
-        raise ValueError(f"Expected s3:// URI, got: {s3_uri}")
-    bucket, _, key = s3_uri[len("s3://") :].partition("/")
-    return bucket, key
-
-
-def upload_to_s3(client: BaseClient, local_path: str | Path, s3_uri: str) -> None:
-    """Upload a local file to an ``s3://bucket/key`` URI.
-
-    Raises:
-        ValueError: If ``s3_uri`` is not an ``s3://`` URI or has no key.
-    """
-    bucket, key = parse_s3_uri(s3_uri)
-    if not key:
-        raise ValueError(f"S3 URI missing key: {s3_uri}")
+def upload_to_s3(client: BaseClient, local_path: str | Path, bucket: str, key: str) -> None:
+    """Upload a local file to ``s3://bucket/key``."""
     client.upload_file(str(local_path), bucket, key)
 
 

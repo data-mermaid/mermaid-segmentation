@@ -4,7 +4,6 @@
   "architecture_keys": ["class", "encoder_config", "encoder_name", "kwargs"],
   "kwargs_keys": [
     "concept_feature_dim",
-    "concept_value2id",
     "detach_concepts",
     "fusion_hidden_size",
     "input_size",
@@ -14,9 +13,10 @@
     "lora_r",
     "lora_target_modules",
     "neck_hidden_sizes",
+    "num_binary",
     "num_classes",
-    "num_concepts",
     "out_indices",
+    "rank_widths",
     "reassemble_factors"
   ]
 }

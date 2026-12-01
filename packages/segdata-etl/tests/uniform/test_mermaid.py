@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shlex
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -239,6 +240,18 @@ def test_end_to_end_stages_images_points_and_copy_plan(repo, tmp_path):
     assert json.loads(manifest["source"]["revision"])["cutoff"] == CUTOFF
     assert manifest["etl"]["command"].startswith("segdata build mermaid --stage-dir ")
     assert fake.ops("put") == [] and fake.ops("copy") == []
+
+
+def test_recorded_command_with_a_spaced_stage_dir_parses_back_to_it(repo, tmp_path):
+    fake = FakeS3()
+    seed(fake, [ann("a", "p1", 1, 1)], {"a": png_bytes(4, 4)})
+    stage = tmp_path / "my stage"
+    build(fake, stage)
+
+    command = json.loads((only_version(stage) / "manifest.json").read_bytes())["etl"]["command"]
+
+    args = cli.build_parser().parse_args(shlex.split(command)[1:])
+    assert args.stage_dir == stage
 
 
 def test_jpeg_bytes_under_png_key_get_jpg_key_and_jpeg_media_type(repo, tmp_path):
@@ -531,6 +544,10 @@ def test_parent_rows_with_unchanged_fingerprint_are_carried_planned_and_not_rere
         {"dataset": "mermaid", "version": parent.name, "manifest_sha256": parent_sha}
     ]
     assert manifest["diff_from_parent"]["images_changed"] == 1
+    assert (
+        f"--parent-version {parent.name} --parent-manifest-sha256 {parent_sha}"
+        in manifest["etl"]["command"]
+    )
 
 
 def test_child_adding_one_pair_keeps_parent_label_ids_so_no_points_are_removed(repo, tmp_path):

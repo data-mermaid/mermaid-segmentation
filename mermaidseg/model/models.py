@@ -10,8 +10,6 @@ from peft import LoraConfig, get_peft_model
 from transformers import AutoModel, DPTConfig, PreTrainedModel
 from transformers.models.dpt.modeling_dpt import DPTNeck
 
-from mermaidseg.dataset_reconciliation.concept_ranks import binary_offset, rank_slices
-
 
 @dataclass
 class ConceptBottleneckOutput:
@@ -26,6 +24,11 @@ class ConceptBottleneckOutput:
     logits: torch.Tensor
     concept_logits: torch.Tensor
     concept_probs: torch.Tensor
+
+
+def class_predictions(logits: torch.Tensor) -> torch.Tensor:
+    """Argmax of ``(B, C, h, w)`` class logits over the class dimension: ``(B, h, w)`` ids."""
+    return logits.argmax(dim=1)
 
 
 def load_pretrained_encoder(encoder_name: str) -> PreTrainedModel:
@@ -155,9 +158,9 @@ class ConceptBottleneckDPTLoRADINOv3(torch.nn.Module):
         *,
         base_encoder: PreTrainedModel,
         num_classes: int,
-        num_concepts: int,
         input_size: tuple[int, int],
-        concept_value2id: dict[str, dict[str, list[int]]],
+        rank_widths: list[int],
+        num_binary: int,
         concept_feature_dim: int,
         detach_concepts: bool,
         out_indices: Sequence[int] | None,
@@ -170,7 +173,11 @@ class ConceptBottleneckDPTLoRADINOv3(torch.nn.Module):
         lora_target_modules: Sequence[str],
         lora_bias: str,
     ):
-        """Build the concept-bottleneck model with a LoRA-adapted DINOv3 encoder."""
+        """Build the concept-bottleneck model with a LoRA-adapted DINOv3 encoder.
+
+        The concept head is ``sum(rank_widths) + num_binary`` channels wide: one contiguous
+        softmax group per taxonomic rank, in order, then ``num_binary`` sigmoid channels.
+        """
         super().__init__()
         config = base_encoder.config
         self.num_prefix_tokens = 1 + config.num_register_tokens  # CLS + register tokens
@@ -210,7 +217,9 @@ class ConceptBottleneckDPTLoRADINOv3(torch.nn.Module):
             fusion_hidden_size=fusion_hidden_size,
             reassemble_factors=reassemble_factors,
         )
-        self.concept_value2id = concept_value2id
+        self.rank_widths = list(rank_widths)
+        self.num_binary = num_binary
+        num_concepts = sum(self.rank_widths) + num_binary
         self.detach_concepts = detach_concepts
         self.concept_proj = torch.nn.Conv2d(concept_feature_dim, num_concepts, kernel_size=1)
         self.concept_classifier = torch.nn.Conv2d(num_concepts, num_classes, kernel_size=1)
@@ -250,12 +259,11 @@ class ConceptBottleneckDPTLoRADINOv3(torch.nn.Module):
 
     def concept_outputs_activation(self, concept_outputs: torch.Tensor) -> torch.Tensor:
         """Apply per-rank softmax to taxonomic channels and sigmoid to the binary tail."""
-        activated_parts = [
-            torch.softmax(concept_outputs[:, offset : offset + width, ...].to(self.dtype), dim=1)
-            for _, offset, width in rank_slices(self.concept_value2id)
-        ]
-        tail = binary_offset(self.concept_value2id)
-        activated_parts.append(torch.sigmoid(concept_outputs[:, tail:, ...].to(self.dtype)))
+        *ranks, binary = torch.split(
+            concept_outputs.to(self.dtype), [*self.rank_widths, self.num_binary], dim=1
+        )
+        activated_parts = [torch.softmax(rank, dim=1) for rank in ranks]
+        activated_parts.append(torch.sigmoid(binary))
         return torch.cat(activated_parts, dim=1)
 
 

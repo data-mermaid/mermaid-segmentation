@@ -1,11 +1,12 @@
 """The ``architecture`` section of ``model.json`` is a wire contract with delivered bundles.
 
 ``load_bundle`` rebuilds a model as ``MODEL_CLASSES[class](base_encoder=..., **kwargs)``, so the
-class name and every kwarg key must stay stable for a given ``SCHEMA_VERSION``. The fixtures in
-``fixtures/model_json_architecture/`` record that shape, one file per schema version.
+class name and the kwarg keys are a contract with the bundle's consumers (AGENTS.md 6.8). The
+fixtures in ``fixtures/model_json_architecture/`` record that shape, one file per schema version.
 
-Never edit an existing ``vN.json``: bump ``SCHEMA_VERSION`` in ``mermaidseg/inference/bundle.py``
-and add ``v{N+1}.json``.
+Before the first deployment, change the kwargs and ``v{SCHEMA_VERSION}.json`` in place;
+``SCHEMA_VERSION`` stays 1. After it, a kwargs change bumps ``SCHEMA_VERSION`` in
+``mermaidseg/inference/bundle.py`` and adds ``v{N+1}.json``, coordinated with the consumers.
 """
 
 from __future__ import annotations
@@ -22,8 +23,7 @@ from mermaidseg.io import REPO_ROOT, load_section
 from mermaidseg.model.meta import MetaModel
 from mermaidseg.model.models import MODEL_CLASSES
 from tests.conftest import (
-    CBM_CONCEPT_VALUE2ID,
-    CBM_NUM_CONCEPTS,
+    CBM_CONCEPT_LAYOUT,
     NUM_CLASSES,
     cbm_concept_lookup,
     cbm_test_config,
@@ -43,11 +43,10 @@ def _sidecar_architecture(tmp_path: Path) -> dict:
     meta = MetaModel(
         run_name="contract",
         num_classes=NUM_CLASSES,
-        num_concepts=CBM_NUM_CONCEPTS,
         model_kwargs=model,
         training_kwargs=cbm_test_config().training,
         device="cpu",
-        concept_value2id=CBM_CONCEPT_VALUE2ID,  # type: ignore[arg-type]
+        concept_layout=CBM_CONCEPT_LAYOUT,
         source_to_target_lookup=torch.arange(NUM_CLASSES),
         source_to_concepts_lookup=cbm_concept_lookup(),
         model=torch.nn.Linear(1, 1),
@@ -80,8 +79,10 @@ def test_sidecar_architecture_matches_the_fixture_for_the_current_schema_version
     }
     expected = {key: fixture[key] for key in actual}
     assert actual == expected, (
-        "architecture changed: bump SCHEMA_VERSION in mermaidseg/inference/bundle.py and add "
-        f"fixtures/model_json_architecture/v{SCHEMA_VERSION + 1}.json"
+        "architecture changed: before the first deployment, update fixtures/"
+        f"model_json_architecture/v{SCHEMA_VERSION}.json in place; after it, bump SCHEMA_VERSION "
+        f"in mermaidseg/inference/bundle.py, add v{SCHEMA_VERSION + 1}.json and coordinate "
+        "with the bundle's consumers"
     )
 
 
