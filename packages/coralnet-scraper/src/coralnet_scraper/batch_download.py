@@ -5,25 +5,22 @@ from __future__ import annotations
 import getpass
 import logging
 import os
-import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, cast
-from urllib.parse import urljoin, urlparse
+from typing import Any
 
 import requests
-from bs4 import BeautifulSoup
 from tqdm.auto import tqdm
 
-from coralnet_scraper.models import DownloadResult
+from coralnet_scraper.models import DownloadResult, Failure, FailureCode
+from coralnet_scraper.parsers import parse_source_listing
 from coralnet_scraper.s3_io import key_exists, object_key_complete_marker
 
 logger = logging.getLogger(__name__)
 
 _SOURCE_LISTING_URL = "https://coralnet.ucsd.edu/source/about/"  # links every public source
 _LISTING_TIMEOUT_S = 50.0
-_SOURCE_PATH_RE = re.compile(r"/source/(\d+)/")
 CIRCUIT_BREAKER_THRESHOLD = 5  # consecutive outage failures that stop the run
 STOPPED_CIRCUIT_OPEN = "circuit_open"
 
@@ -55,18 +52,7 @@ def discover_public_source_ids(session: requests.Session) -> list[int]:
     """
     resp = session.get(_SOURCE_LISTING_URL, timeout=_LISTING_TIMEOUT_S)
     resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-    hrefs = [cast(str, a["href"]) for a in soup.find_all("a", href=True)]
-    links = sorted(
-        {
-            urljoin(_SOURCE_LISTING_URL, href)
-            for href in hrefs
-            if urlparse(urljoin(_SOURCE_LISTING_URL, href)).scheme in ("http", "https")
-        }
-    )
-    # Signed-in pages also link non-source pages under /source/, such as /source/new/.
-    matches = (_SOURCE_PATH_RE.fullmatch(urlparse(lk).path) for lk in links)
-    return sorted({int(m.group(1)) for m in matches if m})
+    return parse_source_listing(resp.text, _SOURCE_LISTING_URL)
 
 
 def load_coralnet_credentials() -> tuple[str, str]:
@@ -98,29 +84,13 @@ def should_skip_download(
     return False
 
 
-_OUTAGE_CODES = frozenset(
-    {
-        "login failed",
-        "annotations_failed",
-        "image_list_failed",
-        "images_outage",
-        "overview_forbidden",
-        "overview_total_missing",
-    }
-)
-
-
 def _is_outage_failure(res: DownloadResult, *, raised: bool = False) -> bool:
     """Return whether a failed result signals an outage rather than a problem of one source.
 
-    A source whose download raised is an outage; otherwise the downloader's login, annotations,
-    image-list and overview-fetch errors are.
+    A source whose download raised is an outage; otherwise a failure whose code
+    :attr:`FailureCode.is_outage` is.
     """
-    if res.ok:
-        return False
-    return raised or any(
-        e in _OUTAGE_CODES or e.startswith("overview fetch failed") for e in res.errors
-    )
+    return not res.ok and (raised or any(f.code.is_outage for f in res.errors))
 
 
 def _next_failure_streak(streak: int, res: DownloadResult, *, raised: bool = False) -> int:
@@ -159,8 +129,8 @@ def run_batch_download(
     Returns:
         A result per downloaded source, keyed by source id; sources skipped as complete are
         absent and counted in ``skipped_complete``.
-        A source whose skip check or download raises gets a failed result whose error code is
-        the exception class name, and the run goes on. After
+        A source whose skip check or download raises gets a failed result with a
+        ``source_raised`` failure naming the exception class, and the run goes on. After
         :data:`CIRCUIT_BREAKER_THRESHOLD` consecutive outage failures (see
         :func:`_is_outage_failure`) the breaker trips. With ``breaker_cooldown_s`` of 0 the run
         stops with ``stopped="circuit_open"``; otherwise the trip stays pending until a source
@@ -196,7 +166,9 @@ def run_batch_download(
             )
         except Exception as e:  # noqa: BLE001
             logger.exception("Source %s failed: %s", sid, e)
-            res = DownloadResult(ok=False, errors=[type(e).__name__])
+            res = DownloadResult(
+                ok=False, errors=[Failure(FailureCode.SOURCE_RAISED, type(e).__name__)]
+            )
             raised = True
         if res.skipped_no_confirmed:
             logger.info("Skip source %s: zero confirmed images on website", sid)
