@@ -64,10 +64,11 @@ fi
 echo "[smoke] real ENTRYPOINT refused the run, as expected"
 
 # 2. Each committed run config validates offline with the launcher inside the image.
-for run in sagemaker/runs/*.yaml; do
-    name="$(basename "$run")"
+for run in sagemaker/runs/*.yaml sagemaker/runs/dev/*.yaml; do
+    name="${run#sagemaker/runs/}"
     extra=()
-    if [ "$name" = "cbm_final_res768.yaml" ]; then
+    # A run YAML that sets train.init_weights needs --init-from-job.
+    if grep -E -q '^\s+init_weights: [^n]' "$run"; then
         extra=(--init-from-job smoke-placeholder-job)
     fi
     echo "[smoke] launch --check ${name}..."

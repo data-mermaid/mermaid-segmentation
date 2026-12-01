@@ -1,0 +1,73 @@
+# Dev learning-signal data: a subset of configs/data_config.yaml with identical pins, large
+# enough that a ~1.5 h run should show the model learning. Not for model quality.
+# 40 CoralNet train-split sources (24,425 images, one per split_group), CoralscapesV2, Moorea,
+# UCSD, and the production val datasets (Benthos, Pacific). The CoralNet val and test
+# sources stay unseen, so evaluate.py --split val measures generalization to new sources.
+data:
+  taxonomy:
+    version: 20261124-e6abfad
+    manifest_sha256: fc12b99c119b0151e6fb02ea7bb9870f423bd220764d5f47b57d2305fc3f6b43
+  default:
+    train:
+      transform:
+        SmallestMaxSize:
+          max_size: 1024
+        RandomResizedCrop:
+          size: [256, 256]
+          scale: [0.2, 1]
+          ratio: [0.75, 1.33]
+        HorizontalFlip:
+          p: 0.5
+        VerticalFlip:
+          p: 0.5
+        ColorJitter:
+          brightness: 0.1
+          contrast: 0.1
+          saturation: 0.1
+          hue: 0.03
+  datasets:
+    coralnet:
+      version: 20261124-cfc389d
+      manifest_sha256: a9de45e16219340929e1fdfb908759cd560407bcff7fb636b8ddd812b269e8a4
+      resize: {max_edge: 2048, filter: lanczos, jpeg_quality: 95}
+      train:
+        groups: [s350, s1580, s1933, s1940, s2083, s2091, s2315, s2744, s2959, s3298,
+                 s3349, s3365, s3373, s3396, s3424, s3440, s3704, s3722, s3765, s3922,
+                 s4451, s4715, s4732, s4904, s4909, s4963, s5013, s5411, s5453, s5546,
+                 s5752, s6210, s6218, s6447, s6794, s7054, s7063, s7104, s7176, s7212]
+    coralscapes_v2:
+      version: 20261124-cfc389d
+      manifest_sha256: ec8c584a21bb71bff0d4894dfb62a9d273f2abf9ce24b9666a59617b4a9d208d
+      train:
+        groups: [train, validation]
+        repeat: 6
+        transform:
+          RandomResizedCrop:
+            size: [256, 256]
+            scale: [0.2, 1]
+            ratio: [0.75, 1.33]
+          HorizontalFlip:
+            p: 0.5
+          VerticalFlip:
+            p: 0.5
+          ColorJitter:
+            brightness: 0.1
+            contrast: 0.1
+            saturation: 0.1
+            hue: 0.03
+    benthos_yuval:
+      version: 20261124-cfc389d
+      manifest_sha256: 66b77129bcdea58706f04c16084146ff3519db1ab4f0b6afdc06c7dcbb33ec38
+      val: {groups: all}
+    moorea_labeled_corals:
+      version: 20261124-cfc389d
+      manifest_sha256: 0f5d7ad98c478558d1018bfff293257fca9179c09b60f9932d846a6fb21d0230
+      train: {groups: all}
+    pacific_labeled_corals:
+      version: 20261124-cfc389d
+      manifest_sha256: 9b4d482e96a7a6d1fd9266c3a46acce9f0c8a4759bc5222921d200ea9b26cd6a
+      val: {groups: all, annotators: [host, archived]}
+    ucsd_mosaics:
+      version: 20261124-cfc389d
+      manifest_sha256: cba5e5c2a58f3dea6b59f825e3d963cc13a934f19988e6c8b7563e3f7f370a27
+      train: {groups: all}

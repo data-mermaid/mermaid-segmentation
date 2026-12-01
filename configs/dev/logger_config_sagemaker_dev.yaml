@@ -1,0 +1,6 @@
+# Dev runs log to their own MLflow experiment, apart from the production runs.
+logger:
+  tracker: mlflow
+  experiment_name: "mermaidseg-dev"
+  # Log per-batch train losses to the tracker every N iterations (1 = every batch).
+  train_log_interval: 1
