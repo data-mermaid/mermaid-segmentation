@@ -4,8 +4,8 @@ A concept is removed when it fails any of the coverage rules (counted on True an
 
 - images: fewer than ``min_images`` images in total and fewer than ``min_noncoralnet_images``
   images outside CoralNet;
-- annotations: fewer than ``min_annotations``, where each dense mask (Coralscapes v2, UCSD mosaics,
-  Benthos) that contains the concept counts as ``dense_annotations_per_mask``;
+- annotations: fewer than ``min_annotations``, where each dense mask (an image of a version whose
+  manifest kind is ``dense``) that contains the concept counts as ``dense_annotations_per_mask``;
 - sources: no non-CoralNet dataset has it and fewer than ``min_coralnet_sources`` CoralNet sources do.
 
 The removed concepts are computed once by ``scripts/build_concept_removal.py`` and written to a CSV
@@ -16,7 +16,7 @@ ranks (a removed genus keeps its family). A removed binary concept loses its cha
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -37,10 +37,9 @@ from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema, conc
 from mermaidseg.dataset_reconciliation.concepts import concept_kind
 from mermaidseg.io import REPO_ROOT, resolve_repo_path
 
-DENSE_DATASETS = frozenset({"coralscapes_v2", "ucsd_mosaics", "benthos_yuval"})
 CORALNET = "coralnet"
 
-LABEL_COUNT_COLUMNS = ["dataset", "image_id", "label", "n", "source"]
+LABEL_COUNT_COLUMNS = ["dataset", "image_id", "label", "n", "source", "dense"]
 # Labels that mark unannotated points or pixels, never a class.
 IGNORE_LABEL_NAMES: frozenset[str] = frozenset({"unlabeled", "unlabeled / unidentified"})
 
@@ -77,26 +76,24 @@ def concept_coverage(
     counts: pd.DataFrame,
     schema: ConceptSchema,
     rule: CoverageRule | None = None,
-    dense_datasets: Iterable[str] = DENSE_DATASETS,
 ) -> pd.DataFrame:
     """Per-channel support and rule outcome from per-image label counts.
 
     Args:
         counts: One row per ``(dataset, image, label)`` with columns ``dataset``, ``image_id``,
-            ``label`` (lowercased source label), ``n`` (points; pixels for dense datasets) and
-            ``source`` (the CoralNet ``source_id`` for CoralNet rows, ignored otherwise); built
-            by ``scripts/build_concept_removal.py`` from each version's
+            ``label`` (lowercased source label), ``n`` (points; pixels where ``dense``),
+            ``source`` (the CoralNet ``source_id`` for CoralNet rows, ignored otherwise) and
+            ``dense`` (the version's manifest kind is ``dense``, so its rows count per mask);
+            built by ``scripts/build_concept_removal.py`` from each version's
             ``stats/label_counts.parquet`` joined to its ``labels.parquet`` names.
         schema: The run's concept schema; a point is True for a channel where its row is 2.
         rule: Coverage thresholds.
-        dense_datasets: Datasets whose ``n`` is pixels; they count per mask instead.
 
     Returns:
         One row per channel (index: channel name) with the ``REMOVAL_COLUMNS`` counts and flags
         plus ``removed``.
     """
     rule = rule or CoverageRule()
-    dense_datasets = set(dense_datasets)
     counts = counts.reset_index(drop=True)
     keys = pd.MultiIndex.from_frame(counts[["dataset", "label"]].astype(str))
     key_codes, key_values = pd.factorize(keys)
@@ -108,7 +105,7 @@ def concept_coverage(
     K = sp.csr_matrix(true_rows.astype(np.float64))
     n_keys = K.shape[0]
 
-    dense = counts["dataset"].isin(dense_datasets).to_numpy()
+    dense = counts["dense"].to_numpy(dtype=bool)
     is_cn = (counts["dataset"] == CORALNET).to_numpy()
     n = counts["n"].to_numpy(dtype=np.float64)
     image = (counts["dataset"].astype(str) + "/" + counts["image_id"].astype(str)).to_numpy()
@@ -181,6 +178,8 @@ def train_label_counts(
     images: pd.DataFrame,
     labels: pd.DataFrame,
     groups: Collection[str] | None,
+    *,
+    dense: bool,
 ) -> pd.DataFrame:
     """Return one dataset's per-image label counts over ``groups``, in ``LABEL_COUNT_COLUMNS``.
 
@@ -190,6 +189,7 @@ def train_label_counts(
         images: ``images.parquet`` rows (``image_id``, ``group``).
         labels: ``labels.parquet`` rows (``label_id``, ``name``).
         groups: Groups to count; ``None`` counts all.
+        dense: The version is dense (its ``n`` is pixels), written to ``dense``.
 
     Raises:
         ValueError: A group is not in ``images``, a counted label id has no name, or a CoralNet
@@ -217,6 +217,7 @@ def train_label_counts(
         if dataset == CORALNET
         else dataset
     )
+    out["dense"] = dense
     return out[~ignored].reset_index(drop=True)[LABEL_COUNT_COLUMNS]
 
 
@@ -255,6 +256,7 @@ def section_train_label_counts(section: DataSection, cache_dir: Path) -> pd.Data
                 version.images.to_pandas(),
                 version.labels.to_pandas(),
                 entry_split_groups(entry, "train", REPO_ROOT),
+                dense=version.manifest.kind == "dense",
             )
         )
     if not parts:
