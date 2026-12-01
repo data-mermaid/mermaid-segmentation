@@ -20,7 +20,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import pandas as pd
 import pyarrow as pa
@@ -40,7 +39,7 @@ from segdata_etl.common.featurevector import (
     read_extractor_spec,
     stage_features,
 )
-from segdata_etl.common.s3_objects import EXTENSIONS
+from segdata_etl.common.s3_objects import EXTENSIONS, split_s3_uri
 from segdata_etl.common.stage import stage_version
 from segdata_etl.common.versions import bare_fingerprints
 from segdata_spec import DATASET_BUCKET
@@ -119,20 +118,13 @@ def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
     )
 
 
-def _split_uri(uri: str) -> tuple[str, str]:
-    parsed = urlparse(uri)
-    if parsed.scheme != "s3" or not parsed.netloc or not parsed.path.strip("/"):
-        raise ValueError(f"not an s3:// object URI: {uri!r}")
-    return parsed.netloc, parsed.path.lstrip("/")
-
-
 def read_annotations(client: Any, uri: str) -> AnnotationsFile:
     """HEAD the parquet, then GET exactly that version.
 
     Raises:
         AnnotationsChanged: The object was replaced between the HEAD and the GET.
     """
-    bucket, key = _split_uri(uri)
+    bucket, key = split_s3_uri(uri)
     head = client.head_object(Bucket=bucket, Key=key)
     etag = head["ETag"]
     try:

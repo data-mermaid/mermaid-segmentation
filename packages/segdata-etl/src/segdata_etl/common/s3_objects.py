@@ -10,6 +10,7 @@ import hashlib
 import struct
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import boto3
 from botocore.client import BaseClient
@@ -27,6 +28,18 @@ EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png"}
 _CRC_ALGORITHM = "CRC64NVME"
 _BOTO_CONFIG = Config(retries={"max_attempts": 10, "mode": "adaptive"})
 _POOL_HEADROOM = 4
+
+
+def split_s3_uri(uri: str) -> tuple[str, str]:
+    """Split ``s3://bucket/key`` into ``(bucket, key)``, stripping the key's leading ``/``.
+
+    Raises:
+        ValueError: If the scheme is not ``s3`` or the bucket or key is empty.
+    """
+    parsed = urlparse(uri)
+    if parsed.scheme != "s3" or not parsed.netloc or not parsed.path.strip("/"):
+        raise ValueError(f"not an s3:// object URI: {uri!r}")
+    return parsed.netloc, parsed.path.lstrip("/")
 
 
 class ObjectConflict(Exception):
