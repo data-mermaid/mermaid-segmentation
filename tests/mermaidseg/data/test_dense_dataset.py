@@ -32,11 +32,11 @@ def test_native_ids_map_to_the_offset_plus_the_id(tmp_path: Path) -> None:
     assert (mask[0, 0], mask[1, 1], mask[2, 2], mask[3, 3]) == (14, 14, 17, 0)
 
 
-def test_mask_value_missing_from_labels_parquet_maps_to_background(tmp_path: Path) -> None:
+def test_mask_value_missing_from_labels_parquet_raises(tmp_path: Path) -> None:
     # 5 lies below the largest label_id (9) but is not a row of labels.parquet.
     version = _version(tmp_path, _mask((0, 0, 4), (1, 1, 5)), label_counts=[("i1", 4, 1)])
-    _, mask = DenseDataset(version, split="val", global_offset=10)[0]
-    assert (mask[0, 0], mask[1, 1]) == (14, 0)
+    with pytest.raises(ValueError, match=r"\[5\] that are not label_ids of labels\.parquet"):
+        DenseDataset(version, split="val", global_offset=10)[0]
 
 
 def test_mask_value_above_the_largest_label_id_raises(tmp_path: Path) -> None:

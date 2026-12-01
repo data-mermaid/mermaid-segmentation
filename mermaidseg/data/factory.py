@@ -110,7 +110,8 @@ def build_datasets(
         segdata_spec.errors.NotSynced: A version was not synced with the entry's ``resize``.
         segdata_spec.errors.SchemaValidationError: A version breaks a rule of
             ``segdata_spec.schema.validate_dataset_tables``: a ``label_id`` below 1, label names
-            that repeat case-folded, or a point ``label_id`` above the largest of ``labels.parquet``.
+            that repeat case-folded, or a point or label-count ``label_id`` absent from
+            ``labels.parquet``.
         ValueError: A reader refuses its selection (see :class:`VersionDataset`), or a dense
             dataset's block sets ``annotators``.
     """
