@@ -6,12 +6,13 @@ import numpy as np
 import pandas as pd
 import pytest
 import yaml
+from s3_fake import FakeS3
 
 from segdata_etl import cli
 from segdata_etl.splits import builder
 from segdata_etl.splits.anneal import anneal
 from segdata_etl.splits.builder import SplitParams, _best_assignment, build_split
-from segdata_spec.errors import DirtyTree
+from segdata_spec.errors import DirtyTree, PublishRefused
 from segdata_spec.git import GitState
 from segdata_spec.manifest import ParentRef
 from segdata_spec.splits import check_coverage
@@ -203,6 +204,19 @@ def test_curated_version_without_the_raw_parent_stops_the_build(tmp_path, fixtur
     argv, _, _ = _argv(tmp_path, fixture_cache, pins)
     with pytest.raises(ValueError, match="coralnet-raw"):
         cli.main(argv)
+
+
+def test_a_taxonomy_cached_but_not_published_stops_the_build_before_any_put(
+    tmp_path, fixture_cache
+):
+    argv, out_dir, _ = _argv(tmp_path, fixture_cache, _publish(fixture_cache))
+    fixture_cache.published = FakeS3()
+
+    with pytest.raises(PublishRefused, match="not published"):
+        cli.main(argv)
+
+    assert fixture_cache.published.ops("put") == []
+    assert not out_dir.exists()
 
 
 def test_raw_pin_that_is_not_the_curated_parent_stops_the_build(tmp_path, fixture_cache):

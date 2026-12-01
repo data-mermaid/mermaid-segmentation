@@ -11,8 +11,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from PIL import Image
+from s3_fake import FakeS3
+from taxonomy_fixtures import TAXONOMY_VERSION, publish_fixture_taxonomy
 
-from segdata_etl.common import hf_dense
+from segdata_etl.datasets import hf_dense
 from segdata_spec.git import GitState
 
 IMAGE_STRUCT = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
@@ -84,3 +86,20 @@ def install_hub(
     git = GitState(sha="abcdef1234567", dirty=False, pushed=True)
     monkeypatch.setattr("segdata_spec.git.probe_git", lambda _: git)
     return hub
+
+
+def publish_taxonomy(s3: FakeS3, tmp_path: Path) -> tuple[list[str], str]:
+    """Publish the fixture taxonomy into ``s3``; return the build flags that pin it, and its sha256.
+
+    Call after ``install_hub``, which creates the repo directory under ``tmp_path``.
+    """
+    sha = publish_fixture_taxonomy(s3, tmp_path / "repo")
+    flags = [
+        "--taxonomy-version",
+        TAXONOMY_VERSION,
+        "--taxonomy-manifest-sha256",
+        sha,
+        "--cache-dir",
+        str(tmp_path / "cache"),
+    ]
+    return flags, sha
