@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +20,7 @@ from mermaidseg.evaluation.coralscapes_probe import (
     CORALSCAPES_V2_ID2NAME,
     LabelSpace,
     ProbeConcepts,
-    _class_taxonomy_targets,
+    _ConceptScoring,
     _dense_images,
     _load_probe_entry,
     _predict_classes_from_activated,
@@ -29,7 +30,7 @@ from mermaidseg.evaluation.coralscapes_probe import (
     _score_classes,
     _split_rows,
     _union_probe_images,
-    build_coralscapes_concept_codes,
+    build_coralscapes_concept_table,
     coralscapes_v2_to_legacy_lut,
     evaluate_coralscapes_probe,
     label_md5,
@@ -37,7 +38,6 @@ from mermaidseg.evaluation.coralscapes_probe import (
     load_probes,
     reassemble_concept_logits,
 )
-from mermaidseg.evaluation.hierarchical import HierarchicalScore
 from mermaidseg.evaluation.metrics import ClassConfusion
 from tests.mermaidseg.data.conftest import ImageSpec, open_written
 
@@ -72,8 +72,30 @@ def _csv_without_sand(tmp_path: Path) -> Path:
 
 def test_missing_coralscapes_class_is_not_treated_as_not_given(tmp_path: Path):
     path = _csv_without_sand(tmp_path)
-    with pytest.raises(RuntimeError, match="sand"):
-        build_coralscapes_concept_codes(path, "bleached")
+    with pytest.raises(RuntimeError, match=f"'sand' is missing from {re.escape(str(path))}"):
+        build_coralscapes_concept_table(path, _full_concept_names())
+
+
+def test_a_reported_binary_concept_without_a_csv_column_raises(tmp_path: Path):
+    path = tmp_path / "no_bleached.csv"
+    pd.read_csv(_CSV, dtype=str, keep_default_na=False).drop(columns="bleached").to_csv(
+        path, index=False
+    )
+    with pytest.raises(RuntimeError, match=rf"{re.escape(str(path))} .*\['bleached'\]"):
+        build_coralscapes_concept_table(path, _full_concept_names())
+
+
+def test_an_unparseable_cell_of_a_coralscapes_class_raises(tmp_path: Path):
+    frame = pd.read_csv(_CSV, dtype=str, keep_default_na=False)
+    name = frame["source_label_class_name"].str.lower()
+    source = frame["source_dataset_source"].str.lower()
+    frame.loc[(source == "coralscapes_v2") & (name == "sand"), "bleached"] = "maybe"
+    path = tmp_path / "unparseable.csv"
+    frame.to_csv(path, index=False)
+    with pytest.raises(
+        RuntimeError, match=rf"'sand' in {re.escape(str(path))}: invalid binary concept cell"
+    ):
+        build_coralscapes_concept_table(path, _full_concept_names())
 
 
 def _head(class_id: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -355,10 +377,20 @@ def _full_concept_names() -> list[str]:
     return [name for _, name in sorted(schema.channel_id2name().items())]
 
 
-def test_class_taxonomy_targets_has_a_not_given_column_zero_then_one_column_per_class():
+def test_concept_scoring_reads_binary_codes_and_class_targets_off_the_concept_table():
     names = _full_concept_names()
-    hier = HierarchicalScore(names, _CSV)
-    targets = _class_taxonomy_targets(hier, names, _CSV, torch.device("cpu"))
+    table = build_coralscapes_concept_table(_CSV, names)
+    scoring = _ConceptScoring(ProbeConcepts(names, _CSV), table, torch.device("cpu"))
+    assert not table[0].any()
+    # Codes are (bleached, anthropogenic): class_to_concepts.csv has
+    # "acropora bleached" TRUE, FALSE and "trash" FALSE, TRUE.
+    assert CORALSCAPES_V2_ID2NAME[3] == "acropora bleached"
+    assert CORALSCAPES_V2_ID2NAME[90] == "trash"
+    assert scoring.codes[0].tolist() == [0, 0]
+    assert scoring.codes[3].tolist() == [2, 1]
+    assert scoring.codes[90].tolist() == [1, 2]
+    hier = scoring.hier
+    targets = scoring.class_targets
     assert targets.shape == (len(hier.ranks), 96)
     assert (targets[:, 0] == 0).all()
     acropora_id = next(i for i, n in CORALSCAPES_V2_ID2NAME.items() if n == "acropora alive")
@@ -380,16 +412,17 @@ def test_a_missing_reported_binary_concept_raises_before_loading_images(tmp_path
         )
 
 
-def test_conflicting_cells_for_one_coralscapes_class_raise(tmp_path):
-    frame = pd.read_csv(_CSV)
-    name = frame["source_label_class_name"].astype(str).str.lower()
-    source = frame["source_dataset_source"].astype(str).str.lower()
+def test_conflicting_rows_for_one_coralscapes_class_raise(tmp_path):
+    frame = pd.read_csv(_CSV, dtype=str, keep_default_na=False)
+    name = frame["source_label_class_name"].str.lower()
+    source = frame["source_dataset_source"].str.lower()
     sand = frame[(source == "coralscapes_v2") & (name == "sand")].iloc[:1].copy()
-    sand["bleached"] = "true" if sand["bleached"].iloc[0] != "true" else "false"
+    assert sand["genus"].iloc[0] == "none"
+    sand["genus"] = "acropora"
     path = tmp_path / "conflict.csv"
     pd.concat([frame, sand]).to_csv(path, index=False)
-    with pytest.raises(RuntimeError, match="sand' has conflicting bleached cells"):
-        build_coralscapes_concept_codes(path, "bleached")
+    with pytest.raises(RuntimeError, match=r"'sand' has conflicting rows in .*genus__acropora"):
+        build_coralscapes_concept_table(path, _full_concept_names())
 
 
 def test_score_classes_rejects_a_lut_that_emits_an_id_beyond_the_label_space():
