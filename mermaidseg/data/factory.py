@@ -41,19 +41,11 @@ def source_offsets(versions: Mapping[str, DatasetVersion | VersionTables]) -> di
 
     Returns:
         Source name -> offset.
-
-    Raises:
-        ValueError: A source's ``labels.parquet`` holds a ``label_id`` below 1.
     """
     offsets: dict[str, int] = {}
     running = 0
     for name, version in versions.items():
         label_ids = version.labels.column("label_id").to_pylist()
-        below_one = sorted(i for i in label_ids if i < 1)
-        if below_one:
-            raise ValueError(
-                f"dataset {name!r}: label_id must be at least 1 (0 is background), got {below_one}"
-            )
         offsets[name] = running
         running += max(label_ids, default=0)
     return offsets
@@ -81,6 +73,8 @@ def open_dataset_version(section: DataSection, name: str, cache_dir: Path) -> Da
     Raises:
         KeyError: The section has no dataset ``name``.
         segdata_spec.errors.NotSynced: The version was not synced with the entry's ``resize``.
+        segdata_spec.errors.SchemaValidationError: The version breaks a rule of
+            ``segdata_spec.schema.validate_dataset_tables``, such as a ``label_id`` below 1.
     """
     entry = section.datasets[name]
     pin = Pin(name=name, version=entry.version, manifest_sha256=entry.manifest_sha256)
@@ -114,8 +108,11 @@ def build_datasets(
 
     Raises:
         segdata_spec.errors.NotSynced: A version was not synced with the entry's ``resize``.
-        ValueError: A reader refuses its selection (see :class:`VersionDataset`), a dense
-            dataset's block sets ``annotators``, or a ``label_id`` is below 1.
+        segdata_spec.errors.SchemaValidationError: A version breaks a rule of
+            ``segdata_spec.schema.validate_dataset_tables``: a ``label_id`` below 1, label names
+            that repeat case-folded, or a point ``label_id`` above the largest of ``labels.parquet``.
+        ValueError: A reader refuses its selection (see :class:`VersionDataset`), or a dense
+            dataset's block sets ``annotators``.
     """
     subsets = image_ids or {}
     versions = {name: open_dataset_version(section, name, cache_dir) for name in section.datasets}
