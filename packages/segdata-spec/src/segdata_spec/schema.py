@@ -204,6 +204,11 @@ def _check_labels(labels: pa.Table) -> pa.ChunkedArray:
 
 def _check_known_label_ids(table: pa.Table, file_name: str, known: pa.ChunkedArray) -> None:
     """Check every ``label_id`` of ``table`` is one of the ``known`` ``labels.parquet`` ids."""
+    if "label_id" not in table.column_names:
+        raise SchemaValidationError(f"{file_name}: missing column 'label_id'")
+    id_type = table.schema.field("label_id").type
+    if not pa.types.is_integer(id_type):
+        raise SchemaValidationError(f"{file_name}: column 'label_id' is {id_type}, not an integer")
     _require_no_nulls(table, "label_id", file_name)
     ids = table.column("label_id")
     bad = sorted(set(ids.filter(pc.invert(pc.is_in(ids, value_set=known))).to_pylist()))
@@ -225,7 +230,8 @@ def validate_dataset_tables(
         SchemaValidationError: A required table is absent, ``points.parquet`` presence disagrees
             with ``kind``, ids repeat, a ``label_id`` or label ``name`` is null, a ``labels.parquet``
             ``label_id`` is below 1, label names repeat when case-folded, a ``points.parquet`` or
-            ``stats/label_counts.parquet`` ``label_id`` is not a ``label_id`` of ``labels.parquet``,
+            ``stats/label_counts.parquet`` ``label_id`` is missing, is not an integer, or is not a
+            ``label_id`` of ``labels.parquet``,
             ``mask_key`` population disagrees with ``kind``, or a
             row with a ``mask_key`` lacks ``mask_etag`` or ``mask_size``.
     """

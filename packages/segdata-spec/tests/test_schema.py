@@ -239,6 +239,28 @@ def test_a_null_label_column_is_rejected_on_unconformed_tables(file_name, column
         validate_dataset_tables("points", tables)
 
 
+@pytest.mark.parametrize("file_name", ["points.parquet", "stats/label_counts.parquet"])
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [("dropped", "missing column 'label_id'"), ("string", "not an integer")],
+)
+def test_a_missing_or_non_integer_label_id_is_rejected_on_unconformed_tables(
+    file_name, change, message
+):
+    # The read path passes tables as stored, so the column may be absent or mistyped.
+    tables = _tables(points=True)
+    table = tables[file_name]
+    if change == "dropped":
+        tables[file_name] = table.drop_columns(["label_id"])
+    else:
+        index = table.schema.get_field_index("label_id")
+        strings = table.column("label_id").cast(pa.string())
+        tables[file_name] = table.set_column(index, pa.field("label_id", pa.string()), strings)
+
+    with pytest.raises(SchemaValidationError, match=re.escape(file_name) + ".*" + message):
+        validate_dataset_tables("points", tables)
+
+
 def test_dense_kind_rejects_a_null_mask_key_alone():
     images = _images(mask_key=["m/a.png", None], mask_etag=["me", "me"], mask_size=[5, 5])
 
