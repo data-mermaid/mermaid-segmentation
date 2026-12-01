@@ -6,6 +6,7 @@ from torchmetrics.metric import Metric
 
 from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode, ConceptLayout
 from mermaidseg.model.concept_metrics import dense_rank_targets
+from mermaidseg.model.models import class_predictions
 
 
 class Evaluator:
@@ -15,12 +16,9 @@ class Evaluator:
     ``MetaModel`` updates the metrics with target-space labels each batch.
 
     Attributes:
-        metric_dict: Metrics to accumulate and compute.
         device: Device metrics tensors are moved to.
         num_classes: Number of output (target) classes.
     """
-
-    metric_dict: dict[str, Metric]
 
     def __init__(
         self,
@@ -40,17 +38,11 @@ class Evaluator:
         self.concept_layout = ConceptLayout.from_concept_value2id(concept_value2id)
         self._binary_accuracy_metrics: dict[str, Metric] = {}
 
-        self.metric_dict = {
-            "accuracy": Accuracy(
-                task="multiclass" if num_classes > 2 else "binary",
-                num_classes=num_classes,
-                ignore_index=0,
-            ).to(device),
-        }
-
-        self.metric_dict = {
-            metric_name: metric.to(device) for metric_name, metric in self.metric_dict.items()
-        }
+        self._accuracy = Accuracy(
+            task="multiclass" if num_classes > 2 else "binary",
+            num_classes=num_classes,
+            ignore_index=0,
+        ).to(device)
 
         self.concept_metric_dict: dict[str, Metric] = {}
         for rank in self.concept_layout.ranks:
@@ -66,9 +58,34 @@ class Evaluator:
                 ignore_index=0,
             ).to(self.device)
 
-    def compute_concept_metric_results(self) -> dict[str, float]:
-        """Compute and reset the concept metrics, returning results by metric name."""
-        return self._compute_concept_metric_results()
+    def update(
+        self,
+        outputs: torch.Tensor,
+        target_labels: torch.Tensor,
+        concept_outputs: torch.Tensor,
+        target_concepts: torch.Tensor,
+    ) -> None:
+        """Accumulate one batch into the class and concept metrics.
+
+        Args:
+            outputs: Class logits ``(B, C, h, w)``.
+            target_labels: Target class ids.
+            concept_outputs: Concept outputs ``(B, num_concepts, h, w)``.
+            target_concepts: Concept labels shaped like ``concept_outputs``.
+        """
+        preds = class_predictions(outputs)
+        self._accuracy.update(preds, target_labels)
+        self.evaluate_concepts(concept_outputs, target_concepts)
+
+    def compute_and_reset(self) -> dict[str, float]:
+        """Compute every metric, reset them, and return the results by metric name.
+
+        Distributed: torchmetrics sums each metric's state over ranks in ``compute()``.
+        """
+        results = {"accuracy": float(self._accuracy.compute().item())}
+        self._accuracy.reset()
+        results.update(self._compute_concept_metric_results())
+        return results
 
     def _compute_concept_metric_results(self) -> dict[str, float]:
         if not self.concept_metric_dict and not self._binary_accuracy_metrics:

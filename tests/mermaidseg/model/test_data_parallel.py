@@ -140,15 +140,14 @@ def test_train_epoch_scores_every_nth_microbatch(
     )
     meta = make_meta_model(cfg)
     evaluator = Evaluator(num_classes=4, device="cpu", concept_value2id=CBM_CONCEPT_VALUE2ID)
-    metric = evaluator.metric_dict["accuracy"]
     calls = []
-    original_update = metric.update
+    original_update = Evaluator.update
 
-    def _counting_update(*args, **kwargs):
+    def _counting_update(self, *args, **kwargs):
         calls.append(1)
-        return original_update(*args, **kwargs)
+        return original_update(self, *args, **kwargs)
 
-    monkeypatch.setattr(metric, "update", _counting_update)
+    monkeypatch.setattr(Evaluator, "update", _counting_update)
     meta.train_epoch(tiny_loader, evaluator)
     # Six microbatches, indices 0..5; every 4th is scored.
     assert len(calls) == 2

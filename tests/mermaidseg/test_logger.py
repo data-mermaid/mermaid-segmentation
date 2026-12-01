@@ -563,7 +563,7 @@ for name in ("wandb", "mlflow", "sagemaker_mlflow"):
     sys.modules[name] = None
 import mermaidseg
 import mermaidseg.logger
-import mermaidseg.model.train
+import mermaidseg.model.epoch
 import mermaidseg.training
 """
 

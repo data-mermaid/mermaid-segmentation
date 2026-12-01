@@ -13,7 +13,7 @@ from mermaidseg.model.eval import Evaluator
 from mermaidseg.model.meta import MetaModel
 
 
-def run_epoch(
+def run_train_val_epoch(
     meta_model: MetaModel,
     evaluator: Evaluator,
     train_loader: DataLoader[tuple[torch.Tensor, ...]],

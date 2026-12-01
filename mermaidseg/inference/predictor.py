@@ -10,8 +10,9 @@ Wraps a loaded concept-bottleneck model with:
   map).
 
 ``class_probabilities`` and ``class_predictions`` are the postprocessing that in-training
-validation and inference share. This module imports only torch, numpy and the preprocess module
-so serving can load it.
+validation and inference share; ``class_predictions`` is defined in ``mermaidseg.model.models``
+and re-exported here. This module imports only torch, numpy, the preprocess module and
+``mermaidseg.model.models`` so serving can load it.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import torch.nn.functional as F
 from numpy.typing import NDArray
 
 from mermaidseg.inference.preprocess import preprocess
+from mermaidseg.model.models import class_predictions  # noqa: F401  re-export
 
 if TYPE_CHECKING:
     from mermaidseg.inference.bundle import ModelBundle
@@ -34,11 +36,6 @@ if TYPE_CHECKING:
 def class_probabilities(logits: torch.Tensor) -> torch.Tensor:
     """Softmax of ``(B, C, h, w)`` class logits over the class dimension, in float32."""
     return torch.softmax(logits.float(), dim=1)
-
-
-def class_predictions(logits: torch.Tensor) -> torch.Tensor:
-    """Argmax of ``(B, C, h, w)`` class logits over the class dimension: ``(B, h, w)`` ids."""
-    return logits.argmax(dim=1)
 
 
 class CBMPredictor:

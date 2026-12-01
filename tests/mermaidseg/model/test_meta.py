@@ -975,19 +975,8 @@ def test_every_rank_joins_the_log_reduction_when_only_rank_zero_has_a_logger(
     assert lockstep_ranks(2).run(body) == [[2, 4], None]
 
 
-class _RecordingMetric:
-    def __init__(self) -> None:
-        self.preds: list[list[int]] = []
-
-    def update(self, preds: torch.Tensor, _target: torch.Tensor) -> None:
-        self.preds.append(preds.flatten().tolist())
-
-
 def test_consume_metric_shards_scores_each_shard_in_order_and_releases_its_maps(fixed_meta_model):
-    metric = _RecordingMetric()
-    evaluator = SimpleNamespace(
-        device="cpu", metric_dict={"m": metric}, evaluate_concepts=lambda *_a: None
-    )
+    evaluator = Evaluator(num_classes=3, device="cpu", concept_value2id=CBM_CONCEPT_VALUE2ID)
     meta = fixed_meta_model()
     concepts = torch.zeros(1, CBM_NUM_CONCEPTS, 1, 2)
     # Class scores per pixel: shard one predicts [1, 2], shard two [0, 0].
@@ -1005,9 +994,13 @@ def test_consume_metric_shards_scores_each_shard_in_order_and_releases_its_maps(
     )
     meta._metric_shards = [shard_one, shard_two]
 
-    assert meta._consume_metric_shards(evaluator) is True
+    with patch.object(evaluator, "update", wraps=evaluator.update) as update:
+        assert meta._consume_metric_shards(evaluator) is True
 
-    assert metric.preds == [[1, 2], [0, 0]]
+    preds = [call.args[0].argmax(dim=1).flatten().tolist() for call in update.call_args_list]
+    assert preds == [[1, 2], [0, 0]]
+    # One of the four pixels, all labelled class 1, is predicted class 1.
+    assert evaluator.compute_and_reset()["accuracy"] == pytest.approx(0.25)
     assert meta._metric_shards is None
     for shard in (shard_one, shard_two):
         assert shard.outputs is None

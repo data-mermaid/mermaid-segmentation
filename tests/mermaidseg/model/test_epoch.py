@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from mermaidseg.model.train import _log_metric_dict
+from mermaidseg.model.epoch import _log_metric_dict
 
 
 class _RecordingLogger:

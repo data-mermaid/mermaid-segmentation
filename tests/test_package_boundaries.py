@@ -121,3 +121,20 @@ def test_the_model_package_reaches_no_concept_source_mask_code():
 )
 def test_scraper_imports_confined_to_etl_coralnet(source_dir, exclude):
     assert _violations([source_dir], "coralnet_scraper", exclude) == []
+
+
+def test_the_model_package_does_not_import_inference():
+    assert _violations_of_module(_ROOT / "mermaidseg" / "model", "mermaidseg.inference") == []
+
+
+def _violations_of_module(source_dir: Path, forbidden: str) -> list[str]:
+    """Return the files under ``source_dir`` that import ``forbidden`` or a submodule of it."""
+    found = []
+    assert any(source_dir.rglob("*.py")), source_dir
+    for path in sorted(source_dir.rglob("*.py")):
+        if any(
+            name == forbidden or name.startswith(forbidden + ".")
+            for name in _mermaidseg_imports(path)
+        ):
+            found.append(str(path.relative_to(_ROOT)))
+    return found
