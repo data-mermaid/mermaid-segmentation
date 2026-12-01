@@ -14,6 +14,7 @@ import torch
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModel, PreTrainedModel
 
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.inference.preprocess import CHANNEL_ORDER, INTERPOLATION
 from mermaidseg.model.models import MODEL_CLASSES, ConceptBottleneckDPTLoRADINOv3
 
@@ -84,6 +85,20 @@ def _check_metadata(metadata: dict, path: Path) -> None:
             )
 
 
+def _check_concept_layout(metadata: dict, path: Path) -> None:
+    """Raise unless the architecture's rank widths and binary count match ``concept_id2name``."""
+    ordered = sorted((int(k), v) for k, v in metadata["concept_id2name"].items())
+    layout = ConceptLayout.from_channel_names([name for _, name in ordered])
+    kwargs = metadata["architecture"]["kwargs"]
+    widths = [rank.width for rank in layout.ranks]
+    if widths != kwargs["rank_widths"] or len(layout.binary_names) != kwargs["num_binary"]:
+        raise ValueError(
+            f"{path}: architecture.kwargs rank_widths {kwargs['rank_widths']} and num_binary "
+            f"{kwargs['num_binary']} disagree with concept_id2name "
+            f"({widths}, {len(layout.binary_names)})"
+        )
+
+
 def sha256_file(path: Path) -> str:
     """Hex SHA-256 of the file at ``path``, read in 1 MiB chunks."""
     digest = hashlib.sha256()
@@ -124,13 +139,16 @@ def load_bundle(path: str | Path, device: torch.device | str) -> ModelBundle:
     Raises:
         ValueError: ``schema_version``, ``task``, ``weights``, ``preprocessing.channel_order`` or
             ``preprocessing.interpolation`` is not supported, ``weights_sha256`` is missing
-            (re-export the bundle), or ``weights.safetensors`` does not match it.
+            (re-export the bundle), ``weights.safetensors`` does not match it, or
+            ``architecture.kwargs.rank_widths`` and ``num_binary`` disagree with
+            ``concept_id2name``.
         RuntimeError: The weights do not match the architecture's state dict.
     """
     path = Path(path)
     metadata = json.loads((path / MODEL_JSON).read_text())
     _check_metadata(metadata, path)
     _check_weights_checksum(metadata, path)
+    _check_concept_layout(metadata, path)
     architecture = metadata["architecture"]
     kwargs = dict(architecture["kwargs"])
     kwargs["input_size"] = tuple(kwargs["input_size"])

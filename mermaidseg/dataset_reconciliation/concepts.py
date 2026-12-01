@@ -141,18 +141,6 @@ def encode_concept_row(row: Mapping[str, object], channel_names: Sequence[str]) 
     return out
 
 
-def _rank_values(df: pd.DataFrame, rank: str) -> list[str]:
-    """Sorted values of ``rank`` in ``df`` without ``not_given``; ``none`` is a value like any other."""
-    cells = {parse_concept_cell(value, rank=True) for value in df[rank].dropna().unique()}
-    return sorted(cells - {"not_given"})
-
-
-def _is_binary_concept(df: pd.DataFrame, column: str) -> bool:
-    """Whether ``column`` holds both true and false cells; any other column is no concept."""
-    cells = {parse_concept_cell(value, rank=False) for value in df[column].dropna().unique()}
-    return {"true", "false"} <= cells
-
-
 def encode_concept_channels_from_df(
     df_mapping: pd.DataFrame,
 ) -> tuple[pd.DataFrame, list[str]]:
@@ -160,7 +148,7 @@ def encode_concept_channels_from_df(
 
     Channel widths are derived from ``df_mapping`` alone (not from a registry
     subset), so the same DataFrame always yields the same layout. Each rank gets one channel
-    ``rank__value`` per value of :func:`_rank_values`, then each binary concept column holding
+    ``rank__value`` per value of the rank except ``not_given`` (``none`` is a value like any other), then each binary concept column holding
     both true and false cells gets one channel.
 
     Returns:
@@ -171,10 +159,14 @@ def encode_concept_channels_from_df(
     channel_names: list[str] = []
 
     for col in TAXONOMIC_CONCEPTS:
-        channel_names.extend(f"{col}__{value}" for value in _rank_values(df_mapping, col))
+        cells = {parse_concept_cell(v, rank=True) for v in df_mapping[col].dropna().unique()}
+        channel_names.extend(f"{col}__{value}" for value in sorted(cells - {"not_given"}))
 
     for col in MORPHOLOGIC_CONCEPTS + HEALTH_CONCEPTS + NONCORAL_CONCEPTS:
-        if col in df_mapping.columns and _is_binary_concept(df_mapping, col):
+        if col not in df_mapping.columns:
+            continue
+        cells = {parse_concept_cell(v, rank=False) for v in df_mapping[col].dropna().unique()}
+        if {"true", "false"} <= cells:
             channel_names.append(col)
 
     rows = [encode_concept_row(row, channel_names) for row in df_mapping.to_dict("records")]

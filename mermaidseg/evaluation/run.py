@@ -49,7 +49,7 @@ from mermaidseg.evaluation.summary import (
     write_summary,
 )
 from mermaidseg.evaluation.val_loss import evaluate_val_loss, require_bundle_label_space
-from mermaidseg.inference.bundle import MODEL_JSON, ModelBundle, load_bundle
+from mermaidseg.inference.bundle import ModelBundle, load_bundle
 from mermaidseg.inference.predictor import CBMPredictor
 from mermaidseg.io import REPO_ROOT, load_section, resolve_repo_path
 from mermaidseg.model.meta import resolve_amp_dtype
@@ -333,24 +333,6 @@ REGISTRY: dict[str, Evaluation] = {
 ALL_EVALS = list(REGISTRY)
 
 
-def _check_concepts(
-    bundle_dir: Path, concept_names: list[str], num_concepts: int, needs_concepts: bool
-) -> None:
-    """Check the bundle's concept names against the model, and the reported concepts if needed.
-
-    Raises:
-        ValueError: The bundle names a different number of concepts than the model has.
-        RuntimeError: ``needs_concepts`` is set and a reported binary concept is missing.
-    """
-    if len(concept_names) != num_concepts:
-        raise ValueError(
-            f"{bundle_dir / MODEL_JSON} has {len(concept_names)} concept names but the model has "
-            f"{num_concepts} concept channels."
-        )
-    if needs_concepts:
-        require_reported_concepts(concept_names)
-
-
 def _draw_sample(
     section: DataSection,
     cache_dir: Path,
@@ -437,7 +419,8 @@ def run_evaluations(options: EvalOptions) -> dict:
         predictor.num_concepts,
     )
     needs_concepts = any(entry.needs_concepts for entry in selected)
-    _check_concepts(options.bundle, concept_names, predictor.num_concepts, needs_concepts)
+    if needs_concepts:
+        require_reported_concepts(concept_names)
 
     removed_concepts: list[str] = []
     if needs_concepts:

@@ -55,7 +55,7 @@ def fixed_meta_model(minimal_config: ConfigDict) -> FixedMetaFactory:
         **meta_kwargs: Any,
     ) -> MetaModel:
         logits = torch.tensor(class_logits if class_logits is not None else [0.0] * NUM_CLASSES)
-        num_concepts = int(cbm_concept_lookup().shape[1])
+        num_concepts = meta_kwargs.get("concept_layout", CBM_CONCEPT_LAYOUT).num_channels
         model = FixedOutputsModel(
             logits.reshape(1, -1, 1, 1).expand(1, -1, 1, 2),
             torch.zeros(1, num_concepts, 1, 2),
