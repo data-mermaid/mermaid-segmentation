@@ -26,7 +26,7 @@ from mermaidseg.dataset_reconciliation.taxonomy_tree import (
 )
 from mermaidseg.evaluation.hierarchical_metrics import HierarchicalMetrics
 from mermaidseg.evaluation.rank_outputs import RankBatch
-from mermaidseg.model.concept_metrics import rank_targets
+from mermaidseg.model.concept_metrics import dense_rank_targets
 
 logger = logging.getLogger(__name__)
 
@@ -124,10 +124,7 @@ class HierarchicalScore:
 
     def dense_targets(self, concept_rows: torch.Tensor) -> torch.Tensor:
         """``(M, K)`` concept rows with 0/1/2 codes -> ``(R, M)`` dense ids."""
-        targets = []
-        for sl in self._slices:
-            index, valid = rank_targets(concept_rows[:, sl])
-            targets.append(torch.where(valid, index + 1, torch.zeros_like(index)))
+        targets = [dense_rank_targets(concept_rows[:, sl]) for sl in self._slices]
         return torch.stack(targets).long()
 
     @torch.no_grad()

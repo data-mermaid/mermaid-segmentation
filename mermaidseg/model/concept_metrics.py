@@ -14,8 +14,9 @@ def rank_targets(
     """Target class index and valid mask for one taxonomic rank slice.
 
     The one rule for reading a rank's 0/1/2 labels: a pixel is given when a channel holds
-    ``ConceptCode.TRUE`` and its class is that channel. The loss, the training metric and the
-    evaluation all read ranks through this function.
+    ``ConceptCode.TRUE`` and its class is that channel. The loss and the evaluation read ranks
+    through this function. ``TaxonomicRankAccuracy.update`` keeps a numpy copy of the rule, the one
+    deliberate exception, because its accumulators must stay picklable and numpy.
 
     Args:
         concept_labels: Rank slice of shape ``(B, C_rank, ...)`` with 0=not_given, 1=inactive,
@@ -29,6 +30,19 @@ def rank_targets(
     valid_mask = active.any(dim=1)
     target_idx = active.float().argmax(dim=1).long()
     return target_idx, valid_mask
+
+
+def dense_rank_targets(concept_labels: torch.Tensor) -> torch.Tensor:
+    """Dense target ids for one taxonomic rank slice: 0 is not given, else class index + 1.
+
+    Args:
+        concept_labels: Rank slice of shape ``(B, C_rank, ...)`` as for :func:`rank_targets`.
+
+    Returns:
+        Integer tensor of shape ``(B, ...)``.
+    """
+    index, valid = rank_targets(concept_labels)
+    return torch.where(valid, index + 1, torch.zeros_like(index))
 
 
 def reduce_masked_loss(

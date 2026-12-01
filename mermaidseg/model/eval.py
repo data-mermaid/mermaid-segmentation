@@ -5,7 +5,7 @@ from torchmetrics.classification import Accuracy
 from torchmetrics.metric import Metric
 
 from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode, ConceptLayout
-from mermaidseg.model.concept_metrics import rank_targets
+from mermaidseg.model.concept_metrics import dense_rank_targets
 
 
 class Evaluator:
@@ -100,9 +100,8 @@ class Evaluator:
             concept_labels_order = concept_labels[:, rank.start : rank.stop, ...]
             concept_outputs_order = concept_outputs[:, rank.start : rank.stop, ...]
 
-            index, valid = rank_targets(concept_labels_order)
             # Dense ids: 0 is not_given (ignored by the metric), d >= 1 is channel d - 1.
-            dense_target = torch.where(valid, index + 1, torch.zeros_like(index))
+            dense_target = dense_rank_targets(concept_labels_order)
             dense_pred = concept_outputs_order.argmax(dim=1) + 1
 
             self.concept_metric_dict[f"accuracy/{rank.rank}"].update(dense_pred, dense_target)

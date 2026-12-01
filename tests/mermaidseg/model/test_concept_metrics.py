@@ -10,6 +10,7 @@ import torch
 from mermaidseg.model.concept_metrics import (
     calculate_multi_hot_concept_loss,
     calculate_taxonomic_rank_loss,
+    dense_rank_targets,
     rank_targets,
 )
 
@@ -79,3 +80,10 @@ def test_rank_targets_marks_only_rows_with_a_true_code_as_valid():
 
     assert valid.tolist() == [[[True, False, False, True]]]
     assert index[valid].tolist() == [1, 2]
+
+
+def test_dense_rank_targets_gives_zero_for_not_given_and_channel_plus_one_otherwise():
+    # Shape (B=1, C=3, N=4); the rows per point are (1,2,1), (0,0,0), (1,0,1) and (1,1,2).
+    labels = torch.tensor([[[1.0, 0.0, 1.0, 1.0], [2.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 2.0]]])
+
+    assert dense_rank_targets(labels).tolist() == [[2, 0, 0, 3]]
