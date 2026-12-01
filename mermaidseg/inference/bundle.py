@@ -118,8 +118,8 @@ def load_bundle(path: str | Path, device: torch.device | str) -> ModelBundle:
 
     The encoder is built from ``architecture.encoder_config`` and the weights come from
     ``weights.safetensors`` with a strict state-dict match, so no hub access is needed.
-    A binary concept's ``concept_value2id`` entry holds the keys ``not_given``, ``FALSE`` and
-    ``TRUE``. The model reads only the keys: the rank keys, their values and the binary keys.
+    The model reads only the outer keys of ``concept_value2id``: the rank names and the binary
+    concept names. The inner keys of each entry are not part of the contract.
 
     Raises:
         ValueError: ``schema_version``, ``task``, ``weights``, ``preprocessing.channel_order`` or
