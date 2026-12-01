@@ -1,0 +1,27 @@
+# Dev smoke, 768 px: 40 updates on 4 GPUs from a finished dev smoke job's model_final, with the
+# cbm_final_res768 batch settings. Tests the init handover and DDP. Launch with
+# INIT_FROM_JOB=<dev smoke job name>.
+job:
+  name_prefix: mermaidseg-dev-smoke-res768
+  image: mermaid-segmentation-jobs:training-latest
+  instance_type: ml.g6e.12xlarge
+  volume_gb: 200
+  max_runtime_hours: 2
+train:
+  run_name: dev_smoke_res768
+  init_weights: model_checkpoints/dev_smoke/model_final
+  args:
+    - --training-config
+    - configs/dev/training_config_smoke_hires.yaml
+    - --resolution
+    - "768"
+    - --data-config
+    - configs/dev/data_config_smoke.yaml
+    - --model-config
+    - configs/model_config_cbm_dpt_lora_vitl.yaml
+    - --batch-size
+    - "8"
+    - --grad-accum-steps
+    - "4"
+    - --logger-config
+    - configs/dev/logger_config_sagemaker_dev.yaml

@@ -9,6 +9,7 @@ Before it starts the trainer, the job entrypoint runs `scripts/sync_data.py` wit
 - [Before you start](#before-you-start)
 - [Build the training image](#build-the-training-image)
 - [Check the run config](#check-the-run-config)
+- [Test with dev runs](#test-with-dev-runs)
 - [Launch cbm_final](#launch-cbm_final)
 - [Launch the 768 px fine-tune](#launch-the-768-px-fine-tune)
 - [Follow a job](#follow-a-job)
@@ -73,6 +74,20 @@ The run YAMLs are in `sagemaker/runs/`:
    ```
 
    A dry run makes no AWS call and shows the image tag.
+
+## Test with dev runs
+
+The run YAMLs in `sagemaker/runs/dev/` run the same trainer for minutes instead of weeks. Use them to check a new image before a final run. They use the configs in `configs/dev/`, which change only the run length (and, for the data, select a subset with the same pins), and log to the MLflow experiment `mermaidseg-dev`.
+
+| Run YAML | What it checks | Instance |
+|---|---|---|
+| `dev/smoke.yaml` | Sync, training, validation, checkpoints and logging: 100 updates at 256 px | `ml.g6e.2xlarge` |
+| `dev/smoke_res768.yaml` | The 256 to 768 px handover and 4-GPU DDP: 40 updates from a `dev/smoke.yaml` job | `ml.g6e.12xlarge` |
+| `dev/probe.yaml` | Step time and GPU memory of the `cbm_final` settings: 500 updates | `ml.g6e.8xlarge` |
+| `dev/probe_res768.yaml` | Step time and GPU memory of the `cbm_final_res768` settings: 200 updates from a `dev/probe.yaml` job | `ml.g6e.12xlarge` |
+| `dev/learn.yaml` | That the model learns: 5,000 updates on a larger subset | `ml.g6e.4xlarge` |
+
+Launch them as in the sections below, with `SM_RUN_CONFIG=sagemaker/runs/dev/<file>`. The two 768 px YAMLs also need `INIT_FROM_JOB=<the 256 px dev job name>`.
 
 ## Launch cbm_final
 

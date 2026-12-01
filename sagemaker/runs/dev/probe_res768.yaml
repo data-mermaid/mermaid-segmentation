@@ -1,0 +1,27 @@
+# Dev probe, 768 px: the cbm_final_res768 settings and instance for 200 updates plus one full
+# validation pass, from a finished dev probe job's model_final. Measures step time and GPU
+# memory. Launch with INIT_FROM_JOB=<dev probe job name>.
+job:
+  name_prefix: mermaidseg-dev-probe-res768
+  image: mermaid-segmentation-jobs:training-latest
+  instance_type: ml.g6e.12xlarge
+  volume_gb: 200
+  max_runtime_hours: 3
+train:
+  run_name: dev_probe_res768
+  init_weights: model_checkpoints/dev_probe/model_final
+  args:
+    - --training-config
+    - configs/dev/training_config_probe_hires.yaml
+    - --resolution
+    - "768"
+    - --data-config
+    - configs/dev/data_config_smoke.yaml
+    - --model-config
+    - configs/model_config_cbm_dpt_lora_vitl.yaml
+    - --batch-size
+    - "8"
+    - --grad-accum-steps
+    - "4"
+    - --logger-config
+    - configs/dev/logger_config_sagemaker_dev.yaml

@@ -1,0 +1,20 @@
+# Dev learning signal, 256 px: 5,000 updates on the learn data subset. Checks that the model
+# learns (falling validation loss, eval gains over a smoke model), not only that it runs.
+job:
+  name_prefix: mermaidseg-dev-learn
+  image: mermaid-segmentation-jobs:training-latest
+  instance_type: ml.g6e.4xlarge
+  volume_gb: 300
+  max_runtime_hours: 4
+train:
+  run_name: dev_learn
+  init_weights: null
+  args:
+    - --training-config
+    - configs/dev/training_config_learn.yaml
+    - --data-config
+    - configs/dev/data_config_learn.yaml
+    - --model-config
+    - configs/model_config_cbm_dpt_lora_vitl.yaml
+    - --logger-config
+    - configs/dev/logger_config_sagemaker_dev.yaml
