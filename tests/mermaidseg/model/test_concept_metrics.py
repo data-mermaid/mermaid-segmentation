@@ -10,7 +10,7 @@ import torch
 from mermaidseg.model.concept_metrics import (
     calculate_multi_hot_concept_loss,
     calculate_taxonomic_rank_loss,
-    map_taxonomy_to_dense,
+    rank_targets,
 )
 
 WEIGHTS = {"per_pixel_loss_weight": 0.5, "per_image_loss_weight": 0.5}
@@ -68,8 +68,14 @@ def test_multi_hot_loss_of_an_empty_mask_is_zero_with_finite_gradients():
     assert torch.equal(logits.grad, torch.zeros_like(logits))
 
 
-def test_map_taxonomy_to_dense_maps_all_zero_pixels_to_zero_and_others_to_argmax_plus_one():
-    # Shape (B=1, C=3, H=1, W=3): pixel 0 is not_given, pixel 1 is channel 0, pixel 2 is channel 2.
-    labels = torch.tensor([[[[0.0, 1.0, 0.0]], [[0.0, 0.0, 0.0]], [[0.0, 0.0, 2.0]]]])
+def test_rank_targets_marks_only_rows_with_a_true_code_as_valid():
+    # Shape (B=1, C=3, H=1, W=4): pixel 0 is channel 1, pixel 1 is not_given, pixel 2 has no TRUE
+    # code, pixel 3 is channel 2.
+    labels = torch.tensor(
+        [[[[1.0, 0.0, 1.0, 1.0]], [[2.0, 0.0, 0.0, 1.0]], [[1.0, 0.0, 1.0, 2.0]]]]
+    )
 
-    assert map_taxonomy_to_dense(labels).tolist() == [[[0, 1, 3]]]
+    index, valid = rank_targets(labels)
+
+    assert valid.tolist() == [[[True, False, False, True]]]
+    assert index[valid].tolist() == [1, 2]

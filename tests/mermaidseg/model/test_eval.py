@@ -41,7 +41,7 @@ def _mixed_batch() -> tuple[torch.Tensor, torch.Tensor]:
     against 1, 2, -, 1. Ignored pixels (label 0) score nothing.
     """
     return _batch(
-        kingdom_labels=[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 1.0]],
+        kingdom_labels=[[2.0, 1.0, 0.0, 1.0], [1.0, 2.0, 0.0, 2.0]],
         kingdom_scores=[[0.9, 0.9, 0.5, 0.2], [0.1, 0.1, 0.5, 0.8]],
         bleached=([2.0, 1.0, 0.0, 1.0], [0.9, 0.8, 0.1, 0.9]),
         sand=([1.0, 2.0, 0.0, 2.0], [0.1, 0.9, 0.1, 0.1]),
@@ -62,13 +62,31 @@ def test_concept_accuracy_scores_each_rank_and_averages_the_binary_concepts():
     }
 
 
+def test_a_label_row_without_a_true_code_is_not_given_for_the_rank_accuracy():
+    evaluator = Evaluator(
+        num_classes=3,
+        device="cpu",
+        concept_value2id={
+            "kingdom": {"not_given": [0, 0, 0], "a": [2, 1, 1], "b": [1, 2, 1], "c": [1, 1, 2]}
+        },
+    )
+    # Pixels are columns: (1,2,1) is class 1, (0,0,0) is not given, (1,0,1) and (1,1,1) hold no
+    # TRUE code. The prediction is class 1 on every pixel, right only on the first.
+    labels = torch.tensor([[1.0, 0.0, 1.0, 1.0], [2.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0]])
+    outputs = torch.tensor([[0.1] * 4, [0.8] * 4, [0.1] * 4])
+
+    evaluator.evaluate_concepts(outputs.reshape(1, 3, 1, 4), labels.reshape(1, 3, 1, 4))
+
+    assert evaluator.compute_concept_metric_results() == {"accuracy/kingdom": pytest.approx(1.0)}
+
+
 def test_computing_the_concept_metrics_resets_them():
     evaluator = _evaluator()
     outputs, labels = _mixed_batch()
     evaluator.evaluate_concepts(outputs, labels)
     evaluator.compute_concept_metric_results()
     perfect_outputs, perfect_labels = _batch(
-        kingdom_labels=[[1.0, 0.0], [0.0, 1.0]],
+        kingdom_labels=[[2.0, 1.0], [1.0, 2.0]],
         kingdom_scores=[[0.9, 0.1], [0.1, 0.9]],
         bleached=([2.0, 1.0], [0.9, 0.1]),
         sand=([2.0, 1.0], [0.9, 0.1]),

@@ -8,36 +8,22 @@ import torch.nn.functional as F
 from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode
 
 
-def map_taxonomy_to_dense(binary_taxonomy: torch.Tensor) -> torch.Tensor:
-    """Map taxonomic one-hot/binary labels to dense IDs.
-
-    Maps binary/one-hot taxonomy labels to dense IDs where:
-    - 0 represents not_given (all zeros)
-    - 1+ represents the argmax index + 1 (concrete category)
-    """
-    sum_ = binary_taxonomy.sum(dim=1)
-    is_not_given = sum_.eq(0)
-
-    taxonomy_id = binary_taxonomy.argmax(dim=1) + 1
-    return torch.where(
-        is_not_given,
-        torch.zeros_like(taxonomy_id),
-        taxonomy_id,
-    )
-
-
-def map_taxonomy_predictions_to_dense(pred_taxonomy: torch.Tensor) -> torch.Tensor:
-    """Map predicted taxonomic scores to dense IDs via argmax + 1."""
-    return pred_taxonomy.argmax(dim=1) + 1
-
-
-def taxonomic_target_and_mask(
+def rank_targets(
     concept_labels: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Target class index and valid mask for one taxonomic rank slice.
 
-    Taxonomic channels use 0=not_given, 1=inactive, 2=active (concrete class). Only pixels with at
-    least one active (==2) channel contribute to loss/metrics.
+    The one rule for reading a rank's 0/1/2 labels: a pixel is given when a channel holds
+    ``ConceptCode.TRUE`` and its class is that channel. The loss, the training metric and the
+    evaluation all read ranks through this function.
+
+    Args:
+        concept_labels: Rank slice of shape ``(B, C_rank, ...)`` with 0=not_given, 1=inactive,
+            2=active codes.
+
+    Returns:
+        ``(index, valid)``, both of shape ``(B, ...)``: the 0-based class index (0 where not
+        valid) and whether the pixel is given.
     """
     active = concept_labels.eq(ConceptCode.TRUE)
     valid_mask = active.any(dim=1)
@@ -107,7 +93,7 @@ def calculate_taxonomic_rank_loss(
             f"labels {concept_labels.size(1)} vs outputs {num_channels}"
         )
 
-    target_idx, valid_mask = taxonomic_target_and_mask(concept_labels)
+    target_idx, valid_mask = rank_targets(concept_labels)
 
     target_idx = target_idx.clamp(0, num_channels - 1)
     flat_target = target_idx.reshape(-1)

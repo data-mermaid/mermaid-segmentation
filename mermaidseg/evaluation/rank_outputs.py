@@ -6,8 +6,8 @@ passes them to :class:`~mermaidseg.evaluation.hierarchical_metrics.HierarchicalM
 metrics accumulate online rather than buffering: keeping the scores for a split would not fit
 in memory (460 images at 256x256 with 367 genus channels is ~110 GB in fp32).
 
-``target`` and ``pred`` use the dense ids of ``concept_metrics.map_taxonomy_to_dense``:
-``0`` is not_given and ``d >= 1`` is channel ``d - 1``. ``TaxonomyTree.index_of`` is
+``target`` and ``pred`` use dense ids built from ``concept_metrics.rank_targets``, the shared
+rule for reading a rank's labels: ``0`` is not_given and ``d >= 1`` is channel ``d - 1``. ``TaxonomyTree.index_of`` is
 0-based, so use :meth:`RankBatch.target_tree_index` and :meth:`RankBatch.pred_tree_index`
 to convert.
 """
