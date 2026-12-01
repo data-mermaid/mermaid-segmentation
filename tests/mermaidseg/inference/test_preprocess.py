@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 import torch
 
+from mermaidseg.data.transforms import build_eval_transform
 from mermaidseg.inference.preprocess import IMAGENET_MEAN, IMAGENET_STD, preprocess
-from mermaidseg.io import build_eval_transform
 
 
 @pytest.mark.parametrize(

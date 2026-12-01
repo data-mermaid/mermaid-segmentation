@@ -14,7 +14,7 @@ from mermaidseg.data.config import (
 )
 from mermaidseg.data.dense_dataset import DenseDataset
 from mermaidseg.data.point_dataset import PointDataset
-from mermaidseg.io import build_eval_transform, compile_transform
+from mermaidseg.data.transforms import build_eval_transform, compile_transform
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.manifest import Pin
 from segdata_spec.read import DatasetVersion, VersionTables, open_taxonomy, open_version

@@ -5,9 +5,9 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from mermaidseg.data.transforms import build_eval_transform
 from mermaidseg.inference.bundle import load_bundle
 from mermaidseg.inference.predictor import CBMPredictor, class_predictions, class_probabilities
-from mermaidseg.io import build_eval_transform
 from tests.mermaidseg.inference import _tiny
 
 
