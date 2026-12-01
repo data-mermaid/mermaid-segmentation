@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 
 from mermaidseg.data.base import VersionDataset
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.label_space import LabelSpace
 
@@ -62,6 +63,7 @@ class SourceLabelRegistry:
     global_id2source: dict[int, tuple[str, str]]
     dataset_offsets: dict[str, int]
     concept_value2id: dict[str, dict]
+    layout: ConceptLayout
     concept_id2name: dict[int, str]
     concept_name2id: dict[str, int]
 
@@ -107,7 +109,9 @@ class SourceLabelRegistry:
         self.target_label2id = {v: k for k, v in self.target_id2label.items()}
         self.num_target_classes = len(self.target_id2label) + 1  # +1 for background
 
-        self.concept_value2id = ConceptSchema.from_label_space(space).concept_value2id
+        schema = ConceptSchema.from_label_space(space)
+        self.concept_value2id = schema.concept_value2id
+        self.layout = schema.layout
         self.concept_id2name = {
             int(channel_id): name
             for channel_id, name in zip(

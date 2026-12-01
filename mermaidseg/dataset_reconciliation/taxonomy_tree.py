@@ -24,7 +24,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
+from mermaidseg.dataset_reconciliation.concept_ranks import NONE_TAXON, TAXONOMIC_CONCEPTS
 from mermaidseg.dataset_reconciliation.concepts import (
     DEFAULT_CLASS_TO_CONCEPTS_CSV,
     read_class_to_concepts,
@@ -37,9 +37,6 @@ RANKS: tuple[str, ...] = tuple(TAXONOMIC_CONCEPTS)
 
 #: Rank is unknown for this label. Not a channel; never a node.
 NOT_GIVEN = "not_given"
-
-#: Label is not an organism. Is a channel, but is not a taxon.
-NONE_TAXON = "none"
 
 #: How to treat a fine-rank taxon that has more than one parent:
 #:

@@ -32,13 +32,11 @@ from mermaidseg.dataset_reconciliation.artifact_meta import (
     select_groups,
     source_id_of_group,
 )
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema, concept_keys
 from mermaidseg.io import REPO_ROOT
 
 logger = logging.getLogger(__name__)
-
-# Concept channel encoding (see ``encode_concept_channels_from_df``).
-NOT_GIVEN, FALSE, TRUE = 0, 1, 2
 
 MASK_COLUMNS = ["source_id", "concept", "n_true", "n_false", "n_not_given"]
 
@@ -56,7 +54,7 @@ def source_concept_counts(
     Returns:
         One row per source and binary concept with columns ``MASK_COLUMNS``.
     """
-    concepts = schema.binary_names()
+    concepts = list(schema.layout.binary_names)
     channel = [schema.channel_names.index(c) for c in concepts]
     per_label = (
         df_annotations.groupby(["source_id", "source_label_name"], observed=True)
@@ -79,8 +77,14 @@ def source_concept_counts(
         long.pivot_table(
             index=["source_id", "concept"], columns="value", values="n", aggfunc="sum", fill_value=0
         )
-        .reindex(columns=[NOT_GIVEN, FALSE, TRUE], fill_value=0)
-        .rename(columns={NOT_GIVEN: "n_not_given", FALSE: "n_false", TRUE: "n_true"})
+        .reindex(columns=[ConceptCode.NOT_GIVEN, ConceptCode.FALSE, ConceptCode.TRUE], fill_value=0)
+        .rename(
+            columns={
+                ConceptCode.NOT_GIVEN: "n_not_given",
+                ConceptCode.FALSE: "n_false",
+                ConceptCode.TRUE: "n_true",
+            }
+        )
         .reset_index()
     )
     counts.columns.name = None
@@ -218,7 +222,7 @@ def load_concept_source_mask(
 
     df = pd.read_csv(path, dtype={"source_id": str, "concept": str})
 
-    binary = set(schema.binary_names())
+    binary = set(schema.layout.binary_names)
     removed = set(removed_concepts)
     unknown = sorted(set(df["concept"]) - binary - removed)
     if unknown:

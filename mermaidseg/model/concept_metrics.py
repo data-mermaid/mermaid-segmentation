@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode
+
 
 def map_taxonomy_to_dense(binary_taxonomy: torch.Tensor) -> torch.Tensor:
     """Map taxonomic one-hot/binary labels to dense IDs.
@@ -37,7 +39,7 @@ def taxonomic_target_and_mask(
     Taxonomic channels use 0=not_given, 1=inactive, 2=active (concrete class). Only pixels with at
     least one active (==2) channel contribute to loss/metrics.
     """
-    active = concept_labels.eq(2)
+    active = concept_labels.eq(ConceptCode.TRUE)
     valid_mask = active.any(dim=1)
     target_idx = active.float().argmax(dim=1).long()
     return target_idx, valid_mask
@@ -135,9 +137,9 @@ def calculate_multi_hot_concept_loss(
 
     ``concept_outputs`` are raw logits scored with ``binary_cross_entropy_with_logits``.
     """
-    concept_mask = concept_labels.gt(0)
+    concept_mask = concept_labels.ne(ConceptCode.NOT_GIVEN)
 
-    targets = torch.clamp(concept_labels - 1, 0.01, 0.99)
+    targets = torch.clamp(concept_labels - ConceptCode.FALSE, 0.01, 0.99)
     per_element_loss = F.binary_cross_entropy_with_logits(
         concept_outputs, targets, reduction="none"
     )

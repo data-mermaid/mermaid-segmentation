@@ -14,7 +14,11 @@ from pathlib import Path
 
 import torch
 
-from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
+from mermaidseg.dataset_reconciliation.concept_ranks import (
+    TAXONOMIC_CONCEPTS,
+    ConceptCode,
+    ConceptLayout,
+)
 from mermaidseg.dataset_reconciliation.concepts import apply_concept_removal, concept_kind
 from mermaidseg.dataset_reconciliation.taxonomy_tree import (
     TaxonomyTree,
@@ -22,7 +26,6 @@ from mermaidseg.dataset_reconciliation.taxonomy_tree import (
     load_taxonomy_frame,
 )
 from mermaidseg.evaluation.hierarchical_metrics import HierarchicalMetrics
-from mermaidseg.evaluation.metrics import ConceptLayout
 from mermaidseg.evaluation.rank_outputs import RankBatch
 
 logger = logging.getLogger(__name__)
@@ -81,26 +84,24 @@ class HierarchicalScore:
             removed_concepts: Concepts removed from the taxonomy during training.
 
         Raises:
-            ValueError: If a rank's channels are not contiguous or differ from the taxonomy.
+            ValueError: If the channels do not form a ``ConceptLayout`` or a rank's channels differ
+                from the taxonomy.
         """
-        layout = ConceptLayout.from_concept_names(concept_names)
+        layout = ConceptLayout.from_channel_names(concept_names)
         tree_removed = list(removed_concepts)
         tree = _run_taxonomy_tree(taxonomy_csv, tree_removed)
-        self.ranks: tuple[str, ...] = tuple(rank for rank, _, _ in layout.taxo)
+        self.ranks: tuple[str, ...] = tuple(rank.rank for rank in layout.ranks)
         self._slices: list[slice] = []
-        for rank, indices, _ in layout.taxo:
-            if indices != list(range(indices[0], indices[-1] + 1)):
-                raise ValueError(f"{rank} concept channels are not contiguous in concept_names")
-            values = [concept_names[i].split("__", 1)[1] for i in indices]
-            if values != tree.channels[rank]:
+        for rank in layout.ranks:
+            if list(rank.values) != tree.channels[rank.rank]:
                 raise ValueError(
-                    f"{rank} has {len(values)} model channels but {len(tree.channels[rank])} "
-                    f"channels in {taxonomy_csv} after removing {len(tree_removed)} concepts, "
-                    "or they differ in order. The taxonomy CSV and the concept removal "
-                    "(training.concept_removal of --training-config) must be the ones the "
-                    "checkpoint was trained with."
+                    f"{rank.rank} has {rank.width} model channels but "
+                    f"{len(tree.channels[rank.rank])} channels in {taxonomy_csv} after removing "
+                    f"{len(tree_removed)} concepts, or they differ in order. The taxonomy CSV and "
+                    "the concept removal (training.concept_removal of --training-config) must be "
+                    "the ones the checkpoint was trained with."
                 )
-            self._slices.append(slice(indices[0], indices[-1] + 1))
+            self._slices.append(slice(rank.start, rank.stop))
         self.tree = tree
         self.metrics = HierarchicalMetrics(tree, ranks=self.ranks)
 
@@ -125,7 +126,7 @@ class HierarchicalScore:
         """``(M, K)`` concept rows with 0/1/2 codes -> ``(R, M)`` dense ids."""
         targets = []
         for sl in self._slices:
-            active = concept_rows[:, sl].eq(2)
+            active = concept_rows[:, sl].eq(ConceptCode.TRUE)
             dense = active.int().argmax(dim=1) + 1
             targets.append(torch.where(active.any(dim=1), dense, torch.zeros_like(dense)))
         return torch.stack(targets).long()

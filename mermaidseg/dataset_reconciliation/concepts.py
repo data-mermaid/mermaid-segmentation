@@ -15,7 +15,12 @@ import pandas as pd
 import torch
 from numpy.typing import NDArray
 
-from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
+from mermaidseg.dataset_reconciliation.concept_ranks import (
+    NONE_TAXON,
+    TAXONOMIC_CONCEPTS,
+    ConceptCode,
+    split_channel,
+)
 
 DEFAULT_CLASS_TO_CONCEPTS_CSV = (
     Path(__file__).resolve().parents[2] / "configs" / "class_to_concepts.csv"
@@ -73,7 +78,11 @@ NONCORAL_CONCEPTS = [
 
 BINARY_CELLS = frozenset({"true", "false", "not_given"})
 _RANK_PLACEHOLDERS = frozenset({"", "nan", "not given"})
-_BINARY_CODES = {"not_given": 0, "false": 1, "true": 2}
+_BINARY_CODES = {
+    "not_given": ConceptCode.NOT_GIVEN,
+    "false": ConceptCode.FALSE,
+    "true": ConceptCode.TRUE,
+}
 
 
 def read_class_to_concepts(path: str | Path = DEFAULT_CLASS_TO_CONCEPTS_CSV) -> pd.DataFrame:
@@ -129,15 +138,15 @@ def encode_concept_row(row: Mapping[str, object], channel_names: Sequence[str]) 
     channels = set(channel_names)
     out = np.zeros(len(channel_names), dtype=np.int8)
     for i, channel in enumerate(channel_names):
-        rank, sep, value = channel.partition("__")
-        if sep and rank in TAXONOMIC_CONCEPTS:
+        rank, value = split_channel(channel)
+        if rank is not None:
             if rank not in row:
                 continue
             cell = _parse_channel_cell(row[rank], rank, rank=True)
             if cell == value:
-                out[i] = 2
+                out[i] = ConceptCode.TRUE
             elif cell != "not_given" and f"{rank}__{cell}" in channels:
-                out[i] = 1
+                out[i] = ConceptCode.FALSE
         elif channel in row:
             out[i] = _BINARY_CODES[_parse_channel_cell(row[channel], channel, rank=False)]
     return out
@@ -158,13 +167,21 @@ def generate_taxonomic_binary_id_mapping(
     )
     if not concrete_values:
         return None
+    return rank_value2id(concrete_values)
 
-    width = len(concrete_values)
-    mapping: dict[str, list[int]] = {"not_given": [0] * width}
-    for index, value in enumerate(concrete_values):
-        encoded = [1] * width
-        encoded[index] = 2
-        mapping[value] = encoded
+
+def rank_value2id(values: Sequence[str]) -> dict[str, list[int]]:
+    """``concept_value2id`` entry of a rank whose channels hold ``values``, in channel order.
+
+    ``not_given`` is all ``NOT_GIVEN``; each value is ``TRUE`` in its own channel and ``FALSE`` in
+    the others.
+    """
+    width = len(values)
+    mapping: dict[str, list[int]] = {"not_given": [int(ConceptCode.NOT_GIVEN)] * width}
+    for index, value in enumerate(values):
+        mapping[value] = [
+            int(ConceptCode.TRUE if i == index else ConceptCode.FALSE) for i in range(width)
+        ]
     return mapping
 
 
@@ -178,8 +195,17 @@ def generate_binary_concept_id_mapping(
     """
     cells = {parse_concept_cell(value, rank=False) for value in df[taxonomic_col].dropna().unique()}
     if {"true", "false"} <= cells:
-        return {"not_given": 0, "FALSE": 1, "TRUE": 2}
+        return binary_value2id()
     return None
+
+
+def binary_value2id() -> dict[str, int]:
+    """``concept_value2id`` entry of a binary concept: its ``not_given``/``FALSE``/``TRUE`` codes."""
+    return {
+        "not_given": int(ConceptCode.NOT_GIVEN),
+        "FALSE": int(ConceptCode.FALSE),
+        "TRUE": int(ConceptCode.TRUE),
+    }
 
 
 def encode_concept_channels_from_df(
@@ -248,13 +274,14 @@ def source_labels_to_concepts(
     return mapped.permute(0, 3, 1, 2).contiguous()
 
 
-NONE_TAXON = "none"
-
-
 def concept_kind(channel: str) -> str:
-    """``genus__acropora`` -> ``genus``; a binary concept -> ``binary``."""
-    rank = channel.split("__", 1)[0] if "__" in channel else None
-    return rank if rank in TAXONOMIC_CONCEPTS else "binary"
+    """``genus__acropora`` -> ``genus``; a binary concept -> ``binary``.
+
+    Raises:
+        ValueError: ``channel`` has an unknown rank prefix (see ``split_channel``).
+    """
+    rank, _ = split_channel(channel)
+    return "binary" if rank is None else rank
 
 
 def apply_concept_removal(df_mapping: pd.DataFrame, concepts: Iterable[str]) -> pd.DataFrame:
@@ -267,12 +294,11 @@ def apply_concept_removal(df_mapping: pd.DataFrame, concepts: Iterable[str]) -> 
     df = df_mapping.copy()
     concepts = list(dict.fromkeys(concepts))
     for concept in concepts:
-        kind = concept_kind(concept)
-        if kind == "binary":
+        rank, value = split_channel(concept)
+        if rank is None:
             df = df.drop(columns=concept)
             continue
-        value = concept.split("__", 1)[1]
         if value == NONE_TAXON:
             raise ValueError(f"cannot remove {concept!r}: 'none' is not a taxon")
-        df.loc[df[kind].astype(str) == value, kind] = "not_given"
+        df.loc[df[rank].astype(str) == value, rank] = "not_given"
     return df

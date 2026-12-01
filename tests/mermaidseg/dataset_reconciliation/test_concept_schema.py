@@ -28,10 +28,10 @@ def _schema(channels: tuple[str, ...]) -> ConceptSchema:
     )
 
 
-def test_binary_names_skip_the_taxonomic_ranks():
+def test_the_layout_binary_names_skip_the_taxonomic_ranks():
     schema = _schema(("genus__acropora", "genus__porites", "bleached", "branching"))
 
-    assert schema.binary_names() == ["bleached", "branching"]
+    assert schema.layout.binary_names == ("bleached", "branching")
 
 
 def test_a_schema_from_the_label_space_matches_the_schema_from_its_concept_table(tmp_path):
@@ -63,6 +63,4 @@ def test_a_schema_from_the_label_space_matches_the_schema_from_its_concept_table
     assert schema.channel_names == from_csv.channel_names
     assert schema.concept_value2id == from_csv.concept_value2id
     assert schema.num_channels == from_csv.num_channels
-    assert schema.rank_slices() == from_csv.rank_slices()
-    assert schema.binary_offset == from_csv.binary_offset
-    assert schema.binary_names() == from_csv.binary_names()
+    assert schema.layout == from_csv.layout

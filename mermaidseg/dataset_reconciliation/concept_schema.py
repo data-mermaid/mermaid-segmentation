@@ -10,15 +10,13 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pandas as pd
 
-from mermaidseg.dataset_reconciliation.concept_ranks import (
-    TAXONOMIC_CONCEPTS,
-    binary_offset,
-    rank_slices,
-)
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.dataset_reconciliation.concepts import (
     DEFAULT_CLASS_TO_CONCEPTS_CSV,
     apply_concept_removal,
+    binary_value2id,
     encode_concept_channels_from_df,
+    rank_value2id,
     read_class_to_concepts,
 )
 
@@ -105,11 +103,7 @@ class ConceptSchema:
                     f"{sorted(set(expected) ^ set(channel_names))}"
                 )
 
-        taxonomic_keys = [k for k in concept_value2id if k in TAXONOMIC_CONCEPTS]
-        if taxonomic_keys != [k for k in TAXONOMIC_CONCEPTS if k in concept_value2id]:
-            raise ValueError(
-                f"Taxonomic concepts must follow TAXONOMIC_CONCEPTS order. Got: {taxonomic_keys}"
-            )
+        ConceptLayout.from_channel_names(channel_names)
 
         row_by_key: dict[tuple[str, str], np.ndarray] = {}
         for _, row in encoded_df.iterrows():
@@ -135,17 +129,12 @@ class ConceptSchema:
         rows come from :meth:`LabelSpace.lookups`.
         """
         names = [str(name) for name in space.concepts["name"]]
-        rank_values: dict[str, list[str]] = {}
-        concept_value2id: dict[str, dict] = {}
-        for name, rank in zip(names, space.concepts["rank"], strict=True):
-            if rank:
-                rank_values.setdefault(rank, []).append(name.partition("__")[2])
-                # Placeholder keeps the rank at its channel position in the dict order.
-                concept_value2id.setdefault(rank, {})
-            else:
-                concept_value2id[name] = {"not_given": 0, "FALSE": 1, "TRUE": 2}
-        for rank, values in rank_values.items():
-            concept_value2id[rank] = _rank_value2id(values)
+        layout = ConceptLayout.from_channel_names(names)
+        concept_value2id: dict[str, dict] = {
+            rank.rank: rank_value2id(rank.values) for rank in layout.ranks
+        }
+        for name in layout.binary_names:
+            concept_value2id[name] = binary_value2id()
         return cls(
             channel_names=tuple(names),
             concept_value2id=concept_value2id,
@@ -158,31 +147,11 @@ class ConceptSchema:
         key = (source.lower(), label_name.lower())
         return self.row_by_key.get(key, np.zeros(self.num_channels, dtype=np.float32))
 
-    def rank_slices(self) -> list[tuple[str, int, int]]:
-        """Return ``(rank, offset, width)`` of each taxonomic rank, in channel order."""
-        return rank_slices(self.concept_value2id)
-
     @property
-    def binary_offset(self) -> int:
-        """Channel index where the binary tail starts."""
-        return binary_offset(self.concept_value2id)
-
-    def binary_names(self) -> list[str]:
-        """Binary concept names in channel order; each is its own single channel."""
-        return [k for k in self.concept_value2id if k not in TAXONOMIC_CONCEPTS]
+    def layout(self) -> ConceptLayout:
+        """Rank slices and binary tail of the channels."""
+        return ConceptLayout.from_channel_names(self.channel_names)
 
     def channel_id2name(self) -> dict[int, str]:
         """Map 1-indexed channel id to channel name (e.g. ``kingdom__animalia``)."""
         return {i + 1: name for i, name in enumerate(self.channel_names)}
-
-
-def _rank_value2id(values: list[str]) -> dict[str, list[int]]:
-    """``concept_value2id`` entry of a rank whose channels hold ``values``, in channel order.
-
-    ``not_given`` is all zeros; each value is 2 in its own channel and 1 in the others.
-    """
-    width = len(values)
-    mapping: dict[str, list[int]] = {"not_given": [0] * width}
-    for index, value in enumerate(values):
-        mapping[value] = [2 if i == index else 1 for i in range(width)]
-    return mapping

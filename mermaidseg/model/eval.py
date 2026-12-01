@@ -4,11 +4,7 @@ import torch
 from torchmetrics.classification import Accuracy
 from torchmetrics.metric import Metric
 
-from mermaidseg.dataset_reconciliation.concept_ranks import (
-    TAXONOMIC_CONCEPTS,
-    binary_offset,
-    rank_slices,
-)
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode, ConceptLayout
 from mermaidseg.model.concept_metrics import (
     map_taxonomy_predictions_to_dense,
     map_taxonomy_to_dense,
@@ -44,7 +40,7 @@ class Evaluator:
         """
         self.device = device
         self.num_classes = num_classes
-        self.concept_value2id = concept_value2id
+        self.concept_layout = ConceptLayout.from_concept_value2id(concept_value2id)
         self._binary_accuracy_metrics: dict[str, Metric] = {}
 
         self.metric_dict = {
@@ -60,19 +56,18 @@ class Evaluator:
         }
 
         self.concept_metric_dict: dict[str, Metric] = {}
-        for concept, _, width in rank_slices(self.concept_value2id):
-            self.concept_metric_dict[f"accuracy/{concept}"] = Accuracy(
+        for rank in self.concept_layout.ranks:
+            self.concept_metric_dict[f"accuracy/{rank.rank}"] = Accuracy(
                 task="multiclass",
-                num_classes=width + 2,
+                num_classes=rank.width + 2,
                 ignore_index=0,
             ).to(self.device)
-        for concept in self.concept_value2id:
-            if concept not in TAXONOMIC_CONCEPTS:
-                self._binary_accuracy_metrics[concept] = Accuracy(
-                    task="multiclass",
-                    num_classes=3,
-                    ignore_index=0,
-                ).to(self.device)
+        for concept in self.concept_layout.binary_names:
+            self._binary_accuracy_metrics[concept] = Accuracy(
+                task="multiclass",
+                num_classes=3,
+                ignore_index=0,
+            ).to(self.device)
 
     def compute_concept_metric_results(self) -> dict[str, float]:
         """Compute and reset the concept metrics, returning results by metric name."""
@@ -104,31 +99,24 @@ class Evaluator:
         self, concept_outputs: torch.Tensor, concept_labels: torch.Tensor
     ) -> None:
         """Update concept accuracy metrics for taxonomic and binary concepts."""
-        for concept, offset, width in rank_slices(self.concept_value2id):
-            concept_labels_order = concept_labels[:, offset : offset + width, ...]
-            concept_outputs_order = concept_outputs[:, offset : offset + width, ...]
+        for rank in self.concept_layout.ranks:
+            concept_labels_order = concept_labels[:, rank.start : rank.stop, ...]
+            concept_outputs_order = concept_outputs[:, rank.start : rank.stop, ...]
 
             concept_labels_order = map_taxonomy_to_dense(concept_labels_order)
             concept_outputs_order = map_taxonomy_predictions_to_dense(concept_outputs_order)
 
-            metric_key = f"accuracy/{concept}"
-            if metric_key not in self.concept_metric_dict:
-                continue
-            self.concept_metric_dict[metric_key].update(concept_outputs_order, concept_labels_order)
+            self.concept_metric_dict[f"accuracy/{rank.rank}"].update(
+                concept_outputs_order, concept_labels_order
+            )
 
-        tail = binary_offset(self.concept_value2id)
+        tail = self.concept_layout.binary_offset
         concept_labels_binary = concept_labels[:, tail:, ...]
         concept_outputs_binary = concept_outputs[:, tail:, ...]
         concept_outputs_binary = (concept_outputs_binary > 0.5).float()
-        concept_outputs_binary += 1
-        channel = 0
-        for concept in self.concept_value2id:
-            if concept not in TAXONOMIC_CONCEPTS:
-                if concept not in self._binary_accuracy_metrics:
-                    channel += 1
-                    continue
-                self._binary_accuracy_metrics[concept].update(
-                    concept_outputs_binary[:, channel : channel + 1, ...],
-                    concept_labels_binary[:, channel : channel + 1, ...],
-                )
-                channel += 1
+        concept_outputs_binary += ConceptCode.FALSE
+        for channel, concept in enumerate(self.concept_layout.binary_names):
+            self._binary_accuracy_metrics[concept].update(
+                concept_outputs_binary[:, channel : channel + 1, ...],
+                concept_labels_binary[:, channel : channel + 1, ...],
+            )

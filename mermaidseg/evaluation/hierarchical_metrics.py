@@ -22,8 +22,8 @@ from itertools import pairwise
 import numpy as np
 import torch
 
+from mermaidseg.dataset_reconciliation.concept_ranks import NONE_TAXON
 from mermaidseg.dataset_reconciliation.taxonomy_tree import (
-    NONE_TAXON,
     TaxonomyTree,
     build_rank_incidence,
     rank_distance_matrix,

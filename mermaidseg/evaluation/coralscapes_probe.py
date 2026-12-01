@@ -56,6 +56,7 @@ from numpy.typing import NDArray
 from tqdm import tqdm
 
 from mermaidseg.data.dense_read import read_label_mask, read_rgb
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode
 from mermaidseg.dataset_reconciliation.concepts import encode_concept_row, read_class_to_concepts
 from mermaidseg.evaluation.hierarchical import HierarchicalScore
 from mermaidseg.evaluation.metrics import (
@@ -574,13 +575,13 @@ def build_coralscapes_concept_table(
         table[class_id] = rows[0]
     for concept in REPORTED_BINARY_CONCEPTS:
         if concept in names:
-            counts = np.bincount(table[1:, names.index(concept)], minlength=3)
+            counts = np.bincount(table[1:, names.index(concept)], minlength=len(ConceptCode))
             logger.info(
                 "CoralscapesV2 %s codes: %d TRUE, %d FALSE, %d not_given (label 0 is unannotated)",
                 concept,
-                counts[2],
-                counts[1],
-                counts[0],
+                counts[ConceptCode.TRUE],
+                counts[ConceptCode.FALSE],
+                counts[ConceptCode.NOT_GIVEN],
             )
     return table
 

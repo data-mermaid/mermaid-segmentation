@@ -10,7 +10,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import AutoModel, DPTConfig, PreTrainedModel
 from transformers.models.dpt.modeling_dpt import DPTNeck
 
-from mermaidseg.dataset_reconciliation.concept_ranks import binary_offset, rank_slices
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 
 
 @dataclass
@@ -210,7 +210,7 @@ class ConceptBottleneckDPTLoRADINOv3(torch.nn.Module):
             fusion_hidden_size=fusion_hidden_size,
             reassemble_factors=reassemble_factors,
         )
-        self.concept_value2id = concept_value2id
+        self.concept_layout = ConceptLayout.from_concept_value2id(concept_value2id)
         self.detach_concepts = detach_concepts
         self.concept_proj = torch.nn.Conv2d(concept_feature_dim, num_concepts, kernel_size=1)
         self.concept_classifier = torch.nn.Conv2d(num_concepts, num_classes, kernel_size=1)
@@ -251,10 +251,10 @@ class ConceptBottleneckDPTLoRADINOv3(torch.nn.Module):
     def concept_outputs_activation(self, concept_outputs: torch.Tensor) -> torch.Tensor:
         """Apply per-rank softmax to taxonomic channels and sigmoid to the binary tail."""
         activated_parts = [
-            torch.softmax(concept_outputs[:, offset : offset + width, ...].to(self.dtype), dim=1)
-            for _, offset, width in rank_slices(self.concept_value2id)
+            torch.softmax(concept_outputs[:, rank.start : rank.stop, ...].to(self.dtype), dim=1)
+            for rank in self.concept_layout.ranks
         ]
-        tail = binary_offset(self.concept_value2id)
+        tail = self.concept_layout.binary_offset
         activated_parts.append(torch.sigmoid(concept_outputs[:, tail:, ...].to(self.dtype)))
         return torch.cat(activated_parts, dim=1)
 

@@ -7,6 +7,7 @@ import math
 import pytest
 import torch
 
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.model.concept_metrics import calculate_multi_hot_concept_loss
 from mermaidseg.model.loss import (
     ConceptBottleneckLoss,
@@ -105,7 +106,9 @@ def test_iter_concept_slices_offsets_skip_absent_ranks_and_end_with_the_binary_t
     labels = torch.arange(7.0).reshape(1, 7, 1, 1)
     outputs = labels + 100
 
-    slices = list(iter_concept_slices(value2id, labels, outputs))
+    slices = list(
+        iter_concept_slices(ConceptLayout.from_concept_value2id(value2id), labels, outputs)
+    )
 
     assert [name for name, _, _ in slices] == ["kingdom", "class", "multi_hot"]
     assert [labels_slice.flatten().tolist() for _, labels_slice, _ in slices] == [
