@@ -21,9 +21,8 @@ from mermaidseg.dataset_reconciliation.concept_removal import (
 )
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from segdata_spec.manifest import Pin
-from tests.mermaidseg.conftest import concept_table
+from tests.mermaidseg.conftest import concept_table, source_mask_schema
 from tests.mermaidseg.data.conftest import ImageSpec, write_version
-from tests.mermaidseg.dataset_reconciliation.test_concept_source_mask import _schema
 
 
 def _write_removal(tmp_path, concepts: list[str]):
@@ -185,7 +184,7 @@ def test_counts_are_marked_dense_by_the_versions_manifest_kind_not_its_name(
 
 
 def test_coverage_rules():
-    base = _schema()
+    base = source_mask_schema()
     schema = ConceptSchema(
         channel_names=base.channel_names,
         concept_value2id=base.concept_value2id,
@@ -238,7 +237,7 @@ def test_annotation_rule_removes_a_concept_below_the_point_threshold(n_points, r
         columns=LABEL_COUNT_COLUMNS,
     )
 
-    row = concept_coverage(counts, _schema(), rule).loc["genus__acropora"]
+    row = concept_coverage(counts, source_mask_schema(), rule).loc["genus__acropora"]
 
     assert row["n_annotations"] == n_points
     assert not row["fails_images"] and not row["fails_sources"]
