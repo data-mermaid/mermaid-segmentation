@@ -18,10 +18,10 @@ from torch.utils.data import DataLoader, TensorDataset
 import mermaidseg.model.meta as meta_module
 import mermaidseg.model.models as models_module
 import mermaidseg.model.taxonomy_loss as taxonomy_loss_module
+from mermaidseg.config import REPO_ROOT, TrainingConfig
 from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
 from mermaidseg.export import write_sidecar
 from mermaidseg.inference.bundle import MODEL_JSON
-from mermaidseg.io import REPO_ROOT, ConfigDict
 from mermaidseg.model.eval import Evaluator
 from mermaidseg.model.meta import records_train_metrics
 from mermaidseg.model.models import MODEL_CLASSES
@@ -31,13 +31,14 @@ from tests.conftest import (
     IMAGE_SIZE,
     NUM_CLASSES,
     cbm_concept_lookup,
+    training_config,
 )
 from tests.mermaidseg.conftest import cbm_meta, concept_keep
 
 
 @pytest.mark.parametrize(("raw", "expected"), [(180, 180.0), (0, 0.0)])
 def test_stall_dump_seconds_reads_training_config(raw, expected):
-    assert meta_module.stall_dump_seconds(ConfigDict({"stall_dump_sec": raw})) == expected
+    assert meta_module.stall_dump_seconds(training_config(stall_dump_sec=raw)) == expected
 
 
 def test_records_train_metrics_scores_every_nth_microbatch():
@@ -110,8 +111,7 @@ def test_optimizer_gives_lora_params_lora_lr_and_the_rest_dpt_lr(minimal_config,
 
 def _standard_cfg(minimal_config, **training):
     cfg = copy.deepcopy(minimal_config)
-    for key, value in training.items():
-        cfg.training[key] = value
+    cfg.training = TrainingConfig.model_validate({**cfg.training.model_dump(), **training})
     return cfg
 
 
@@ -362,7 +362,11 @@ def test_taxonomic_loss_reads_the_mapping_from_the_repo_not_the_current_director
 ):
     cfg = _standard_cfg(
         minimal_config,
-        taxonomic_loss={"ambiguity_policy": "permissive", "kl_weight": 1.0},
+        taxonomic_loss={
+            "ambiguity_policy": "permissive",
+            "kl_weight": 1.0,
+            "kl_stop_grad_coarse": True,
+        },
     )
     cfg.training.concept_mapping_path = "configs/class_to_concepts.csv"
     seen: list[Path] = []

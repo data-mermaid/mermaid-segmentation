@@ -15,7 +15,7 @@ import mermaidseg.dataset_reconciliation.label_space_build as build_module
 import scripts.build_label_space as script
 from mermaidseg.dataset_reconciliation.artifact_meta import meta_path
 from mermaidseg.dataset_reconciliation.label_space import label_keys_sha1
-from mermaidseg.io import REPO_ROOT, ConfigDict
+from mermaidseg.io import REPO_ROOT, load_section
 from segdata_spec.git import DirtyTree, GitState
 from segdata_spec.manifest import Pin
 from tests.mermaidseg.conftest import concept_table
@@ -163,7 +163,7 @@ def test_the_build_writes_the_four_files_with_the_pins_in_the_meta(tmp_path):
         "version": taxonomy_pin.version,
         "manifest_sha256": taxonomy_pin.manifest_sha256,
     }
-    training = ConfigDict(yaml.safe_load(inputs["training_config"].read_text())["training"])
+    training = load_section(inputs["training_config"], "training")
     assert meta["label_keys_sha1"] == label_keys_sha1(training)
     assert meta["concepts_csv_sha1"] == hashlib.sha1(inputs["concepts"].read_bytes()).hexdigest()
     assert meta["git_sha"] == "abc1234"

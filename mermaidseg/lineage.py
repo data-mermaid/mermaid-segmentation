@@ -9,8 +9,8 @@ from collections.abc import Sequence
 from importlib.metadata import version
 from pathlib import Path
 
+from mermaidseg.config import REPO_ROOT, RunConfig
 from mermaidseg.data.config import DataSection
-from mermaidseg.io import REPO_ROOT
 from segdata_spec.git import is_tracked
 
 GIT_TIMEOUT_SEC = 10
@@ -83,7 +83,7 @@ def _untracked_inputs(inputs: Sequence[Path]) -> bool:
 
 
 def collect_lineage(
-    *, resolved_config: dict, seed: int, data_version: dict, inputs: Sequence[Path]
+    *, resolved_config: RunConfig, seed: int, data_version: dict, inputs: Sequence[Path]
 ) -> dict:
     """Everything needed to trace a run back to its code, environment, config and data.
 
@@ -107,7 +107,7 @@ def collect_lineage(
         "uv_lock_sha256": _uv_lock_sha256(),
         "seed": seed,
         "data_version": data_version,
-        "resolved_config": resolved_config,
+        "resolved_config": resolved_config.to_dict(),
         "versions": {name: version(name) for name in VERSIONED_PACKAGES},
     }
 

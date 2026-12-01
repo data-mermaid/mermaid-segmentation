@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 import scripts.sync_data as script
-from mermaidseg.data.config import SyncPlan
+from mermaidseg.data.config import DataSection, SyncPlan
 from mermaidseg.io import REPO_ROOT
 from segdata_spec.manifest import Pin
 from segdata_spec.sync import SyncResult
@@ -43,8 +43,8 @@ def test_main_plans_syncs_and_prints(
     )
     result = SyncResult(datasets={}, taxonomy=plan.taxonomy)
 
-    def _sync_plan(data_cfg: Any, repo_root: Path) -> SyncPlan:
-        seen["plan_args"] = (data_cfg, repo_root)
+    def _sync_plan(section: DataSection, repo_root: Path) -> SyncPlan:
+        seen["plan_args"] = (section, repo_root)
         return plan
 
     def _run_sync(p: SyncPlan, cache: Path, client: Any, max_workers: int) -> SyncResult:
@@ -63,16 +63,18 @@ def test_main_plans_syncs_and_prints(
 
     assert code == 0
     assert seen["plan_args"] == (
-        {
-            "taxonomy": {"version": "20261121-ab12cd3", "manifest_sha256": "cccc"},
-            "datasets": {
-                "coralnet": {
-                    "version": "20261120-ab12cd3",
-                    "manifest_sha256": "aaaa",
-                    "train": {"groups": "all"},
-                }
-            },
-        },
+        DataSection.model_validate(
+            {
+                "taxonomy": {"version": "20261121-ab12cd3", "manifest_sha256": "cccc"},
+                "datasets": {
+                    "coralnet": {
+                        "version": "20261120-ab12cd3",
+                        "manifest_sha256": "aaaa",
+                        "train": {"groups": "all"},
+                    }
+                },
+            }
+        ),
         REPO_ROOT,
     )
     assert seen["run_args"] == (plan, cache_dir, ("client", "s3", 16), 16)

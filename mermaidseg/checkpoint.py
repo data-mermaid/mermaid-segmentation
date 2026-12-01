@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
-from mermaidseg.config import to_plain_dict
+from mermaidseg.config import RunConfig
 
 if TYPE_CHECKING:
     from mermaidseg.model.meta import MetaModel
@@ -75,7 +75,7 @@ def write_checkpoint(
     path: str | Path,
     meta_model: MetaModel,
     *,
-    config: Any,
+    config: RunConfig,
     lineage: dict[str, Any],
     epoch: int,
     epoch_complete: bool,
@@ -98,7 +98,7 @@ def write_checkpoint(
     """
     path = Path(path)
     checkpoint: dict[str, Any] = {
-        "config": to_plain_dict(config),
+        "config": config.to_dict(),
         "model_state_dict": {
             key: value.detach().cpu().clone()
             for key, value in meta_model.model.state_dict().items()

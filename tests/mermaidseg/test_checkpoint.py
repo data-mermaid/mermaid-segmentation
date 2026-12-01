@@ -20,7 +20,7 @@ from mermaidseg.checkpoint import (
     restore_training_state,
     write_checkpoint,
 )
-from mermaidseg.io import ConfigDict
+from mermaidseg.config import RunConfig
 from tests.conftest import FakeMetaModel, cbm_test_config
 
 LINEAGE = {"git_sha": "abc", "git_dirty": False}
@@ -121,7 +121,7 @@ class TestWriteCheckpoint:
         assert ckpt["metrics"] == {"iou": [0.5, 0.25], "acc": 0.75, "loss": 0.125, "step": 3}
         assert type(ckpt["config"]) is dict
         assert type(ckpt["config"]["training"]) is dict
-        assert ckpt["config"]["training"]["optimizer"] == {"type": "SGD", "lr": 0.01}
+        assert ckpt["config"] == make_config().to_dict()
 
     def test_save_leaves_parameters_in_place(self, tmp_path, make_config, monkeypatch):
         meta = _meta_with_move_recording_model("inplace-ckpt")
@@ -236,15 +236,16 @@ class TestReadCheckpoint:
             read_checkpoint(path, MODEL_CHECKPOINT_KEYS)
 
 
-def _warmup_config() -> ConfigDict:
+def _warmup_config() -> RunConfig:
     config = cbm_test_config()
-    config.training.scheduler.update(
-        type="LinearLR",
-        start_factor=1.0,
-        end_factor=0.1,
-        total_iters=20,
-        warmup_iters=10,
-        warmup_start_factor=0.01,
+    config.training.scheduler = config.training.scheduler.model_copy(
+        update={
+            "start_factor": 1.0,
+            "end_factor": 0.1,
+            "total_iters": 20,
+            "warmup_iters": 10,
+            "warmup_start_factor": 0.01,
+        }
     )
     return config
 

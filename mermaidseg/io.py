@@ -2,116 +2,28 @@
 
 import argparse
 from collections.abc import Mapping, MutableMapping, Sequence
-from copy import deepcopy
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast, overload
 
 import albumentations as A
 import yaml
 
-from mermaidseg.config import lookup_class, validate_section
+from mermaidseg.config import (
+    REPO_ROOT as REPO_ROOT,
+)
+from mermaidseg.config import (
+    LoggerConfig,
+    ModelConfig,
+    RunConfig,
+    TrainingConfig,
+    lookup_class,
+    validate_section,
+)
+from mermaidseg.config import (
+    resolve_repo_path as resolve_repo_path,
+)
+from mermaidseg.data.config import DataSection
 from mermaidseg.inference.preprocess import CV2_INTERPOLATION, IMAGENET_MEAN, IMAGENET_STD
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def resolve_repo_path(path: str | Path) -> Path:
-    """An absolute path as given; a relative path resolved against the repository root.
-
-    The current directory never matters, so entrypoints run from anywhere.
-    """
-    path = Path(path)
-    if path.is_absolute():
-        return path
-    return REPO_ROOT / path
-
-
-class ConfigDict(dict):
-    """Dictionary subclass with attribute-style access."""
-
-    def __init__(self, dictionary: Mapping[str, Any] | None = None, **kwargs: Any) -> None:
-        """Initialize from an optional mapping and keywords, wrapping nested dicts."""
-        super().__init__()
-        if dictionary is not None:
-            self.update(dictionary)
-        if kwargs:
-            self.update(kwargs)
-
-    @staticmethod
-    def _wrap(value: Any) -> Any:
-        if isinstance(value, ConfigDict):
-            return value
-        if isinstance(value, Mapping):
-            return ConfigDict(value)
-        if isinstance(value, list):
-            return [ConfigDict._wrap(item) for item in value]
-        if isinstance(value, tuple):
-            return tuple(ConfigDict._wrap(item) for item in value)
-        return value
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        """Set an item, wrapping mappings as ``ConfigDict``."""
-        super().__setitem__(key, self._wrap(value))
-
-    def __getattr__(self, attr: str) -> Any:
-        """Return the item named ``attr``.
-
-        Raises:
-            AttributeError: If the key is missing.
-        """
-        try:
-            return self[attr]
-        except KeyError as exc:
-            raise AttributeError(attr) from exc
-
-    def __setattr__(self, key: str, value: Any) -> None:
-        """Set the item named ``key``."""
-        self[key] = value
-
-    def update(self, *args: Any, **kwargs: Any) -> None:
-        """Merge mappings and keyword entries, recursively merging nested mappings."""
-        for mapping in args:
-            for key, value in dict(mapping).items():
-                current = self.get(key)
-                if isinstance(current, Mapping) and isinstance(value, Mapping):
-                    nested = ConfigDict(current)
-                    nested.update(value)
-                    self[key] = nested
-                else:
-                    self[key] = value
-        for key, value in kwargs.items():
-            current = self.get(key)
-            if isinstance(current, Mapping) and isinstance(value, Mapping):
-                nested = ConfigDict(current)
-                nested.update(value)
-                self[key] = nested
-            else:
-                self[key] = value
-
-    def copy(self) -> "ConfigDict":
-        """Return a deep copy."""
-        return ConfigDict(deepcopy(dict(self)))
-
-
-def _ensure_section(config: ConfigDict, *path: str) -> ConfigDict:
-    current = config
-    for key in path:
-        section = current.get(key)
-        if not isinstance(section, Mapping):
-            section = ConfigDict()
-            current[key] = section
-        elif not isinstance(section, ConfigDict):
-            section = ConfigDict(section)
-            current[key] = section
-        current = section
-    return current
-
-
-def _set_config_value(config: ConfigDict, path: tuple[str, ...], value: Any) -> None:
-    if value is None:
-        return
-    section = _ensure_section(config, *path[:-1]) if len(path) > 1 else config
-    section[path[-1]] = value
 
 
 def _read_mapping(config_path: str | Path) -> dict[str, Any]:
@@ -124,15 +36,25 @@ def _read_mapping(config_path: str | Path) -> dict[str, Any]:
     return dict(loaded)
 
 
-def load_section(config_path: str | Path, section: str) -> dict[str, Any]:
+@overload
+def load_section(config_path: str | Path, section: Literal["data"]) -> DataSection: ...
+@overload
+def load_section(config_path: str | Path, section: Literal["model"]) -> ModelConfig: ...
+@overload
+def load_section(config_path: str | Path, section: Literal["training"]) -> TrainingConfig: ...
+@overload
+def load_section(config_path: str | Path, section: Literal["logger"]) -> LoggerConfig: ...
+def load_section(
+    config_path: str | Path, section: Literal["data", "model", "training", "logger"]
+) -> DataSection | ModelConfig | TrainingConfig | LoggerConfig:
     """Load one config section from a YAML file wrapped in its section key, and validate it.
 
-    Returns the validated section as plain data. Keys a file leaves out of an optional block
-    (a dataset, a split) stay absent.
+    Returns the section's model from ``mermaidseg.config``.
 
     Raises:
-        ValueError: If the file's only top-level key is not ``section``, or the section does not
-            match its schema in ``mermaidseg.config``. The message names the file.
+        ValueError: If the file's only top-level key is not ``section``, the section sets a key
+            the run sets at run time, or the section does not match its schema. The message
+            names the file.
     """
     return validate_section(_read_mapping(config_path), section, config_path)
 
@@ -236,10 +158,12 @@ def check_train_args(parser: argparse.ArgumentParser, args: argparse.Namespace) 
         parser.error("pass only one of --checkpoint and --init-weights")
 
 
-def update_config_with_args(config: ConfigDict, args: argparse.Namespace) -> ConfigDict:
-    """Update configuration with command-line overrides."""
-    _set_config_value(config, ("run_name",), args.run_name)
-    _set_config_value(config, ("training", "batch_size"), args.batch_size)
+def update_config_with_args(config: RunConfig, args: argparse.Namespace) -> RunConfig:
+    """Update configuration with the command-line overrides that are given."""
+    if args.run_name is not None:
+        config.run_name = args.run_name
+    if args.batch_size is not None:
+        config.training.batch_size = args.batch_size
     return config
 
 
@@ -297,12 +221,22 @@ def apply_resolution(spec: Any, resolution: int) -> Any:
     return spec
 
 
-def setup_config(
-    config_path_dict: dict[str, str | None], resolution: int | None = None
-) -> ConfigDict:
-    """Load and merge the split config files into a single ConfigDict.
+def _apply_data_resolution(data: DataSection, resolution: int) -> None:
+    """Set every ``RandomResizedCrop`` size in the train transforms of ``data``, in place."""
+    transforms = [e.train.transform for e in data.datasets.values() if e.train is not None]
+    if data.default is not None and data.default.train is not None:
+        transforms.append(data.default.train.transform)
+    for transform in transforms:
+        if transform is not None:
+            apply_resolution(transform, resolution)
 
-    Takes a mapping of section name -> YAML path, e.g.::
+
+def setup_config(
+    config_path_dict: Mapping[str, str | Path], resolution: int | None = None
+) -> RunConfig:
+    """Load the four section files of a run into one :class:`mermaidseg.config.RunConfig`.
+
+    Takes a mapping of section name -> YAML path::
 
         {"data": "configs/data_config.yaml",
          "model": "configs/model_config_cbm_dpt_lora_vitl.yaml",
@@ -310,8 +244,7 @@ def setup_config(
          "logger": "configs/logger_config.yaml"}
 
     Each file wraps its contents in its section key and is validated against that section's
-    schema (:func:`load_section`); the ``data`` section is a
-    :class:`mermaidseg.data.config.DataSection`. The result is plain data.
+    schema (:func:`load_section`).
 
     ``resolution`` sets the square train crop (:func:`apply_resolution`) and ``model.input_size``,
     which sizes the val/test resize (:func:`build_eval_transform`).
@@ -319,15 +252,14 @@ def setup_config(
     Raises:
         ValueError: If a file is unwrapped or does not match its schema.
     """
-    cfg = ConfigDict()
-    for name in ("data", "model", "training", "logger"):
-        if name not in config_path_dict:
-            continue
-        section = load_section(cast("str | Path", config_path_dict[name]), name)
-        if resolution is not None and name == "data":
-            apply_resolution(section, int(resolution))
-        cfg[name] = section
-        if resolution is not None and name == "model":
-            cfg.model.input_size = [int(resolution), int(resolution)]
-
-    return cfg
+    data = load_section(config_path_dict["data"], "data")
+    model = load_section(config_path_dict["model"], "model")
+    if resolution is not None:
+        _apply_data_resolution(data, int(resolution))
+        model.input_size = [int(resolution), int(resolution)]
+    return RunConfig(
+        data=data,
+        model=model,
+        training=load_section(config_path_dict["training"], "training"),
+        logger=load_section(config_path_dict["logger"], "logger"),
+    )

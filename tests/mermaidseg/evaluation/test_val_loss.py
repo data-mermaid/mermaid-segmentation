@@ -12,6 +12,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from mermaidseg.config import RunConfig
 from mermaidseg.data.config import DataSection, SplitSelection
 from mermaidseg.dataset_reconciliation.label_space import LABEL_SPACE_FILES
 from mermaidseg.evaluation import val_loss
@@ -21,10 +22,9 @@ from mermaidseg.evaluation.val_loss import (
     evaluate_val_loss,
     split_blocks_only,
 )
-from mermaidseg.io import ConfigDict
 from mermaidseg.model.loss import build_loss
 from mermaidseg.model.models import ConceptBottleneckOutput
-from tests.conftest import IMAGE_SIZE, NUM_CLASSES
+from tests.conftest import IMAGE_SIZE, NUM_CLASSES, cbm_test_config
 from tests.mermaidseg.conftest import cbm_mask_config, cbm_meta, concept_keep, source_lookup
 
 NAMES = ["bleached", "anthropogenic", "sand"]
@@ -45,23 +45,19 @@ def test_accumulator_averages_each_key_over_the_batches_it_appears_in():
     assert first.means() == pytest.approx({"loss": 3.0, "multi_hot/bleached": 0.3})
 
 
-def test_bundle_config_takes_the_model_and_training_sections_from_the_bundle():
-    run = {
-        "data": {"datasets": {}},
-        "model": {"name": "dpt", "input_size": [8, 8]},
-        "training": {"batch_size": 2, "taxonomic_loss": {"kl_weight": 1.0}, "loss": {"a": 1}},
-    }
+def test_bundle_config_is_the_bundles_run_config_at_the_bundles_input_size():
+    trained = cbm_test_config()
+    trained.run_name = "trained"
+    run = trained.to_dict()
     bundle = SimpleNamespace(config=run, input_size=(32, 64))
-    cfg = _bundle_config(bundle)
-    assert sorted(cfg) == ["model", "training"]
-    assert cfg.model.name == "dpt"
+
+    cfg = _bundle_config(bundle)  # type: ignore[arg-type]
+
     assert cfg.model.input_size == [32, 64]
-    assert cfg.training.batch_size == 2
-    cfg.training.pop("taxonomic_loss")
-    cfg.training.loss.a = 9
-    assert "taxonomic_loss" in run["training"]
-    assert run["training"]["loss"] == {"a": 1}
-    assert run["model"]["input_size"] == [8, 8]
+    assert cfg.model_copy(update={"model": trained.model}) == trained
+    cfg.training.loss.lambda_weight = 9.0
+    assert run["training"]["loss"]["lambda_weight"] == 1.0
+    assert run["model"]["input_size"] == list(IMAGE_SIZE)
 
 
 def _split_section() -> DataSection:
@@ -163,12 +159,9 @@ class _Harness:
     """Stubs of the collaborators that read configs and datasets; the loop, step and outputs are real."""
 
     def __init__(self, monkeypatch, datasets: dict):
-        self.cfg = ConfigDict(
-            {
-                "model": {"input_size": [8, 8]},
-                "training": {"padding": 0, "taxonomic_loss": {"w": 1}, "loss": {}},
-            }
-        )
+        self.cfg = cbm_test_config()
+        self.cfg.model.input_size = [8, 8]
+        self.cfg.training.padding = 0
         self.datasets = datasets
         self.build_args: dict = {}
         self.loss = _MeanLoss()
@@ -184,8 +177,8 @@ class _Harness:
             channel_id2name=lambda: {1: "bleached"}, binary_names=lambda: ["bleached"]
         )
 
-        def build_loss(loss_cfg, concept_value2id):
-            self.loss_args = (loss_cfg, concept_value2id)
+        def build_loss(loss_cfg, concept_value2id, *, binary_concept_names=None):
+            self.loss_args = (loss_cfg, concept_value2id, binary_concept_names)
             return self.loss
 
         monkeypatch.setattr(val_loss, "_bundle_config", lambda *_a: self.cfg)
@@ -308,8 +301,7 @@ def test_val_loss_overrides_the_run_config_for_scoring(tmp_path, monkeypatch):
         0.25,
         0.75,
     )
-    assert cfg.training.loss.binary_concept_names == ["bleached"]
-    assert harness.loss_args == (cfg.training.loss, {"bleached": {"not_given": 0}})
+    assert harness.loss_args == (cfg.training.loss, {"bleached": {"not_given": 0}}, ["bleached"])
     assert harness.build_args["cache_dir"] == Path("/the/cache")
     assert harness.build_args["image_ids"] == {("ds", "val"): ["i1"]}
     assert result["settings"] == {
@@ -373,10 +365,9 @@ def test_val_loss_refuses_a_bundle_whose_metadata_has_no_label_space_key(tmp_pat
         harness.run(tmp_path)
 
 
-def _cbm_scoring_config(schema) -> ConfigDict:
-    """The CBM run config as ``evaluate_val_loss`` scores it: 0.5/0.5 reduction, named binaries."""
+def _cbm_scoring_config() -> RunConfig:
+    """The CBM run config as ``evaluate_val_loss`` scores it: 0.5/0.5 reduction, no padding."""
     cfg = cbm_mask_config()
-    cfg.training.loss.binary_concept_names = schema.binary_names()
     cfg.training.padding = 0
     return cfg
 
@@ -386,7 +377,7 @@ def _run_real_val_loss(monkeypatch, tmp_path, schema, model, dataset, **kwargs):
 
     Returns the result and the concept targets the loss saw, one entry per batch.
     """
-    cfg = _cbm_scoring_config(schema)
+    cfg = _cbm_scoring_config()
     registry = SimpleNamespace(
         target_id2label={1: "acropora", 2: "porites"},
         concept_value2id=schema.concept_value2id,
@@ -395,8 +386,9 @@ def _run_real_val_loss(monkeypatch, tmp_path, schema, model, dataset, **kwargs):
     )
     seen: list[torch.Tensor] = []
 
-    def recording_build_loss(loss_cfg, concept_value2id):
-        loss = build_loss(loss_cfg, concept_value2id)
+    def recording_build_loss(loss_cfg, concept_value2id, *, binary_concept_names=None):
+        assert binary_concept_names == schema.binary_names()
+        loss = build_loss(loss_cfg, concept_value2id, binary_concept_names=binary_concept_names)
         forward = loss.forward
 
         def record(outputs, target_labels, concept_logits, target_concepts):

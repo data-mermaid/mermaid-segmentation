@@ -33,14 +33,15 @@ def data_cfg() -> dict:
 def test_committed_data_config_selects_coralnet_train_val_for_training_and_test_held_out(
     split_table, data_cfg
 ):
-    entry = DataSection.model_validate(data_cfg).datasets["coralnet"]
+    section = DataSection.model_validate(data_cfg)
+    entry = section.datasets["coralnet"]
     train = entry_split_groups(entry, "train", _REPO)
     test = entry_split_groups(entry, "test", _REPO)
 
     assert train is not None and test is not None
     assert train == set(split_table.loc[split_table["split"].isin(["train", "val"]), "group"])
     assert test == set(split_table.loc[split_table["split"] == "test", "group"])
-    assert sync_plan(data_cfg, _REPO).selection["coralnet"] == train | test
+    assert sync_plan(section, _REPO).selection["coralnet"] == train | test
 
 
 def test_group_is_s_prefixed_source_id(split_table):

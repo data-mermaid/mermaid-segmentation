@@ -30,14 +30,15 @@ from torch.utils.data import ConcatDataset, DataLoader, Dataset, TensorDataset
 
 import mermaidseg.model.models
 from mermaidseg import training
+from mermaidseg.config import TrainingConfig
 from mermaidseg.data.config import DataSection
 from mermaidseg.data.factory import open_dataset_version
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.inference.preprocess import IMAGENET_MEAN, IMAGENET_STD
-from mermaidseg.io import ConfigDict, build_train_parser, load_section, resolve_repo_path
+from mermaidseg.io import build_train_parser, load_section, resolve_repo_path
 from mermaidseg.lineage import data_version
 from mermaidseg.model.distributed import DistContext
-from mermaidseg.run_setup import concept_mapping_path, concept_removal_list
+from mermaidseg.run_setup import concept_removal_list
 from mermaidseg.training import (
     _assemble_train_datasets,
     _check_label_space_copy,
@@ -49,7 +50,7 @@ from mermaidseg.training import (
     seed_run,
 )
 from segdata_spec import stage as segdata_stage
-from tests.conftest import dinov3_encoder_mocker
+from tests.conftest import dinov3_encoder_mocker, training_config
 from tests.mermaidseg.conftest import write_test_label_space
 from tests.mermaidseg.data.conftest import ImageSpec, write_taxonomy, write_version
 
@@ -180,7 +181,7 @@ def test_lineage_inputs_name_every_repo_file_the_run_reads(tmp_path):
     (space / "acknowledged.csv").write_text("dataset,native_name,kind,reason\n")
     concepts, removal, mask = (tmp_path / n for n in ("concepts.csv", "removal.csv", "mask.csv"))
     split_file = tmp_path / "coralnet.csv"
-    training_cfg = ConfigDict(
+    training_cfg = training_config(
         label_space=str(space),
         concept_mapping_path=str(concepts),
         concept_removal=str(removal),
@@ -328,24 +329,22 @@ def _fake_wandb(run: _FakeWandbRun) -> types.ModuleType:
     return fake
 
 
-def _plain(cfg: ConfigDict) -> dict[str, Any]:
-    return json.loads(json.dumps(cfg))
-
-
 def _write_section(path: Path, section: str, values: dict[str, Any]) -> str:
     path.write_text(yaml.safe_dump({section: values}))
     return str(path)
 
 
-def _write_smoke_label_space(tmp_path: Path, training: ConfigDict, data: dict[str, Any]) -> Path:
+def _write_smoke_label_space(
+    tmp_path: Path, training: TrainingConfig, data: dict[str, Any]
+) -> Path:
     """Write the label space of the smoke data into ``<tmp_path>/label_space``; return its path.
 
     Its meta matches ``training`` (with the run's concept removal and source mask files).
     """
     section = DataSection.model_validate(data)
-    mapping = concept_mapping_path(training)
+    mapping = training.concept_mapping_file()
     schema_sources = set(
-        load_section(resolve_repo_path("configs/data_config.yaml"), "data")["datasets"]
+        load_section(resolve_repo_path("configs/data_config.yaml"), "data").datasets
     )
     schema = ConceptSchema.from_csv(
         mapping, sources=schema_sources, removed_concepts=concept_removal_list(training)
@@ -369,43 +368,47 @@ def _smoke_configs(
 
     The data config pins tiny versions written into ``<tmp_path>/cache``.
     """
-    training = ConfigDict(
-        load_section(resolve_repo_path("configs/training_config_cbm_final.yaml"), "training")
+    training = training_config(
+        **{
+            "epochs": epochs,
+            "iterations_per_train_epoch": 1,
+            "iterations_per_val_epoch": 1,
+            "batch_size": 2,
+            "checkpoint_every_steps": 1,
+            "world_size": 1,
+            "seed": 7,
+            "scheduler": {"warmup_iters": 0, "total_iters": epochs},
+            **(training_overrides or {}),
+        }
     )
-    training.update(
-        epochs=epochs,
-        iterations_per_train_epoch=1,
-        iterations_per_val_epoch=1,
-        batch_size=2,
-        checkpoint_every_steps=1,
-        world_size=1,
-        seed=7,
+    model = load_section(
+        resolve_repo_path("configs/model_config_cbm_dpt_lora_vitl.yaml"), "model"
+    ).model_copy(
+        update={
+            "concept_feature_dim": 8,
+            "neck_hidden_sizes": [8, 8, 8, 8],
+            "fusion_hidden_size": 8,
+            "lora_r": 2,
+            "lora_alpha": 4,
+            "lora_target_modules": ["q_proj"],
+        }
     )
-    training.scheduler.update(warmup_iters=0, total_iters=epochs)
-    training.update(training_overrides or {})
-    model = ConfigDict(
-        load_section(resolve_repo_path("configs/model_config_cbm_dpt_lora_vitl.yaml"), "model")
-    )
-    model.update(
-        concept_feature_dim=8,
-        neck_hidden_sizes=[8, 8, 8, 8],
-        fusion_hidden_size=8,
-        lora_r=2,
-        lora_alpha=4,
-        lora_target_modules=["q_proj"],
-    )
-    logger = ConfigDict(load_section(resolve_repo_path("configs/logger_config.yaml"), "logger"))
+    logger = load_section(resolve_repo_path("configs/logger_config.yaml"), "logger")
     data = _write_smoke_versions(tmp_path)
     training.label_space = str(_write_smoke_label_space(tmp_path, training, data))
     return [
         "--training-config",
-        _write_section(tmp_path / "training.yaml", "training", _plain(training)),
+        _write_section(
+            tmp_path / "training.yaml",
+            "training",
+            training.model_dump(mode="json", exclude_unset=True),
+        ),
         "--model-config",
-        _write_section(tmp_path / "model.yaml", "model", _plain(model)),
+        _write_section(tmp_path / "model.yaml", "model", model.model_dump(mode="json")),
         "--data-config",
         _write_section(tmp_path / "data.yaml", "data", data),
         "--logger-config",
-        _write_section(tmp_path / "logger.yaml", "logger", _plain(logger)),
+        _write_section(tmp_path / "logger.yaml", "logger", logger.model_dump(mode="json")),
     ]
 
 

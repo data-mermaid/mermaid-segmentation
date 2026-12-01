@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from mermaidseg.config import TrainingConfig
 from mermaidseg.dataset_reconciliation.artifact_meta import read_sidecar
 from mermaidseg.dataset_reconciliation.label_space import (
     check_label_space_tables,
@@ -15,7 +16,6 @@ from mermaidseg.dataset_reconciliation.label_space import (
     read_label_space,
     read_label_space_meta,
 )
-from mermaidseg.io import ConfigDict
 
 _REPO = Path(__file__).resolve().parents[2]
 _DERIVED_KEYS = ("concept_removal", "concept_source_mask")
@@ -90,7 +90,7 @@ def test_a_committed_training_config_names_a_label_space():
 
 @pytest.mark.parametrize("config", _LABEL_SPACE_CONFIGS, ids=lambda path: path.name)
 def test_the_label_space_was_built_from_the_configs_label_keys(config):
-    training = ConfigDict(_training_section(config))
+    training = TrainingConfig.model_validate(_training_section(config))
 
     assert _label_space_meta(config)["label_keys_sha1"] == label_keys_sha1(training)
 

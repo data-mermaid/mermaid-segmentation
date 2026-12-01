@@ -17,8 +17,15 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from mermaidseg.config import (
+    REPO_ROOT,
+    LoggerConfig,
+    ModelConfig,
+    RunConfig,
+    TrainingConfig,
+)
 from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
-from mermaidseg.io import ConfigDict
+from mermaidseg.io import load_section, setup_config
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -72,110 +79,94 @@ class FakeMetaModel:
         self.scheduler = torch.optim.lr_scheduler.StepLR(self.optimizer, step_size=1)
 
 
+# The committed config files of the final run; test configs start from them.
+COMMITTED_CONFIG_PATHS = {
+    "data": REPO_ROOT / "configs" / "data_config.yaml",
+    "model": REPO_ROOT / "configs" / "model_config_cbm_dpt_lora_vitl.yaml",
+    "training": REPO_ROOT / "configs" / "training_config_cbm_final.yaml",
+    "logger": REPO_ROOT / "configs" / "logger_config.yaml",
+}
+
+
+def training_config(**overrides: Any) -> TrainingConfig:
+    """The committed training section with ``overrides``; a dict merges into a nested section."""
+    merged = load_section(COMMITTED_CONFIG_PATHS["training"], "training").model_dump(
+        exclude_unset=True
+    )
+    for key, value in overrides.items():
+        merged[key] = {**merged[key], **value} if isinstance(value, dict) else value
+    return TrainingConfig.model_validate(merged)
+
+
 @pytest.fixture()
 def make_config():
-    """Factory that builds a ConfigDict.
+    """Factory for the CBM test config whose ``logger`` section the keyword sets.
 
-    Override any nested value via keyword arguments, e.g. ``make_config(logger={"wandb_project":
-    "other"})``.
+    ``make_config(logger={"tracker": "mlflow", "experiment_name": "e", "train_log_interval": 1})``
+    replaces the wandb logger section.
     """
 
-    def _factory(**overrides: Any) -> ConfigDict:
-        base: dict[str, Any] = {
-            "logger": {
-                "tracker": "wandb",
-                "wandb_project": "mermaidseg",
-                "wandb_entity": None,
-                "train_log_interval": 1,
-            },
-            "model": {
-                "name": "FakeLinear",
-                "encoder_name": "resnet18",
-            },
-            "training": {
-                "epochs": 2,
-                "optimizer": {"type": "SGD", "lr": 0.01},
-                "batch_size": 4,
-            },
-        }
-        for section, values in overrides.items():
-            if section in base and isinstance(values, dict):
-                base[section].update(values)
-            else:
-                base[section] = values
-        return ConfigDict(base)
+    def _factory(logger: dict[str, Any] | None = None) -> RunConfig:
+        cfg = cbm_test_config()
+        if logger is not None:
+            cfg.logger = LoggerConfig.model_validate(logger)
+        return cfg
 
     return _factory
 
 
-def cbm_test_config() -> ConfigDict:
-    """Concept-bottleneck model and training sections with every key MetaModel reads.
+def cbm_test_config() -> RunConfig:
+    """The committed config with a tiny concept-bottleneck model and every training key MetaModel reads.
 
-    LoRA and other parameters get distinct learning rates, and the schedule keeps them
-    constant (no warmup, LinearLR factors of 1).
+    LoRA and other parameters get distinct learning rates, the schedule keeps them constant (no
+    warmup, LinearLR factors of 1), and the taxonomic term is off.
     """
-    return ConfigDict(
-        {
-            "model": {
-                "name": "ConceptBottleneckDPTLoRADINOv3",
-                "encoder_name": "facebook/dinov3-vits16-pretrain-lvd1689m",
-                "input_size": IMAGE_SIZE,
-                "concept_feature_dim": 8,
-                "out_indices": None,
-                "neck_hidden_sizes": [8, 8, 8, 8],
-                "fusion_hidden_size": 8,
-                "reassemble_factors": [4, 2, 1, 0.5],
-                "lora_r": 2,
-                "lora_alpha": 4,
-                "lora_dropout": 0.0,
-                "lora_target_modules": ["q_proj"],
-                "lora_bias": "none",
-            },
-            "training": {
-                "detach_concepts": True,
-                "distributed": False,
-                "world_size": 1,
-                "concept_mapping_path": "configs/class_to_concepts.csv",
-                "epochs": 1,
-                "batch_size": 2,
-                "stall_dump_sec": 180,
-                "max_grad_norm": 1.0,
-                "mixed_precision": False,
-                "mixed_precision_dtype": "bfloat16",
-                "grad_accum_steps": 1,
-                "train_metrics_every": 1,
-                "iterations_per_train_epoch": 1,
-                "iterations_per_val_epoch": 1,
-                "optimizer": {
-                    "type": "AdamW",
-                    "weight_decay": 0.0,
-                    "lora_lr": 1e-5,
-                    "dpt_lr": 5e-5,
-                },
-                "scheduler": {
-                    "type": "LinearLR",
-                    "start_factor": 1.0,
-                    "end_factor": 1.0,
-                    "total_iters": 1,
-                    "step_every": "iteration",
-                    "warmup_iters": 0,
-                    "warmup_start_factor": 1.0,
-                },
-                "loss": {
-                    "type": "ConceptBottleneckLoss",
-                    "lambda_weight": 1.0,
-                    "ignore_index": 0,
-                    "per_pixel_loss_weight": 0.0,
-                    "per_image_loss_weight": 1.0,
-                },
-            },
-        }
+    cfg = setup_config(COMMITTED_CONFIG_PATHS)
+    cfg.model = ModelConfig(
+        name="ConceptBottleneckDPTLoRADINOv3",
+        encoder_name="facebook/dinov3-vits16-pretrain-lvd1689m",
+        input_size=list(IMAGE_SIZE),
+        concept_feature_dim=8,
+        out_indices=None,
+        neck_hidden_sizes=[8, 8, 8, 8],
+        fusion_hidden_size=8,
+        reassemble_factors=[4, 2, 1, 0.5],
+        lora_r=2,
+        lora_alpha=4,
+        lora_dropout=0.0,
+        lora_target_modules=["q_proj"],
+        lora_bias="none",
     )
+    cfg.training = training_config(
+        detach_concepts=True,
+        distributed=False,
+        world_size=1,
+        epochs=1,
+        batch_size=2,
+        stall_dump_sec=180,
+        max_grad_norm=1.0,
+        mixed_precision=False,
+        grad_accum_steps=1,
+        train_metrics_every=1,
+        iterations_per_train_epoch=1,
+        iterations_per_val_epoch=1,
+        optimizer={"weight_decay": 0.0, "lora_lr": 1e-5, "dpt_lr": 5e-5},
+        scheduler={
+            "start_factor": 1.0,
+            "end_factor": 1.0,
+            "total_iters": 1,
+            "warmup_iters": 0,
+            "warmup_start_factor": 1.0,
+        },
+        loss={"lambda_weight": 1.0, "per_pixel_loss_weight": 0.0, "per_image_loss_weight": 1.0},
+        taxonomic_loss={"kl_weight": 0.0},
+    )
+    return cfg
 
 
 @pytest.fixture()
-def minimal_config():
-    """Minimal ConfigDict for MetaModel instantiation with a mocked DINOv3 encoder."""
+def minimal_config() -> RunConfig:
+    """The CBM test config, for MetaModel instantiation with a mocked DINOv3 encoder."""
     return cbm_test_config()
 
 
@@ -259,7 +250,7 @@ def make_meta_model(mock_dinov3_encoder):
     from mermaidseg.model.meta import MetaModel
 
     def _factory(
-        minimal_config: ConfigDict,
+        minimal_config: RunConfig,
         *,
         run_name: str = "test-run",
         num_classes: int = NUM_CLASSES,

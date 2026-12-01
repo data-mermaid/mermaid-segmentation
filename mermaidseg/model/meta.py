@@ -16,9 +16,8 @@ from torch.utils.data import DataLoader
 from torch.utils.data.dataloader import _BaseDataLoaderIter
 from tqdm import tqdm
 
-from mermaidseg.config import lookup_class
+from mermaidseg.config import ModelConfig, TrainingConfig, lookup_class
 from mermaidseg.inference.predictor import class_predictions
-from mermaidseg.io import ConfigDict
 from mermaidseg.model.data_parallel import DDPLossStep, MetricShard, ShardStep, build_step
 from mermaidseg.model.distributed import (
     all_ranks_finite,
@@ -60,7 +59,7 @@ SCHEDULER_CLASSES: dict[str, type[torch.optim.lr_scheduler.LRScheduler]] = {
 }
 
 
-def stall_dump_seconds(training_kwargs: ConfigDict) -> float:
+def stall_dump_seconds(training_kwargs: TrainingConfig) -> float:
     """Seconds one optimizer update may run before every thread's stack is dumped.
 
     Args:
@@ -173,8 +172,8 @@ class MetaModel:
     model_name: str
     num_classes: int
     device: str | torch.device
-    model_kwargs: ConfigDict
-    training_kwargs: ConfigDict
+    model_kwargs: dict[str, Any]
+    training_kwargs: TrainingConfig
     model: torch.nn.Module | transformers.PreTrainedModel
     loss: torch.nn.Module
     optimizer: torch.optim.Optimizer
@@ -192,8 +191,8 @@ class MetaModel:
         num_classes: int,
         num_concepts: int,
         *,
-        model_kwargs: ConfigDict,
-        training_kwargs: ConfigDict,
+        model_kwargs: ModelConfig,
+        training_kwargs: TrainingConfig,
         device: str | torch.device,
         source_to_target_lookup: torch.Tensor,
         source_to_concepts_lookup: torch.Tensor,
@@ -221,13 +220,16 @@ class MetaModel:
         self.global_step = 0
         self.resuming_within_epoch = False
 
-        self.model_name = model_kwargs.pop("name")
-        self.model_kwargs = model_kwargs
+        self.model_name = model_kwargs.name
+        # The architecture's kwargs, which the model.json sidecar records.
+        self.model_kwargs = model_kwargs.model_dump(mode="json", exclude={"name"})
 
         self._metric_shards: list[MetricShard] | None = None
         # One process per GPU (torchrun). The process group must already exist;
         # each rank's loader yields that rank's shard of the global microbatch.
-        self.distributed = bool(training_kwargs.pop("distributed"))
+        if training_kwargs.distributed is None:
+            raise ValueError("training.distributed is unset; the trainer sets it at run time")
+        self.distributed = training_kwargs.distributed
         self._step: ShardStep | None = None
         self._ddp_step: DistributedDataParallel | None = None
         # Keep table of training.concept_source_mask, set by set_concept_source_mask.
@@ -244,14 +246,12 @@ class MetaModel:
                 "distributed: %s ranks; each rank computes its shard's loss.", self.world_size
             )
 
-        detach_concepts = training_kwargs.pop("detach_concepts")
+        detach_concepts = training_kwargs.detach_concepts
 
         self.training_kwargs = training_kwargs
-        mixed_precision = training_kwargs.pop("mixed_precision")
-        mixed_precision_dtype = training_kwargs.pop("mixed_precision_dtype")
-        self.max_grad_norm = float(training_kwargs.pop("max_grad_norm"))
-        self.amp_dtype = resolve_amp_dtype(mixed_precision_dtype)
-        self.use_amp = bool(mixed_precision)
+        self.max_grad_norm = float(training_kwargs.max_grad_norm)
+        self.amp_dtype = resolve_amp_dtype(training_kwargs.mixed_precision_dtype)
+        self.use_amp = bool(training_kwargs.mixed_precision)
         self.device_type = torch.device(device).type
         if (
             self.use_amp
@@ -277,18 +277,18 @@ class MetaModel:
         self.source_to_concepts_lookup = source_to_concepts_lookup.to(device).float()
         self.concept_value2id = concept_value2id
 
-        model_kwargs["num_classes"] = self.num_classes
-        model_kwargs["num_concepts"] = self.num_concepts
-        model_kwargs["concept_value2id"] = self.concept_value2id
-        model_kwargs["detach_concepts"] = detach_concepts
+        self.model_kwargs["num_classes"] = self.num_classes
+        self.model_kwargs["num_concepts"] = self.num_concepts
+        self.model_kwargs["concept_value2id"] = self.concept_value2id
+        self.model_kwargs["detach_concepts"] = detach_concepts
         if model is not None:
             self.model = model
         else:
             model_cls = lookup_class(MODEL_CLASSES, "model", self.model_name)
             # The encoder is built here; the model class takes it, not its hub name.
-            constructor_kwargs = {k: v for k, v in model_kwargs.items() if k != "encoder_name"}
+            constructor_kwargs = {k: v for k, v in self.model_kwargs.items() if k != "encoder_name"}
             self.model = model_cls(
-                base_encoder=load_pretrained_encoder(model_kwargs["encoder_name"]),
+                base_encoder=load_pretrained_encoder(model_kwargs.encoder_name),
                 **constructor_kwargs,
             )
 
@@ -302,7 +302,7 @@ class MetaModel:
         taxonomic_loss = build_taxonomic_loss(training_kwargs, self.concept_value2id)
         self.taxonomic_loss = taxonomic_loss.to(device) if taxonomic_loss is not None else None
 
-        optimizer_cfg = dict(training_kwargs.optimizer)
+        optimizer_cfg = training_kwargs.optimizer.model_dump()
         optimizer_cls = lookup_class(OPTIMIZER_CLASSES, "optimizer", optimizer_cfg.pop("type"))
         # Differential learning rates: LoRA adapter params vs. everything else
         # (DPT head + concept/class heads). Split by whether the param name contains
@@ -330,7 +330,7 @@ class MetaModel:
         ``scheduler.step_every`` must be ``iteration``: the schedule steps after every optimizer
         step. Warmup keys are not forwarded to the PyTorch scheduler constructor.
         """
-        scheduler_cfg = dict(self.training_kwargs.scheduler)
+        scheduler_cfg = self.training_kwargs.scheduler.model_dump()
         warmup_iters = int(scheduler_cfg.pop("warmup_iters"))
         warmup_start_factor = float(scheduler_cfg.pop("warmup_start_factor"))
         step_every = str(scheduler_cfg.pop("step_every"))

@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import mermaidseg.logger
-from mermaidseg.io import ConfigDict
+from mermaidseg.config import LoggerConfig
 from mermaidseg.logger import (
     Logger,
     MlflowTracker,
@@ -432,7 +432,7 @@ def test_safe_wandb_artifact_name_keeps_only_allowed_characters(name: str, expec
 # make_tracker
 # ===================================================================
 def test_make_tracker_passes_the_wandb_config_keys(stub_wandb):
-    cfg = ConfigDict(
+    cfg = LoggerConfig.model_validate(
         {
             "tracker": "wandb",
             "wandb_project": "proj",
@@ -453,7 +453,9 @@ def test_make_tracker_passes_the_wandb_config_keys(stub_wandb):
 
 
 def test_make_tracker_passes_the_mlflow_experiment_name(mlflow_store):
-    cfg = ConfigDict({"tracker": "mlflow", "experiment_name": "exp-c", "train_log_interval": 1})
+    cfg = LoggerConfig.model_validate(
+        {"tracker": "mlflow", "experiment_name": "exp-c", "train_log_interval": 1}
+    )
     tracker = make_tracker(cfg, run_name="run-c", config={"k": 2})
     assert isinstance(tracker, MlflowTracker)
     run = mlflow_store.get_run(tracker.run_id)
@@ -467,7 +469,7 @@ def test_make_tracker_passes_the_mlflow_experiment_name(mlflow_store):
 class TestLoggerInit:
     def test_run_metadata_reaches_the_tracker(self, make_config, fake_tracker):
         meta = FakeMetaModel(run_name="meta-run", num_classes=3, num_concepts=5)
-        config = make_config()
+        config = make_config().to_dict()
         _, tracker = _logger(make_config, meta, id2label={0: "ignore", 1: "coral"})
 
         assert tracker.kwargs == {
@@ -545,7 +547,9 @@ class TestLoggerLifecycle:
         assert tracker.ended == [False]
 
     def test_context_manager_sets_the_mlflow_run_status_failed(self, make_config, mlflow_store):
-        config = make_config(logger={"tracker": "mlflow", "experiment_name": "exp-s"})
+        config = make_config(
+            logger={"tracker": "mlflow", "experiment_name": "exp-s", "train_log_interval": 1}
+        )
         lgr = Logger(config=config, meta_model=FakeMetaModel())
         run_id = lgr.run_id
         assert run_id is not None

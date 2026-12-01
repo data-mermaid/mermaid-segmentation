@@ -17,6 +17,7 @@ from typing import Any
 
 import torch
 
+from mermaidseg.config import RunConfig
 from mermaidseg.data.config import DataSection, Split, SplitSelection, entry_split_groups
 from mermaidseg.data.factory import load_benthic_hierarchy, open_dataset_version
 from mermaidseg.dataset_reconciliation.label_space import read_label_space_meta
@@ -51,7 +52,7 @@ from mermaidseg.evaluation.summary import (
 from mermaidseg.evaluation.val_loss import evaluate_val_loss, require_bundle_label_space
 from mermaidseg.inference.bundle import MODEL_JSON, ModelBundle, load_bundle
 from mermaidseg.inference.predictor import CBMPredictor
-from mermaidseg.io import REPO_ROOT, load_section, resolve_repo_path
+from mermaidseg.io import REPO_ROOT, load_section
 from mermaidseg.model.meta import resolve_amp_dtype
 from mermaidseg.run_setup import check_input_sha1, concept_removal_list
 
@@ -88,9 +89,10 @@ class EvalOptions:
 
 @dataclass(frozen=True)
 class EvalContext:
-    """What every evaluation reads: the loaded bundle, the data section and the run options."""
+    """What every evaluation reads: the loaded bundle, its run config, the data section and the run options."""
 
     bundle: ModelBundle
+    run_config: RunConfig
     predictor: CBMPredictor
     section: DataSection
     cache_dir: Path
@@ -163,19 +165,14 @@ def check_split_evals(split: str, evals: list[str]) -> None:
         )
 
 
-def eval_amp_dtype(run_config: dict, amp: bool) -> torch.dtype | None:
+def eval_amp_dtype(run_config: RunConfig, amp: bool) -> torch.dtype | None:
     """Autocast dtype from the run's ``training.mixed_precision_dtype`` when ``amp`` is set, else ``None``."""
     if not amp:
         return None
-    return resolve_amp_dtype(run_config["training"]["mixed_precision_dtype"])
+    return resolve_amp_dtype(run_config.training.mixed_precision_dtype)
 
 
-def concept_mapping_path_of(run_config: dict) -> Path:
-    """The run's ``training.concept_mapping_path``, resolved against the repository root."""
-    return resolve_repo_path(run_config["training"]["concept_mapping_path"])
-
-
-def run_removed_concepts(run_config: dict, bundle: ModelBundle) -> list[str]:
+def run_removed_concepts(run_config: RunConfig, bundle: ModelBundle) -> list[str]:
     """Channels removed by the run's ``training.concept_removal``, if any.
 
     The removal list must be the one the bundle's label space was built from.
@@ -184,7 +181,7 @@ def run_removed_concepts(run_config: dict, bundle: ModelBundle) -> list[str]:
         ValueError: The bundle has no verified label space, or the removal list (or its absence)
             differs from the one the label space records.
     """
-    training = run_config["training"]
+    training = run_config.training
     label_space_dir = require_bundle_label_space(bundle)
     check_input_sha1(
         read_label_space_meta(label_space_dir),
@@ -222,7 +219,7 @@ def _point_kwargs(ctx: EvalContext) -> dict[str, Any]:
         "predictor": ctx.predictor,
         "id2label": ctx.bundle.id2label,
         "concept_names": ctx.concept_names,
-        "taxonomy_csv": concept_mapping_path_of(ctx.bundle.config),
+        "taxonomy_csv": ctx.run_config.training.concept_mapping_file(),
         "hierarchy": ctx.hierarchy,
         "output_dir": ctx.output_dir,
         "batch_size": options.batch_size,
@@ -262,7 +259,7 @@ def _run_coralscapes(ctx: EvalContext) -> dict[str, dict]:
         predictor=ctx.predictor,
         output_dir=ctx.output_dir,
         concepts=ProbeConcepts(
-            ctx.concept_names, concept_mapping_path_of(ctx.bundle.config), ctx.removed_concepts
+            ctx.concept_names, ctx.run_config.training.concept_mapping_file(), ctx.removed_concepts
         ),
         splits=[ctx.split],
         svm_c=ctx.options.svm_c,
@@ -419,14 +416,13 @@ def run_evaluations(options: EvalOptions) -> dict:
     output_dir = Path(options.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device(options.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    section = DataSection.model_validate(load_section(options.data_config, "data"))
+    section = load_section(options.data_config, "data")
     cache_dir = Path(options.cache_dir)
 
     logger.info("Loading bundle %s ...", options.bundle)
     bundle = load_bundle(options.bundle, device)
-    predictor = CBMPredictor.from_bundle(
-        bundle, amp_dtype=eval_amp_dtype(bundle.config, options.amp)
-    )
+    run_config = RunConfig.model_validate(bundle.config)
+    predictor = CBMPredictor.from_bundle(bundle, amp_dtype=eval_amp_dtype(run_config, options.amp))
     concept_names = concept_names_of(bundle)
     logger.info(
         "Device: %s | evals: %s | input_size: %s | num_classes=%d num_concepts=%d",
@@ -441,7 +437,7 @@ def run_evaluations(options: EvalOptions) -> dict:
 
     removed_concepts: list[str] = []
     if needs_concepts:
-        removed_concepts = run_removed_concepts(bundle.config, bundle)
+        removed_concepts = run_removed_concepts(run_config, bundle)
         logger.info("Concept removal of the bundle's run: %d channels", len(removed_concepts))
     hierarchy = None
     if any(entry.needs_hierarchy for entry in selected):
@@ -475,6 +471,7 @@ def run_evaluations(options: EvalOptions) -> dict:
 
     ctx = EvalContext(
         bundle=bundle,
+        run_config=run_config,
         predictor=predictor,
         section=section,
         cache_dir=cache_dir,

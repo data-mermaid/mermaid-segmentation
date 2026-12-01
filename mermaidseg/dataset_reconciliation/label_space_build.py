@@ -7,7 +7,7 @@ from typing import Any
 
 import pandas as pd
 
-from mermaidseg.data.config import DataSection, entry_split_groups
+from mermaidseg.data.config import entry_split_groups
 from mermaidseg.dataset_reconciliation.artifact_meta import (
     concept_sidecar_meta,
     file_sha1,
@@ -23,9 +23,9 @@ from mermaidseg.dataset_reconciliation.label_space import (
     label_keys_sha1,
     resolve_label_space,
 )
-from mermaidseg.io import REPO_ROOT, ConfigDict, load_section, resolve_repo_path
+from mermaidseg.io import REPO_ROOT, load_section, resolve_repo_path
 from mermaidseg.lineage import data_version
-from mermaidseg.run_setup import concept_mapping_path, concept_removal_list
+from mermaidseg.run_setup import concept_removal_list
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.manifest import Pin
 from segdata_spec.read import open_tables, open_taxonomy
@@ -89,8 +89,8 @@ def build_label_space(
         ValueError: The label space is refused (see :func:`check_label_space` and
             :func:`check_label_space_tables`).
     """
-    section = DataSection.model_validate(load_section(data_config, "data"))
-    training_cfg = ConfigDict(load_section(training_config, "training"))
+    section = load_section(data_config, "data")
+    training_cfg = load_section(training_config, "training")
     tables = {
         name: open_tables(
             cache_dir,
@@ -104,13 +104,13 @@ def build_label_space(
         for name, entry in section.datasets.items()
         if entry.train is not None
     }
-    mapping_path = concept_mapping_path(training_cfg)
-    for key, artifact in (
-        ("concept_removal", "concept removal"),
-        ("concept_source_mask", "concept source mask"),
+    mapping_path = training_cfg.concept_mapping_file()
+    for csv, artifact in (
+        (training_cfg.concept_removal, "concept removal"),
+        (training_cfg.concept_source_mask, "concept source mask"),
     ):
-        _check_sidecar_concepts(training_cfg[key], mapping_path, artifact)
-    schema_sources = set(load_section(schema_config, "data")["datasets"])
+        _check_sidecar_concepts(csv, mapping_path, artifact)
+    schema_sources = set(load_section(schema_config, "data").datasets)
     schema = ConceptSchema.from_csv(
         mapping_path,
         sources=schema_sources,
@@ -133,12 +133,10 @@ def build_label_space(
         {
             "data_version": data_version(section),
             "label_keys_sha1": label_keys_sha1(training_cfg),
-            **concept_sidecar_meta(data_config, Path(mapping_path), schema_config, git_sha),
+            **concept_sidecar_meta(data_config, mapping_path, schema_config, git_sha),
             "training_config": repo_relative(training_config),
-            **_file_fields("concept_removal", _optional_path(training_cfg["concept_removal"])),
-            **_file_fields(
-                "concept_source_mask", _optional_path(training_cfg["concept_source_mask"])
-            ),
+            **_file_fields("concept_removal", _optional_path(training_cfg.concept_removal)),
+            **_file_fields("concept_source_mask", _optional_path(training_cfg.concept_source_mask)),
             "acknowledged": repo_relative(acknowledged) if acknowledged.is_file() else None,
             **_count_meta(space),
         }

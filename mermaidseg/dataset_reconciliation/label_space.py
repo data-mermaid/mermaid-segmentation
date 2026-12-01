@@ -21,7 +21,7 @@ import pyarrow as pa
 import torch
 import yaml
 
-from mermaidseg.config import to_plain_dict
+from mermaidseg.config import TrainingConfig
 from mermaidseg.dataset_reconciliation.artifact_meta import select_groups
 from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema, concept_label_key
@@ -268,7 +268,7 @@ def _log_target_coverage(source_labels: pd.DataFrame) -> None:
 def resolve_label_space(
     tables: Mapping[str, VersionTables],
     benthic_attributes: pa.Table,
-    training_cfg: Any,
+    training_cfg: TrainingConfig,
     schema: ConceptSchema,
     *,
     train_groups: Mapping[str, Collection[str] | None],
@@ -567,11 +567,11 @@ def check_label_space(
         raise ValueError("label space check failed:\n" + "\n".join(problems))
 
 
-def label_keys_sha1(training_cfg: Any) -> str:
+def label_keys_sha1(training_cfg: TrainingConfig) -> str:
     """Hex sha1 of the ``training`` keys that decide a label space.
 
     The keys are ``class_subset``, ``label_roll_up``, ``concept_mapping_path``, ``concept_removal``
     and ``concept_source_mask``; other keys and the key order do not change it.
     """
-    keys = to_plain_dict({field: training_cfg[field] for field in _LABEL_KEY_FIELDS})
+    keys = training_cfg.model_dump(mode="json", include=set(_LABEL_KEY_FIELDS))
     return hashlib.sha1(yaml.safe_dump(keys, sort_keys=True).encode()).hexdigest()

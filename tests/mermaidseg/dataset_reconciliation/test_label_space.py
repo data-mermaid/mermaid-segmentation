@@ -26,6 +26,7 @@ from mermaidseg.dataset_reconciliation.label_space import (
 )
 from segdata_spec.read import VersionTables, open_tables
 from segdata_spec.taxonomy import hierarchy_from_table
+from tests.conftest import training_config
 from tests.mermaidseg.conftest import concept_table
 from tests.mermaidseg.data.conftest import VERSION, ImageSpec, PointRow, write_version
 
@@ -747,4 +748,6 @@ _KEY_CONFIG = {
     ],
 )
 def test_label_keys_sha1_follows_the_label_keys_only(other: dict[str, Any], same: bool) -> None:
-    assert (label_keys_sha1(_KEY_CONFIG) == label_keys_sha1(other)) is same
+    assert (
+        label_keys_sha1(training_config(**_KEY_CONFIG)) == label_keys_sha1(training_config(**other))
+    ) is same

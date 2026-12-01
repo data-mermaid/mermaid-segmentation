@@ -15,7 +15,13 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
 
 from torch.utils.data import DataLoader
 
-from mermaidseg.config import lookup_class, to_plain_dict
+from mermaidseg.config import (
+    LoggerConfig,
+    MlflowLoggerConfig,
+    RunConfig,
+    WandbLoggerConfig,
+    lookup_class,
+)
 from mermaidseg.model.meta import MetaModel
 
 if TYPE_CHECKING:
@@ -84,7 +90,9 @@ def _warn_metrics_failure_total(backend: str, failures: int) -> None:
 class WandbTracker:
     """Tracker that logs to one wandb run."""
 
-    def __init__(self, project: str, entity: str | None, run_name: str, config: Any) -> None:
+    def __init__(
+        self, project: str, entity: str | None, run_name: str, config: dict[str, Any]
+    ) -> None:
         """Start a wandb run, resuming the run id in ``WANDB_RUN_ID`` when it is set.
 
         Raises:
@@ -118,7 +126,9 @@ class WandbTracker:
         self._metric_failures = 0
 
     @classmethod
-    def from_config(cls, logger_cfg: Any, run_name: str, config: Any) -> Self:
+    def from_config(
+        cls, logger_cfg: WandbLoggerConfig, run_name: str, config: dict[str, Any]
+    ) -> Self:
         """Start a run in ``logger_cfg.wandb_project`` and ``logger_cfg.wandb_entity``."""
         return cls(
             project=logger_cfg.wandb_project,
@@ -232,7 +242,9 @@ class MlflowTracker:
         self._metric_failures = 0
 
     @classmethod
-    def from_config(cls, logger_cfg: Any, run_name: str, config: Any) -> Self:
+    def from_config(
+        cls, logger_cfg: MlflowLoggerConfig, run_name: str, config: dict[str, Any]
+    ) -> Self:
         """Start a run in ``logger_cfg.experiment_name``; MLflow ignores ``config``."""
         return cls(experiment_name=logger_cfg.experiment_name, run_name=run_name)
 
@@ -295,13 +307,13 @@ class MlflowTracker:
         _warn_metrics_failure_total("MLflow", self._metric_failures)
 
 
-TRACKER_CLASSES: dict[str, Callable[[Any, str, Any], Tracker]] = {
+TRACKER_CLASSES: dict[str, Callable[[Any, str, dict[str, Any]], Tracker]] = {
     "wandb": WandbTracker.from_config,
     "mlflow": MlflowTracker.from_config,
 }
 
 
-def make_tracker(logger_cfg: Any, run_name: str, config: Any) -> Tracker:
+def make_tracker(logger_cfg: LoggerConfig, run_name: str, config: dict[str, Any]) -> Tracker:
     """Start a run on the backend that ``logger_cfg.tracker`` names.
 
     Args:
@@ -312,8 +324,9 @@ def make_tracker(logger_cfg: Any, run_name: str, config: Any) -> Tracker:
     Raises:
         ValueError: If ``logger_cfg.tracker`` is not in ``TRACKER_CLASSES``.
     """
-    factory = lookup_class(TRACKER_CLASSES, "tracker", logger_cfg.tracker)
-    return factory(logger_cfg, run_name, config)
+    backend = logger_cfg.root
+    factory = lookup_class(TRACKER_CLASSES, "tracker", backend.tracker)
+    return factory(backend, run_name, config)
 
 
 class Logger:
@@ -324,7 +337,7 @@ class Logger:
 
     def __init__(
         self,
-        config: Any,
+        config: RunConfig,
         meta_model: MetaModel,
         id2label: dict | None = None,
     ) -> None:
@@ -336,13 +349,13 @@ class Logger:
         self.config = config
         self.run_name = meta_model.run_name
         self.id2label = id2label
-        self.tracker = make_tracker(config.logger, self.run_name, config)
+        self.tracker = make_tracker(config.logger, self.run_name, config.to_dict())
         self._log_run_metadata(meta_model)
 
     def _log_run_metadata(self, meta_model: MetaModel) -> None:
         """Log the config artifact, the flattened run params and ``id2label`` to the tracker."""
         try:
-            config_to_log = to_plain_dict(self.config)
+            config_to_log = self.config.to_dict()
             config_to_log["num_classes"] = int(meta_model.num_classes)
             params = _run_params(self.config, meta_model)
         except Exception as e:
@@ -452,21 +465,20 @@ class Logger:
         return False
 
 
-def _run_params(config: Any, meta_model: MetaModel) -> dict[str, Any]:
+def _run_params(config: RunConfig, meta_model: MetaModel) -> dict[str, Any]:
     """Flat run params: class count, run name, scalar model/training keys and model type."""
     params: dict[str, Any] = {
         "num_classes": int(meta_model.num_classes),
         "run_name": meta_model.run_name,
     }
-    for section in ("model", "training"):
-        if hasattr(config, section):
-            params.update(
-                {
-                    f"{section}_{k}": v
-                    for k, v in dict(config[section]).items()
-                    if isinstance(v, str | int | float | bool)
-                }
-            )
+    for section, values in (("model", config.model), ("training", config.training)):
+        params.update(
+            {
+                f"{section}_{k}": v
+                for k, v in values.model_dump().items()
+                if isinstance(v, str | int | float | bool)
+            }
+        )
     params["model_type"] = meta_model.__class__.__name__
     params["framework"] = "pytorch"
     params["num_concepts"] = int(meta_model.num_concepts)

@@ -38,13 +38,14 @@ import torch
 from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
+from mermaidseg.config import RunConfig
 from mermaidseg.data.config import DataSection, DatasetEntry, Split, SplitSelection
 from mermaidseg.data.factory import build_datasets
 from mermaidseg.dataset_reconciliation.concept_source_mask import attach_source_rows
 from mermaidseg.evaluation.reporting import write_json
 from mermaidseg.export import LABEL_SPACE_DIR, require_label_space
 from mermaidseg.inference.bundle import ModelBundle
-from mermaidseg.io import REPO_ROOT, ConfigDict
+from mermaidseg.io import REPO_ROOT
 from mermaidseg.model.data_parallel import build_step
 from mermaidseg.model.distributed import components_to_floats
 from mermaidseg.model.loss import build_loss
@@ -99,13 +100,10 @@ def split_blocks_only(section: DataSection, split: Split) -> DataSection:
     return section.model_copy(update={"datasets": datasets})
 
 
-def _bundle_config(bundle: ModelBundle) -> ConfigDict:
-    """Run config: the model and training sections of ``bundle``, at the bundle's input size."""
-    run = ConfigDict(bundle.config)
-    cfg = ConfigDict()
-    cfg.model = run.model.copy()
+def _bundle_config(bundle: ModelBundle) -> RunConfig:
+    """The run config of ``bundle``, at the bundle's input size."""
+    cfg = RunConfig.model_validate(bundle.config)
     cfg.model.input_size = list(bundle.input_size)
-    cfg.training = run.training.copy()
     return cfg
 
 
@@ -183,7 +181,6 @@ def evaluate_val_loss(
         device=device,
         label_space_dir=label_space_dir,
     )
-    cfg.training.loss.binary_concept_names = schema.binary_names()
 
     source_mask = None
     if apply_source_mask:
@@ -213,7 +210,11 @@ def evaluate_val_loss(
     # Scoring builds no taxonomic term.
     step = build_step(
         model,
-        build_loss(cfg.training.loss, registry.concept_value2id),
+        build_loss(
+            cfg.training.loss,
+            registry.concept_value2id,
+            binary_concept_names=schema.binary_names(),
+        ),
         None,
         registry.source_to_target,
         registry.source_to_concepts,

@@ -15,6 +15,7 @@ import pytest
 import torch
 import yaml
 
+from mermaidseg.config import RunConfig
 from mermaidseg.data.config import DataSection, SplitSelection
 from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1, meta_path
 from mermaidseg.dataset_reconciliation.label_space import META_YAML
@@ -23,6 +24,7 @@ from mermaidseg.evaluation.run import EvalOptions, run_evaluations
 from mermaidseg.export import LABEL_SPACE_FILES
 from mermaidseg.inference.bundle import MODEL_JSON, load_bundle
 from mermaidseg.io import REPO_ROOT
+from tests.conftest import cbm_test_config
 from tests.mermaidseg.conftest import deployable_lineage, export_ckpt, repo_with_origin
 from tests.mermaidseg.evaluation.conftest import EvalCache, write_eval_cache
 from tests.mermaidseg.inference import _tiny
@@ -576,13 +578,19 @@ def _label_space_with_removal_sha1(root: Path, sha1: str | None) -> SimpleNamesp
     return SimpleNamespace(path=root, metadata={"label_space": listing})
 
 
+def _run_config(concept_removal: str) -> RunConfig:
+    cfg = cbm_test_config()
+    cfg.training.concept_removal = concept_removal
+    return cfg
+
+
 def test_run_removed_concepts_returns_channels_when_sha1_matches(tmp_path: Path) -> None:
     removal = tmp_path / "removal.csv"
     removal.write_text("concept\nremoved__a\nremoved__b\n")
     meta_path(removal).write_text("{}\n")
     bundle = _label_space_with_removal_sha1(tmp_path, file_sha1(removal))
 
-    names = run.run_removed_concepts({"training": {"concept_removal": str(removal)}}, bundle)  # type: ignore[arg-type]
+    names = run.run_removed_concepts(_run_config(str(removal)), bundle)  # type: ignore[arg-type]
 
     assert names == ["removed__a", "removed__b"]
 
@@ -593,11 +601,11 @@ def test_run_removed_concepts_raises_when_list_is_gone_but_meta_records_one(
     bundle = _label_space_with_removal_sha1(tmp_path, "abc123")
 
     with pytest.raises(ValueError, match="concept_removal_sha1"):
-        run.run_removed_concepts({"training": {"concept_removal": None}}, bundle)  # type: ignore[arg-type]
+        run.run_removed_concepts(_run_config(""), bundle)  # type: ignore[arg-type]
 
 
 def test_run_removed_concepts_refuses_a_bundle_without_a_label_space(tmp_path: Path) -> None:
     bundle = SimpleNamespace(path=tmp_path, metadata={})
 
     with pytest.raises(ValueError, match="exported before label spaces existed"):
-        run.run_removed_concepts({"training": {"concept_removal": None}}, bundle)  # type: ignore[arg-type]
+        run.run_removed_concepts(_run_config(""), bundle)  # type: ignore[arg-type]

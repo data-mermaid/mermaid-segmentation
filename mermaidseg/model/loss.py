@@ -1,12 +1,11 @@
 """Classification and concept-bottleneck losses."""
 
-from collections.abc import Iterator, Mapping
-from typing import Any
+from collections.abc import Iterator
 
 import torch
 import torch.nn.functional as F
 
-from mermaidseg.config import lookup_class
+from mermaidseg.config import LossConfig, lookup_class
 from mermaidseg.dataset_reconciliation.concept_ranks import (
     TAXONOMIC_CONCEPTS,
     binary_offset,
@@ -230,20 +229,22 @@ LOSS_CLASSES: dict[str, type[ConceptBottleneckLoss]] = {
 
 
 def build_loss(
-    loss_cfg: Mapping[str, Any], concept_value2id: dict[str, dict[str, list[int]]]
+    loss_cfg: LossConfig,
+    concept_value2id: dict[str, dict[str, list[int]]],
+    *,
+    binary_concept_names: list[str] | None = None,
 ) -> ConceptBottleneckLoss:
     """The loss that ``training.loss`` names, over the run's concept layout.
 
     Args:
         loss_cfg: The ``training.loss`` section: ``type`` plus the loss class's keyword
-            arguments. It is not modified.
-        concept_value2id: Concept name to value-to-id mapping, used unless ``loss_cfg``
-            sets its own.
+            arguments.
+        concept_value2id: Concept name to value-to-id mapping.
+        binary_concept_names: Names of the binary channels, for per-channel loss components.
 
     Raises:
         ValueError: If ``type`` is not a key of ``LOSS_CLASSES``.
     """
-    loss_kwargs = dict(loss_cfg)
-    loss_cls = lookup_class(LOSS_CLASSES, "loss", loss_kwargs.pop("type"))
-    loss_kwargs.setdefault("concept_value2id", concept_value2id)
-    return loss_cls(**loss_kwargs)
+    loss_kwargs = loss_cfg.model_dump(exclude={"type"})
+    loss_cls = lookup_class(LOSS_CLASSES, "loss", loss_cfg.type)
+    return loss_cls(concept_value2id, binary_concept_names=binary_concept_names, **loss_kwargs)

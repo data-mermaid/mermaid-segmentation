@@ -86,8 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data-config", type=Path, required=True, help="YAML file with a data: section")
     p.add_argument("--cache-dir", type=Path, required=True, help="directory the versions are in")
     args = p.parse_args(argv)
-    data_cfg = load_section(args.data_config, "data")
-    section = DataSection.model_validate(data_cfg)
+    section = load_section(args.data_config, "data")
     results = check_cache(section, args.cache_dir)
     for line, _ in results:
         print(line)

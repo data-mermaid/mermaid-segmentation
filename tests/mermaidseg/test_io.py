@@ -13,7 +13,6 @@ import pytest
 from mermaidseg.inference.preprocess import IMAGENET_MEAN, IMAGENET_STD
 from mermaidseg.io import (
     REPO_ROOT,
-    ConfigDict,
     apply_resolution,
     build_train_parser,
     check_train_args,
@@ -30,7 +29,7 @@ _SCALARS = (str, int, float, bool, type(None), datetime.date)
 
 
 def _non_plain_nodes(value: Any, path: str = "") -> list[str]:
-    """Paths of nodes that are neither a dict (``ConfigDict`` included), a list nor a YAML scalar."""
+    """Paths of nodes that are neither a dict, a list nor a YAML scalar."""
     if isinstance(value, dict):
         return [bad for k, v in value.items() for bad in _non_plain_nodes(v, f"{path}/{k}")]
     if isinstance(value, list):
@@ -38,18 +37,23 @@ def _non_plain_nodes(value: Any, path: str = "") -> list[str]:
     return [] if isinstance(value, _SCALARS) else [f"{path}: {type(value).__name__}"]
 
 
+_PATHS = {
+    "data": str(_CONFIGS / "data_config.yaml"),
+    "model": str(_CONFIGS / "model_config_cbm_dpt_lora_vitl.yaml"),
+    "training": str(_CONFIGS / "training_config_cbm_final.yaml"),
+    "logger": str(_CONFIGS / "logger_config.yaml"),
+}
+
+
 def test_setup_config_output_is_plain_yaml_data():
-    paths = {
-        "data": str(_CONFIGS / "data_config.yaml"),
-        "model": str(_CONFIGS / "model_config_cbm_dpt_lora_vitl.yaml"),
-        "training": str(_CONFIGS / "training_config_cbm_final.yaml"),
-        "logger": str(_CONFIGS / "logger_config.yaml"),
-    }
-    cfg = setup_config(paths, resolution=64)
-    assert _non_plain_nodes(cfg) == []
-    train = cfg["data"]["datasets"]["coralnet"]["train"]["transform"]
-    assert train["RandomResizedCrop"]["size"] == [64, 64]
-    assert cfg["model"]["input_size"] == [64, 64]
+    plain = setup_config(_PATHS, resolution=64).to_dict()
+    assert _non_plain_nodes(plain) == []
+    datasets = plain["data"]["datasets"]
+    # The default transform fills coralnet's train block; coralscapes_v2 sets its own.
+    for name in ("coralnet", "coralscapes_v2"):
+        assert datasets[name]["train"]["transform"]["RandomResizedCrop"]["size"] == [64, 64]
+    assert plain["data"]["default"]["train"]["transform"]["RandomResizedCrop"]["size"] == [64, 64]
+    assert plain["model"]["input_size"] == [64, 64]
 
 
 def test_train_transform_ends_in_imagenet_normalize():
@@ -94,49 +98,6 @@ def test_relative_path_resolves_to_the_repo_not_the_current_directory(monkeypatc
     assert resolve_repo_path("configs/class_to_concepts.csv") == (
         REPO_ROOT / "configs" / "class_to_concepts.csv"
     )
-
-
-# ---------- ConfigDict ----------
-
-
-@pytest.mark.parametrize(
-    "update",
-    [
-        lambda cfg: cfg.update({"a": {"y": 3, "z": 4}}),
-        lambda cfg: cfg.update(a={"y": 3, "z": 4}),
-    ],
-    ids=["mapping", "keywords"],
-)
-def test_update_merges_nested_mappings_instead_of_replacing_them(update):
-    cfg = ConfigDict({"a": {"x": 1, "y": 2}, "b": 1})
-    update(cfg)
-    assert cfg == {"a": {"x": 1, "y": 3, "z": 4}, "b": 1}
-    assert isinstance(cfg["a"], ConfigDict)
-
-
-def test_update_replaces_a_mapping_by_a_scalar_and_a_scalar_by_a_mapping():
-    cfg = ConfigDict({"a": {"x": 1}, "b": 1})
-    cfg.update({"a": None, "b": {"y": 2}})
-    assert cfg == {"a": None, "b": {"y": 2}}
-    assert isinstance(cfg["b"], ConfigDict)
-
-
-def test_copy_is_deep():
-    cfg = ConfigDict({"a": {"b": [1]}})
-    clone = cfg.copy()
-    clone.a.b.append(2)
-    clone.a.c = 3
-    assert cfg == {"a": {"b": [1]}}
-    assert isinstance(clone, ConfigDict)
-    assert isinstance(clone.a, ConfigDict)
-
-
-def test_a_missing_attribute_raises_attribute_error_not_key_error():
-    cfg = ConfigDict({"present": 1})
-    with pytest.raises(AttributeError, match="absent"):
-        cfg.absent  # noqa: B018
-    assert not hasattr(cfg, "absent")
-    assert getattr(cfg, "absent", "fallback") == "fallback"
 
 
 # ---------- build_train_parser / check_train_args ----------
@@ -207,14 +168,15 @@ def _overrides(**given: Any) -> argparse.Namespace:
     return argparse.Namespace(**{"run_name": None, "batch_size": None, **given})
 
 
-def test_batch_size_flag_overrides_the_training_batch_size_and_keeps_its_siblings():
-    cfg = ConfigDict({"run_name": "keep", "training": {"batch_size": 2, "epochs": 5}})
-    args = _overrides(batch_size=8)
-    update_config_with_args(cfg, args)
-    assert cfg == {"run_name": "keep", "training": {"batch_size": 8, "epochs": 5}}
+def test_flags_override_the_run_name_and_the_training_batch_size():
+    cfg = setup_config(_PATHS)
+    update_config_with_args(cfg, _overrides(run_name="named", batch_size=8))
+    assert (cfg.run_name, cfg.training.batch_size) == ("named", 8)
 
 
 def test_flags_that_are_not_given_leave_the_config_untouched():
-    cfg = ConfigDict({"run_name": "keep", "training": {"batch_size": 2}})
+    cfg = setup_config(_PATHS)
+    cfg.run_name = "keep"
+    before = cfg.to_dict()
     update_config_with_args(cfg, _overrides())
-    assert cfg == {"run_name": "keep", "training": {"batch_size": 2}}
+    assert cfg.to_dict() == before
