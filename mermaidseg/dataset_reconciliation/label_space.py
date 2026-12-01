@@ -288,7 +288,7 @@ def resolve_label_space(
         The label space, with an empty ``meta``.
 
     Raises:
-        ValueError: ``tables`` is empty, ``class_subset`` is unset or empty, or a train group is
+        ValueError: ``tables`` is empty, ``class_subset`` is empty, or a train group is
             not in its dataset.
     """
     if not tables:
