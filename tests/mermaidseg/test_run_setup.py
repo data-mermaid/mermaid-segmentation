@@ -14,6 +14,7 @@ from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1, meta_path
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.label_space import META_YAML
 from mermaidseg.run_setup import (
+    build_meta_model,
     build_registry,
     concept_removal_list,
     load_run_concept_source_mask,
@@ -43,6 +44,13 @@ def test_resolved_config_yaml_holds_the_overridden_values_in_section_order(tmp_p
     assert written["training"]["grad_accum_steps"] == 4
     assert written["training"]["concept_mapping_path"] == "/abs/map.csv"
     assert written["model"]["input_size"] == [56, 56]
+
+
+def test_build_meta_model_without_a_run_name_raises():
+    cfg = cbm_test_config()
+    assert cfg.run_name is None
+    with pytest.raises(ValueError, match="run_name is unset"):
+        build_meta_model(cfg, SimpleNamespace(), "cpu")  # type: ignore[arg-type]
 
 
 def test_concept_removal_list_is_empty_without_a_removal_file():

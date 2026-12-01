@@ -79,6 +79,18 @@ def test_unknown_name_raises(tmp_path: Path, section: str, keys: tuple[str, ...]
         setup_config(paths)
 
 
+@pytest.mark.parametrize(
+    "missing", [["data"], ["model", "logger"], ["data", "model", "training", "logger"]]
+)
+def test_setup_config_without_a_section_path_raises_naming_the_missing_sections(
+    missing: list[str],
+):
+    paths = {k: v for k, v in _committed_paths().items() if k not in missing}
+    with pytest.raises(ValueError, match="missing") as excinfo:
+        setup_config(paths)
+    assert all(name in str(excinfo.value) for name in missing)
+
+
 @pytest.mark.parametrize("steps", [0, -1])
 def test_a_non_positive_checkpoint_interval_raises_naming_the_file(tmp_path: Path, steps: int):
     paths = _mutated(tmp_path, "training", _set("checkpoint_every_steps", value=steps))

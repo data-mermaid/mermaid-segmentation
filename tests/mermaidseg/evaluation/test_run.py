@@ -402,6 +402,7 @@ def test_val_loss_on_val_scores_the_data_section_with_the_max_images_option(
 
     kwargs = calls.one("val_loss")
     assert kwargs["section"] == cache.section
+    assert kwargs["run_config"] == RunConfig.model_validate(kwargs["bundle"].config)
     assert kwargs["split"] == "val"
     assert kwargs["cache_dir"] == cache.cache_dir
     assert kwargs["image_ids"] is None

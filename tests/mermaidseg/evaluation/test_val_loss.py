@@ -12,13 +12,12 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from mermaidseg.config import RunConfig
+from mermaidseg.config import RunConfig, TrainingConfig
 from mermaidseg.data.config import DataSection, SplitSelection
 from mermaidseg.dataset_reconciliation.label_space import LABEL_SPACE_FILES
 from mermaidseg.evaluation import val_loss
 from mermaidseg.evaluation.val_loss import (
     _Accumulator,
-    _bundle_config,
     evaluate_val_loss,
     split_blocks_only,
 )
@@ -43,21 +42,6 @@ def test_accumulator_averages_each_key_over_the_batches_it_appears_in():
     second.add({"loss": 5.0, "multi_hot/bleached": 0.4})
     first.merge(second)
     assert first.means() == pytest.approx({"loss": 3.0, "multi_hot/bleached": 0.3})
-
-
-def test_bundle_config_is_the_bundles_run_config_at_the_bundles_input_size():
-    trained = cbm_test_config()
-    trained.run_name = "trained"
-    run = trained.to_dict()
-    bundle = SimpleNamespace(config=run, input_size=(32, 64))
-
-    cfg = _bundle_config(bundle)  # type: ignore[arg-type]
-
-    assert cfg.model.input_size == [32, 64]
-    assert cfg.model_copy(update={"model": trained.model}) == trained
-    cfg.training.loss.lambda_weight = 9.0
-    assert run["training"]["loss"]["lambda_weight"] == 1.0
-    assert run["model"]["input_size"] == list(IMAGE_SIZE)
 
 
 def _split_section() -> DataSection:
@@ -181,16 +165,16 @@ class _Harness:
             self.loss_args = (loss_cfg, concept_value2id, binary_concept_names)
             return self.loss
 
-        monkeypatch.setattr(val_loss, "_bundle_config", lambda *_a: self.cfg)
-
         def build_datasets(section, cache_dir, **kwargs):
             self.build_args = {"cache_dir": cache_dir, **kwargs}
             return self.datasets
 
         monkeypatch.setattr(val_loss, "build_datasets", build_datasets)
         self.registry_kwargs: dict = {}
+        self.scored_training: TrainingConfig | None = None
 
-        def build_registry(*_a, **kwargs):
+        def build_registry(_datasets, training, **kwargs):
+            self.scored_training = training
             self.registry_kwargs = kwargs
             return registry, schema
 
@@ -216,6 +200,7 @@ class _Harness:
             cache_dir=kwargs.pop("cache_dir", "/cache"),
             output_dir=tmp_path,
             device=torch.device("cpu"),
+            run_config=self.cfg,
             batch_size=1,
             num_workers=0,
             **kwargs,
@@ -294,14 +279,14 @@ def test_val_loss_overrides_the_run_config_for_scoring(tmp_path, monkeypatch):
         per_image_loss_weight=0.75,
         seed=5,
     )
-    cfg = harness.cfg
-    assert cfg.run_name == "scored"
-    assert cfg.training.distributed is False
-    assert (cfg.training.loss.per_pixel_loss_weight, cfg.training.loss.per_image_loss_weight) == (
+    training = harness.scored_training
+    assert training.distributed is False
+    assert (training.loss.per_pixel_loss_weight, training.loss.per_image_loss_weight) == (
         0.25,
         0.75,
     )
-    assert harness.loss_args == (cfg.training.loss, {"bleached": {"not_given": 0}}, ["bleached"])
+    assert harness.loss_args == (training.loss, {"bleached": {"not_given": 0}}, ["bleached"])
+    assert harness.build_args["input_size"] == [8, 8]
     assert harness.build_args["cache_dir"] == Path("/the/cache")
     assert harness.build_args["image_ids"] == {("ds", "val"): ["i1"]}
     assert result["settings"] == {
@@ -315,6 +300,19 @@ def test_val_loss_overrides_the_run_config_for_scoring(tmp_path, monkeypatch):
         "concept_source_mask": None,
     }
     assert (tmp_path / "scored" / "metrics.json").is_file()
+
+
+def test_val_loss_leaves_the_callers_run_config_untouched_and_scores_at_the_bundles_input_size(
+    tmp_path, monkeypatch
+):
+    harness = _Harness(monkeypatch, {("ds", "val"): _images(1.0)})
+    harness.cfg.model.input_size = [32, 64]
+    before = harness.cfg.model_copy(deep=True)
+
+    harness.run(tmp_path, per_pixel_loss_weight=0.25)
+
+    assert harness.cfg == before
+    assert harness.build_args["input_size"] == [8, 8]
 
 
 def test_val_loss_reads_the_label_space_of_the_bundle_not_the_repo_path_of_its_config(
@@ -398,7 +396,6 @@ def _run_real_val_loss(monkeypatch, tmp_path, schema, model, dataset, **kwargs):
         loss.forward = record  # type: ignore[method-assign]
         return loss
 
-    monkeypatch.setattr(val_loss, "_bundle_config", lambda *_a: cfg)
     monkeypatch.setattr(val_loss, "build_datasets", lambda *_a, **_k: {("ds", "val"): dataset})
     monkeypatch.setattr(val_loss, "build_registry", lambda *_a, **_k: (registry, schema))
     monkeypatch.setattr(val_loss, "build_loss", recording_build_loss)
@@ -418,6 +415,7 @@ def _run_real_val_loss(monkeypatch, tmp_path, schema, model, dataset, **kwargs):
         cache_dir="/cache",
         output_dir=tmp_path,
         device=torch.device("cpu"),
+        run_config=cfg,
         batch_size=2,
         num_workers=0,
         **kwargs,

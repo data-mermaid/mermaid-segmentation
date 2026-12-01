@@ -19,13 +19,19 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from mermaidseg.config import (
     REPO_ROOT,
+    LoaderConfig,
     LoggerConfig,
+    LossConfig,
     ModelConfig,
+    OptimizerConfig,
     RunConfig,
+    SchedulerConfig,
+    TaxonomicLossConfig,
     TrainingConfig,
 )
+from mermaidseg.data.config import DataSection
 from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
-from mermaidseg.io import load_section, setup_config
+from mermaidseg.io import load_section
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -115,53 +121,100 @@ def make_config():
     return _factory
 
 
-def cbm_test_config() -> RunConfig:
-    """The committed config with a tiny concept-bottleneck model and every training key MetaModel reads.
+def _tiny_training_config() -> TrainingConfig:
+    """A training section with every key MetaModel reads and no committed pin.
 
     LoRA and other parameters get distinct learning rates, the schedule keeps them constant (no
     warmup, LinearLR factors of 1), and the taxonomic term is off.
     """
-    cfg = setup_config(COMMITTED_CONFIG_PATHS)
-    cfg.model = ModelConfig(
-        name="ConceptBottleneckDPTLoRADINOv3",
-        encoder_name="facebook/dinov3-vits16-pretrain-lvd1689m",
-        input_size=list(IMAGE_SIZE),
-        concept_feature_dim=8,
-        out_indices=None,
-        neck_hidden_sizes=[8, 8, 8, 8],
-        fusion_hidden_size=8,
-        reassemble_factors=[4, 2, 1, 0.5],
-        lora_r=2,
-        lora_alpha=4,
-        lora_dropout=0.0,
-        lora_target_modules=["q_proj"],
-        lora_bias="none",
-    )
-    cfg.training = training_config(
+    return TrainingConfig(
         detach_concepts=True,
-        distributed=False,
-        world_size=1,
+        concept_mapping_path="configs/class_to_concepts.csv",
+        concept_removal="",
+        concept_source_mask="",
+        loss=LossConfig(
+            type="ConceptBottleneckLoss",
+            lambda_weight=1.0,
+            ignore_index=0,
+            per_pixel_loss_weight=0.0,
+            per_image_loss_weight=1.0,
+        ),
+        taxonomic_loss=TaxonomicLossConfig(
+            ambiguity_policy="permissive", kl_weight=0.0, kl_stop_grad_coarse=True
+        ),
         epochs=1,
-        batch_size=2,
-        stall_dump_sec=180,
         max_grad_norm=1.0,
+        optimizer=OptimizerConfig(type="AdamW", weight_decay=0.0, lora_lr=1e-5, dpt_lr=5e-5),
+        scheduler=SchedulerConfig(
+            type="LinearLR",
+            start_factor=1.0,
+            end_factor=1.0,
+            total_iters=1,
+            step_every="iteration",
+            warmup_iters=0,
+            warmup_start_factor=1.0,
+        ),
         mixed_precision=False,
+        mixed_precision_dtype="bfloat16",
+        iterations_per_val_epoch=1,
+        iterations_per_train_epoch=1,
+        batch_size=2,
+        seed=0,
+        loader=LoaderConfig(prefetch_factor=2, val_prefetch_factor=2),
+        stall_dump_sec=180,
+        world_size=1,
         grad_accum_steps=1,
         train_metrics_every=1,
-        iterations_per_train_epoch=1,
-        iterations_per_val_epoch=1,
-        optimizer={"weight_decay": 0.0, "lora_lr": 1e-5, "dpt_lr": 5e-5},
-        scheduler={
-            "start_factor": 1.0,
-            "end_factor": 1.0,
-            "total_iters": 1,
-            "warmup_iters": 0,
-            "warmup_start_factor": 1.0,
-        },
-        loss={"lambda_weight": 1.0, "per_pixel_loss_weight": 0.0, "per_image_loss_weight": 1.0},
-        taxonomic_loss={"kl_weight": 0.0},
+        checkpoint_every_steps=1,
+        class_subset=[],
+        padding=0,
+        label_roll_up=False,
+        label_space="",
+        distributed=False,
     )
-    return cfg
+
+
+def cbm_test_config() -> RunConfig:
+    """A tiny concept-bottleneck run config: a small model, a one-dataset data section."""
+    return RunConfig(
+        data=DataSection.model_validate(
+            {
+                "taxonomy": {"version": "20261121-ab12cd3", "manifest_sha256": "c" * 64},
+                "datasets": {
+                    "ds": {
+                        "version": "v",
+                        "manifest_sha256": "x" * 64,
+                        "train": {"groups": "all"},
+                        "val": {"groups": "all"},
+                    }
+                },
+            }
+        ),
+        model=ModelConfig(
+            name="ConceptBottleneckDPTLoRADINOv3",
+            encoder_name="facebook/dinov3-vits16-pretrain-lvd1689m",
+            input_size=list(IMAGE_SIZE),
+            concept_feature_dim=8,
+            out_indices=None,
+            neck_hidden_sizes=[8, 8, 8, 8],
+            fusion_hidden_size=8,
+            reassemble_factors=[4, 2, 1, 0.5],
+            lora_r=2,
+            lora_alpha=4,
+            lora_dropout=0.0,
+            lora_target_modules=["q_proj"],
+            lora_bias="none",
+        ),
+        training=_tiny_training_config(),
+        logger=LoggerConfig.model_validate(
+            {
+                "tracker": "wandb",
+                "wandb_project": "mermaidseg",
+                "wandb_entity": None,
+                "train_log_interval": 1,
+            }
+        ),
+    )
 
 
 @pytest.fixture()

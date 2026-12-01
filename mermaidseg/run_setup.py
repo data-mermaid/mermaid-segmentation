@@ -203,8 +203,12 @@ def build_meta_model(
     """MetaModel for ``cfg`` (run name, model and training sections) over ``registry``.
 
     A prebuilt ``model`` is used as is; otherwise the model is built from ``cfg.model``.
+
+    Raises:
+        ValueError: ``cfg.run_name`` is unset.
     """
-    assert cfg.run_name is not None  # build_train_parser defaults --run-name
+    if cfg.run_name is None:
+        raise ValueError("run_name is unset; pass --run-name")
     return MetaModel(
         run_name=cfg.run_name,
         num_classes=registry.num_target_classes,

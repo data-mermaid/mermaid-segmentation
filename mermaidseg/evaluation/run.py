@@ -306,6 +306,7 @@ def _run_val_loss(ctx: EvalContext) -> dict[str, dict]:
         cache_dir=ctx.cache_dir,
         output_dir=ctx.output_dir,
         device=ctx.predictor.device,
+        run_config=ctx.run_config,
         batch_size=options.batch_size,
         num_workers=options.num_workers,
         amp_dtype=ctx.predictor.amp_dtype,

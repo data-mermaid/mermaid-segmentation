@@ -100,13 +100,6 @@ def split_blocks_only(section: DataSection, split: Split) -> DataSection:
     return section.model_copy(update={"datasets": datasets})
 
 
-def _bundle_config(bundle: ModelBundle) -> RunConfig:
-    """The run config of ``bundle``, at the bundle's input size."""
-    cfg = RunConfig.model_validate(bundle.config)
-    cfg.model.input_size = list(bundle.input_size)
-    return cfg
-
-
 def require_bundle_label_space(bundle: ModelBundle) -> Path:
     """The verified ``label_space/`` directory of ``bundle``.
 
@@ -133,6 +126,7 @@ def evaluate_val_loss(
     cache_dir: str | Path,
     output_dir: str | Path,
     device: torch.device,
+    run_config: RunConfig,
     batch_size: int = 8,
     num_workers: int = 8,
     amp_dtype: torch.dtype | None = None,
@@ -150,6 +144,8 @@ def evaluate_val_loss(
     block's groups (:func:`split_blocks_only`). ``cache_dir`` is the directory
     ``scripts/sync_data.py`` synced ``section`` into, and ``image_ids`` keeps, per
     ``(dataset, "val")``, only those images (see :func:`mermaidseg.data.factory.build_datasets`).
+    ``run_config`` is the bundle's validated run config; it is scored from a copy at the bundle's
+    input size and is left unchanged.
 
     Raises:
         ValueError: No dataset of ``section`` has a ``split`` block; ``bundle`` has no
@@ -158,7 +154,8 @@ def evaluate_val_loss(
     """
     t0 = time.time()
     label_space_dir = require_bundle_label_space(bundle)
-    cfg = _bundle_config(bundle)
+    cfg = run_config.model_copy(deep=True)
+    cfg.model.input_size = list(bundle.input_size)
     resolution = bundle.input_size[0]
     cfg.run_name = name
     cfg.training.distributed = False

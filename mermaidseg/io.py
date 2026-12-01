@@ -250,8 +250,13 @@ def setup_config(
     which sizes the val/test resize (:func:`build_eval_transform`).
 
     Raises:
-        ValueError: If a file is unwrapped or does not match its schema.
+        ValueError: If a section's path is missing from ``config_path_dict``, or a file is
+            unwrapped or does not match its schema.
     """
+    sections = ("data", "model", "training", "logger")
+    missing = [name for name in sections if name not in config_path_dict]
+    if missing:
+        raise ValueError(f"config paths are missing the sections: {', '.join(missing)}")
     data = load_section(config_path_dict["data"], "data")
     model = load_section(config_path_dict["model"], "model")
     if resolution is not None:

@@ -411,7 +411,8 @@ def run(args: argparse.Namespace) -> None:
     print0(dist_ctx, f"train batches: {len(train_loader)}   val batches: {len(val_loader)}")
     concept_id2name = schema.channel_id2name()
     run_name = cfg.run_name
-    assert run_name is not None  # build_train_parser defaults --run-name
+    if run_name is None:
+        raise ValueError("run_name is unset; pass --run-name")
     run_dir = checkpoint_dir(args.output_dir, run_name)
     label_space_sha256: dict[str, str] = {}
     label_space_files = _label_space_files(resolve_repo_path(cfg.training.label_space))
