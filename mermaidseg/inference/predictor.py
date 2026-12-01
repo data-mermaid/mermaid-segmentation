@@ -9,9 +9,9 @@ Wraps a loaded concept-bottleneck model with:
   of the input-resolution map followed by indexing, without materialising the full-resolution
   map).
 
-``class_probabilities`` and ``class_predictions`` are the postprocessing that in-training
-validation and inference share. This module imports only torch, numpy and the preprocess module
-so serving can load it.
+``class_probabilities`` is the softmax postprocessing that serving applies to class logits.
+This module imports only torch, numpy and the preprocess module at runtime, so serving can load
+it. ``mermaidseg.model.models`` is imported for type checking only.
 """
 
 from __future__ import annotations
@@ -34,11 +34,6 @@ if TYPE_CHECKING:
 def class_probabilities(logits: torch.Tensor) -> torch.Tensor:
     """Softmax of ``(B, C, h, w)`` class logits over the class dimension, in float32."""
     return torch.softmax(logits.float(), dim=1)
-
-
-def class_predictions(logits: torch.Tensor) -> torch.Tensor:
-    """Argmax of ``(B, C, h, w)`` class logits over the class dimension: ``(B, h, w)`` ids."""
-    return logits.argmax(dim=1)
 
 
 class CBMPredictor:

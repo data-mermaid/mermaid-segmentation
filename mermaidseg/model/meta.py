@@ -17,7 +17,7 @@ from torch.utils.data.dataloader import _BaseDataLoaderIter
 from tqdm import tqdm
 
 from mermaidseg.config import lookup_class
-from mermaidseg.inference.predictor import class_predictions
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptLayout
 from mermaidseg.io import ConfigDict
 from mermaidseg.model.data_parallel import DDPLossStep, MetricShard, ShardStep, build_step
 from mermaidseg.model.distributed import (
@@ -164,7 +164,7 @@ class MetaModel:
         source_to_target_lookup: 1-D long tensor of shape ``(N+1,)``
             mapping global source IDs to target label IDs.
         source_to_concepts_lookup: Float tensor of shape ``(N+1, C)``.
-        concept_value2id: Maps concept names and values to IDs.
+        concept_layout: Rank slices and binary tail of the concept channels.
         warmup_iters_completed: Warmup steps run so far; a checkpoint saves and restores it.
         resuming_within_epoch: True after loading a mid-epoch step checkpoint.
     """
@@ -179,10 +179,9 @@ class MetaModel:
     loss: torch.nn.Module
     optimizer: torch.optim.Optimizer
     scheduler: torch.optim.lr_scheduler.LRScheduler
-    num_concepts: int
     source_to_target_lookup: torch.Tensor
     source_to_concepts_lookup: torch.Tensor
-    concept_value2id: dict[str, dict[str, list[int]]]
+    concept_layout: ConceptLayout
     warmup_iters_completed: int
     resuming_within_epoch: bool
 
@@ -190,14 +189,13 @@ class MetaModel:
         self,
         run_name: str,
         num_classes: int,
-        num_concepts: int,
         *,
         model_kwargs: ConfigDict,
         training_kwargs: ConfigDict,
         device: str | torch.device,
         source_to_target_lookup: torch.Tensor,
         source_to_concepts_lookup: torch.Tensor,
-        concept_value2id: dict[str, dict[str, list[int]]],
+        concept_layout: ConceptLayout,
         model: torch.nn.Module | None = None,
     ):
         """Build the model, loss, optimizer, scheduler, and label lookups.
@@ -205,18 +203,16 @@ class MetaModel:
         Args:
             run_name: Identifier for the current run/experiment.
             num_classes: Number of segmentation output (target) classes.
-            num_concepts: Number of concept channels.
             model_kwargs: Model-specific config passed to the architecture.
             training_kwargs: Training hyperparameters.
             device: Device the model and tensors live on.
             source_to_target_lookup: Source-to-target label lookup.
             source_to_concepts_lookup: Source-to-concept lookup.
-            concept_value2id: Maps concept names and values to IDs.
+            concept_layout: Rank slices and binary tail of the concept channels.
             model: A prebuilt model to use as is; no encoder is loaded and no model is built.
         """
         self.run_name = run_name
         self.num_classes = num_classes
-        self.num_concepts = num_concepts
         self.device = device
         self.global_step = 0
         self.resuming_within_epoch = False
@@ -275,11 +271,11 @@ class MetaModel:
         self._val_loader: _BatchLoader | None = None
         self.source_to_target_lookup = source_to_target_lookup.to(device).long()
         self.source_to_concepts_lookup = source_to_concepts_lookup.to(device).float()
-        self.concept_value2id = concept_value2id
+        self.concept_layout = concept_layout
 
         model_kwargs["num_classes"] = self.num_classes
-        model_kwargs["num_concepts"] = self.num_concepts
-        model_kwargs["concept_value2id"] = self.concept_value2id
+        model_kwargs["rank_widths"] = [rank.width for rank in concept_layout.ranks]
+        model_kwargs["num_binary"] = len(concept_layout.binary_names)
         model_kwargs["detach_concepts"] = detach_concepts
         if model is not None:
             self.model = model
@@ -295,11 +291,11 @@ class MetaModel:
         self.model = self.model.to(device)
         self.detach_concepts = detach_concepts
 
-        self.loss = build_loss(training_kwargs.loss, self.concept_value2id)
+        self.loss = build_loss(training_kwargs.loss, self.concept_layout)
 
         # Taxonomic KL coherence term added to the concept loss; None when its kl_weight is
         # not positive.
-        taxonomic_loss = build_taxonomic_loss(training_kwargs, self.concept_value2id)
+        taxonomic_loss = build_taxonomic_loss(training_kwargs, self.concept_layout)
         self.taxonomic_loss = taxonomic_loss.to(device) if taxonomic_loss is not None else None
 
         optimizer_cfg = dict(training_kwargs.optimizer)
@@ -405,34 +401,32 @@ class MetaModel:
         not masked. The step is rebuilt with the new table on its next use.
         """
         if keep is not None:
-            if keep.shape[1] != self.num_concepts:
+            num_channels = self.concept_layout.num_channels
+            if keep.shape[1] != num_channels:
                 raise ValueError(
-                    f"concept source mask has {keep.shape[1]} channels, the model {self.num_concepts}"
+                    f"concept source mask has {keep.shape[1]} channels, the model {num_channels}"
                 )
             keep = keep.to(device=self.device, dtype=torch.bool)
         self.concept_source_keep = keep
 
     def _update_evaluator(
         self,
-        evaluator: Any,
+        evaluator: "Evaluator",
         outputs: torch.Tensor,
         target_labels: torch.Tensor,
         concept_outputs: torch.Tensor,
         target_concepts: torch.Tensor,
     ) -> None:
         """Update ``evaluator`` with one batch already small enough to sit on its device."""
-        device = getattr(evaluator, "device", self.device)
+        device = evaluator.device
         outputs = outputs.detach().to(device)
         target_labels = target_labels.to(device)
         concept_outputs = concept_outputs.detach().to(device)
         target_concepts = target_concepts.to(device)
 
-        preds = class_predictions(outputs) if outputs.ndim > 3 else outputs
-        for metric in evaluator.metric_dict.values():
-            metric.update(preds, target_labels)
-        evaluator.evaluate_concepts(concept_outputs, target_concepts)
+        evaluator.update(outputs, target_labels, concept_outputs, target_concepts)
 
-    def _consume_metric_shards(self, evaluator: Any) -> bool:
+    def _consume_metric_shards(self, evaluator: "Evaluator") -> bool:
         """Update metrics from one GPU shard at a time.
 
         Returns False when the last forward stored no shards. Shards are dropped
@@ -461,7 +455,7 @@ class MetaModel:
             )
         return True
 
-    def _record_batch_metrics(self, evaluator: Any | None) -> None:
+    def _record_batch_metrics(self, evaluator: "Evaluator | None") -> None:
         """Record train or val metrics from the shards the last forward stored.
 
         ``evaluator=None`` records nothing and drops the shards.
@@ -913,12 +907,7 @@ class MetaModel:
         """
         if evaluator is None:
             return {}
-        results: dict[str, float] = {}
-        for name, metric in evaluator.metric_dict.items():
-            results[name] = metric.compute().item()
-            metric.reset()
-        results.update(evaluator.compute_concept_metric_results())
-        return results
+        return evaluator.compute_and_reset()
 
     @torch.inference_mode()
     def validation_epoch(

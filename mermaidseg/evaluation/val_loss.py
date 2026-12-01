@@ -183,7 +183,7 @@ def evaluate_val_loss(
         device=device,
         label_space_dir=label_space_dir,
     )
-    cfg.training.loss.binary_concept_names = schema.binary_names()
+    cfg.training.loss.binary_concept_names = list(schema.layout.binary_names)
 
     source_mask = None
     if apply_source_mask:
@@ -213,7 +213,7 @@ def evaluate_val_loss(
     # Scoring builds no taxonomic term.
     step = build_step(
         model,
-        build_loss(cfg.training.loss, registry.concept_value2id),
+        build_loss(cfg.training.loss, registry.layout),
         None,
         registry.source_to_target,
         registry.source_to_concepts,

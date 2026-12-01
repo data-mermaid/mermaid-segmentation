@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from mermaidseg.dataset_reconciliation.concept_ranks import TAXONOMIC_CONCEPTS
+from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode, ConceptLayout
 
 #: Binary concepts reported explicitly (accuracy / precision / recall / F1) next to
 #: the macro binary scores.
@@ -182,7 +182,8 @@ class TaxonomicRankAccuracy:
 
     Concept channels use ``0=not_given, 1=inactive, 2=active``. A pixel is
     *given* at this rank if any channel in the rank slice equals 2. The GT class
-    is the channel holding the 2; the prediction is the argmax over the same
+    is the channel holding the 2 (the rule of ``model.concept_metrics.rank_targets``, kept in
+    numpy here so the accumulators stay picklable); the prediction is the argmax over the same
     channels of the model's (per-rank softmax) probabilities.
 
     Each scope has its own GT taxon x predicted taxon confusion matrix:
@@ -242,7 +243,7 @@ class TaxonomicRankAccuracy:
         for name, flags in (("live", live), ("coral", coral)):
             if flags is not None and np.asarray(flags).shape != (g.shape[0],):
                 raise ValueError(f"{name} must have shape ({g.shape[0]},), got {np.shape(flags)}")
-        active = g == 2
+        active = g == ConceptCode.TRUE
         valid = active.any(axis=1)
         if not valid.any():
             return
@@ -477,8 +478,9 @@ class BinaryConceptStats:
         if not self.channel_indices:
             return
         g = np.asarray(gt_rows)[:, self.channel_indices]
-        if np.any((g < 0) | (g > 2)):
-            bad = np.unique(g[(g < 0) | (g > 2)])
+        out_of_range = (g < ConceptCode.NOT_GIVEN) | (g > ConceptCode.TRUE)
+        if np.any(out_of_range):
+            bad = np.unique(g[out_of_range])
             raise ValueError(
                 f"binary concept ground truth must be 0 (not_given), 1 (False), or 2 (True); "
                 f"found {bad.tolist()}"
@@ -491,18 +493,18 @@ class BinaryConceptStats:
                 raise ValueError(
                     f"unannotated has {unlabeled.shape[0]} entries but there are {g.shape[0]} rows"
                 )
-            if np.any(unlabeled & (g != 0)):
+            if np.any(unlabeled & (g != ConceptCode.NOT_GIVEN)):
                 raise ValueError("unannotated rows must have concept code 0, not TRUE or FALSE")
             annotated = ~unlabeled
             self.n_unannotated += int(unlabeled.sum())
-        valid = annotated & (g > 0)
-        gt_true = g == 2
-        gt_false = g == 1
+        valid = annotated & (g != ConceptCode.NOT_GIVEN)
+        gt_true = g == ConceptCode.TRUE
+        gt_false = g == ConceptCode.FALSE
         self.tp += (valid & gt_true & p).sum(axis=0).astype(np.int64)
         self.fp += (valid & gt_false & p).sum(axis=0).astype(np.int64)
         self.fn += (valid & gt_true & ~p).sum(axis=0).astype(np.int64)
         self.tn += (valid & gt_false & ~p).sum(axis=0).astype(np.int64)
-        self.n_not_given += (annotated & (g == 0)).sum(axis=0).astype(np.int64)
+        self.n_not_given += (annotated & (g == ConceptCode.NOT_GIVEN)).sum(axis=0).astype(np.int64)
 
     def merge(self, other: BinaryConceptStats) -> None:
         """Add another accumulator's counts into this one.
@@ -606,40 +608,6 @@ def concept_block_from_binary(binary: dict, concept: str, threshold: float = 0.5
 
 
 @dataclass
-class ConceptLayout:
-    """Channel layout derived from the model's ordered concept names."""
-
-    concept_names: list[str]
-    taxo: list[tuple[str, list[int], int | None]]  # (rank, indices, none_local_index)
-    binary_names: list[str]
-    binary_indices: list[int]
-
-    @classmethod
-    def from_concept_names(cls, concept_names: list[str]) -> ConceptLayout:
-        """Group ``rank__value`` names by taxonomic rank and collect the binary concepts."""
-        taxo: list[tuple[str, list[int], int | None]] = []
-        for rank in TAXONOMIC_CONCEPTS:
-            prefix = f"{rank}__"
-            indices = [i for i, n in enumerate(concept_names) if n.startswith(prefix)]
-            if not indices:
-                continue
-            none_local = None
-            for local, gi in enumerate(indices):
-                if concept_names[gi] == f"{rank}__none":
-                    none_local = local
-                    break
-            taxo.append((rank, indices, none_local))
-        binary_indices = [i for i, n in enumerate(concept_names) if "__" not in n]
-        binary_names = [concept_names[i] for i in binary_indices]
-        return cls(
-            concept_names=list(concept_names),
-            taxo=taxo,
-            binary_names=binary_names,
-            binary_indices=binary_indices,
-        )
-
-
-@dataclass
 class MetricBundle:
     """Bundle of class + concept accumulators for one evaluation unit."""
 
@@ -653,14 +621,17 @@ class MetricBundle:
         """Build an empty bundle for a class space and a concept layout."""
         taxo = [
             TaxonomicRankAccuracy(
-                rank=rank,
-                channel_indices=idx,
-                none_local_index=none_local,
-                values=[layout.concept_names[i].split("__", 1)[1] for i in idx],
+                rank=rank.rank,
+                channel_indices=list(range(rank.start, rank.stop)),
+                none_local_index=rank.none_index,
+                values=list(rank.values),
             )
-            for rank, idx, none_local in layout.taxo
+            for rank in layout.ranks
         ]
-        binary = BinaryConceptStats(layout.binary_names, layout.binary_indices)
+        binary = BinaryConceptStats(
+            list(layout.binary_names),
+            list(range(layout.binary_offset, len(layout.channel_names))),
+        )
         return cls(
             class_confusion=ClassConfusion(num_classes, ignore_index=ignore_index),
             taxo=taxo,

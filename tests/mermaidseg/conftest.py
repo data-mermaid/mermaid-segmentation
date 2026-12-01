@@ -368,7 +368,6 @@ def cbm_schema(table_csv) -> ConceptSchema:
     return ConceptSchema.from_csv(table_csv, sources={"coralnet"})
 
 
-_SOURCE_MASK_ENC = {"not_given": 0, False: 1, True: 2}
 # Channels: one taxonomic rank (genus, 2 channels) and two binary concepts.
 SOURCE_MASK_CHANNELS = ("genus__acropora", "genus__porites", "bleached", "branching")
 _SOURCE_MASK_LABELS = {  # label -> (genus one-hot as 1/2, bleached, branching)
@@ -383,11 +382,6 @@ _SOURCE_MASK_LABELS = {  # label -> (genus one-hot as 1/2, bleached, branching)
 def source_mask_schema() -> ConceptSchema:
     return ConceptSchema(
         channel_names=SOURCE_MASK_CHANNELS,
-        concept_value2id={
-            "genus": {"not_given": 0, "acropora": 1, "porites": 2},
-            "bleached": _SOURCE_MASK_ENC,
-            "branching": _SOURCE_MASK_ENC,
-        },
         num_channels=len(SOURCE_MASK_CHANNELS),
         row_by_key={
             ("coralnet", name): np.array(row, np.float32)
@@ -415,8 +409,7 @@ def cbm_meta(make_meta_model, schema: ConceptSchema):
         cbm_mask_config(),
         run_name="cbm-mask",
         num_classes=3,
-        num_concepts=schema.num_channels,
-        concept_value2id=schema.concept_value2id,
+        concept_layout=schema.layout,
         source_to_concepts_lookup=source_lookup(schema),
     )
 

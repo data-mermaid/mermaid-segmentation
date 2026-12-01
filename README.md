@@ -119,7 +119,7 @@ The project uses two formats.
 
 ## Concept Bottleneck Models
 
-Non-taxonomic concept metrics in `mermaidseg/model/eval.py` are multiclass `Accuracy` with a hard-coded `num_classes=3` and `ignore_index=0`: class 0 is excluded from the metric, and the other two classes are the concept's two states. Taxonomic concepts use `Accuracy` with a per-concept class count derived from `concept_value2id`.
+Non-taxonomic concept metrics in `mermaidseg/model/eval.py` are multiclass `Accuracy` with a hard-coded `num_classes=3` and `ignore_index=0`: class 0 is excluded from the metric, and the other two classes are the concept's two states. Taxonomic concepts use `Accuracy` with `num_classes` set to each rank's channel count plus one; class 0 is the not-given value and is ignored. `ConceptLayout` in `mermaidseg/dataset_reconciliation/concept_ranks.py` gives those counts from the label space's ordered concept channel names, and `MetaModel` passes them to the model as `rank_widths`.
 
 ## Documentation
 

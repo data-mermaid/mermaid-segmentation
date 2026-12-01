@@ -47,9 +47,9 @@ from mermaidseg.model.distributed import (
     init_distributed_from_env,
     on_main_process,
 )
+from mermaidseg.model.epoch import run_train_val_epoch
 from mermaidseg.model.eval import Evaluator
 from mermaidseg.model.meta import MetaModel
-from mermaidseg.model.train import run_epoch
 from mermaidseg.run_setup import (
     build_meta_model,
     build_registry,
@@ -499,7 +499,7 @@ def run(args: argparse.Namespace) -> None:
     evaluator = Evaluator(
         num_classes=registry.num_target_classes,
         device=device,
-        concept_value2id=registry.concept_value2id,
+        concept_layout=registry.layout,
     )
     # -- 5. Train (run lifecycle managed by `with`) ---------------------------
     # The logger config's `tracker` key selects the backend. Under torchrun only rank 0 has a
@@ -610,7 +610,7 @@ def run(args: argparse.Namespace) -> None:
 
                 on_main_process(_write)
 
-            metrics_all[epoch] = run_epoch(
+            metrics_all[epoch] = run_train_val_epoch(
                 meta_model,
                 evaluator,
                 train_loader,
