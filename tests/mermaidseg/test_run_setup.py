@@ -20,7 +20,6 @@ from mermaidseg.io import ConfigDict
 from mermaidseg.run_setup import (
     MODEL_CHECKPOINT_KEYS,
     build_registry,
-    concept_removal_list,
     load_run_concept_source_mask,
     read_checkpoint,
     write_resolved_config,
@@ -73,11 +72,6 @@ def test_read_checkpoint_names_the_file_and_the_missing_key(tmp_path):
     torch.save({"config": {}}, path)
     with pytest.raises(RuntimeError, match="ckpt.pt.*model_state_dict"):
         read_checkpoint(path, MODEL_CHECKPOINT_KEYS)
-
-
-@pytest.mark.parametrize("path", [None])
-def test_concept_removal_list_is_empty_without_a_removal_file(path):
-    assert concept_removal_list({"concept_removal": path}) == []
 
 
 @pytest.mark.parametrize("path", [None])
