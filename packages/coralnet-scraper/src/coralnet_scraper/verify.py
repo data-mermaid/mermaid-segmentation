@@ -14,9 +14,10 @@ from typing import Any
 import pandas as pd
 
 from coralnet_scraper import s3_io
+from coralnet_scraper.models import Failure, FailureCode
+from coralnet_scraper.parsers import IMAGE_PAGE_ID
 
 _STATUS_SUFFIX = re.compile(r" - (Confirmed|Unconfirmed|Unclassified)$")
-_IMAGE_PAGE_ID = re.compile(r"/image/(\d+)/?")
 
 
 @dataclass
@@ -24,12 +25,12 @@ class Verification:
     """Result of :func:`verify_source`.
 
     Attributes:
-        failures: Codes that block the completion marker.
+        failures: Failures that block the completion marker.
         warnings: Codes recorded in the marker that do not block it.
         stats: Counts written into the marker.
     """
 
-    failures: list[str] = field(default_factory=list)
+    failures: list[Failure] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     stats: dict[str, int] = field(default_factory=dict)
 
@@ -59,18 +60,22 @@ def _listed_ids(image_list: pd.DataFrame) -> list[int]:
     return [
         int(m.group(1))
         for page in image_list["Image Page"].astype(str)
-        if (m := _IMAGE_PAGE_ID.search(page))
+        if (m := IMAGE_PAGE_ID.search(page))
     ]
 
 
-def _check_image_list(image_list: pd.DataFrame, expected_total: int) -> tuple[list[int], list[str]]:
+def _check_image_list(
+    image_list: pd.DataFrame, expected_total: int
+) -> tuple[list[int], list[Failure]]:
     """Return the listed image ids and the image-list failures."""
     ids = _listed_ids(image_list)
     failures = []
     if len(ids) != len(image_list) or len(set(ids)) != len(ids):
-        failures.append("image_list_bad_ids")
+        failures.append(Failure(FailureCode.IMAGE_LIST_BAD_IDS))
     if len(image_list) != expected_total:
-        failures.append(f"image_list_count:{len(image_list)}!={expected_total}")
+        failures.append(
+            Failure(FailureCode.IMAGE_LIST_COUNT, f"{len(image_list)}!={expected_total}")
+        )
     return ids, failures
 
 
@@ -80,14 +85,14 @@ def _bad_columns(annotations: pd.DataFrame) -> bool:
     return "Name" not in annotations.columns or junk
 
 
-def _check_annotation_names(annotations: pd.DataFrame, list_names: set[str]) -> list[str]:
+def _check_annotation_names(annotations: pd.DataFrame, list_names: set[str]) -> list[Failure]:
     """Return the failures of annotation names: null, or absent from the image list."""
     failures = []
     if annotations["Name"].isna().any():
-        failures.append("annotations_null_name")
+        failures.append(Failure(FailureCode.ANNOTATIONS_NULL_NAME))
     foreign = set(annotations["Name"].dropna().astype(str)) - list_names
     if foreign:
-        failures.append(f"annotations_name_not_in_list:{len(foreign)}")
+        failures.append(Failure(FailureCode.ANNOTATIONS_NAME_NOT_IN_LIST, str(len(foreign))))
     return failures
 
 
@@ -135,9 +140,12 @@ def verify_source(
     objects = s3_io.object_sizes(s3, bucket, base)
     ann_key = s3_io.object_key_annotation_csv(prefix, source_id)
     list_key = s3_io.object_key_image_list_csv(prefix, source_id)
-    for key, code in ((ann_key, "annotations_missing"), (list_key, "image_list_missing")):
+    for key, code in (
+        (ann_key, FailureCode.ANNOTATIONS_MISSING),
+        (list_key, FailureCode.IMAGE_LIST_MISSING),
+    ):
         if key not in objects:
-            v.failures.append(code)
+            v.failures.append(Failure(code))
     if v.failures:
         return v
 
@@ -146,25 +154,25 @@ def verify_source(
     assert image_list is not None and annotations is not None  # both listed just above
     ids, v.failures = _check_image_list(image_list, expected_total)
     if _bad_columns(annotations):
-        v.failures.append("annotations_bad_columns")
+        v.failures.append(Failure(FailureCode.ANNOTATIONS_BAD_COLUMNS))
         return v
     list_names = {strip_status(n) for n in image_list["Name"].dropna()}
     v.failures += _check_annotation_names(annotations, list_names)
     annotated = set(annotations["Name"].dropna().astype(str))
     v.warnings += _list_warnings(image_list, annotated)
 
-    image_sizes = _image_object_sizes(objects, f"{base}images/")
+    image_sizes = _image_object_sizes(objects, s3_io.images_prefix(prefix, source_id))
     absent = [i for i in ids if image_sizes.get(i, 0) <= 0]
     exempt = [i for i in absent if i in pinned and i not in image_sizes]
     missing = [i for i in absent if i not in exempt]
     if missing:
-        v.failures.append(f"image_objects_missing:{len(missing)}")
+        v.failures.append(Failure(FailureCode.IMAGE_OBJECTS_MISSING, str(len(missing))))
     orphans = set(image_sizes) - set(ids)
     if orphans:
         v.warnings.append(f"orphan_image_objects:{len(orphans)}")
 
     v.stats = {
-        "total_images": len(image_list),
+        s3_io.MARKER_TOTAL_IMAGES_KEY: len(image_list),
         "annotation_rows": len(annotations),
         "annotated_images": len(annotated),
         "image_objects": len(image_sizes),
@@ -184,7 +192,7 @@ def orphan_image_keys(s3: Any, bucket: str, prefix: str, source_id: int) -> list
     if image_list is None:
         raise FileNotFoundError(f"s3://{bucket}/{list_key}")
     listed = set(_listed_ids(image_list))
-    images_prefix = f"{s3_io.source_prefix(prefix, source_id)}images/"
+    images_prefix = s3_io.images_prefix(prefix, source_id)
     return [
         key
         for key in s3_io.object_sizes(s3, bucket, images_prefix)

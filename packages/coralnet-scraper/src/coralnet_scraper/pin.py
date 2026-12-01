@@ -10,13 +10,11 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from segdata_spec import DATASET_BUCKET
+from segdata_spec import CORALNET_RAW_DATASET, DATASET_BUCKET
 from segdata_spec.layout import cache_path, dataset_prefix
 from segdata_spec.manifest import Pin
 from segdata_spec.schema import IMAGES_TABLE
 from segdata_spec.sync import sync_tables
-
-_DATASET = "coralnet-raw"
 
 
 @dataclass(frozen=True)
@@ -71,7 +69,7 @@ def load_raw_pin(s3: Any, version: str, manifest_sha256: str, cache_dir: Path) -
     Raises:
         ValueError: If a group or image id of the version's images table is unparseable.
     """
-    pin = Pin(name=_DATASET, version=version, manifest_sha256=manifest_sha256)
+    pin = Pin(name=CORALNET_RAW_DATASET, version=version, manifest_sha256=manifest_sha256)
     sync_tables(s3, {pin.name: pin}, cache_dir, bucket=DATASET_BUCKET)
     images_key = f"{dataset_prefix(pin.name, pin.version)}{IMAGES_TABLE}"
     images = pq.read_table(

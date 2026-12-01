@@ -17,7 +17,7 @@ from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState
 
 from .conftest import jpeg_bytes
-from .hf_helpers import image_col, install_hub, mask_png
+from .hf_helpers import image_col, install_hub, mask_png, publish_taxonomy
 
 CSV = "label_id,name,mermaid_benthic_attribute\n1,Acropora (branching),acropora\n"
 CLASSES = [
@@ -53,9 +53,13 @@ def build(monkeypatch, tmp_path, shards) -> Path:
         curated_csv=("ucsd_mosaics", CSV),
         shards=shards,
     )
+    s3 = FakeS3()
+    flags, _ = publish_taxonomy(s3, tmp_path)
     stage = tmp_path / "stage"
-    args = cli.build_parser().parse_args(["build", "ucsd_mosaics", "--stage-dir", str(stage)])
-    assert args.run(args, FakeS3()) == 0
+    args = cli.build_parser().parse_args(
+        ["build", "ucsd_mosaics", "--stage-dir", str(stage), *flags]
+    )
+    assert args.run(args, s3) == 0
     (version,) = (stage / DATASET_BUCKET / "datasets" / "ucsd_mosaics").iterdir()
     return version
 
@@ -133,11 +137,13 @@ def test_dirty_git_refuses_before_any_shard_download(monkeypatch, tmp_path):
     )
     dirty = GitState(sha="abcdef1234567", dirty=True, pushed=True)
     monkeypatch.setattr("segdata_spec.git.probe_git", lambda _: dirty)
+    s3 = FakeS3()
+    flags, _ = publish_taxonomy(s3, tmp_path)
     args = cli.build_parser().parse_args(
-        ["build", "ucsd_mosaics", "--stage-dir", str(tmp_path / "stage")]
+        ["build", "ucsd_mosaics", "--stage-dir", str(tmp_path / "stage"), *flags]
     )
 
     with pytest.raises(PublishRefused, match="uncommitted"):
-        args.run(args, FakeS3())
+        args.run(args, s3)
 
     assert hub.downloaded == []

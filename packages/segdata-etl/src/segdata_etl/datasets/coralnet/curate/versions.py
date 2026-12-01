@@ -19,6 +19,7 @@ from typing import Any
 import pyarrow as pa
 
 from segdata_etl.common.cli_flags import pin_command_parts, pin_values
+from segdata_etl.common.labels import taxonomy_pin_from_args
 from segdata_etl.common.stage import stage_version
 from segdata_etl.datasets.coralnet.curate.build import curate
 from segdata_etl.label_maps.coralnet_api import (
@@ -26,18 +27,16 @@ from segdata_etl.label_maps.coralnet_api import (
     api_labels,
     fetch_coralnet_label_mappings,
 )
-from segdata_etl.splits.inputs import sync_tables
-from segdata_spec import DATASET_BUCKET
+from segdata_spec import CORALNET_RAW_DATASET, DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.manifest import ImageStore, LabelMapping, Manifest, ParentRef, Pin, SourceInfo
-from segdata_spec.read import DatasetVersion, open_taxonomy
+from segdata_spec.read import VersionTables, open_tables, open_taxonomy
 from segdata_spec.schema import DatasetTables
-from segdata_spec.taxonomy import TAXONOMY_NAME
+from segdata_spec.sync import require_published_taxonomy, sync_tables
 
 logger = logging.getLogger(__name__)
 
 DATASET = "coralnet"
-RAW_DATASET = "coralnet-raw"
 PACKAGED_CONFIG: Traversable = resources.files(__package__) / "data"
 
 
@@ -65,7 +64,7 @@ def _source(raw: Manifest) -> SourceInfo:
 
 
 def build_curated(
-    raw: DatasetVersion,
+    raw: VersionTables,
     raw_ref: ParentRef,
     mappings: CoralNetLabelMappings,
     benthic_attributes: pa.Table,
@@ -116,21 +115,17 @@ def _pin(args: argparse.Namespace, prefix: str, name: str) -> Pin:
     )
 
 
-def _taxonomy_pin(args: argparse.Namespace) -> Pin:
-    version, manifest_sha256 = pin_values(args, "taxonomy-")
-    return Pin.model_validate(
-        {"name": TAXONOMY_NAME, "version": version, "manifest_sha256": manifest_sha256}
-    )
-
-
 def _curate(args: argparse.Namespace, client: Any, bucket: str, config_dir: Path) -> CuratedVersion:
-    raw_pin = _pin(args, "raw", RAW_DATASET)
-    tax_pin = _taxonomy_pin(args)
-    synced = sync_tables(client, {RAW_DATASET: raw_pin}, args.cache_dir, bucket, tax_pin)
+    raw_pin = _pin(args, "raw", CORALNET_RAW_DATASET)
+    tax_pin = taxonomy_pin_from_args(args)
+    require_published_taxonomy(client, bucket, tax_pin)
+    sync_tables(
+        client, {CORALNET_RAW_DATASET: raw_pin}, args.cache_dir, bucket=bucket, taxonomy=tax_pin
+    )
     tax = open_taxonomy(args.cache_dir, bucket, tax_pin)
     mappings = fetch_coralnet_label_mappings()
     return build_curated(
-        synced[RAW_DATASET],
+        open_tables(args.cache_dir, bucket, raw_pin),
         _ref(raw_pin),
         mappings,
         tax.benthic_attributes,
@@ -187,6 +182,6 @@ def run(args: argparse.Namespace, *, source_client: Any) -> int:
         extra_parent_dirs=(args.cache_dir,),
         label_mapping=built.label_mapping,
         dropped=built.dropped,
-        taxonomy=_taxonomy_pin(args),
+        taxonomy=taxonomy_pin_from_args(args),
     )
     return 0

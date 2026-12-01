@@ -10,7 +10,7 @@ from conftest import Reply, ScriptedServer
 
 from coralnet_scraper import batch_download as bd
 from coralnet_scraper.http import SessionFactory
-from coralnet_scraper.models import DownloadResult
+from coralnet_scraper.models import DownloadResult, Failure, FailureCode
 
 _MARKER = "p/s{}/_complete.json"
 
@@ -60,7 +60,7 @@ def _run(fake_s3, downloader):
 def test_run_batch_download_continues_after_a_source_raises(fake_s3):
     ok = MagicMock(skipped_no_confirmed=False)
     downloader = MagicMock()
-    downloader.download_source.side_effect = [ok, ValueError("boom"), ok]
+    downloader.download_source.side_effect = [ok, RuntimeError("boom"), ok]
 
     results = _run(fake_s3, downloader)
 
@@ -68,7 +68,7 @@ def test_run_batch_download_continues_after_a_source_raises(fake_s3):
     assert results[1] is ok
     assert results[3] is ok
     assert results[2].ok is False
-    assert results[2].errors == ["ValueError"]
+    assert results[2].errors == [Failure(FailureCode.SOURCE_RAISED, "RuntimeError")]
 
 
 def test_run_batch_download_records_a_raising_skip_check(fake_s3):
@@ -87,20 +87,7 @@ def test_run_batch_download_records_a_raising_skip_check(fake_s3):
 
     assert downloader.download_source.call_count == 2
     assert results[2].ok is False
-    assert results[2].errors == ["RuntimeError"]
-
-
-_LISTING_HTML = """\
-<html><body>
-<a href="/about/">About</a>
-<a href="/source/new/">New Source</a>
-<a href="/source/invites/">Source Invites</a>
-<a href="/source/100/">Reef A</a>
-<a href="https://coralnet.ucsd.edu/source/7/">Reef B</a>
-<a href="/source/12/">Reef C</a>
-<a href="/source/12/">Reef C again</a>
-<a href="mailto:help@coralnet.org?subject=/source/55/x">Contact</a>
-</body></html>"""
+    assert results[2].errors == [Failure(FailureCode.SOURCE_RAISED, "RuntimeError")]
 
 
 def _listing_session(
@@ -111,12 +98,11 @@ def _listing_session(
     return SessionFactory(pool_size=2, requests_per_second=None).coralnet()
 
 
-def test_discover_public_source_ids_returns_sorted_unique_ids_from_source_links(
-    http_server, monkeypatch
-):
-    session = _listing_session(http_server, monkeypatch, Reply(200, _LISTING_HTML.encode()))
+def test_discover_public_source_ids_returns_the_ids_the_listing_links(http_server, monkeypatch):
+    html = b'<a href="/source/9/">A</a><a href="/source/3/">B</a>'
+    session = _listing_session(http_server, monkeypatch, Reply(200, html))
 
-    assert bd.discover_public_source_ids(session) == [7, 12, 100]
+    assert bd.discover_public_source_ids(session) == [3, 9]
 
 
 def _no_prompt() -> tuple:
@@ -204,10 +190,11 @@ class _ScriptedDownloader:
         if isinstance(outcome, Exception):
             raise outcome
         if isinstance(outcome, str):
-            return DownloadResult(ok=False, errors=[outcome])
+            return DownloadResult(ok=False, errors=[Failure(FailureCode(outcome))])
         if isinstance(outcome, list):
-            return DownloadResult(ok=False, errors=outcome)
-        return DownloadResult(ok=outcome, errors=[] if outcome else ["annotations_failed"])
+            return DownloadResult(ok=False, errors=[Failure(FailureCode(c)) for c in outcome])
+        failures = [] if outcome else [Failure(FailureCode.ANNOTATIONS_FAILED)]
+        return DownloadResult(ok=outcome, errors=failures)
 
 
 def _batch(
@@ -298,8 +285,8 @@ def test_a_verification_failure_does_not_reset_the_outage_streak(fake_s3):
         1: "annotations_failed",
         2: "image_list_failed",
         3: "verification_failed",
-        4: "login failed",
-        5: "overview fetch failed: boom",
+        4: "login_failed",
+        5: "overview_fetch_failed",
         6: "annotations_failed",
         7: True,
     }

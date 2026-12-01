@@ -368,6 +368,28 @@ def cbm_schema(table_csv) -> ConceptSchema:
     return ConceptSchema.from_csv(table_csv, sources={"coralnet"})
 
 
+# Channels: one taxonomic rank (genus, 2 channels) and two binary concepts.
+SOURCE_MASK_CHANNELS = ("genus__acropora", "genus__porites", "bleached", "branching")
+_SOURCE_MASK_LABELS = {  # label -> (genus one-hot as 1/2, bleached, branching)
+    "acropora": [2, 1, 1, 2],
+    "bleached acropora": [2, 1, 2, 2],
+    "porites": [1, 2, 1, 1],
+    "sand": [1, 1, 1, 1],
+    "unknown": [0, 0, 0, 0],  # every concept not_given
+}
+
+
+def source_mask_schema() -> ConceptSchema:
+    return ConceptSchema(
+        channel_names=SOURCE_MASK_CHANNELS,
+        num_channels=len(SOURCE_MASK_CHANNELS),
+        row_by_key={
+            ("coralnet", name): np.array(row, np.float32)
+            for name, row in _SOURCE_MASK_LABELS.items()
+        },
+    )
+
+
 def source_lookup(schema: ConceptSchema) -> torch.Tensor:
     """Global source-label id -> concept row: 0 background, 1 acropora, 2 porites."""
     rows = [np.zeros(schema.num_channels, np.float32)]

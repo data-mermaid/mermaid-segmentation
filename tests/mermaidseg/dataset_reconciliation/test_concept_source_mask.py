@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import numpy as np
 import pandas as pd
 import yaml
 
@@ -15,25 +14,7 @@ from mermaidseg.dataset_reconciliation.concept_source_mask import (
     point_annotations,
     source_concept_counts,
 )
-from tests.mermaidseg.conftest import concept_table
-
-# Channels: one taxonomic rank (genus, 2 channels) and two binary concepts.
-CHANNELS = ("genus__acropora", "genus__porites", "bleached", "branching")
-LABELS = {  # label -> (genus one-hot as 1/2, bleached, branching)
-    "acropora": [2, 1, 1, 2],
-    "bleached acropora": [2, 1, 2, 2],
-    "porites": [1, 2, 1, 1],
-    "sand": [1, 1, 1, 1],
-    "unknown": [0, 0, 0, 0],  # every concept not_given
-}
-
-
-def _schema() -> ConceptSchema:
-    return ConceptSchema(
-        channel_names=CHANNELS,
-        num_channels=len(CHANNELS),
-        row_by_key={("coralnet", name): np.array(row, np.float32) for name, row in LABELS.items()},
-    )
+from tests.mermaidseg.conftest import concept_table, source_mask_schema
 
 
 def _points(rows: list[tuple[int, str, int]]) -> pd.DataFrame:
@@ -55,7 +36,7 @@ def test_counts_and_only_false_pairs():
             (3, "not in the table", 2),  # missing from the schema: not_given too
         ]
     )
-    counts = source_concept_counts(ann, _schema()).set_index(["source_id", "concept"])
+    counts = source_concept_counts(ann, source_mask_schema()).set_index(["source_id", "concept"])
     assert list(counts.reset_index().columns) == MASK_COLUMNS
     assert counts.loc[(1, "bleached")].tolist() == [0, 5, 0]
     assert counts.loc[(1, "branching")].tolist() == [3, 2, 0]
@@ -78,7 +59,7 @@ def test_non_numeric_source_ids_follow_the_numeric_ones_in_the_keep_table(tmp_pa
         yaml.safe_dump({"dataset": "coralnet", "source_ids": ["b", "12", "7"]})
     )
 
-    mask = load_concept_source_mask(path, _schema())
+    mask = load_concept_source_mask(path, source_mask_schema())
 
     assert mask.source_ids == ("7", "12", "b")
     assert mask.row_by_source() == {"7": 1, "12": 2, "b": 3}

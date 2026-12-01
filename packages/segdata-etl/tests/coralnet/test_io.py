@@ -1,4 +1,4 @@
-"""Tests for the I/O helpers: parquet writes, S3 URIs, the ibis CSV reader and version tags."""
+"""Tests for the I/O helpers: parquet writes, the ibis CSV reader and version tags."""
 
 from __future__ import annotations
 
@@ -14,9 +14,7 @@ from s3_fake import FakeS3
 from segdata_etl.datasets.coralnet.io import (
     _git_short_sha,
     compute_version_tag,
-    parse_s3_uri,
     read_csv_via_ibis,
-    upload_to_s3,
     write_parquet_deterministic,
 )
 
@@ -36,39 +34,6 @@ def test_write_parquet_deterministic_stores_rows_in_primary_key_order(tmp_path):
         {"k": 2, "v": "a"},
         {"k": 2, "v": "c"},
     ]
-
-
-@pytest.mark.parametrize(
-    ("uri", "expected"),
-    [
-        ("s3://b/k/x.parquet", ("b", "k/x.parquet")),
-        ("s3://b", ("b", "")),
-    ],
-)
-def test_parse_s3_uri(uri, expected):
-    assert parse_s3_uri(uri) == expected
-
-
-@pytest.mark.parametrize("uri", ["http://b/k"])
-def test_parse_s3_uri_rejects_a_non_s3_uri(uri):
-    with pytest.raises(ValueError, match="Expected s3:// URI"):
-        parse_s3_uri(uri)
-
-
-@pytest.mark.parametrize(
-    ("uri", "message"),
-    [
-        ("s3://b", "S3 URI missing key"),
-    ],
-)
-def test_upload_to_s3_rejects_a_bad_uri_before_uploading(fake_s3, tmp_path, uri, message):
-    local = tmp_path / "f.bin"
-    local.write_bytes(b"data")
-
-    with pytest.raises(ValueError, match=message):
-        upload_to_s3(fake_s3, local, uri)
-
-    assert fake_s3.objects == {}
 
 
 class _StubTable:

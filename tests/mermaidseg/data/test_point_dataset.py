@@ -76,13 +76,6 @@ def test_image_without_a_selected_point_is_dropped(tmp_path: Path) -> None:
     assert list(ds.images["image_id"]) == ["i1"]
 
 
-def test_a_point_id_absent_from_labels_is_painted_at_its_offset_id(tmp_path: Path) -> None:
-    version = _write_points(tmp_path, [("i1", 1, 1, 6)], ["i1"])
-    ds = PointDataset(version, split="val", global_offset=10, annotators=["default"])
-    _, mask = ds[0]
-    assert mask[1, 1] == 16
-
-
 @pytest.mark.parametrize(
     ("row", "col", "raises"),
     [(8, 0, True), (0, 8, True), (7, 7, False)],

@@ -57,8 +57,7 @@ from tqdm import tqdm
 
 from mermaidseg.data.dense_read import read_label_mask, read_rgb
 from mermaidseg.dataset_reconciliation.concept_ranks import ConceptCode
-from mermaidseg.dataset_reconciliation.concepts import parse_concept_cell, read_class_to_concepts
-from mermaidseg.evaluation.gt_mapping import build_concept_lookup
+from mermaidseg.dataset_reconciliation.concepts import encode_concept_row, read_class_to_concepts
 from mermaidseg.evaluation.hierarchical import HierarchicalScore
 from mermaidseg.evaluation.metrics import (
     REPORTED_BINARY_CONCEPTS,
@@ -83,11 +82,6 @@ _SPLIT_GROUPS = {"val": "validation", "test": "test"}
 PROBE_GROUP = "train"
 _TILE = 1024
 _SVM_STRIP_ROWS = 128
-_CODE_OF_CELL = {
-    "not_given": ConceptCode.NOT_GIVEN,
-    "false": ConceptCode.FALSE,
-    "true": ConceptCode.TRUE,
-}
 
 
 # Native CoralscapesV2 class ids; equal to the coralscapes_v2 version's labels.parquet ids.
@@ -522,54 +516,74 @@ def reassemble_concept_logits(
     return average_window_logits(logits, boxes, CORALSCAPES_HEIGHT, CORALSCAPES_WIDTH)
 
 
-def build_coralscapes_concept_codes(csv_path: str | Path, concept: str) -> NDArray[np.int8]:
-    """Map CoralscapesV2 class id -> binary concept code (0 not_given, 1 FALSE, 2 TRUE).
+def build_coralscapes_concept_table(
+    csv_path: str | Path, concept_names: Sequence[str]
+) -> NDArray[np.int8]:
+    """Map every CoralscapesV2 class id to its concept row (0 not_given, 1 FALSE, 2 TRUE).
 
-    Index 0 stays 0. That slot is unannotated mask pixels, not a class lookup,
-    and it is not the class named ``background``. A native class missing from the
-    CSV raises: a missing row is not the same thing as ``not_given``. Any cell
-    other than TRUE, FALSE, or not_given raises.
+    Rows are encoded by ``encode_concept_row`` in ``concept_names`` order. Row 0 is all
+    zeros: that slot is unannotated mask pixels, not a class lookup, and it is not the
+    class named ``background``. Duplicate rows of a class are compared on this model's
+    encoded channels, so rows that differ only in a column without a channel are accepted.
+
+    Args:
+        csv_path: ``class_to_concepts.csv`` holding the ``coralscapes_v2`` rows.
+        concept_names: The model's concept channel names, in channel order.
+
+    Returns:
+        An ``(NUM_CLASSES + 1, len(concept_names))`` table indexed by native class id.
+
+    Raises:
+        KeyError: The CSV lacks a key column.
+        RuntimeError: ``read_class_to_concepts`` validates every row of the table, not only
+            the Coralscapes rows, and its ``ValueError`` is re-raised as ``RuntimeError``
+            naming the path. A reported binary concept in ``concept_names`` has no CSV column,
+            or a native class has no row (a missing row is not ``not_given``),
+            has an unparseable cell, or has duplicate rows that encode differently.
     """
     path = Path(csv_path)
-    frame = read_class_to_concepts(path)
+    try:
+        frame = read_class_to_concepts(path)
+    except ValueError as error:
+        raise RuntimeError(f"{path}: {error}") from error
     source_rows = frame[frame["source_dataset_source"] == "coralscapes_v2"]
+    names = list(concept_names)
+    missing = [c for c in REPORTED_BINARY_CONCEPTS if c in names and c not in frame.columns]
+    if missing:
+        raise RuntimeError(f"{path} has no column for reported binary concepts {missing}")
 
-    codes = np.zeros(NUM_CLASSES + 1, dtype=np.int8)
-    n_true = 0
-    n_false = 0
-    n_not_given = 0
+    table = np.zeros((NUM_CLASSES + 1, len(names)), dtype=np.int8)
     for class_id, name in CORALSCAPES_V2_ID2NAME.items():
-        key = str(name).lower()
-        matched = source_rows[source_rows["source_label_class_name"] == key]
+        matched = source_rows[source_rows["source_label_class_name"] == name.lower()]
         if matched.empty:
             raise RuntimeError(
                 f"CoralscapesV2 class {class_id} {name!r} is missing from {path}. "
-                f"A missing row is not {concept}=not_given."
+                "A missing row is not not_given."
             )
         try:
-            cells = {parse_concept_cell(value, rank=False) for value in matched[concept]}
+            rows = np.stack([encode_concept_row(row, names) for _, row in matched.iterrows()])
         except ValueError as error:
-            raise RuntimeError(f"CoralscapesV2 class {class_id} {name!r}: {error}") from error
-        if len(cells) != 1:
             raise RuntimeError(
-                f"CoralscapesV2 class {class_id} {name!r} has conflicting {concept} cells: "
-                f"{sorted(cells)}"
+                f"CoralscapesV2 class {class_id} {name!r} in {path}: {error}"
+            ) from error
+        differing = (rows != rows[0]).any(axis=0)
+        if differing.any():
+            raise RuntimeError(
+                f"CoralscapesV2 class {class_id} {name!r} has conflicting rows in {path} "
+                f"at {[names[i] for i in np.flatnonzero(differing)]}"
             )
-        cell = next(iter(cells))
-        codes[class_id] = _CODE_OF_CELL[cell]
-        n_true += cell == "true"
-        n_false += cell == "false"
-        n_not_given += cell == "not_given"
-    if int(codes[0]) != ConceptCode.NOT_GIVEN:
-        raise RuntimeError(f"label id 0 must stay {concept} code 0 (unannotated, not a class)")
-    logger.info(
-        "CoralscapesV2 %s codes: %d TRUE, %d FALSE, %d not_given (label 0 is unannotated)",
-        concept,
-        n_true,
-        n_false,
-        n_not_given,
-    )
-    return codes
+        table[class_id] = rows[0]
+    for concept in REPORTED_BINARY_CONCEPTS:
+        if concept in names:
+            counts = np.bincount(table[1:, names.index(concept)], minlength=len(ConceptCode))
+            logger.info(
+                "CoralscapesV2 %s codes: %d TRUE, %d FALSE, %d not_given (label 0 is unannotated)",
+                concept,
+                counts[ConceptCode.TRUE],
+                counts[ConceptCode.FALSE],
+                counts[ConceptCode.NOT_GIVEN],
+            )
+    return table
 
 
 # --------------------------------------------------------------------------- #
@@ -926,40 +940,26 @@ def _score_classes(
 # --------------------------------------------------------------------------- #
 # Concept and hierarchy scoring.
 # --------------------------------------------------------------------------- #
-def _class_taxonomy_targets(
-    hier: HierarchicalScore,
-    concept_names: list[str],
-    taxonomy_csv: str | Path,
-    device: torch.device,
-) -> torch.Tensor:
-    """Dense taxonomy ids per CoralscapesV2 class, shape ``(R, NUM_CLASSES + 1)``.
-
-    Column 0 is unannotated mask pixels and is not_given at every rank.
-    """
-    names = [CORALSCAPES_V2_ID2NAME[i] for i in range(1, NUM_CLASSES + 1)]
-    lookup = build_concept_lookup("coralscapes_v2", names, concept_names, taxonomy_csv)
-    rows = np.stack([np.zeros(len(concept_names), dtype=np.int8), *(lookup.row(n) for n in names)])
-    return hier.dense_targets(torch.from_numpy(rows).to(device))
-
-
 class _ConceptScoring:
-    """Binary-concept and hierarchy scores of one split, read off the native label mask."""
+    """Binary-concept and hierarchy scores of one split, read off the native label mask.
+
+    ``table`` is :func:`build_coralscapes_concept_table` over ``concepts.concept_names``.
+    """
 
     def __init__(
-        self, concepts: ProbeConcepts, codes: NDArray[np.int8], device: torch.device
+        self, concepts: ProbeConcepts, table: NDArray[np.int8], device: torch.device
     ) -> None:
         self.concept_names = list(concepts.concept_names)
-        self.codes = codes
         self.channels = [self.concept_names.index(c) for c in REPORTED_BINARY_CONCEPTS]
+        self.codes = table[:, self.channels]
         self.binary = BinaryConceptStats(
             list(REPORTED_BINARY_CONCEPTS), list(range(len(REPORTED_BINARY_CONCEPTS)))
         )
         self.hier = HierarchicalScore(
             self.concept_names, concepts.taxonomy_csv, concepts.removed_concepts
         )
-        self.class_targets = _class_taxonomy_targets(
-            self.hier, self.concept_names, concepts.taxonomy_csv, device
-        )
+        # (R, NUM_CLASSES + 1) dense ids; column 0 (unannotated) is not_given at every rank.
+        self.class_targets = self.hier.dense_targets(torch.from_numpy(table).to(device))
 
     def update(self, activated: torch.Tensor, label_v2: NDArray[np.integer]) -> None:
         """Score one image's activated map against its native label mask."""
@@ -1141,16 +1141,10 @@ def evaluate_coralscapes_probe(
     unknown = [split for split in splits if split not in SPLITS]
     if unknown:
         raise ValueError(f"unknown Coralscapes splits {unknown}; expected a subset of {SPLITS}")
-    codes = None
+    table = None
     if concepts is not None:
         require_reported_concepts(concepts.concept_names)
-        codes = np.stack(
-            [
-                build_coralscapes_concept_codes(concepts.taxonomy_csv, concept)
-                for concept in REPORTED_BINARY_CONCEPTS
-            ],
-            axis=1,
-        )
+        table = build_coralscapes_concept_table(concepts.taxonomy_csv, concepts.concept_names)
 
     probes = load_probes(probe_jsons)
     if probes.label_space is not label_space:
@@ -1172,8 +1166,8 @@ def evaluate_coralscapes_probe(
     results: dict[str, dict] = {}
     for split in splits:
         scoring = None
-        if concepts is not None and codes is not None:
-            scoring = _ConceptScoring(concepts, codes, predictor.device)
+        if concepts is not None and table is not None:
+            scoring = _ConceptScoring(concepts, table, predictor.device)
         results[f"{label_space.eval_name}_{split}"] = _evaluate_split(
             split=split,
             predictor=predictor,
