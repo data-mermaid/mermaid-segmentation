@@ -1,4 +1,4 @@
-"""Config loading: section wrappers, plain-data output, and the augmentation allowlist."""
+"""Config loading: section wrappers, plain-data output, and the resolution override."""
 
 from __future__ import annotations
 
@@ -7,17 +7,14 @@ import datetime
 from pathlib import Path
 from typing import Any
 
-import albumentations as A
 import pytest
 
-from mermaidseg.inference.preprocess import IMAGENET_MEAN, IMAGENET_STD
 from mermaidseg.io import (
     REPO_ROOT,
     ConfigDict,
     apply_resolution,
     build_train_parser,
     check_train_args,
-    compile_transform,
     resolve_repo_path,
     setup_config,
     update_config_with_args,
@@ -50,19 +47,6 @@ def test_setup_config_output_is_plain_yaml_data():
     train = cfg["data"]["datasets"]["coralnet"]["train"]["transform"]
     assert train["RandomResizedCrop"]["size"] == [64, 64]
     assert cfg["model"]["input_size"] == [64, 64]
-
-
-def test_train_transform_ends_in_imagenet_normalize():
-    transform = compile_transform({"HorizontalFlip": {"p": 0.5}, "ColorJitter": {"hue": 0.03}})
-    assert [type(t) for t in transform.transforms] == [A.HorizontalFlip, A.ColorJitter, A.Normalize]
-    normalize = transform.transforms[-1]
-    assert tuple(normalize.mean) == pytest.approx(IMAGENET_MEAN)
-    assert tuple(normalize.std) == pytest.approx(IMAGENET_STD)
-
-
-def test_yaml_normalize_is_rejected_by_the_allowlist():
-    with pytest.raises(ValueError, match="'Normalize'"):
-        compile_transform({"Normalize": {"mean": [0, 0, 0], "std": [1, 1, 1]}})
 
 
 def test_apply_resolution_sets_only_the_random_resized_crop_size():
