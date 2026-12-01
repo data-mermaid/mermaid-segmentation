@@ -72,15 +72,17 @@ def _labels(ids=(7, 8), names=None) -> pa.Table:
     )
 
 
-def _counts() -> pa.Table:
-    return pa.table({"image_id": ["a"], "label_id": [7], "n": [1]})
+def _counts(ids=(7,)) -> pa.Table:
+    return pa.table({"image_id": ["a"] * len(ids), "label_id": list(ids), "n": [1] * len(ids)})
 
 
-def _tables(*, points: bool, images=None, labels=None, point_ids=(7,)) -> dict[str, pa.Table]:
+def _tables(
+    *, points: bool, images=None, labels=None, point_ids=(7,), count_ids=(7,)
+) -> dict[str, pa.Table]:
     tables = {
         "images.parquet": images if images is not None else _images(),
         "labels.parquet": labels if labels is not None else _labels(),
-        "stats/label_counts.parquet": _counts(),
+        "stats/label_counts.parquet": _counts(count_ids),
     }
     if points:
         tables["points.parquet"] = _points(point_ids)
@@ -178,8 +180,27 @@ def test_a_missing_required_table_is_named(name):
             ),
             r"case-folded.*\[\('Acropora', 7\), \('acropora', 8\)\]",
         ),
-        ("points", _tables(points=True, point_ids=(7, 0)), r"\[0\] lie outside 1\.\.8"),
-        ("points", _tables(points=True, point_ids=(9,)), r"\[9\] lie outside 1\.\.8"),
+        ("points", _tables(points=True, point_ids=(7, 0)), r"\[0\] are not label_ids"),
+        ("points", _tables(points=True, point_ids=(9,)), r"\[9\] are not label_ids"),
+        (
+            "points",
+            _tables(points=True, labels=_labels(ids=(1, 9)), point_ids=(1, 5, 9)),
+            r"points\.parquet: label_ids \[5\] are not label_ids of labels\.parquet",
+        ),
+        (
+            "points",
+            _tables(points=True, count_ids=(7, 99)),
+            r"stats/label_counts\.parquet: label_ids \[99\] are not label_ids of labels\.parquet",
+        ),
+        (
+            "dense",
+            _tables(
+                points=False,
+                images=_images(mask_key=["m/a.png", "m/b.png"]),
+                count_ids=(7, 99),
+            ),
+            r"stats/label_counts\.parquet: label_ids \[99\] are not label_ids of labels\.parquet",
+        ),
     ],
     ids=[
         "label-id-zero",
@@ -187,6 +208,9 @@ def test_a_missing_required_table_is_named(name):
         "case-folded-duplicate-name",
         "point-id-zero",
         "point-id-above-max",
+        "point-id-in-a-gap-of-the-label-ids",
+        "count-id-unknown-points",
+        "count-id-unknown-dense",
     ],
 )
 def test_label_table_rules_reject_the_tables(kind, tables, match):
@@ -196,7 +220,12 @@ def test_label_table_rules_reject_the_tables(kind, tables, match):
 
 @pytest.mark.parametrize(
     ("file_name", "column"),
-    [("labels.parquet", "name"), ("labels.parquet", "label_id"), ("points.parquet", "label_id")],
+    [
+        ("labels.parquet", "name"),
+        ("labels.parquet", "label_id"),
+        ("points.parquet", "label_id"),
+        ("stats/label_counts.parquet", "label_id"),
+    ],
 )
 def test_a_null_label_column_is_rejected_on_unconformed_tables(file_name, column):
     # The read path passes tables as stored, without conform's non-null cast.
@@ -208,13 +237,6 @@ def test_a_null_label_column_is_rejected_on_unconformed_tables(file_name, column
 
     with pytest.raises(SchemaValidationError, match=f"{column!r} holds nulls"):
         validate_dataset_tables("points", tables)
-
-
-def test_point_ids_up_to_the_max_pass_with_gaps_in_the_label_ids():
-    # 5 is not a row of labels.parquet but lies within 1..9; only the range is checked.
-    tables = _tables(points=True, labels=_labels(ids=(1, 9)), point_ids=(1, 5, 9))
-
-    validate_dataset_tables("points", tables)
 
 
 def test_dense_kind_rejects_a_null_mask_key_alone():
