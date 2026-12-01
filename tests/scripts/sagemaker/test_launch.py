@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 from pathlib import Path
@@ -223,6 +224,24 @@ class _FakeS3:
         self.uploads: list[tuple[str, str, str]] = []
         self.heads: list[dict[str, Any]] = []
         self.head_error: Exception | None = None
+        # Stored objects, by (bucket, key), for list_objects_v2 and get_object.
+        self.objects: dict[tuple[str, str], bytes] = {}
+
+    def get_paginator(self, name: str) -> Any:
+        assert name == "list_objects_v2"
+        s3 = self
+
+        class _Paginator:
+            def paginate(self, Bucket: str, Prefix: str) -> list[dict[str, Any]]:
+                s3.calls.append("s3.list_objects_v2")
+                keys = sorted(k for b, k in s3.objects if b == Bucket and k.startswith(Prefix))
+                return [{"Contents": [{"Key": k} for k in keys]}] if keys else [{}]
+
+        return _Paginator()
+
+    def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:
+        self.calls.append("s3.get_object")
+        return {"Body": io.BytesIO(self.objects[(Bucket, Key)])}
 
     def head_object(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append("s3.head_object")
@@ -241,16 +260,23 @@ class _FakeSageMaker:
         self.calls = calls
         self.s3 = s3
         self.source_status = "Completed"
+        self.source_checkpoint_uri = f"s3://fake-bucket/runs/{_SOURCE_JOB}/checkpoints/"
         self.describe_error: Exception | None = None
         self.described: list[str] = []
         self.created: list[dict[str, Any]] = []
 
-    def describe_training_job(self, TrainingJobName: str) -> dict[str, str]:
+    def describe_training_job(self, TrainingJobName: str) -> dict[str, Any]:
         self.calls.append("sagemaker.describe_training_job")
         self.described.append(TrainingJobName)
         if self.describe_error is not None:
             raise self.describe_error
-        return {"TrainingJobStatus": self.source_status}
+        return {
+            "TrainingJobStatus": self.source_status,
+            "CheckpointConfig": {
+                "S3Uri": self.source_checkpoint_uri,
+                "LocalPath": "/opt/ml/checkpoints",
+            },
+        }
 
     def create_training_job(self, **kwargs: Any) -> dict[str, str]:
         assert self.s3.uploads, "config must be uploaded before the job is created"
@@ -404,3 +430,125 @@ def test_make_run_id_is_a_valid_job_name():
 def test_make_run_id_with_too_long_prefix_raises():
     with pytest.raises(ValueError, match="39"):
         launch.make_run_id("a" * 40)
+
+
+# ---------- --resume-from-job ----------
+
+_RESUME_JOB = "mermaidseg-cbm-final-res768-20260102T000000Z-def456"
+# The first job of the chain: a resumed job keeps writing to its checkpoint URI.
+_FIRST_JOB = "mermaidseg-cbm-final-res768-20260101T000000Z-aaa111"
+_CHAIN_URI = f"s3://fake-bucket/runs/{_FIRST_JOB}/checkpoints/"
+
+
+def _stage_resume_source(
+    aws: _Aws,
+    status: str = "Stopped",
+    launched: RunConfig | None = None,
+    checkpoints: tuple[str, ...] = ("model.json", "model_step10000"),
+    config_files: int = 1,
+) -> None:
+    """Make _RESUME_JOB a source job of the res768 run, as the fakes return it."""
+    aws.sm.source_status = status
+    aws.sm.source_checkpoint_uri = _CHAIN_URI
+    body = json.dumps((launched or load_run_config(_RES768)).model_dump()).encode()
+    for i in range(config_files):
+        aws.s3.objects[("fake-bucket", f"runs/{_RESUME_JOB}/config/run{i}.yaml")] = body
+    run_prefix = f"runs/{_FIRST_JOB}/checkpoints/model_checkpoints/cbm_final_res768/"
+    for name in checkpoints:
+        aws.s3.objects[("fake-bucket", run_prefix + name)] = b""
+
+
+def _resume_args() -> list[str]:
+    return ["--run-config", str(_RES768), "--resume-from-job", _RESUME_JOB]
+
+
+def test_a_resume_needs_no_init_from_job_for_a_run_with_init_weights():
+    launch.validate_run(load_run_config(_RES768), None, _RESUME_JOB)
+
+
+def test_invalid_resume_from_job_name_raises():
+    with pytest.raises(ValueError, match="--resume-from-job"):
+        launch.validate_run(load_run_config(_RES768), None, "-starts-with-dash")
+
+
+def test_resume_and_init_from_job_together_are_rejected(no_sm_env):
+    with pytest.raises(SystemExit):
+        launch.main([*_resume_args(), "--init-from-job", _SOURCE_JOB, "--check"])
+
+
+def test_dry_run_of_a_resume_writes_to_the_source_jobs_checkpoints_without_init(
+    fake_env, monkeypatch, capsys
+):
+    monkeypatch.setattr("boto3.client", lambda *a, **k: pytest.fail("no AWS call"))
+
+    assert launch.main([*_resume_args(), "--dry-run"]) == 0
+
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["CheckpointConfig"]["S3Uri"] == (
+        f"s3://fake-bucket/runs/{_RESUME_JOB}/checkpoints/"
+    )
+    assert [ch["ChannelName"] for ch in printed["InputDataConfig"]] == ["config"]
+
+
+@pytest.mark.parametrize("status", ["Stopped", "Failed"])
+def test_resume_creates_the_job_on_the_sources_checkpoint_uri(aws, status):
+    _stage_resume_source(aws, status=status)
+
+    assert launch.main(_resume_args()) == 0
+
+    created = aws.sm.created[0]
+    assert created["CheckpointConfig"] == {"S3Uri": _CHAIN_URI, "LocalPath": "/opt/ml/checkpoints"}
+    assert [ch["ChannelName"] for ch in created["InputDataConfig"]] == ["config"]
+    assert aws.sm.described == [_RESUME_JOB]
+    assert aws.calls[-2:] == ["s3.upload_file", "sagemaker.create_training_job"]
+
+
+@pytest.mark.parametrize("status", ["InProgress", "Stopping", "Completed"])
+def test_resume_of_a_job_that_is_not_stopped_or_failed_exits_naming_the_status(aws, status):
+    _stage_resume_source(aws, status=status)
+
+    with pytest.raises(SystemExit, match=rf"^ERROR: .*{_RESUME_JOB}.*{status}"):
+        launch.main(_resume_args())
+
+    _assert_nothing_written(aws)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("run_name", "cbm_final_res768_b"), ("args", ["--batch-size", "4"])],
+)
+def test_resume_of_a_job_with_a_different_train_block_exits_naming_the_field(aws, field, value):
+    _stage_resume_source(aws, launched=_config(_RES768, **{field: value}))
+
+    with pytest.raises(SystemExit, match=rf"^ERROR: .*train\.{field}="):
+        launch.main(_resume_args())
+
+    _assert_nothing_written(aws)
+
+
+def test_resume_without_a_step_checkpoint_exits_naming_the_run_prefix(aws):
+    _stage_resume_source(aws, checkpoints=("model.json", "model_step10000.partial"))
+    prefix = f"s3://fake-bucket/runs/{_FIRST_JOB}/checkpoints/model_checkpoints/cbm_final_res768/"
+
+    with pytest.raises(SystemExit, match=rf"^ERROR: {re.escape(prefix)} has no step checkpoint"):
+        launch.main(_resume_args())
+
+    _assert_nothing_written(aws)
+
+
+def test_resume_without_the_sources_run_yaml_exits(aws):
+    _stage_resume_source(aws, config_files=0)
+
+    with pytest.raises(SystemExit, match=r"^ERROR: .*not one run YAML"):
+        launch.main(_resume_args())
+
+    _assert_nothing_written(aws)
+
+
+def test_undescribable_resume_source_exits_naming_job_and_code(aws):
+    aws.sm.describe_error = _client_error("ValidationException")
+
+    with pytest.raises(SystemExit, match=rf"^ERROR: cannot describe.*{_RESUME_JOB}.*Validation"):
+        launch.main(_resume_args())
+
+    _assert_nothing_written(aws)
