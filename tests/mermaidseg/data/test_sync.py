@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from mermaidseg.data import PointDataset
-from mermaidseg.data.config import SyncPlan, sync_plan
+from mermaidseg.data.config import DataSection, SyncPlan, sync_plan
 from mermaidseg.data.sync import format_summary, run_sync, run_table_sync
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import SplitCoverageError
@@ -110,7 +110,7 @@ def test_sync_plan_split_file_reaches_the_coverage_guard(tmp_path: Path) -> None
             }
         },
     }
-    plan = sync_plan(data_cfg, repo_root=tmp_path)
+    plan = sync_plan(DataSection.model_validate(data_cfg), repo_root=tmp_path)
     cache_dir = tmp_path / "synced"
     with pytest.raises(SplitCoverageError, match=r"\['g2'\]"):
         run_sync(plan, cache_dir, fake)

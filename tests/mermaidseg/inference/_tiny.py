@@ -18,6 +18,7 @@ from mermaidseg.export import write_sidecar
 from mermaidseg.inference.bundle import sha256_file
 from mermaidseg.inference.preprocess import IMAGENET_MEAN, IMAGENET_STD
 from mermaidseg.model.models import MODEL_CLASSES
+from tests.conftest import cbm_test_config
 
 INPUT_SIZE = (64, 64)
 RUN_NAME = "tiny-run"
@@ -88,16 +89,13 @@ def build_trained_model() -> torch.nn.Module:
 
 
 def resolved_config() -> dict[str, Any]:
-    return {
-        "run_name": RUN_NAME,
-        "seed": 0,
-        "model": {"input_size": list(INPUT_SIZE)},
-        "training": {
-            "mixed_precision_dtype": "bfloat16",
-            "concept_removal": None,
-            "concept_mapping_path": "configs/class_to_concepts.csv",
-        },
-    }
+    """The plain run config of the tiny run: no concept removal list and no source mask."""
+    cfg = cbm_test_config()
+    cfg.run_name = RUN_NAME
+    cfg.model.input_size = list(INPUT_SIZE)
+    cfg.training.concept_removal = ""
+    cfg.training.concept_source_mask = ""
+    return cfg.to_dict()
 
 
 LABEL_SPACE_FILES = {"classes.csv": "id,name\n1,acropora\n", "concepts.csv": "id,name\n0,live\n"}

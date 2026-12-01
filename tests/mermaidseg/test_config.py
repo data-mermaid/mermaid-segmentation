@@ -10,8 +10,8 @@ import pytest
 import torch
 import yaml
 
-from mermaidseg.config import lookup_class, to_plain_dict, validate_section
-from mermaidseg.io import setup_config
+from mermaidseg.config import REPO_ROOT, RunConfig, lookup_class, validate_section
+from mermaidseg.io import load_section, setup_config
 
 _REPO = Path(__file__).resolve().parents[2]
 _CONFIGS = _REPO / "configs"
@@ -24,15 +24,19 @@ _FILES = {
 }
 
 
+def _committed_paths() -> dict[str, str]:
+    return {section: str(_CONFIGS / name) for section, name in _FILES.items()}
+
+
 def _mutated(
     tmp_path: Path, section: str, mutate: Callable[[dict[str, Any]], None]
-) -> dict[str, str | None]:
-    """Write the committed ``section`` file after ``mutate`` and return a setup_config input."""
+) -> dict[str, str]:
+    """The committed setup_config input with the ``section`` file written after ``mutate``."""
     raw = yaml.safe_load((_CONFIGS / _FILES[section]).read_text())
     mutate(raw[section])
     path = tmp_path / f"{section}.yaml"
     path.write_text(yaml.safe_dump(raw))
-    return {section: str(path)}
+    return {**_committed_paths(), section: str(path)}
 
 
 def _set(*keys: str, value: Any) -> Callable[[dict[str, Any]], None]:
@@ -75,6 +79,18 @@ def test_unknown_name_raises(tmp_path: Path, section: str, keys: tuple[str, ...]
         setup_config(paths)
 
 
+@pytest.mark.parametrize(
+    "missing", [["data"], ["model", "logger"], ["data", "model", "training", "logger"]]
+)
+def test_setup_config_without_a_section_path_raises_naming_the_missing_sections(
+    missing: list[str],
+):
+    paths = {k: v for k, v in _committed_paths().items() if k not in missing}
+    with pytest.raises(ValueError, match="missing") as excinfo:
+        setup_config(paths)
+    assert all(name in str(excinfo.value) for name in missing)
+
+
 @pytest.mark.parametrize("steps", [0, -1])
 def test_a_non_positive_checkpoint_interval_raises_naming_the_file(tmp_path: Path, steps: int):
     paths = _mutated(tmp_path, "training", _set("checkpoint_every_steps", value=steps))
@@ -90,8 +106,16 @@ def test_a_checkpoint_interval_of_one_validates(tmp_path: Path):
 
 
 def test_committed_sagemaker_logger_config_validates():
-    cfg = setup_config({"logger": str(_CONFIGS / "logger_config_sagemaker.yaml")})
-    assert cfg.logger.tracker == "mlflow"
+    logger = load_section(_CONFIGS / "logger_config_sagemaker.yaml", "logger")
+    assert logger.root.tracker == "mlflow"
+
+
+def test_a_training_config_that_sets_the_run_time_distributed_key_raises_naming_it(
+    tmp_path: Path,
+):
+    paths = _mutated(tmp_path, "training", _set("distributed", value=False))
+    with pytest.raises(ValueError, match=r"training\.yaml: training\.distributed"):
+        setup_config(paths)
 
 
 def test_wandb_key_under_the_mlflow_tracker_raises_naming_the_file():
@@ -132,37 +156,48 @@ def test_lookup_class_rejects_an_unknown_name_listing_the_allowed_names_sorted()
 def test_resolved_committed_config_loads_under_weights_only_with_paths_as_text(
     tmp_path: Path, training_file: str
 ):
-    cfg = setup_config(
-        {
-            "data": str(_CONFIGS / _FILES["data"]),
-            "training": str(_CONFIGS / training_file),
-            "model": str(_CONFIGS / _FILES["model"]),
-            "logger": str(_CONFIGS / _FILES["logger"]),
-        }
-    )
+    cfg = setup_config({**_committed_paths(), "training": str(_CONFIGS / training_file)})
     path = tmp_path / "ckpt.pt"
-    torch.save({"config": to_plain_dict(cfg)}, path)
+    torch.save({"config": cfg.to_dict()}, path)
     loaded = torch.load(path, weights_only=True)["config"]
     assert loaded["data"]["datasets"]["coralnet"]["split_file"] == "configs/splits/coralnet.csv"
 
 
-_DATA_SECTION = {
-    "taxonomy": {"version": "20261121-ab12cd3", "manifest_sha256": "c" * 64},
-    "datasets": {
-        "mermaid": {
-            "version": "v",
-            "manifest_sha256": "s",
-            "split_file": "splits.csv",
-            "train": {"use": ["train"]},
-        }
-    },
-}
+def test_a_run_config_dumped_by_to_dict_validates_back_to_an_equal_config():
+    cfg = setup_config(_committed_paths(), resolution=64)
+    cfg.run_name = "run"
+    cfg.training.distributed = False
+
+    assert RunConfig.model_validate(cfg.to_dict()) == cfg
 
 
-def test_validate_section_returns_plain_dict_without_unset_keys():
-    result = validate_section({"data": _DATA_SECTION}, "data", "cfg.yaml")
-    assert result == _DATA_SECTION
-    assert type(result) is dict
+def test_to_dict_is_the_plain_data_of_the_loaded_files_without_unset_keys():
+    plain = setup_config(_committed_paths()).to_dict()
+
+    assert list(plain) == ["data", "model", "training", "logger"]
+    # Keys the file leaves out of a dataset entry, and the run-time keys, stay absent.
+    mermaid = plain["data"]["datasets"]["mermaid"]
+    assert set(mermaid) == {"version", "manifest_sha256", "train"}
+    assert set(mermaid["train"]) == {"groups", "transform"}
+    assert "distributed" not in plain["training"]
+    assert plain["data"]["datasets"]["coralnet"]["split_file"] == "configs/splits/coralnet.csv"
+    assert plain["logger"]["tracker"] == "wandb"
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ("configs/class_to_concepts.csv", REPO_ROOT / "configs" / "class_to_concepts.csv"),
+        ("/elsewhere/mapping.csv", Path("/elsewhere/mapping.csv")),
+    ],
+)
+def test_concept_mapping_file_resolves_a_relative_path_against_the_repo_and_keeps_an_absolute_one(
+    given: str, expected: Path
+):
+    training = load_section(_CONFIGS / _FILES["training"], "training")
+    training.concept_mapping_path = given
+
+    assert training.concept_mapping_file() == expected
 
 
 @pytest.mark.parametrize(

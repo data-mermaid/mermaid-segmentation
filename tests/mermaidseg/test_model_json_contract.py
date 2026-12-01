@@ -19,7 +19,7 @@ import torch
 
 from mermaidseg.export import write_sidecar
 from mermaidseg.inference.bundle import MODEL_JSON, SCHEMA_VERSION
-from mermaidseg.io import REPO_ROOT, setup_config
+from mermaidseg.io import REPO_ROOT, load_section
 from mermaidseg.model.meta import MetaModel
 from mermaidseg.model.models import MODEL_CLASSES
 from tests.conftest import (
@@ -39,11 +39,11 @@ def _load_fixture(version: int) -> dict:
 
 def _sidecar_architecture(tmp_path: Path) -> dict:
     """The ``architecture`` section written for the committed model config, via the real path."""
-    cfg = setup_config({"model": str(MODEL_CONFIG)})
+    model = load_section(MODEL_CONFIG, "model")
     meta = MetaModel(
         run_name="contract",
         num_classes=NUM_CLASSES,
-        model_kwargs=cfg.model.copy(),
+        model_kwargs=model,
         training_kwargs=cbm_test_config().training,
         device="cpu",
         concept_layout=CBM_CONCEPT_LAYOUT,
@@ -59,7 +59,7 @@ def _sidecar_architecture(tmp_path: Path) -> dict:
         encoder_config={},
         id2label={0: "ignore"},
         concept_id2name={0: "c"},
-        input_size=cfg.model.input_size,
+        input_size=model.input_size,
         mean=(0.5,) * 3,
         std=(0.25,) * 3,
         label_space={},

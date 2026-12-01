@@ -12,10 +12,13 @@ import pytest
 from mermaidseg import lineage
 from mermaidseg.data.config import DataSection
 from mermaidseg.lineage import check_same_data, collect_lineage, data_version, inherit_lineage
+from tests.conftest import cbm_test_config
+
+_CONFIG = cbm_test_config()
 
 
 def _collect(**overrides):
-    kwargs = {"resolved_config": {"a": 1}, "seed": 7, "data_version": {"x": 1}, "inputs": []}
+    kwargs = {"resolved_config": _CONFIG, "seed": 7, "data_version": {"x": 1}, "inputs": []}
     return collect_lineage(**{**kwargs, **overrides})
 
 

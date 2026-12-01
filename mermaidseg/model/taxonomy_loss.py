@@ -13,12 +13,11 @@ head's distribution ``p`` should equal the fine head's distribution summed per p
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
 from itertools import pairwise
-from typing import Any
 
 import torch
 
+from mermaidseg.config import TrainingConfig
 from mermaidseg.dataset_reconciliation.concept_ranks import (
     TAXONOMIC_CONCEPTS,
     ConceptLayout,
@@ -29,7 +28,6 @@ from mermaidseg.dataset_reconciliation.taxonomy_tree import (
     build_rank_incidence,
     build_taxonomy_tree,
 )
-from mermaidseg.io import resolve_repo_path
 from mermaidseg.model.concept_metrics import reduce_masked_loss
 
 logger = logging.getLogger(__name__)
@@ -274,23 +272,26 @@ class TaxonomicLoss(torch.nn.Module):
 
 
 def build_taxonomic_loss(
-    training_cfg: Mapping[str, Any], concept_layout: ConceptLayout
+    training_cfg: TrainingConfig, concept_layout: ConceptLayout
 ) -> TaxonomicLoss | None:
     """The taxonomic term of the ``training`` section, or None when it adds nothing.
 
-    None means the section is absent or its ``kl_weight`` is not positive.
+    None means its ``kl_weight`` is not positive.
 
     Args:
         training_cfg: The ``training`` config section.
         concept_layout: Rank slices of the run's concept channels.
     """
-    section = training_cfg.get("taxonomic_loss")
-    if section is None or not section["kl_weight"] > 0:
+    section = training_cfg.taxonomic_loss
+    if not section.kl_weight > 0:
         return None
-    kwargs = dict(section)
     # Same tree as the hierarchical metrics.
     taxonomy = build_taxonomy_tree(
-        resolve_repo_path(training_cfg["concept_mapping_path"]),
-        ambiguity_policy=kwargs.pop("ambiguity_policy"),
+        training_cfg.concept_mapping_file(), ambiguity_policy=section.ambiguity_policy
     )
-    return TaxonomicLoss(taxonomy, concept_layout, **kwargs)
+    return TaxonomicLoss(
+        taxonomy,
+        concept_layout,
+        kl_weight=section.kl_weight,
+        kl_stop_grad_coarse=section.kl_stop_grad_coarse,
+    )

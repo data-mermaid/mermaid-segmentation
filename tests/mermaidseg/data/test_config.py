@@ -22,6 +22,10 @@ def _entry(**kwargs: Any) -> dict[str, Any]:
     return {"version": "20261120-ab12cd3", "manifest_sha256": SHA_A, **kwargs}
 
 
+def _section(data_cfg: dict[str, Any]) -> DataSection:
+    return DataSection.model_validate(data_cfg)
+
+
 def _write_split_file(root: Path) -> None:
     path = root / "splits" / "coralnet.csv"
     path.parent.mkdir()
@@ -36,7 +40,7 @@ def test_pins_carry_dataset_names_and_taxonomy_name(tmp_path: Path) -> None:
             "mermaid": _entry(version="20261122-ab12cd3", manifest_sha256=SHA_B),
         },
     }
-    plan = sync_plan(cfg, tmp_path)
+    plan = sync_plan(_section(cfg), tmp_path)
     assert {n: (p.name, p.version, p.manifest_sha256) for n, p in plan.pins.items()} == {
         "coralnet": ("coralnet", "20261120-ab12cd3", SHA_A),
         "mermaid": ("mermaid", "20261122-ab12cd3", SHA_B),
@@ -50,15 +54,15 @@ def test_pins_carry_dataset_names_and_taxonomy_name(tmp_path: Path) -> None:
 
 def test_groups_are_unioned_across_blocks(tmp_path: Path) -> None:
     entry = _entry(train={"groups": ["a", "b"]}, val={"groups": ["c"]})
-    plan = sync_plan({"taxonomy": TAXONOMY, "datasets": {"d": entry}}, tmp_path)
+    plan = sync_plan(_section({"taxonomy": TAXONOMY, "datasets": {"d": entry}}), tmp_path)
     assert plan.selection == {"d": {"a", "b", "c"}}
 
 
 def test_groups_all_in_any_block_selects_everything(tmp_path: Path) -> None:
     entry = _entry(train={"groups": ["a"]}, val={"groups": "all"})
-    assert sync_plan({"taxonomy": TAXONOMY, "datasets": {"d": entry}}, tmp_path).selection == {
-        "d": None
-    }
+    assert sync_plan(
+        _section({"taxonomy": TAXONOMY, "datasets": {"d": entry}}), tmp_path
+    ).selection == {"d": None}
 
 
 @pytest.mark.parametrize(
@@ -71,17 +75,17 @@ def test_use_reads_split_file_relative_to_repo_root(
 ) -> None:
     _write_split_file(tmp_path)
     entry = _entry(split_file="splits/coralnet.csv", train={"use": use})
-    assert sync_plan({"taxonomy": TAXONOMY, "datasets": {"d": entry}}, tmp_path).selection == {
-        "d": expected
-    }
+    assert sync_plan(
+        _section({"taxonomy": TAXONOMY, "datasets": {"d": entry}}), tmp_path
+    ).selection == {"d": expected}
 
 
 def test_use_blocks_union_with_group_blocks(tmp_path: Path) -> None:
     _write_split_file(tmp_path)
     entry = _entry(split_file="splits/coralnet.csv", train={"use": ["val"]}, val={"groups": ["x"]})
-    assert sync_plan({"taxonomy": TAXONOMY, "datasets": {"d": entry}}, tmp_path).selection == {
-        "d": {"g2", "x"}
-    }
+    assert sync_plan(
+        _section({"taxonomy": TAXONOMY, "datasets": {"d": entry}}), tmp_path
+    ).selection == {"d": {"g2", "x"}}
 
 
 def test_split_files_map_datasets_that_have_one_to_repo_root_paths(tmp_path: Path) -> None:
@@ -92,7 +96,9 @@ def test_split_files_map_datasets_that_have_one_to_repo_root_paths(tmp_path: Pat
             "without": _entry(train={"groups": "all"}),
         },
     }
-    assert sync_plan(cfg, tmp_path).split_files == {"with": tmp_path / "splits/coralnet.csv"}
+    assert sync_plan(_section(cfg), tmp_path).split_files == {
+        "with": tmp_path / "splits/coralnet.csv"
+    }
 
 
 def test_data_section_split_files_lists_the_entries_that_have_one_under_the_root(
@@ -125,9 +131,9 @@ def test_data_section_split_files_lists_the_entries_that_have_one_under_the_root
         "unknown-entry-key",
     ],
 )
-def test_invalid_entries_raise(tmp_path: Path, entry: dict[str, Any]) -> None:
+def test_invalid_entries_raise(entry: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
-        sync_plan({"taxonomy": TAXONOMY, "datasets": {"d": entry}}, tmp_path)
+        DataSection.model_validate({"taxonomy": TAXONOMY, "datasets": {"d": entry}})
 
 
 def test_default_train_transform_fills_a_train_block_without_one() -> None:
@@ -192,7 +198,10 @@ def test_sync_plan_carries_each_entrys_resize(tmp_path: Path) -> None:
             "b": _entry(train={"groups": "all"}),
         },
     }
-    assert sync_plan(data_cfg, tmp_path).resize == {"a": ResizeSpec(max_edge=100), "b": None}
+    assert sync_plan(_section(data_cfg), tmp_path).resize == {
+        "a": ResizeSpec(max_edge=100),
+        "b": None,
+    }
 
 
 @pytest.mark.parametrize("split", ["val", "test"])

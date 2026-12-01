@@ -24,7 +24,7 @@ from pathlib import Path
 
 import yaml
 
-from mermaidseg.data.config import DataSection, Split
+from mermaidseg.data.config import Split
 from mermaidseg.dataset_reconciliation.artifact_meta import (
     DEFAULT_SCHEMA_CONFIG,
     concept_sidecar_meta,
@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     split: Split = args.split
 
-    section = DataSection.model_validate(load_section(args.data_config, "data"))
+    section = load_section(args.data_config, "data")
     git = clean_git_state(
         Path(__file__).resolve().parent,
         inputs=(
@@ -90,7 +90,7 @@ def main(argv: list[str] | None = None) -> None:
         section, args.cache_dir, split, DATASET
     )
 
-    schema_sources = set(load_section(args.schema_config, "data")["datasets"])
+    schema_sources = set(load_section(args.schema_config, "data").datasets)
     schema = ConceptSchema.from_csv(args.concepts, sources=schema_sources)
 
     counts = source_concept_counts(annotations, schema, dataset_source=DATASET)

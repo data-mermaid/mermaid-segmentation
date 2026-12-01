@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
@@ -26,6 +25,7 @@ from mermaidseg.dataset_reconciliation.label_space import (
 )
 from segdata_spec.read import VersionTables, open_tables
 from segdata_spec.taxonomy import hierarchy_from_table
+from tests.conftest import training_config
 from tests.mermaidseg.conftest import concept_table
 from tests.mermaidseg.data.conftest import VERSION, ImageSpec, PointRow, write_version
 
@@ -96,7 +96,7 @@ def _resolve(
     return resolve_label_space(
         {name: _tables(tmp_path, labels, name=name)},
         _TAXONOMY,
-        SimpleNamespace(class_subset=list(subset), label_roll_up=roll_up),
+        training_config(class_subset=list(subset), label_roll_up=roll_up),
         _schema(tmp_path, source=name, table=table),
         train_groups={name: None},
     )
@@ -191,7 +191,7 @@ def test_n_counts_the_train_images_only(tmp_path: Path) -> None:
     space = resolve_label_space(
         {"coralnet": tables},
         _TAXONOMY,
-        SimpleNamespace(class_subset=["Sand"], label_roll_up=False),
+        training_config(class_subset=["Sand"], label_roll_up=False),
         _schema(tmp_path),
         train_groups={"coralnet": {"g1"}},
     )
@@ -203,7 +203,7 @@ def test_n_is_zero_for_a_dataset_without_a_train_split(tmp_path: Path) -> None:
     space = resolve_label_space(
         {"coralnet": _tables(tmp_path, [_label(1, "sand", "Sand")])},
         _TAXONOMY,
-        SimpleNamespace(class_subset=["Sand"], label_roll_up=False),
+        training_config(class_subset=["Sand"], label_roll_up=False),
         _schema(tmp_path),
         train_groups={},
     )
@@ -215,7 +215,7 @@ def test_concepts_table_omits_a_removed_channel(tmp_path: Path) -> None:
     space = resolve_label_space(
         {"coralnet": _tables(tmp_path, [_label(1, "sand", "Sand")])},
         _TAXONOMY,
-        SimpleNamespace(class_subset=["Sand"], label_roll_up=False),
+        training_config(class_subset=["Sand"], label_roll_up=False),
         _schema(tmp_path, removed=["tubular"]),
         train_groups={"coralnet": None},
     )
@@ -257,7 +257,7 @@ def test_coverage_is_logged_per_source_at_info_when_some_labels_map_and_warns_wh
         resolve_label_space(
             tables,
             _TAXONOMY,
-            SimpleNamespace(class_subset=["Sand"], label_roll_up=False),
+            training_config(class_subset=["Sand"], label_roll_up=False),
             _schema(tmp_path),
             train_groups={},
         )
@@ -319,7 +319,7 @@ def test_a_not_given_binary_concept_is_zero_beside_a_false_one_in_the_same_row(
     space = resolve_label_space(
         {"coralnet": _tables(tmp_path, [_label(1, "acropora", "Acropora")])},
         _TAXONOMY,
-        SimpleNamespace(class_subset=["Acropora"], label_roll_up=False),
+        training_config(class_subset=["Acropora"], label_roll_up=False),
         schema,
         train_groups={"coralnet": None},
     )
@@ -336,7 +336,7 @@ def test_a_rank_value_removed_to_not_given_leaves_that_ranks_channels_zero(
     space = resolve_label_space(
         {"coralnet": _tables(tmp_path, [_label(1, "acropora", "Acropora")])},
         _TAXONOMY,
-        SimpleNamespace(class_subset=["Acropora"], label_roll_up=False),
+        training_config(class_subset=["Acropora"], label_roll_up=False),
         _schema(tmp_path, removed=["genus__acropora"]),
         train_groups={"coralnet": None},
     )
@@ -347,15 +347,12 @@ def test_a_rank_value_removed_to_not_given_leaves_that_ranks_channels_zero(
     assert source_to_concepts[1].tolist() == [2, 1, 2, 1, 2, 1, 1, 2, 2, 1, 1, 0, 0, 1, 2, 1]
 
 
-@pytest.mark.parametrize("subset", [None, []], ids=["none", "empty"])
-def test_resolve_refuses_an_unset_or_empty_class_subset(
-    tmp_path: Path, subset: list | None
-) -> None:
+def test_resolve_refuses_an_empty_class_subset(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match=r"training\.class_subset"):
         resolve_label_space(
             {"coralnet": _tables(tmp_path, [_label(1, "a", None)])},
             _TAXONOMY,
-            SimpleNamespace(class_subset=subset, label_roll_up=False),
+            training_config(class_subset=[], label_roll_up=False),
             _schema(tmp_path),
             train_groups={},
         )
@@ -366,7 +363,7 @@ def test_resolve_refuses_no_datasets(tmp_path: Path) -> None:
         resolve_label_space(
             {},
             _TAXONOMY,
-            SimpleNamespace(class_subset=["Sand"], label_roll_up=False),
+            training_config(class_subset=["Sand"], label_roll_up=False),
             _schema(tmp_path),
             train_groups={},
         )
@@ -747,4 +744,6 @@ _KEY_CONFIG = {
     ],
 )
 def test_label_keys_sha1_follows_the_label_keys_only(other: dict[str, Any], same: bool) -> None:
-    assert (label_keys_sha1(_KEY_CONFIG) == label_keys_sha1(other)) is same
+    assert (
+        label_keys_sha1(training_config(**_KEY_CONFIG)) == label_keys_sha1(training_config(**other))
+    ) is same

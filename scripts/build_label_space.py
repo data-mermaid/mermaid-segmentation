@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from mermaidseg.data.config import DataSection
 from mermaidseg.dataset_reconciliation.artifact_meta import (
     DEFAULT_SCHEMA_CONFIG,
     meta_path,
@@ -48,13 +47,13 @@ def _tracked_inputs(args: argparse.Namespace, acknowledged: Path) -> tuple[Path,
     without a split file and a missing ``acknowledged`` file name nothing.
     """
     training = load_section(args.training_config, "training")
-    data = DataSection.model_validate(load_section(args.data_config, "data"))
-    sidecars = [training["concept_removal"], training["concept_source_mask"]]
+    data = load_section(args.data_config, "data")
+    sidecars = [training.concept_removal, training.concept_source_mask]
     return (
         args.data_config,
         args.training_config,
         args.schema_config,
-        resolve_repo_path(training["concept_mapping_path"]),
+        training.concept_mapping_file(),
         *(resolve_repo_path(value) for value in sidecars if value),
         *(meta_path(resolve_repo_path(value)) for value in sidecars if value),
         *((acknowledged,) if acknowledged.is_file() else ()),

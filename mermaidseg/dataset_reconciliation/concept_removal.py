@@ -19,12 +19,12 @@ from __future__ import annotations
 from collections.abc import Collection
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
+from mermaidseg.config import TrainingConfig
 from mermaidseg.data.config import DataSection, entry_split_groups
 from mermaidseg.data.factory import open_dataset_version
 from mermaidseg.dataset_reconciliation.artifact_meta import (
@@ -165,9 +165,9 @@ def load_concept_removal(path: str | Path) -> list[str]:
     return df["concept"].tolist()
 
 
-def concept_removal_list(training_cfg: Any) -> list[str]:
+def concept_removal_list(training_cfg: TrainingConfig) -> list[str]:
     """Channel names listed by ``training.concept_removal`` (a CSV path), or none."""
-    path = training_cfg["concept_removal"]
+    path = training_cfg.concept_removal
     if not path:
         return []
     return load_concept_removal(resolve_repo_path(path))

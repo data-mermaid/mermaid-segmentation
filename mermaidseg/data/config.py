@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -172,18 +171,16 @@ def _entry_selection(entry: DatasetEntry, repo_root: Path) -> set[str] | None:
     return selected
 
 
-def sync_plan(data_cfg: Mapping[str, Any], repo_root: Path) -> SyncPlan:
-    """Validate the ``data`` section and derive the sync arguments from it.
+def sync_plan(section: DataSection, repo_root: Path) -> SyncPlan:
+    """Derive the sync arguments from the ``data`` section.
 
     Args:
-        data_cfg: The ``data`` section of a data config.
+        section: The ``data`` section of a data config.
         repo_root: The directory ``split_file`` paths are relative to.
 
     Raises:
-        pydantic.ValidationError: The section has an unknown key, no taxonomy pin or an invalid block.
         SplitFileInvalid: A split file is malformed (also a ``ValueError``; see ``segdata_spec.splits.read_split_file``).
     """
-    section = DataSection.model_validate(data_cfg)
     return SyncPlan(
         pins={
             name: Pin(name=name, version=e.version, manifest_sha256=e.manifest_sha256)

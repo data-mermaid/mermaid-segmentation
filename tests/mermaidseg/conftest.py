@@ -18,6 +18,7 @@ import torch
 import torch.distributed as dist
 from botocore.exceptions import ClientError
 
+from mermaidseg.config import RunConfig, TrainingConfig
 from mermaidseg.data import PointDataset
 from mermaidseg.data.config import DataSection
 from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1
@@ -30,10 +31,9 @@ from mermaidseg.dataset_reconciliation.label_space import (
     write_label_space,
 )
 from mermaidseg.export import export_bundle
-from mermaidseg.io import ConfigDict, resolve_repo_path
 from mermaidseg.lineage import data_version as section_data_version
 from segdata_spec import DATASET_BUCKET
-from tests.conftest import cbm_test_config
+from tests.conftest import cbm_test_config, training_config
 from tests.mermaidseg.data.conftest import ImageSpec, open_written
 from tests.mermaidseg.inference import _tiny
 
@@ -397,7 +397,7 @@ def source_lookup(schema: ConceptSchema) -> torch.Tensor:
     return torch.from_numpy(np.stack(rows))
 
 
-def cbm_mask_config() -> ConfigDict:
+def cbm_mask_config() -> RunConfig:
     cfg = cbm_test_config()
     cfg.training.loss.per_pixel_loss_weight = 0.5
     cfg.training.loss.per_image_loss_weight = 0.5
@@ -430,7 +430,7 @@ LABEL_SPACE_TAXONOMY = pa.table(
 def write_test_label_space(
     directory: Path,
     tables: Mapping[str, Any],
-    training_cfg: Any,
+    training_cfg: TrainingConfig,
     schema: ConceptSchema,
     section: DataSection,
     taxonomy: pa.Table = LABEL_SPACE_TAXONOMY,
@@ -444,7 +444,7 @@ def write_test_label_space(
         {
             "data_version": section_data_version(section),
             "label_keys_sha1": label_keys_sha1(training_cfg),
-            "concepts_csv_sha1": file_sha1(resolve_repo_path(training_cfg.concept_mapping_path)),
+            "concepts_csv_sha1": file_sha1(training_cfg.concept_mapping_file()),
         }
     )
     write_label_space(directory, space)
@@ -519,15 +519,13 @@ def label_space_run(tmp_path: Path) -> SimpleNamespace:
         ),
     }
     directory = tmp_path / "label_space"
-    training_cfg = ConfigDict(
-        {
-            "concept_mapping_path": str(concepts_csv),
-            "concept_removal": "",
-            "concept_source_mask": "",
-            "class_subset": ["Acropora", "Sand"],
-            "label_roll_up": False,
-            "label_space": str(directory),
-        }
+    training_cfg = training_config(
+        concept_mapping_path=str(concepts_csv),
+        concept_removal="",
+        concept_source_mask="",
+        class_subset=["Acropora", "Sand"],
+        label_roll_up=False,
+        label_space=str(directory),
     )
     section = label_space_section(
         {name: ds.version.manifest.version for name, ds in _by_name(readers).items()}

@@ -26,7 +26,7 @@ from mermaidseg.checkpoint import (
     restore_training_state,
     write_checkpoint,
 )
-from mermaidseg.config import to_plain_dict
+from mermaidseg.config import TrainingConfig
 from mermaidseg.data.config import DataSection
 from mermaidseg.data.factory import build_datasets
 from mermaidseg.dataset_reconciliation.artifact_meta import meta_path
@@ -152,7 +152,7 @@ def _label_space_files(source: Path) -> list[Path]:
 
 
 def _lineage_inputs(
-    args: argparse.Namespace, training_cfg: Any, section: DataSection
+    args: argparse.Namespace, training_cfg: TrainingConfig, section: DataSection
 ) -> list[Path]:
     """The files a run reads from the repo whose content lineage does not record.
 
@@ -161,16 +161,12 @@ def _lineage_inputs(
     contributes its listed files, so one untracked file fails the check. Empty config entries are
     skipped.
     """
-    named = [
-        training_cfg.concept_mapping_path,
-        training_cfg.concept_removal,
-        training_cfg.concept_source_mask,
-    ]
     sidecars = [training_cfg.concept_removal, training_cfg.concept_source_mask]
     return [
         resolve_repo_path(args.training_config),
         *_label_space_files(resolve_repo_path(training_cfg.label_space)),
-        *(resolve_repo_path(path) for path in named if path),
+        training_cfg.concept_mapping_file(),
+        *(resolve_repo_path(path) for path in sidecars if path),
         *(meta_path(resolve_repo_path(path)) for path in sidecars if path),
         *section.split_files(REPO_ROOT),
     ]
@@ -352,7 +348,7 @@ def run(args: argparse.Namespace) -> None:
 
     # -- 2. Datasets -----------------------------------------------------------
     cache_dir = Path(args.cache_dir)
-    section = DataSection.model_validate(cfg.data)
+    section = cfg.data
     if args.checkpoint:
         assert checkpoint_data is not None
         # A resume continues one run on one dataset; --init-weights may change data.
@@ -414,7 +410,10 @@ def run(args: argparse.Namespace) -> None:
 
     print0(dist_ctx, f"train batches: {len(train_loader)}   val batches: {len(val_loader)}")
     concept_id2name = schema.channel_id2name()
-    run_dir = checkpoint_dir(args.output_dir, cfg.run_name)
+    run_name = cfg.run_name
+    if run_name is None:
+        raise ValueError("run_name is unset; pass --run-name")
+    run_dir = checkpoint_dir(args.output_dir, run_name)
     label_space_sha256: dict[str, str] = {}
     label_space_files = _label_space_files(resolve_repo_path(cfg.training.label_space))
     _check_label_space_copy(label_space_files, run_dir / _RUN_LABEL_SPACE)
@@ -431,7 +430,7 @@ def run(args: argparse.Namespace) -> None:
     lineage: dict[str, Any] | None = None
     if dist_ctx.is_main:
         lineage = collect_lineage(
-            resolved_config=to_plain_dict(cfg_logger),
+            resolved_config=cfg_logger,
             seed=seed,
             data_version=data_version(section),
             inputs=_lineage_inputs(args, cfg.training, section),
@@ -440,7 +439,7 @@ def run(args: argparse.Namespace) -> None:
             lineage = inherit_lineage(lineage, checkpoint_data["lineage"])
         sidecar_path = write_sidecar(
             run_dir,
-            run_name=cfg.run_name,
+            run_name=run_name,
             model_class=meta_model.model_name,
             model_kwargs=meta_model.model_kwargs,
             encoder_config=_encoder_config(meta_model.model),
@@ -617,7 +616,7 @@ def run(args: argparse.Namespace) -> None:
                 val_loader,
                 run_logger,
                 epoch=epoch,
-                train_log_interval=cfg.logger.train_log_interval,
+                train_log_interval=cfg.logger.root.train_log_interval,
                 on_optimizer_step=_save_step_checkpoint,
             )
         if not metrics_all:

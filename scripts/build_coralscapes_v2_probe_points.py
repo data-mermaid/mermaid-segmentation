@@ -24,7 +24,6 @@ import argparse
 import logging
 from pathlib import Path
 
-from mermaidseg.data.config import DataSection
 from mermaidseg.data.factory import open_dataset_version
 from mermaidseg.evaluation.coralscapes_probe import CORALSCAPES39, CORALSCAPES_V2
 from mermaidseg.evaluation.coralscapes_probe_points import build_probe_points
@@ -69,7 +68,7 @@ def main(argv: list[str] | None = None) -> None:
         "before selecting components. label_md5 stays the hash of the original mask.",
     )
     args = parser.parse_args(argv)
-    section = DataSection.model_validate(load_section(args.data_config, "data"))
+    section = load_section(args.data_config, "data")
     build_probe_points(
         version=open_dataset_version(section, DATASET, args.cache_dir),
         output=args.output,

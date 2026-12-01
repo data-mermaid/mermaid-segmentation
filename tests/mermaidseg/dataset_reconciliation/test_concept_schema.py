@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
-from mermaidseg.io import ConfigDict
+from tests.conftest import training_config
 from tests.mermaidseg.conftest import (
     concept_table,
     label_space_reader,
@@ -33,14 +33,12 @@ def test_a_schema_from_the_label_space_matches_the_schema_from_its_concept_table
     from_csv = ConceptSchema.from_csv(
         csv, sources={"coralnet"}, removed_concepts=["genus__acropora"]
     )
-    training_cfg = ConfigDict(
-        {
-            "concept_mapping_path": str(csv),
-            "concept_removal": "",
-            "concept_source_mask": "",
-            "class_subset": ["Sand"],
-            "label_roll_up": False,
-        }
+    training_cfg = training_config(
+        concept_mapping_path=str(csv),
+        concept_removal="",
+        concept_source_mask="",
+        class_subset=["Sand"],
+        label_roll_up=False,
     )
     reader = label_space_reader(tmp_path, "coralnet", {1: ("sand", "Sand")})
     space = write_test_label_space(

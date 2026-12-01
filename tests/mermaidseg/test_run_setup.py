@@ -13,12 +13,13 @@ import yaml
 from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1, meta_path
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.label_space import META_YAML
-from mermaidseg.io import ConfigDict
 from mermaidseg.run_setup import (
+    build_meta_model,
     build_registry,
     load_run_concept_source_mask,
     write_resolved_config,
 )
+from tests.conftest import cbm_test_config, training_config
 from tests.mermaidseg.conftest import (
     CORALSCAPES_LABELS,
     label_space_reader,
@@ -27,25 +28,32 @@ from tests.mermaidseg.conftest import (
 from tests.mermaidseg.data.conftest import VERSION
 
 
-def test_resolved_config_yaml_holds_the_overridden_values(tmp_path):
-    cfg = ConfigDict(
-        {
-            "run_name": "r1",
-            "training": {"grad_accum_steps": 4, "concept_mapping_path": "/abs/map.csv"},
-            "model": {"input_size": (56, 56)},
-        }
-    )
+def test_resolved_config_yaml_holds_the_overridden_values_in_section_order(tmp_path):
+    cfg = cbm_test_config()
+    cfg.run_name = "r1"
+    cfg.training.grad_accum_steps = 4
+    cfg.training.concept_mapping_path = "/abs/map.csv"
+    cfg.model.input_size = [56, 56]
+
     write_resolved_config(cfg, tmp_path)
-    assert yaml.safe_load((tmp_path / "config.yaml").read_text()) == {
-        "run_name": "r1",
-        "training": {"grad_accum_steps": 4, "concept_mapping_path": "/abs/map.csv"},
-        "model": {"input_size": [56, 56]},
-    }
+
+    written = yaml.safe_load((tmp_path / "config.yaml").read_text())
+    assert list(written) == ["data", "model", "training", "logger", "run_name"]
+    assert written["run_name"] == "r1"
+    assert written["training"]["grad_accum_steps"] == 4
+    assert written["training"]["concept_mapping_path"] == "/abs/map.csv"
+    assert written["model"]["input_size"] == [56, 56]
 
 
-@pytest.mark.parametrize("path", [None])
-def test_no_concept_source_mask_path_loads_no_mask(path):
-    training_cfg = ConfigDict({"concept_source_mask": path})
+def test_build_meta_model_without_a_run_name_raises():
+    cfg = cbm_test_config()
+    assert cfg.run_name is None
+    with pytest.raises(ValueError, match="run_name is unset"):
+        build_meta_model(cfg, SimpleNamespace(), "cpu")  # type: ignore[arg-type]
+
+
+def test_no_concept_source_mask_path_loads_no_mask():
+    training_cfg = training_config(concept_source_mask="")
     assert load_run_concept_source_mask(training_cfg, schema=None) is None  # type: ignore[arg-type]
 
 

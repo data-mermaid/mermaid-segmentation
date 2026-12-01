@@ -10,12 +10,12 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import yaml
 
-from mermaidseg.config import to_plain_dict
+from mermaidseg.config import RunConfig, TrainingConfig
 from mermaidseg.data.base import VersionDataset
 from mermaidseg.data.config import DataSection
 from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1
@@ -37,10 +37,14 @@ from mermaidseg.model.meta import MetaModel
 
 
 def check_input_sha1(
-    meta: Mapping[str, Any], training_cfg: Any, key: str, meta_key: str, directory: Path
+    meta: Mapping[str, Any],
+    training_cfg: TrainingConfig,
+    key: Literal["concept_removal", "concept_source_mask"],
+    meta_key: str,
+    directory: Path,
 ) -> None:
-    """Raise ValueError unless the file ``training_cfg[key]`` names has the sha1 ``meta`` records."""
-    value = training_cfg[key]
+    """Raise ValueError unless the file ``training_cfg.<key>`` names has the sha1 ``meta`` records."""
+    value = getattr(training_cfg, key)
     current = file_sha1(resolve_repo_path(value)) if value else None
     if current != meta.get(meta_key):
         raise ValueError(
@@ -50,7 +54,7 @@ def check_input_sha1(
 
 
 def load_run_concept_source_mask(
-    training_cfg: Any, schema: ConceptSchema, *, label_space_dir: Path | None = None
+    training_cfg: TrainingConfig, schema: ConceptSchema, *, label_space_dir: Path | None = None
 ) -> ConceptSourceMask | None:
     """The keep table of ``training.concept_source_mask`` (a CSV path), or ``None``.
 
@@ -137,7 +141,7 @@ def _check_label_space_current(
 
 def build_registry(
     dataset_dict: Mapping[tuple[str, str], VersionDataset],
-    training_cfg: Any,
+    training_cfg: TrainingConfig,
     *,
     section: DataSection,
     device: torch.device | str = "cpu",
@@ -180,22 +184,27 @@ def build_registry(
 
 
 def build_meta_model(
-    cfg: Any,
+    cfg: RunConfig,
     registry: SourceLabelRegistry,
     device: torch.device | str,
     *,
     model: torch.nn.Module | None = None,
 ) -> MetaModel:
-    """MetaModel for ``cfg`` (model and training sections) over ``registry``.
+    """MetaModel for ``cfg`` (run name, model and training sections) over ``registry``.
 
     A prebuilt ``model`` is used as is; otherwise the model is built from ``cfg.model``.
+
+    Raises:
+        ValueError: ``cfg.run_name`` is unset.
     """
+    if cfg.run_name is None:
+        raise ValueError("run_name is unset; pass --run-name")
     return MetaModel(
         run_name=cfg.run_name,
         num_classes=registry.num_target_classes,
         device=device,
-        model_kwargs=cfg.model.copy(),
-        training_kwargs=cfg.training.copy(),
+        model_kwargs=cfg.model,
+        training_kwargs=cfg.training,
         source_to_target_lookup=registry.source_to_target,
         source_to_concepts_lookup=registry.source_to_concepts,
         concept_layout=registry.layout,
@@ -203,9 +212,9 @@ def build_meta_model(
     )
 
 
-def write_resolved_config(cfg: Any, run_dir: str | Path) -> None:
+def write_resolved_config(cfg: RunConfig, run_dir: str | Path) -> None:
     """Write the resolved run config as ``config.yaml`` in ``run_dir``."""
-    text = yaml.safe_dump(to_plain_dict(cfg), sort_keys=False)
+    text = yaml.safe_dump(cfg.to_dict(), sort_keys=False)
     (Path(run_dir) / "config.yaml").write_text(text)
 
 

@@ -22,6 +22,7 @@ from mermaidseg.dataset_reconciliation.concept_removal import (
 )
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from segdata_spec.manifest import Pin
+from tests.conftest import training_config
 from tests.mermaidseg.conftest import concept_table, source_mask_schema
 from tests.mermaidseg.data.conftest import ImageSpec, write_version
 
@@ -42,9 +43,8 @@ def test_load_returns_the_listed_concepts_in_file_order(tmp_path):
     assert load_concept_removal(path) == ["tubular", "genus__porites", "bleached"]
 
 
-@pytest.mark.parametrize("path", [None])
-def test_concept_removal_list_is_empty_without_a_removal_file(path):
-    assert concept_removal_list({"concept_removal": path}) == []
+def test_concept_removal_list_is_empty_without_a_removal_file():
+    assert concept_removal_list(training_config(concept_removal="")) == []
 
 
 def test_load_without_a_sidecar_raises_file_not_found(tmp_path):

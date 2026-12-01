@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
-import datetime
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypeVar
+from typing import Annotated, Any, Literal, TypeVar, overload
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 
 from mermaidseg.data.config import DataSection
 
 _T = TypeVar("_T")
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def resolve_repo_path(path: str | Path) -> Path:
+    """An absolute path as given; a relative path resolved against the repository root.
+
+    The current directory never matters, so entrypoints run from anywhere.
+    """
+    path = Path(path)
+    if path.is_absolute():
+        return path
+    return REPO_ROOT / path
 
 
 def lookup_class(classes: Mapping[str, _T], kind: str, name: str) -> _T:
@@ -28,20 +40,6 @@ def lookup_class(classes: Mapping[str, _T], kind: str, name: str) -> _T:
     if name not in classes:
         raise ValueError(f"unknown {kind} {name!r}; expected one of {sorted(classes)}")
     return classes[name]
-
-
-def to_plain_dict(value: Any) -> Any:
-    """``value`` as plain containers and strings, recursively.
-
-    Mappings become ``dict``, sequences ``list``, and dates ISO strings. Plain containers load under ``torch.load(weights_only=True)`` and dump with ``yaml.safe_dump``.
-    """
-    if isinstance(value, Mapping):
-        return {key: to_plain_dict(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [to_plain_dict(item) for item in value]
-    if isinstance(value, datetime.date):  # also datetime.datetime
-        return value.isoformat()
-    return value
 
 
 class _Strict(BaseModel):
@@ -123,6 +121,12 @@ class TrainingConfig(_Strict):
     padding: int
     label_roll_up: bool
     label_space: str
+    # Set at run time from torchrun; a config file never sets it (see validate_section).
+    distributed: bool | None = None
+
+    def concept_mapping_file(self) -> Path:
+        """``concept_mapping_path`` resolved against the repository root."""
+        return resolve_repo_path(self.concept_mapping_path)
 
 
 class ModelConfig(_Strict):
@@ -167,6 +171,24 @@ class LoggerConfig(
     """The ``logger`` section: the keys of the backend that ``tracker`` names."""
 
 
+class RunConfig(_Strict):
+    """A run's resolved config: the four sections, plus the run name the command line sets."""
+
+    data: DataSection
+    model: ModelConfig
+    training: TrainingConfig
+    logger: LoggerConfig
+    # Set from --run-name, which build_train_parser defaults; a config file never sets it.
+    run_name: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """The config as plain data, the form of ``config.yaml``, checkpoints and ``model.json``.
+
+        Keys a file leaves out of an optional block stay absent; paths are strings.
+        """
+        return self.model_dump(mode="json", exclude_unset=True)
+
+
 SECTION_MODELS: dict[str, type[BaseModel]] = {
     "data": DataSection,
     "model": ModelConfig,
@@ -175,11 +197,28 @@ SECTION_MODELS: dict[str, type[BaseModel]] = {
 }
 
 
-def validate_section(raw: Mapping[str, Any], section: str, source: str | Path) -> dict[str, Any]:
-    """Validate a parsed config file that holds one section, and return the section as plain data.
+# Keys the run sets at run time, which a config file must not set.
+_RUN_TIME_KEYS: dict[str, tuple[str, ...]] = {"training": ("distributed",)}
 
-    Keys the file leaves out of an optional block (a dataset, a split) stay absent. Values are
-    JSON-compatible (a path becomes a string).
+
+@overload
+def validate_section(
+    raw: Mapping[str, Any], section: Literal["data"], source: str | Path
+) -> DataSection: ...
+@overload
+def validate_section(
+    raw: Mapping[str, Any], section: Literal["model"], source: str | Path
+) -> ModelConfig: ...
+@overload
+def validate_section(
+    raw: Mapping[str, Any], section: Literal["training"], source: str | Path
+) -> TrainingConfig: ...
+@overload
+def validate_section(
+    raw: Mapping[str, Any], section: Literal["logger"], source: str | Path
+) -> LoggerConfig: ...
+def validate_section(raw: Mapping[str, Any], section: str, source: str | Path) -> BaseModel:
+    """Validate a parsed config file that holds one section, and return the section model.
 
     Args:
         raw: The parsed file: a mapping whose only key is ``section``.
@@ -187,15 +226,19 @@ def validate_section(raw: Mapping[str, Any], section: str, source: str | Path) -
         source: Where ``raw`` came from, for the error message.
 
     Raises:
-        ValueError: If the only top-level key is not ``section``, or the section does not match
-            its schema. The message starts with ``source``.
+        ValueError: If the only top-level key is not ``section``, the section sets a key the run
+            sets at run time, or the section does not match its schema. The message starts with
+            ``source``.
     """
     if list(raw) != [section]:
         raise ValueError(
             f"{source}: expected the single top-level key {section!r}, got {sorted(raw)}"
         )
+    body = raw[section]
+    for key in _RUN_TIME_KEYS.get(section, ()):
+        if isinstance(body, Mapping) and key in body:
+            raise ValueError(f"{source}: {section}.{key} is set at run time, not in a config file")
     try:
-        validated = SECTION_MODELS[section].model_validate(raw[section])
+        return SECTION_MODELS[section].model_validate(body)
     except ValidationError as exc:
         raise ValueError(f"{source}: {exc}") from exc
-    return validated.model_dump(mode="json", exclude_unset=True)

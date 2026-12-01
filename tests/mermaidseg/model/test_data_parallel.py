@@ -9,9 +9,9 @@ import pytest
 import torch
 from torch import nn
 
+from mermaidseg.config import TrainingConfig
 from mermaidseg.dataset_reconciliation.concepts import source_labels_to_concepts
 from mermaidseg.dataset_reconciliation.registry import source_labels_to_target_labels
-from mermaidseg.io import ConfigDict
 from mermaidseg.model.data_parallel import (
     ShardStep,
     apply_concept_bottleneck_loss,
@@ -130,9 +130,9 @@ def test_train_epoch_scores_every_nth_microbatch(
     from mermaidseg.model.eval import Evaluator
 
     cfg = copy.deepcopy(minimal_config)
-    cfg.training = ConfigDict(
+    cfg.training = TrainingConfig.model_validate(
         {
-            **dict(cfg.training),
+            **cfg.training.model_dump(),
             "iterations_per_train_epoch": 3,
             "grad_accum_steps": 2,
             "train_metrics_every": 4,
