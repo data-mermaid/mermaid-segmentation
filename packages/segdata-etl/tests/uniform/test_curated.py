@@ -9,7 +9,7 @@ def test_load_curated_types_columns_and_nulls_empty_cells(tmp_path):
     (tmp_path / "demo.csv").write_text(
         "label_id,name,mermaid_benthic_attribute\n1,Hard coral,Hard coral\n2,Sand,\n"
     )
-    table = load_curated("demo", root=tmp_path)
+    table = load_curated("demo", key="label_id", root=tmp_path)
     assert table.schema == pa.schema(
         [
             ("label_id", pa.int32()),

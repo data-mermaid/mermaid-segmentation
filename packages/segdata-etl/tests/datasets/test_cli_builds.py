@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -50,3 +52,41 @@ def test_build_subcommand_stages_a_version_of_its_own_dataset(
     assert [p.name for p in (stage / DATASET_BUCKET / "datasets").iterdir()] == [dataset]
     manifest = stage / DATASET_BUCKET / "datasets" / dataset / version / "manifest.json"
     assert json.loads(manifest.read_text())["dataset"] == dataset
+
+
+@contextmanager
+def bare_root_logger() -> Iterator[None]:
+    """Detach pytest's root handlers so ``main``'s ``basicConfig`` takes effect, then restore them."""
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    root.handlers.clear()
+    try:
+        yield
+    finally:
+        for added in root.handlers[:]:
+            root.removeHandler(added)
+        root.handlers.extend(handlers)
+        root.setLevel(level)
+
+
+def test_build_keeps_stdout_to_the_report_lines_and_logs_to_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = make_repo(tmp_path, monkeypatch)
+    s3 = FakeS3()
+    test_catlin_seaview._ingested(s3)
+    taxonomy_sha = publish_fixture_taxonomy(s3, repo)
+    monkeypatch.setattr(cli, "make_s3_client", lambda **_kw: s3)
+    argv = ["build", "catlin_seaview", "--stage-dir", str(tmp_path / "stage")]
+    argv += ["--cache-dir", str(tmp_path / "cache"), "--workers", "2"]
+    argv += ["--taxonomy-version", TAXONOMY_VERSION, "--taxonomy-manifest-sha256", taxonomy_sha]
+
+    with bare_root_logger():
+        assert cli.main(argv) == 0
+
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines()
+    assert [line.split(": ", 1)[0] for line in lines] == ["version", "manifest_sha256"]
+    assert " INFO " in captured.err
