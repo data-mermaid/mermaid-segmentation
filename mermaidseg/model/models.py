@@ -28,6 +28,11 @@ class ConceptBottleneckOutput:
     concept_probs: torch.Tensor
 
 
+def class_predictions(logits: torch.Tensor) -> torch.Tensor:
+    """Argmax of ``(B, C, h, w)`` class logits over the class dimension: ``(B, h, w)`` ids."""
+    return logits.argmax(dim=1)
+
+
 def load_pretrained_encoder(encoder_name: str) -> PreTrainedModel:
     """Load the pretrained base encoder from the HF hub in float32, the one place the hub is called."""
     return AutoModel.from_pretrained(

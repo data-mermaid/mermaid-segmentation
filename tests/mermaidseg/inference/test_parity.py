@@ -7,7 +7,8 @@ import torch
 
 from mermaidseg.data.transforms import build_eval_transform
 from mermaidseg.inference.bundle import load_bundle
-from mermaidseg.inference.predictor import CBMPredictor, class_predictions, class_probabilities
+from mermaidseg.inference.predictor import CBMPredictor, class_probabilities
+from mermaidseg.model.models import class_predictions
 from tests.mermaidseg.inference import _tiny
 
 

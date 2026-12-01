@@ -580,7 +580,7 @@ def test_run_ends_the_tracker_run_as_failed_when_training_dies_mid_run(
     monkeypatch, tmp_path, mock_dinov3_encoder, train_step, expected_exit
 ):
     _, wandb_run = _install_smoke_fakes(monkeypatch, tmp_path, mock_dinov3_encoder)
-    monkeypatch.setattr(training, "run_epoch", train_step)
+    monkeypatch.setattr(training, "run_train_val_epoch", train_step)
     # Without run()'s handler, a self-sent SIGTERM would otherwise kill pytest.
     original_sigterm = signal.signal(signal.SIGTERM, _guard_sigterm)
     original_sigchld = signal.getsignal(signal.SIGCHLD)
@@ -1002,12 +1002,12 @@ def test_distributed_shuffled_loader_matches_single_process_over_two_passes(lock
         assert interleaved == expected[pass_index]
 
 
-# ---------- run() with a recording stand-in for run_epoch ----------
+# ---------- run() with a recording stand-in for run_train_val_epoch ----------
 # The loaders are built but never iterated, so none of these tests starts a DataLoader worker.
 
 
 class _RecordingTrainModel:
-    """Stands in for ``run_epoch``: records each call and fires ``on_optimizer_step`` at ``steps``."""
+    """Stands in for ``run_train_val_epoch``: records each call, firing ``on_optimizer_step`` at ``steps``."""
 
     def __init__(self, steps: Sequence[int] = (), validation_metrics: dict | None = None) -> None:
         self.steps = steps
@@ -1080,7 +1080,7 @@ class _ScenarioRunner:
             self._record_seeds(monkeypatch, result.seeds)
             if spy_saves:
                 self._spy_on_saves(monkeypatch, result.save_atomic)
-            monkeypatch.setattr(training, "run_epoch", result.recorder)
+            monkeypatch.setattr(training, "run_train_val_epoch", result.recorder)
             args = _smoke_args(tmp_path, output_dir, tmp_path / "cache", **args_kwargs)
             try:
                 training.run(args)
@@ -1385,7 +1385,7 @@ def test_relaunch_into_a_run_dir_with_a_differing_label_space_copy_is_refused_be
     monkeypatch, tmp_path, fresh_run, mock_dinov3_encoder
 ):
     _install_smoke_fakes(monkeypatch, tmp_path, mock_dinov3_encoder)
-    monkeypatch.setattr(training, "run_epoch", _RecordingTrainModel())
+    monkeypatch.setattr(training, "run_train_val_epoch", _RecordingTrainModel())
     output_dir = tmp_path / "out"
     cache_dir = tmp_path / "cache"
     run_dir = output_dir / "model_checkpoints" / SMOKE_RUN

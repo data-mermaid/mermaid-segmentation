@@ -17,7 +17,6 @@ from torch.utils.data.dataloader import _BaseDataLoaderIter
 from tqdm import tqdm
 
 from mermaidseg.config import lookup_class
-from mermaidseg.inference.predictor import class_predictions
 from mermaidseg.io import ConfigDict
 from mermaidseg.model.data_parallel import DDPLossStep, MetricShard, ShardStep, build_step
 from mermaidseg.model.distributed import (
@@ -432,25 +431,22 @@ class MetaModel:
 
     def _update_evaluator(
         self,
-        evaluator: Any,
+        evaluator: "Evaluator",
         outputs: torch.Tensor,
         target_labels: torch.Tensor,
         concept_outputs: torch.Tensor,
         target_concepts: torch.Tensor,
     ) -> None:
         """Update ``evaluator`` with one batch already small enough to sit on its device."""
-        device = getattr(evaluator, "device", self.device)
+        device = evaluator.device
         outputs = outputs.detach().to(device)
         target_labels = target_labels.to(device)
         concept_outputs = concept_outputs.detach().to(device)
         target_concepts = target_concepts.to(device)
 
-        preds = class_predictions(outputs) if outputs.ndim > 3 else outputs
-        for metric in evaluator.metric_dict.values():
-            metric.update(preds, target_labels)
-        evaluator.evaluate_concepts(concept_outputs, target_concepts)
+        evaluator.update(outputs, target_labels, concept_outputs, target_concepts)
 
-    def _consume_metric_shards(self, evaluator: Any) -> bool:
+    def _consume_metric_shards(self, evaluator: "Evaluator") -> bool:
         """Update metrics from one GPU shard at a time.
 
         Returns False when the last forward stored no shards. Shards are dropped
@@ -479,7 +475,7 @@ class MetaModel:
             )
         return True
 
-    def _record_batch_metrics(self, evaluator: Any | None) -> None:
+    def _record_batch_metrics(self, evaluator: "Evaluator | None") -> None:
         """Record train or val metrics from the shards the last forward stored.
 
         ``evaluator=None`` records nothing and drops the shards.
@@ -931,12 +927,7 @@ class MetaModel:
         """
         if evaluator is None:
             return {}
-        results: dict[str, float] = {}
-        for name, metric in evaluator.metric_dict.items():
-            results[name] = metric.compute().item()
-            metric.reset()
-        results.update(evaluator.compute_concept_metric_results())
-        return results
+        return evaluator.compute_and_reset()
 
     @torch.inference_mode()
     def validation_epoch(

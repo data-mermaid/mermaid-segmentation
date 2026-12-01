@@ -38,9 +38,9 @@ from mermaidseg.model.distributed import (
     init_distributed_from_env,
     on_main_process,
 )
+from mermaidseg.model.epoch import run_train_val_epoch
 from mermaidseg.model.eval import Evaluator
 from mermaidseg.model.meta import MetaModel, next_epoch_from_checkpoint, restore_warmup_progress
-from mermaidseg.model.train import run_epoch
 from mermaidseg.run_setup import (
     MODEL_CHECKPOINT_KEYS,
     RESUME_CHECKPOINT_KEYS,
@@ -633,7 +633,7 @@ def run(args: argparse.Namespace) -> None:
 
                 on_main_process(_write)
 
-            metrics_all[epoch] = run_epoch(
+            metrics_all[epoch] = run_train_val_epoch(
                 meta_model,
                 evaluator,
                 train_loader,
