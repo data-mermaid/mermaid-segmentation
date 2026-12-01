@@ -14,6 +14,7 @@ from mermaidseg.dataset_reconciliation.artifact_meta import (
     read_sidecar,
     repo_relative,
 )
+from mermaidseg.dataset_reconciliation.concept_removal import concept_removal_list
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.label_space import (
     ACK_COLUMNS,
@@ -25,7 +26,6 @@ from mermaidseg.dataset_reconciliation.label_space import (
 )
 from mermaidseg.io import REPO_ROOT, ConfigDict, load_section, resolve_repo_path
 from mermaidseg.lineage import data_version
-from mermaidseg.run_setup import concept_mapping_path, concept_removal_list
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.manifest import Pin
 from segdata_spec.read import open_tables, open_taxonomy
@@ -104,7 +104,7 @@ def build_label_space(
         for name, entry in section.datasets.items()
         if entry.train is not None
     }
-    mapping_path = concept_mapping_path(training_cfg)
+    mapping_path = str(resolve_repo_path(training_cfg.concept_mapping_path))
     for key, artifact in (
         ("concept_removal", "concept removal"),
         ("concept_source_mask", "concept source mask"),

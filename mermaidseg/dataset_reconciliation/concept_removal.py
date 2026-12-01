@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -34,7 +35,7 @@ from mermaidseg.dataset_reconciliation.artifact_meta import (
 )
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema, concept_keys
 from mermaidseg.dataset_reconciliation.concepts import concept_kind
-from mermaidseg.io import REPO_ROOT
+from mermaidseg.io import REPO_ROOT, resolve_repo_path
 
 DENSE_DATASETS = frozenset({"coralscapes_v2", "ucsd_mosaics", "benthos_yuval"})
 CORALNET = "coralnet"
@@ -164,6 +165,14 @@ def load_concept_removal(path: str | Path) -> list[str]:
     read_sidecar(path, artifact="concept removal")
     df = pd.read_csv(path, dtype={"concept": str})
     return df["concept"].tolist()
+
+
+def concept_removal_list(training_cfg: Any) -> list[str]:
+    """Channel names listed by ``training.concept_removal`` (a CSV path), or none."""
+    path = training_cfg["concept_removal"]
+    if not path:
+        return []
+    return load_concept_removal(resolve_repo_path(path))
 
 
 def train_label_counts(

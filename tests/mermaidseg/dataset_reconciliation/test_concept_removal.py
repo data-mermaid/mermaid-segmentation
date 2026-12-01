@@ -12,6 +12,7 @@ from mermaidseg.data.config import DataSection
 from mermaidseg.dataset_reconciliation.artifact_meta import meta_path
 from mermaidseg.dataset_reconciliation.concept_removal import (
     concept_coverage,
+    concept_removal_list,
     load_concept_removal,
     section_train_label_counts,
     train_label_counts,
@@ -36,6 +37,11 @@ def test_load_returns_the_listed_concepts_in_file_order(tmp_path):
     path = _write_removal(tmp_path, ["tubular", "genus__porites", "bleached"])
 
     assert load_concept_removal(path) == ["tubular", "genus__porites", "bleached"]
+
+
+@pytest.mark.parametrize("path", [None])
+def test_concept_removal_list_is_empty_without_a_removal_file(path):
+    assert concept_removal_list({"concept_removal": path}) == []
 
 
 def test_load_without_a_sidecar_raises_file_not_found(tmp_path):

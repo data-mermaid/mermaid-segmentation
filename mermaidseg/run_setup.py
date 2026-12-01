@@ -19,7 +19,7 @@ from mermaidseg.config import to_plain_dict
 from mermaidseg.data.base import VersionDataset
 from mermaidseg.data.config import DataSection
 from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1
-from mermaidseg.dataset_reconciliation.concept_removal import load_concept_removal
+from mermaidseg.dataset_reconciliation.concept_removal import concept_removal_list
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.concept_source_mask import (
     ConceptSourceMask,
@@ -31,11 +31,9 @@ from mermaidseg.dataset_reconciliation.label_space import (
     read_label_space_meta,
 )
 from mermaidseg.dataset_reconciliation.registry import SourceLabelRegistry
-from mermaidseg.io import REPO_ROOT, resolve_repo_path
+from mermaidseg.io import resolve_repo_path
 from mermaidseg.lineage import data_version
 from mermaidseg.model.meta import MetaModel
-
-DEFAULT_SCHEMA_CONFIG = REPO_ROOT / "configs" / "data_config.yaml"
 
 # Keys `write_checkpoint` writes that a weights-only load and a resume read.
 MODEL_CHECKPOINT_KEYS = ("model_state_dict", "lineage")
@@ -49,19 +47,6 @@ RESUME_CHECKPOINT_KEYS = (
     "epoch_complete",
     "lineage",
 )
-
-
-def concept_mapping_path(training_cfg: Any) -> str:
-    """The resolved ``concept_mapping_path`` of the training config."""
-    return str(resolve_repo_path(training_cfg.concept_mapping_path))
-
-
-def concept_removal_list(training_cfg: Any) -> list[str]:
-    """Channel names listed by ``training.concept_removal`` (a CSV path), or none."""
-    path = training_cfg["concept_removal"]
-    if not path:
-        return []
-    return load_concept_removal(resolve_repo_path(path))
 
 
 def check_input_sha1(

@@ -115,6 +115,32 @@ def test_the_model_package_reaches_no_concept_source_mask_code():
 
 
 @pytest.mark.parametrize(
+    "start",
+    [
+        ["mermaidseg.dataset_reconciliation.label_space_build"],
+        sorted(_mermaidseg_imports(_ROOT / "scripts" / "build_label_space.py")),
+    ],
+    ids=["label_space_build", "build_label_space-script"],
+)
+def test_the_label_space_builder_reaches_no_training_engine(start):
+    reached = _reachable_modules(start)
+
+    assert "mermaidseg.dataset_reconciliation.concept_removal" in reached
+    assert not {
+        m
+        for m in reached
+        if m.startswith(
+            (
+                "mermaidseg.model",
+                "mermaidseg.training",
+                "mermaidseg.run_setup",
+                "mermaidseg.inference.predictor",
+            )
+        )
+    }
+
+
+@pytest.mark.parametrize(
     ("source_dir", "exclude"),
     [(_ETL_PKG, _ETL_PKG / "datasets" / "coralnet")],
     ids=["etl-only-coralnet-may-import-scraper"],
