@@ -42,19 +42,19 @@ from segdata_etl.splits.inputs import (
     read_class_subset,
     read_source_list,
     require_crc64nvme,
-    sync_tables,
 )
+from segdata_spec import CORALNET_RAW_DATASET
 from segdata_spec.git import GitState, clean_git_state
 from segdata_spec.manifest import Manifest, Pin
-from segdata_spec.read import open_taxonomy
+from segdata_spec.read import open_tables, open_taxonomy
 from segdata_spec.splits import read_split_file
+from segdata_spec.sync import require_published_taxonomy, sync_tables
 from segdata_spec.taxonomy import TAXONOMY_NAME, hierarchy_from_table, taxonomy_pin
 
 logger = logging.getLogger(__name__)
 
 SPLITS = ("train", "val", "test")
 DATASET = "coralnet"
-RAW_DATASET = "coralnet-raw"
 INPUT_FILES = ("near_dup_labels", "metadata", "test_sources", "exclude_sources", "training_config")
 
 
@@ -350,8 +350,10 @@ def write_outputs(
 def _pins(args: argparse.Namespace) -> tuple[dict[str, Pin], Pin]:
     datasets = {
         DATASET: Pin(name=DATASET, version=args.version, manifest_sha256=args.manifest_sha256),
-        RAW_DATASET: Pin(
-            name=RAW_DATASET, version=args.raw_version, manifest_sha256=args.raw_manifest_sha256
+        CORALNET_RAW_DATASET: Pin(
+            name=CORALNET_RAW_DATASET,
+            version=args.raw_version,
+            manifest_sha256=args.raw_manifest_sha256,
         ),
     }
     taxonomy = taxonomy_pin(args.taxonomy_version, args.taxonomy_manifest_sha256)
@@ -392,14 +394,14 @@ def params_from_args(args: argparse.Namespace) -> SplitParams:
 
 def require_raw_parent(manifest: Manifest, raw: Pin) -> None:
     """Refuse a raw pin that is not the version the curated manifest declares as its parent."""
-    declared = [p for p in manifest.parents if p.dataset == RAW_DATASET]
+    declared = [p for p in manifest.parents if p.dataset == CORALNET_RAW_DATASET]
     if not any(
         p.version == raw.version and p.manifest_sha256 == raw.manifest_sha256 for p in declared
     ):
         found = [(p.version, p.manifest_sha256) for p in declared]
         raise ValueError(
-            f"the {RAW_DATASET} pin ({raw.version}, {raw.manifest_sha256}) is not a "
-            f"{RAW_DATASET} parent of {manifest.dataset} {manifest.version}; declared: {found}"
+            f"the {CORALNET_RAW_DATASET} pin ({raw.version}, {raw.manifest_sha256}) is not a "
+            f"{CORALNET_RAW_DATASET} parent of {manifest.dataset} {manifest.version}; declared: {found}"
         )
 
 
@@ -426,14 +428,18 @@ def run(args: argparse.Namespace, client: Any) -> int:
     """
     git = clean_git_state(Path(__file__).resolve().parent)
     datasets, taxonomy = _pins(args)
-    versions = sync_tables(client, datasets, args.cache_dir, args.bucket, taxonomy)
+    require_published_taxonomy(client, args.bucket, taxonomy)
+    sync_tables(client, datasets, args.cache_dir, bucket=args.bucket, taxonomy=taxonomy)
+    versions = {
+        name: open_tables(args.cache_dir, args.bucket, pin) for name, pin in datasets.items()
+    }
     curated = versions[DATASET]
-    require_raw_parent(curated.manifest, datasets[RAW_DATASET])
+    require_raw_parent(curated.manifest, datasets[CORALNET_RAW_DATASET])
     tax = open_taxonomy(args.cache_dir, args.bucket, taxonomy)
     excluded = read_source_list(args.exclude_sources)
     n_images = images_per_source(curated.images)
     sources = sorted(set(n_images.index) - excluded)
-    raw_keys = image_keys(versions[RAW_DATASET].images)
+    raw_keys = image_keys(versions[CORALNET_RAW_DATASET].images)
     universe_keys = raw_keys[raw_keys["source_id"].isin(sources)]
     require_crc64nvme(universe_keys["source_id"], universe_keys["crc64nvme"])
     subset = read_class_subset(args.training_config)

@@ -24,14 +24,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple, TypeVar
-from urllib.parse import urlparse
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from segdata_etl.common.copy_plan import read_full, write_copies
-from segdata_etl.common.s3_objects import head_with_checksum, md5_hex
+from segdata_etl.common.s3_objects import head_with_checksum, md5_hex, split_s3_uri
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.features import EXTRACTOR_IDENTITY_KEYS, feature_file_key
 from segdata_spec.git import Publishable
@@ -177,13 +176,6 @@ def read_extractor_spec(path: Path) -> dict[str, Any]:
     return spec
 
 
-def _split_s3_uri(uri: str) -> Source:
-    parsed = urlparse(uri)
-    if parsed.scheme != "s3" or not parsed.netloc or not parsed.path.strip("/"):
-        raise ValueError(f"not an s3:// object URI: {uri!r}")
-    return parsed.netloc, parsed.path.lstrip("/")
-
-
 def template_fields(row: Mapping[str, Any]) -> dict[str, Any]:
     """Return the template fields of an ``images.parquet`` row: its attrs, then image_id, key, group."""
     attrs = json.loads(row["attrs"]) if row["attrs"] else {}
@@ -230,7 +222,7 @@ def resolve_sources(rows: Iterable[Mapping[str, Any]], template: str) -> dict[st
                 f"source template field(s) {unknown} are not in image {row['image_id']!r}; "
                 f"known: {sorted(fields)}"
             )
-        sources[row["image_id"]] = _split_s3_uri(template.format_map(fields))
+        sources[row["image_id"]] = split_s3_uri(template.format_map(fields))
     _refuse_shared_sources(sources)
     return sources
 

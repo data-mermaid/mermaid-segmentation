@@ -116,12 +116,11 @@ def test_download_annotations_dispatches_to_paginated_for_large_source(fake_s3):
     dl.auth.logged_in = True
     refs = _refs({1: [1]})
 
-    with patch.object(dl.exporter, "download_annotations_paginated", return_value=True) as mock_pag:
-        ok = dl.exporter.download_annotations(
+    with patch.object(dl.exporter, "download_annotations_paginated") as mock_pag:
+        dl.exporter.download_annotations(
             1, "b", "p", refs=refs, total_images=_PAGINATED_EXPORT_THRESHOLD + 1
         )
 
-    assert ok is True
     mock_pag.assert_called_once_with(1, "b", "p", refs=refs)
 
 
@@ -134,10 +133,14 @@ _BULK_KEY = ("b", "p/s1/annotations.csv")
 
 @dataclass
 class _BulkRun:
-    ok: bool
+    error: Exception | None
     get: MagicMock
     post: MagicMock
     sleep: MagicMock
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
 
     @property
     def prep_timeouts(self) -> list[int]:
@@ -171,10 +174,14 @@ def _run_bulk_download(
         patch.object(dl.session, "post", side_effect=export_prep) as post_mock,
         patch("coralnet_scraper.exporter.time.sleep") as sleep_mock,
     ):
-        ok = dl.exporter.download_annotations(
-            1, "b", "p", refs=_refs({1: [1, 2]}), total_images=total, points_per_image=points
-        )
-    return _BulkRun(ok=ok, get=get_mock, post=post_mock, sleep=sleep_mock)
+        try:
+            dl.exporter.download_annotations(
+                1, "b", "p", refs=_refs({1: [1, 2]}), total_images=total, points_per_image=points
+            )
+            error = None
+        except Exception as e:  # noqa: BLE001 - the failing tests assert the error
+            error = e
+    return _BulkRun(error=error, get=get_mock, post=post_mock, sleep=sleep_mock)
 
 
 _SERVE_CSV = "Name,Row,Column,Label ID\nimg1.jpg,1,2,3\n"
@@ -189,7 +196,7 @@ def test_download_annotations_fails_after_four_export_prep_timeouts(fake_s3):
         total=4000,
     )
 
-    assert run.ok is False
+    assert isinstance(run.error, requests.ReadTimeout)
     assert run.prep_timeouts == [1720, 2020, 2320, 2620]  # 120 + 4000 * 100 // 250, +300 each
     assert _BULK_KEY not in fake_s3.objects
 
@@ -225,11 +232,11 @@ def test_a_failed_page_stops_the_export_retries_of_the_pages_still_running(
 
     monkeypatch.setattr(dl.exporter, "_export_round_trip", round_trip)
 
-    ok = dl.exporter.download_annotations_paginated(
-        1, "b", "p", refs=_refs({1: [1], 2: [2]}), page_workers=2
-    )
+    with pytest.raises(requests.HTTPError):
+        dl.exporter.download_annotations_paginated(
+            1, "b", "p", refs=_refs({1: [1], 2: [2]}), page_workers=2
+        )
 
-    assert ok is False
     assert len(page2_attempts) == 1
 
 
@@ -320,9 +327,8 @@ def test_paginated_export_sends_each_pages_image_ids_and_concatenates_in_page_or
     gets, posts = _page_script(page_htmls, ann_csvs)
 
     with _mock_paginated_session(dl, get=gets, post=posts) as mock_post:
-        ok = dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs, page_workers=1)
+        dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs, page_workers=1)
 
-    assert ok is True
     df = pd.read_csv(io.BytesIO(fake_s3.objects[_BULK_KEY]))
     assert df["Name"].tolist() == [
         "img1000.jpg",
@@ -351,14 +357,16 @@ def test_paginated_export_writes_no_annotations_when_a_page_export_fails_with_4x
     dl = paginated_downloader
     forbidden = requests.HTTPError("403", response=MagicMock(status_code=403))
 
-    with _mock_paginated_session(
-        dl, get=[_mock_response(text=_browse_page("csrf1"))], post=[forbidden]
-    ) as post_mock:
-        ok = dl.exporter.download_annotations_paginated(
+    with (
+        _mock_paginated_session(
+            dl, get=[_mock_response(text=_browse_page("csrf1"))], post=[forbidden]
+        ) as post_mock,
+        pytest.raises(requests.HTTPError),
+    ):
+        dl.exporter.download_annotations_paginated(
             1, "b", "p", refs=_refs({1: [1]}), page_workers=1
         )
 
-    assert ok is False
     assert post_mock.call_count == 1  # a 4xx is not retried
     assert _BULK_KEY not in fake_s3.objects
 
@@ -397,11 +405,10 @@ def test_paginated_export_with_parallel_workers_keeps_page_order_when_pages_fini
         return _mock_response(json_data={"session_data_timestamp": f"t{page}"})
 
     with _mock_paginated_session(dl, get=get, post=post):
-        ok = dl.exporter.download_annotations_paginated(
+        dl.exporter.download_annotations_paginated(
             1, "b", "p", refs=_refs({1: [100], 2: [200], 3: [300]}), page_workers=3
         )
 
-    assert ok is True
     df = pd.read_csv(io.BytesIO(fake_s3.objects[_BULK_KEY]))
     assert df["Name"].tolist() == ["img100.jpg", "img200.jpg", "img300.jpg"]
 
@@ -433,9 +440,8 @@ def test_paginated_export_runs_export_workers_page_round_trips_at_once(fake_s3):
 
     refs = _refs({page: [page * 100] for page in range(1, 7)})
     with _mock_paginated_session(dl, get=get, post=post):
-        ok = dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs)
+        dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs)
 
-    assert ok is True
     assert peak[0] == 2
 
 
@@ -503,11 +509,10 @@ def test_a_paginated_export_skips_pages_with_a_saved_chunk(http_server, fake_s3,
         )
     dl = _site_downloader(http_server, fake_s3)
 
-    ok = dl.exporter.download_annotations_paginated(
+    dl.exporter.download_annotations_paginated(
         1, "b", "p", refs=_refs({p: [p] for p in range(1, 7)}), page_workers=1
     )
 
-    assert ok is True
     browsed = [r.path for r in http_server.received if r.path.startswith(_BASE)]
     assert browsed == [_page_path(n) for n in (4, 5, 6)]
     df = pd.read_csv(io.BytesIO(fake_s3.objects[_BULK_KEY]))
@@ -564,8 +569,8 @@ def test_decode_export_csv_reports_an_expired_session_when_served_the_login_page
         decode_export_csv(resp)
 
 
-def _export_page_one(dl: CoralNetDownloader) -> bool:
-    return dl.exporter.download_annotations_paginated(
+def _export_page_one(dl: CoralNetDownloader) -> None:
+    dl.exporter.download_annotations_paginated(
         1, "b", "p", refs=[ImageRef(1, "img1.jpg - Confirmed", 1)], page_workers=1
     )
 
@@ -587,9 +592,8 @@ def test_a_page_export_with_rows_for_other_images_is_exported_again(
         _csv_reply([("img1.jpg", 1, 1, 7)]),
     )
 
-    ok = _export_page_one(_site_downloader(http_server, fake_s3))
+    _export_page_one(_site_downloader(http_server, fake_s3))
 
-    assert ok is True
     assert _chunk_names(fake_s3) == ["img1.jpg"]
     assert len(http_server.requests_to(_PREP)) == 2
 
@@ -607,9 +611,8 @@ def test_an_export_prep_signed_out_error_logs_the_export_session_in_again(
     )
     http_server.script(_SERVE_T1, _csv_reply([("img1.jpg", 1, 1, 7)]))
 
-    ok = _export_page_one(_site_downloader(http_server, fake_s3))
+    _export_page_one(_site_downloader(http_server, fake_s3))
 
-    assert ok is True
     assert len(_posts_to(http_server, _LOGIN_PATH)) == 1
     assert _chunk_names(fake_s3) == ["img1.jpg"]
 
@@ -623,9 +626,8 @@ def test_a_page_export_browse_page_without_the_export_form_logs_in_again(
     http_server.script(_PREP, Reply(200, b'{"session_data_timestamp": "t1"}'))
     http_server.script(_SERVE_T1, _csv_reply([("img1.jpg", 1, 1, 7)]))
 
-    ok = _export_page_one(_site_downloader(http_server, fake_s3))
+    _export_page_one(_site_downloader(http_server, fake_s3))
 
-    assert ok is True
     assert len(_posts_to(http_server, _LOGIN_PATH)) == 1
     assert len(http_server.requests_to(_PREP)) == 1
     assert _chunk_names(fake_s3) == ["img1.jpg"]
@@ -660,9 +662,8 @@ def test_content_retries_continue_past_stamina_default_total_timeout(
     )
     http_server.script(_SERVE_T1, _csv_reply([("img1.jpg", 1, 1, 7)]))
 
-    ok = _export_page_one(_site_downloader(http_server, fake_s3))
+    _export_page_one(_site_downloader(http_server, fake_s3))
 
-    assert ok is True
     assert len(http_server.requests_to(_PREP)) == 4
 
 
@@ -674,9 +675,9 @@ def test_an_export_fails_when_logging_in_again_fails(http_server, fake_s3, monke
         _PREP, Reply(200, b'{"error": "You must be signed in to access this function."}')
     )
 
-    ok = _export_page_one(_site_downloader(http_server, fake_s3))
+    with pytest.raises(RuntimeError, match="Login failed"):
+        _export_page_one(_site_downloader(http_server, fake_s3))
 
-    assert ok is False
     assert len(_posts_to(http_server, _LOGIN_PATH)) == 1
     assert len(http_server.requests_to(_PREP)) == 1
     assert ("b", f"{_PARTIAL}page-1.csv") not in fake_s3.objects
@@ -692,9 +693,9 @@ def test_an_export_whose_session_stays_expired_fails_after_four_attempts(
         _PREP, Reply(200, b'{"error": "You must be signed in to access this function."}')
     )
 
-    ok = _export_page_one(_site_downloader(http_server, fake_s3))
+    with pytest.raises(SessionExpired):
+        _export_page_one(_site_downloader(http_server, fake_s3))
 
-    assert ok is False
     assert len(http_server.requests_to(_PREP)) == 4
     assert ("b", f"{_PARTIAL}page-1.csv") not in fake_s3.objects
 
@@ -750,9 +751,8 @@ def test_a_header_only_page_export_with_a_confirmed_image_is_exported_again(
     served, get, post = _serve_by_page({1: [_rows(1)], 2: [_HEADER_ONLY, _rows(2)]})
 
     with _mock_paginated_session(dl, get=get, post=post):
-        ok = dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs, page_workers=1)
+        dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs, page_workers=1)
 
-    assert ok is True
     assert served[2] == 2
     assert _saved_names(fake_s3, ("b", f"{_PARTIAL}page-2.csv")) == ["img2.jpg"]
     assert _saved_names(fake_s3, _BULK_KEY) == ["img1.jpg", "img2.jpg"]
@@ -766,9 +766,8 @@ def test_a_header_only_page_export_without_a_confirmed_image_is_accepted(
     served, get, post = _serve_by_page({1: [_rows(1)], 2: [_HEADER_ONLY, _rows(2)]})
 
     with _mock_paginated_session(dl, get=get, post=post):
-        ok = dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs, page_workers=1)
+        dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs, page_workers=1)
 
-    assert ok is True
     assert served[2] == 1
     assert _saved_names(fake_s3, _BULK_KEY) == ["img1.jpg"]
 
@@ -807,11 +806,8 @@ def test_a_header_only_bulk_export_with_a_confirmed_image_is_exported_again(
     served, get, post = _serve_by_page({1: [_HEADER_ONLY, _rows(1)]})
 
     with _mock_paginated_session(dl, get=get, post=post):
-        ok = dl.exporter.download_annotations(
-            1, "b", "p", refs=refs, total_images=1, points_per_image=1
-        )
+        dl.exporter.download_annotations(1, "b", "p", refs=refs, total_images=1, points_per_image=1)
 
-    assert ok is True
     assert served[1] == 2
     assert _saved_names(fake_s3, _BULK_KEY) == ["img1.jpg"]
 
@@ -829,9 +825,8 @@ def test_an_unusable_saved_chunk_is_exported_again(paginated_downloader, fake_s3
     served, get, post = _serve_by_page({1: [_rows(1)], 2: [_rows(2)]})
 
     with _mock_paginated_session(dl, get=get, post=post):
-        ok = dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs, page_workers=1)
+        dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs, page_workers=1)
 
-    assert ok is True
     assert served == {1: 1, 2: 0}
     assert _saved_names(fake_s3, _BULK_KEY) == ["img1.jpg", "img2.jpg"]
 
@@ -844,9 +839,8 @@ def test_a_header_only_saved_chunk_of_an_unconfirmed_page_is_kept(paginated_down
     served, get, post = _serve_by_page({1: [_rows(1)], 2: [_rows(2)]})
 
     with _mock_paginated_session(dl, get=get, post=post):
-        ok = dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs, page_workers=1)
+        dl.exporter.download_annotations_paginated(1, "b", "p", refs=refs, page_workers=1)
 
-    assert ok is True
     assert served == {1: 0, 2: 0}
     assert _saved_names(fake_s3, ("b", f"{_PARTIAL}page-2.csv")) == []
     assert _saved_names(fake_s3, _BULK_KEY) == ["img1.jpg"]

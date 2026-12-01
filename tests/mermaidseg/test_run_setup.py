@@ -16,7 +16,6 @@ from mermaidseg.dataset_reconciliation.label_space import META_YAML
 from mermaidseg.io import ConfigDict
 from mermaidseg.run_setup import (
     build_registry,
-    concept_removal_list,
     load_run_concept_source_mask,
     write_resolved_config,
 )
@@ -42,11 +41,6 @@ def test_resolved_config_yaml_holds_the_overridden_values(tmp_path):
         "training": {"grad_accum_steps": 4, "concept_mapping_path": "/abs/map.csv"},
         "model": {"input_size": [56, 56]},
     }
-
-
-@pytest.mark.parametrize("path", [None])
-def test_concept_removal_list_is_empty_without_a_removal_file(path):
-    assert concept_removal_list({"concept_removal": path}) == []
 
 
 @pytest.mark.parametrize("path", [None])

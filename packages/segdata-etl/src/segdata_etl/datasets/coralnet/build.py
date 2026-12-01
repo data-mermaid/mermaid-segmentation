@@ -96,9 +96,8 @@ def _maybe_upload(run: _Run, local_path: Path) -> None:
         raise RuntimeError(
             f"s3://{run.bucket}/{key} already exists; pass --overwrite to replace it"
         )
-    target = f"s3://{run.bucket}/{key}"
-    logger.info("Uploading %s -> %s", local_path, target)
-    upload_to_s3(client, local_path, target)
+    logger.info("Uploading %s -> s3://%s/%s", local_path, run.bucket, key)
+    upload_to_s3(client, local_path, run.bucket, key)
 
 
 def _summarize_exclusions(exclusions: dict[str, list[int]]) -> list[str]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -431,6 +432,21 @@ def test_missing_uv_lock_refuses_before_any_s3_call(repo, tmp_path):
         attach_and_promote(fake, tmp_path, sha)
 
     assert fake.calls == []
+
+
+def test_recorded_command_with_a_spaced_stage_dir_parses_back_to_it(repo, tmp_path):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    for image_id, (_, pts) in IMAGES.items():
+        seed_vector(fake, image_id, pts)
+    stage = tmp_path / "my stage"
+
+    attach(fake, tmp_path, sha, "--stage-dir", str(stage))
+
+    manifest_path = stage / DATASET_BUCKET / SET_PREFIX / "manifest.json"
+    command = json.loads(manifest_path.read_text())["etl"]["command"]
+    args = cli.build_parser().parse_args(shlex.split(command)[1:])
+    assert args.stage_dir == stage
 
 
 def test_attach_stages_the_set_and_its_copy_plan_and_writes_nothing(repo, tmp_path):

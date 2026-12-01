@@ -13,6 +13,8 @@ import yaml
 
 from mermaidseg.io import REPO_ROOT
 
+DEFAULT_SCHEMA_CONFIG = REPO_ROOT / "configs" / "data_config.yaml"
+
 _GROUP = re.compile(r"s(\d+)")
 
 

@@ -107,6 +107,14 @@ def parse_concept_cell(value: object, *, rank: bool) -> str:
     return cell
 
 
+def _parse_channel_cell(value: object, column: str, *, rank: bool) -> str:
+    """Parse one cell, prefixing a ``ValueError`` with the ``column`` it came from."""
+    try:
+        return parse_concept_cell(value, rank=rank)
+    except ValueError as error:
+        raise ValueError(f"{column}: {error}") from error
+
+
 def encode_concept_row(row: Mapping[str, object], channel_names: Sequence[str]) -> NDArray[np.int8]:
     """Encode one concept-table row into ``channel_names`` order (0 not_given, 1 False, 2 True).
 
@@ -114,6 +122,9 @@ def encode_concept_row(row: Mapping[str, object], channel_names: Sequence[str]) 
     value that has a channel. ``not_given``, a value without a channel and a missing column give 0
     at every channel of the rank. A binary channel reads the column of the same name; a missing
     column gives 0.
+
+    Raises:
+        ValueError: A cell does not parse. The message names the column.
     """
     channels = set(channel_names)
     out = np.zeros(len(channel_names), dtype=np.int8)
@@ -122,13 +133,13 @@ def encode_concept_row(row: Mapping[str, object], channel_names: Sequence[str]) 
         if sep and rank in TAXONOMIC_CONCEPTS:
             if rank not in row:
                 continue
-            cell = parse_concept_cell(row[rank], rank=True)
+            cell = _parse_channel_cell(row[rank], rank, rank=True)
             if cell == value:
                 out[i] = 2
             elif cell != "not_given" and f"{rank}__{cell}" in channels:
                 out[i] = 1
         elif channel in row:
-            out[i] = _BINARY_CODES[parse_concept_cell(row[channel], rank=False)]
+            out[i] = _BINARY_CODES[_parse_channel_cell(row[channel], channel, rank=False)]
     return out
 
 

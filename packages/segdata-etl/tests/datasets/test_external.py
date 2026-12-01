@@ -10,10 +10,12 @@ from s3_fake import FakeS3
 
 from segdata_etl.common.copy_plan import ImageHeader
 from segdata_etl.common.ingested import IngestedObject
+from segdata_etl.common.labels import label_mapping_record, load_taxonomy
 from segdata_etl.datasets import external
-from segdata_etl.label_maps.curated import CURATED_SCHEMA, CuratedSource
+from segdata_etl.label_maps.curated import CURATED_SCHEMA
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
+from segdata_spec.taxonomy import taxonomy_pin
 
 from .conftest import TAXONOMY_VERSION, publish_fixture_taxonomy
 
@@ -65,8 +67,7 @@ def test_build_labels_refuses_a_target_matching_two_taxonomy_names() -> None:
 
 def test_label_mapping_record_counts_mapped_and_unresolved_labels() -> None:
     labels = external.build_labels(CLASSES, CURATED, ATTRIBUTES)
-    info = CuratedSource(path="curated/x.csv", sha256="f" * 64)
-    record = external.label_mapping_record(labels, info, git_sha="abc123")
+    record = label_mapping_record(labels, sha256="f" * 64, path="curated/x.csv", git_sha="abc123")
     assert (record.n_labels, record.n_mapped, record.n_unresolved) == (3, 2, 1)
 
 
@@ -182,25 +183,20 @@ def _published_taxonomy(tmp_path: Path) -> tuple[FakeS3, str]:
 def test_load_taxonomy_refuses_a_pin_that_is_cached_but_not_published(tmp_path: Path) -> None:
     s3, sha = _published_taxonomy(tmp_path)
     cache = tmp_path / "cache"
-    external.load_taxonomy(
-        s3, DATASET_BUCKET, version=TAXONOMY_VERSION, manifest_sha256=sha, cache_dir=cache
-    )
+    load_taxonomy(s3, DATASET_BUCKET, taxonomy_pin(TAXONOMY_VERSION, sha), cache_dir=cache)
     s3.objects.clear()
 
     with pytest.raises(PublishRefused, match=f"{TAXONOMY_VERSION} is not published"):
-        external.load_taxonomy(
-            s3, DATASET_BUCKET, version=TAXONOMY_VERSION, manifest_sha256=sha, cache_dir=cache
-        )
+        load_taxonomy(s3, DATASET_BUCKET, taxonomy_pin(TAXONOMY_VERSION, sha), cache_dir=cache)
 
 
 def test_load_taxonomy_refuses_a_published_manifest_other_than_the_pin(tmp_path: Path) -> None:
     s3, _ = _published_taxonomy(tmp_path)
 
     with pytest.raises(PublishRefused, match="does not match its pin"):
-        external.load_taxonomy(
+        load_taxonomy(
             s3,
             DATASET_BUCKET,
-            version=TAXONOMY_VERSION,
-            manifest_sha256="0" * 64,
+            taxonomy_pin(TAXONOMY_VERSION, "0" * 64),
             cache_dir=tmp_path / "cache",
         )

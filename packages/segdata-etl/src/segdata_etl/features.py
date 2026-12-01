@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import shlex
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -147,17 +148,26 @@ def attach(
 
 def _command_line(args: argparse.Namespace) -> str:
     parts = [
-        f"segdata features attach {args.dataset}",
-        f"--version {args.version}",
-        f"--manifest-sha256 {args.manifest_sha256}",
-        f"--family {args.family}",
-        f"--source-template {args.source_template}",
-        f"--extractor-spec {args.extractor_spec}",
-        f"--stage-dir {args.stage_dir}",
+        "segdata",
+        "features",
+        "attach",
+        args.dataset,
+        "--version",
+        args.version,
+        "--manifest-sha256",
+        args.manifest_sha256,
+        "--family",
+        args.family,
+        "--source-template",
+        args.source_template,
+        "--extractor-spec",
+        str(args.extractor_spec),
+        "--stage-dir",
+        str(args.stage_dir),
     ]
     if args.allow_missing:
         parts.append("--allow-missing")
-    return " ".join(parts)
+    return shlex.join(parts)
 
 
 def run(args: argparse.Namespace, client: Any) -> int:

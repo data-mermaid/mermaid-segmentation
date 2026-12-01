@@ -14,7 +14,7 @@ from conftest import FakeS3
 
 from coralnet_scraper import scrape_coralnet_s3 as cli
 from coralnet_scraper.batch_download import BatchOutcome
-from coralnet_scraper.models import DownloadResult, ImageFailures
+from coralnet_scraper.models import DownloadResult, Failure, FailureCode, ImageFailures
 from coralnet_scraper.pin import RawPin
 from segdata_spec.errors import PinMismatch
 
@@ -158,23 +158,18 @@ def test_main_passes_the_breaker_cooldown_and_reports_it(monkeypatch, fake_s3, a
 
 _MIXED_RESULTS = {
     101: DownloadResult(ok=True),
-    202: DownloadResult(
+    11: DownloadResult(ok=False, errors=[Failure(FailureCode.SOURCE_INACCESSIBLE, "HTTP 404")]),
+    12: DownloadResult(ok=False, errors=[Failure(FailureCode.SOURCE_INACCESSIBLE, "HTTP 404")]),
+    41: DownloadResult(
         ok=False,
-        errors=["images_missing_url"],
+        errors=[Failure(FailureCode.IMAGES_MISSING_URL)],
         image_failures=ImageFailures(missing_url=14),
     ),
-    303: DownloadResult(
-        ok=False,
-        errors=["images_missing_url", "images_upload_failed"],
-        image_failures=ImageFailures(missing_url=2, upload_failed=5),
-    ),
-    404: DownloadResult(ok=False, errors=["ValueError"]),
 }
 _MIXED_LINES = [
     "Failed to download 3 source(s)",
-    "ValueError: [404]",
-    "images_missing_url: 202 (14 images), 303 (2 images)",
-    "images_upload_failed: 303 (5 images)",
+    "images_missing_url: 41 (14 images)",
+    "source_inaccessible: [11, 12]",
 ]
 
 
@@ -186,7 +181,7 @@ def test_summarize_failures_reports_skipped_images_under_images_outage():
     results = {
         5: DownloadResult(
             ok=False,
-            errors=["images_outage", "images_missing_url"],
+            errors=[Failure(FailureCode.IMAGES_OUTAGE), Failure(FailureCode.IMAGES_MISSING_URL)],
             image_failures=ImageFailures(missing_url=20, skipped=30),
         ),
     }
@@ -230,7 +225,9 @@ def _run_report(fake_s3) -> dict:
 
 
 def test_main_reports_a_circuit_breaker_stop(monkeypatch, caplog, fake_s3):
-    results = {5: DownloadResult(ok=False, errors=["annotations_failed"])}
+    results = {
+        5: DownloadResult(ok=False, errors=[Failure(FailureCode.WALK_COUNT_MISMATCH, "5!=6")])
+    }
     argv = ["--scraper-workers", "6", "--export-workers", "2", "--requests-per-second", "1.5"]
     argv += ["--prune", "--allow-source-drop"]
 
@@ -253,7 +250,7 @@ def test_main_reports_a_circuit_breaker_stop(monkeypatch, caplog, fake_s3):
         "parent_manifest_sha256": None,
     }
     assert report["transport"] == _TRANSPORT
-    assert report["sources"] == {"5": {"ok": False, "errors": ["annotations_failed"]}}
+    assert report["sources"] == {"5": {"ok": False, "errors": ["walk_count_mismatch:5!=6"]}}
 
 
 def _put_failing_for_run_reports(fake_s3):
@@ -570,7 +567,13 @@ def test_verify_existing_skips_marked_sources_and_exits_1_listing_failures(
         discovered=[1, 2, 3],
         verify_results={
             2: DownloadResult(True),
-            3: DownloadResult(False, errors=["annotations_missing", "image_list_missing"]),
+            3: DownloadResult(
+                False,
+                errors=[
+                    Failure(FailureCode.ANNOTATIONS_MISSING),
+                    Failure(FailureCode.IMAGE_LIST_MISSING),
+                ],
+            ),
         },
     )
 
@@ -652,13 +655,13 @@ def test_verify_existing_reports_a_raising_source_by_exception_name_and_goes_on(
         fake_s3,
         ["verify-existing"],
         discovered=[2, 3],
-        verify_results={2: ValueError("boom"), 3: DownloadResult(True)},
+        verify_results={2: RuntimeError("boom"), 3: DownloadResult(True)},
     )
 
     assert code == 1
     assert dl.verified == [2, 3]
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
-    assert "Source 2 not verified: ValueError" in errors
+    assert "Source 2 not verified: source_raised:RuntimeError" in errors
 
 
 _RAW_PIN = RawPin("20261124-abc", "deadbeef", {1: frozenset({7})})

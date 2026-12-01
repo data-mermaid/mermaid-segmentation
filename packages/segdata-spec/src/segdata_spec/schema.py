@@ -174,8 +174,8 @@ def _require_no_nulls(table: pa.Table, column: str, file_name: str) -> None:
         raise SchemaValidationError(f"{file_name}: {column!r} holds nulls")
 
 
-def _check_labels(labels: pa.Table) -> int:
-    """Check the label table rules of the global-id scheme and return the largest ``label_id``.
+def _check_labels(labels: pa.Table) -> pa.ChunkedArray:
+    """Check the label table rules of the global-id scheme and return the ``label_id`` column.
 
     A source's global label id is ``offset + label_id`` with 0 as background, so ids start at 1.
     Names must be unique case-folded, since targets are looked up by name.
@@ -199,22 +199,22 @@ def _check_labels(labels: pa.Table) -> int:
             f"{LABELS_TABLE}: names repeat when case-folded, as (name, label_id): "
             f"{repeated[:_MAX_LISTED_IDS]}"
         )
-    return int(pc.max(ids).as_py() or 0)
+    return ids
 
 
-def _check_point_label_ids(points: pa.Table, largest: int) -> None:
-    """Check every point ``label_id`` lies in ``1..largest``.
-
-    An id within that range but absent from ``labels.parquet`` is allowed.
-    """
-    _require_no_nulls(points, "label_id", POINTS_TABLE)
-    ids = points.column("label_id")
-    out_of_range = pc.or_(pc.less(ids, 1), pc.greater(ids, largest))
-    bad = sorted(set(ids.filter(out_of_range).to_pylist()))
+def _check_known_label_ids(table: pa.Table, file_name: str, known: pa.ChunkedArray) -> None:
+    """Check every ``label_id`` of ``table`` is one of the ``known`` ``labels.parquet`` ids."""
+    if "label_id" not in table.column_names:
+        raise SchemaValidationError(f"{file_name}: missing column 'label_id'")
+    id_type = table.schema.field("label_id").type
+    if not pa.types.is_integer(id_type):
+        raise SchemaValidationError(f"{file_name}: column 'label_id' is {id_type}, not an integer")
+    _require_no_nulls(table, "label_id", file_name)
+    ids = table.column("label_id")
+    bad = sorted(set(ids.filter(pc.invert(pc.is_in(ids, value_set=known))).to_pylist()))
     if bad:
         raise SchemaValidationError(
-            f"{POINTS_TABLE}: label_ids {bad[:_MAX_LISTED_IDS]} lie outside 1..{largest}, "
-            f"the range of {LABELS_TABLE}"
+            f"{file_name}: label_ids {bad[:_MAX_LISTED_IDS]} are not label_ids of {LABELS_TABLE}"
         )
 
 
@@ -228,9 +228,11 @@ def validate_dataset_tables(
 
     Raises:
         SchemaValidationError: A required table is absent, ``points.parquet`` presence disagrees
-            with ``kind``, ids repeat, a ``label_id`` or label ``name`` is null, a ``labels.parquet`` ``label_id`` is below 1, label names
-            repeat when case-folded, a point ``label_id`` lies outside
-            ``1..max(labels.label_id)``, ``mask_key`` population disagrees with ``kind``, or a
+            with ``kind``, ids repeat, a ``label_id`` or label ``name`` is null, a ``labels.parquet``
+            ``label_id`` is below 1, label names repeat when case-folded, a ``points.parquet`` or
+            ``stats/label_counts.parquet`` ``label_id`` is missing, is not an integer, or is not a
+            ``label_id`` of ``labels.parquet``,
+            ``mask_key`` population disagrees with ``kind``, or a
             row with a ``mask_key`` lacks ``mask_etag`` or ``mask_size``.
     """
     for name in (IMAGES_TABLE, LABELS_TABLE, LABEL_COUNTS_TABLE):
@@ -240,9 +242,10 @@ def validate_dataset_tables(
         raise SchemaValidationError(f"{POINTS_TABLE} must be present exactly when kind is points")
     images = tables[IMAGES_TABLE]
     _require_unique(images, "image_id", IMAGES_TABLE)
-    largest = _check_labels(tables[LABELS_TABLE])
+    known = _check_labels(tables[LABELS_TABLE])
     if kind == "points":
-        _check_point_label_ids(tables[POINTS_TABLE], largest)
+        _check_known_label_ids(tables[POINTS_TABLE], POINTS_TABLE, known)
+    _check_known_label_ids(tables[LABEL_COUNTS_TABLE], LABEL_COUNTS_TABLE, known)
     masks = images.column("mask_key")
     if kind == "dense" and masks.null_count:
         raise SchemaValidationError("dense dataset: every image needs a mask_key")

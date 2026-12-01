@@ -372,7 +372,11 @@ def test_open_version_raises_not_cached_for_a_deleted_table_and_is_a_file_not_fo
     [
         ("name", ["x", "X"], r"case-folded.*\('X', 6\), \('x', 5\)"),
         ("label_id", [0, 6], r"\[0\] are below 1"),
-        ("label_id", [1, 2], r"points\.parquet: label_ids \[5, 6\] lie outside 1\.\.2"),
+        (
+            "label_id",
+            [1, 2],
+            r"points\.parquet: label_ids \[5, 6\] are not label_ids of labels\.parquet",
+        ),
     ],
     ids=["case-folded-name", "label-id-zero", "point-above-max"],
 )

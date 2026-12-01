@@ -1,8 +1,9 @@
 """Deterministic image preprocessing shared by training, evaluation, and serving.
 
 ``preprocess`` reproduces the val ``Resize`` + ``Normalize`` albumentations pipeline built by
-``mermaidseg.io.build_eval_transform`` with plain OpenCV and NumPy, so serving and training see
-the same pixels. The ImageNet constants here are the single definition both pipelines read.
+``mermaidseg.data.transforms.build_eval_transform`` with plain OpenCV and NumPy, so serving and
+training see the same pixels. The ImageNet constants here are the single definition both
+pipelines read.
 """
 
 from __future__ import annotations

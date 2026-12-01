@@ -32,12 +32,12 @@ import mermaidseg.model.models
 from mermaidseg import training
 from mermaidseg.data.config import DataSection
 from mermaidseg.data.factory import open_dataset_version
+from mermaidseg.dataset_reconciliation.concept_removal import concept_removal_list
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.inference.preprocess import IMAGENET_MEAN, IMAGENET_STD
 from mermaidseg.io import ConfigDict, build_train_parser, load_section, resolve_repo_path
 from mermaidseg.lineage import data_version
 from mermaidseg.model.distributed import DistContext
-from mermaidseg.run_setup import concept_mapping_path, concept_removal_list
 from mermaidseg.training import (
     _assemble_train_datasets,
     _check_label_space_copy,
@@ -343,7 +343,7 @@ def _write_smoke_label_space(tmp_path: Path, training: ConfigDict, data: dict[st
     Its meta matches ``training`` (with the run's concept removal and source mask files).
     """
     section = DataSection.model_validate(data)
-    mapping = concept_mapping_path(training)
+    mapping = resolve_repo_path(training.concept_mapping_path)
     schema_sources = set(
         load_section(resolve_repo_path("configs/data_config.yaml"), "data")["datasets"]
     )
