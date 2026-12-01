@@ -291,6 +291,7 @@ class CoralNetDownloader:
                 return DownloadResult(
                     False, errors=[Failure(FailureCode.SOURCE_INACCESSIBLE, f"HTTP {status}")]
                 )
+            logger.exception("Source %s: overview fetch failed", source_id)
             return DownloadResult(
                 False,
                 errors=[Failure(FailureCode.OVERVIEW_FETCH_FAILED, f"{type(e).__name__}: {e}")],

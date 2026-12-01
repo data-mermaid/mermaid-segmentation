@@ -14,6 +14,7 @@ _OUTAGE_CODES = {
     "image_list_failed",
     "annotations_failed",
     "images_outage",
+    "source_raised",
 }
 
 

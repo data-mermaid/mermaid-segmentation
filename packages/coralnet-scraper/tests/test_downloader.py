@@ -280,7 +280,9 @@ def test_download_labelset_raises_and_uploads_nothing_when_the_page_fails(
 
 
 @pytest.mark.parametrize("method", ["download_source", "verify_existing"])
-def test_an_overview_outage_fails_with_one_overview_fetch_failure(http_server, fake_s3, method):
+def test_an_overview_outage_fails_with_one_overview_fetch_failure(
+    http_server, fake_s3, method, caplog
+):
     http_server.script("/source/1/", Reply(503))
     dl = _site_downloader(http_server, fake_s3)
 
@@ -290,6 +292,9 @@ def test_an_overview_outage_fails_with_one_overview_fetch_failure(http_server, f
     assert [f.code for f in res.errors] == [FailureCode.OVERVIEW_FETCH_FAILED]
     assert len(http_server.requests_to("/source/1/")) == 6  # one fetch: 1 try + 5 retries
     assert fake_s3.objects == {}
+    logged = [r for r in caplog.records if r.levelno == logging.ERROR and "Source 1" in r.message]
+    assert len(logged) == 1
+    assert logged[0].exc_info
 
 
 @pytest.mark.parametrize(

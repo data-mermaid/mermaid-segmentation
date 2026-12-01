@@ -49,6 +49,7 @@ _BREAKER_CODES = frozenset(
         FailureCode.IMAGE_LIST_FAILED,
         FailureCode.ANNOTATIONS_FAILED,
         FailureCode.IMAGES_OUTAGE,
+        FailureCode.SOURCE_RAISED,
     }
 )
 

@@ -54,6 +54,15 @@ def test_a_complete_source_passes_with_its_counts(fake_s3):
     }
 
 
+def test_an_image_page_with_a_query_string_still_yields_its_id(fake_s3):
+    _store(fake_s3, rows=[("a.jpg - Confirmed", "/image/123?x=1")], images=(123,))
+
+    v = _verify(fake_s3, expected_total=1)
+
+    assert "image_list_bad_ids" not in [str(f) for f in v.failures]
+    assert v.stats["total_images"] == 1
+
+
 @pytest.mark.parametrize(
     ("store_kwargs", "expected_total", "failures"),
     [

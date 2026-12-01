@@ -15,7 +15,7 @@ import pandas as pd
 
 from coralnet_scraper import s3_io
 from coralnet_scraper.models import Failure, FailureCode
-from coralnet_scraper.parsers import IMAGE_HREF_ID
+from coralnet_scraper.parsers import IMAGE_PAGE_ID
 
 _STATUS_SUFFIX = re.compile(r" - (Confirmed|Unconfirmed|Unclassified)$")
 
@@ -60,7 +60,7 @@ def _listed_ids(image_list: pd.DataFrame) -> list[int]:
     return [
         int(m.group(1))
         for page in image_list["Image Page"].astype(str)
-        if (m := IMAGE_HREF_ID.search(page))
+        if (m := IMAGE_PAGE_ID.search(page))
     ]
 
 

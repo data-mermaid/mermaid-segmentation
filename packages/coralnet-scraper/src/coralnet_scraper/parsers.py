@@ -14,6 +14,9 @@ from bs4.element import Tag
 from coralnet_scraper.errors import ContentError
 
 IMAGE_HREF_ID = re.compile(r"/image/(\d+)(?:/|$)")
+# Looser than IMAGE_HREF_ID: verification reads stored image_list.csv rows, possibly written by
+# older scraper versions, so any text may follow the id.
+IMAGE_PAGE_ID = re.compile(r"/image/(\d+)")
 _SOURCE_PATH_RE = re.compile(r"/source/(\d+)/")
 _EXPORT_FORM_ID = "export-annotations-prep-form"
 
