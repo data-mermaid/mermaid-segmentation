@@ -49,7 +49,10 @@ TRAINER_SCRIPT = "scripts/train.py"
 SYNC_SCRIPT = "scripts/sync_data.py"
 CHECK_SCRIPT = "scripts/check_cache.py"
 
-# Space kept free for checkpoints (1.7 GB each with optimizer state) when they share the
+# Space kept free on the cache's device for what the job writes after the sync: the Hugging
+# Face encoder, library caches and logs.
+CACHE_HEADROOM_BYTES = 10 * 1024**3
+# Space also kept free for checkpoints (1.7 GB each with optimizer state) when they share the
 # cache's device.
 CHECKPOINT_HEADROOM_BYTES = 30 * 1024**3
 
@@ -319,19 +322,19 @@ def estimate_cache_bytes(data_config: str, cache_dir: Path) -> int:
 def space_problem(needed: int, cache_dir: Path, output_dir: Path) -> str | None:
     """Describe why ``cache_dir`` cannot hold ``needed`` more bytes, or return None.
 
-    When the checkpoints share the cache's device, ``CHECKPOINT_HEADROOM_BYTES`` stays free.
+    ``CACHE_HEADROOM_BYTES`` always stays free, and ``CHECKPOINT_HEADROOM_BYTES`` too when the
+    checkpoints share the cache's device.
     """
     free = shutil.disk_usage(cache_dir).free
     shared = os.stat(cache_dir).st_dev == os.stat(output_dir).st_dev
-    reserve = CHECKPOINT_HEADROOM_BYTES if shared else 0
+    reserve = CACHE_HEADROOM_BYTES + (CHECKPOINT_HEADROOM_BYTES if shared else 0)
     if needed + reserve <= free:
         return None
     gib = 1024**3
     return (
-        f"the data config needs about {needed / gib:.1f}GiB of images"
-        + (f" plus {reserve / gib:.0f}GiB for checkpoints" if reserve else "")
-        + f", but {cache_dir} has {free / gib:.1f}GiB free; set job.data_cache in the run YAML "
-        "to give the job a prebuilt cache as a channel"
+        f"the data config needs about {needed / gib:.1f}GiB of images plus "
+        f"{reserve / gib:.0f}GiB kept free, but {cache_dir} has {free / gib:.1f}GiB free; set "
+        "job.data_cache in the run YAML to give the job a prebuilt cache as a channel"
     )
 
 

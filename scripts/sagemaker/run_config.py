@@ -45,7 +45,9 @@ class JobConfig(BaseModel):
         if value is None:
             return value
         bucket, _, key = value.removeprefix("s3://").partition("/")
-        if not value.startswith("s3://") or not bucket or not key or not value.endswith("/"):
+        segments = key.split("/")[:-1]
+        valid = value.startswith("s3://") and value.endswith("/") and bucket and segments
+        if not valid or not all(segments):
             raise ValueError(f"data_cache must be an s3://<bucket>/<prefix>/ URI; got {value!r}")
         return value
 

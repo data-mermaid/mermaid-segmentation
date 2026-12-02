@@ -8,7 +8,7 @@ Training reads only a local data cache, and the job gets that cache in one of tw
 
 | Run YAML | How the job gets the cache | Used by |
 |---|---|---|
-| `job.data_cache` set | SageMaker downloads a prebuilt cache from S3 as the File-mode channel `cache`, before the container starts. The entrypoint then checks it with `scripts/check_cache.py` against the run's `--data-config`, with no sync. | `cbm_final.yaml`, `cbm_final_res768.yaml` |
+| `job.data_cache` set | SageMaker downloads a prebuilt cache from S3 as the File-mode channel `cache`, before the container starts. The entrypoint then checks it with `scripts/check_cache.py` against the run's `--data-config`, with no sync. The check reads only markers, pins and file names; it does not re-hash the files. | `cbm_final.yaml`, `cbm_final_res768.yaml` |
 | `job.data_cache: null` | The entrypoint runs `scripts/sync_data.py` with the run's `--data-config` into `/opt/ml/cache`, and verifies each file against the pinned versions in `mermaid-ic-datasets`. | The dev run YAMLs |
 
 The full `configs/data_config.yaml` cache is about 800 GB. `/opt/ml/cache` is on the container's root disk, about 120 GiB, so only a small data config can sync in the job. Before it syncs images, the entrypoint estimates their size from the synced tables. If they do not fit, the job stops with a message that names `job.data_cache`.
@@ -119,7 +119,7 @@ The production run YAMLs set `job.data_cache` to an S3 prefix that holds a cache
    ```
 
 3. Upload the directory to a new prefix that names the date and the commit, for example `s3://<bucket>/segmentation-cache/<YYYYMMDD>-<sha>/cache/`.
-4. After the upload completes, write an empty `_COMPLETE` object next to `cache/`. The marker shows that the upload is whole.
+4. After the upload completes, write an empty `_COMPLETE` object next to `cache/`. The marker is for people: no tool reads it, so check it before you point a run YAML at a prefix.
 5. Set `job.data_cache` in `cbm_final.yaml` and `cbm_final_res768.yaml` to the new `cache/` prefix, and merge that change before you build the image.
 
 If a pin changes but its images do not, start from a copy of the current cache. The sync then downloads only the new tables and writes new markers.
@@ -171,7 +171,9 @@ Metrics go to the MLflow App named by `SM_MLFLOW_TRACKING_ARN`.
 
 Before training starts, the job log shows one line per dataset from the cache check or the sync. The first lines show the size, free space and device id of the cache directory and of `/opt/ml/checkpoints`.
 
-On an `ml.g6e` instance, the ML storage volume is the instance's local NVMe, and the instance type fixes its size. The channel, `/opt/ml/checkpoints` and `/tmp` share that volume. On `ml.g6e.8xlarge` the volume is 824 GiB, and about 39 GiB stays free after the full cache downloads. `job.volume_gb` does not change the volume on these instances. SageMaker still refuses a value larger than the local storage (900 GB on `ml.g6e.8xlarge`) or larger than the account quota "Size of EBS volume for a training job instance".
+On an `ml.g6e` instance, the ML storage volume is the instance's local NVMe, and the instance type fixes its size. The channel, `/opt/ml/checkpoints` and `/tmp` share that volume. `job.volume_gb` does not change the volume on these instances. SageMaker still refuses a value larger than the local storage (900 GB on `ml.g6e.8xlarge`) or larger than the account quota "Size of EBS volume for a training job instance".
+
+`cbm_final` runs on `ml.g6e.16xlarge`, which has one GPU and 1.9 TB of local storage. On `ml.g6e.8xlarge` the volume is 824 GiB, and only about 39 GiB stays free after the full cache downloads. The run keeps every `model_step*` checkpoint, about 30 files of 1.7 GB, so it needs more than that. Do not delete checkpoints in the job to make room: SageMaker deletes a checkpoint from S3 when it is deleted from `/opt/ml/checkpoints`.
 
 If you stop a multi-GPU job, the MLflow run can stay `RUNNING`. See [docker/jobs/README.md](../../docker/jobs/README.md) for why.
 

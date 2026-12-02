@@ -38,7 +38,7 @@ Every version is under `s3://mermaid-ic-datasets/datasets/<name>/<version>/`, th
 
 ## Get the data
 
-Prerequisites: AWS credentials that read `mermaid-ic-datasets`, and disk space for the cache. The SageMaker run YAMLs set `volume_gb: 1500` for the cache and the checkpoints.
+Prerequisites: AWS credentials that read `mermaid-ic-datasets`, and disk space for the cache. The full `configs/data_config.yaml` cache is about 800 GB.
 
 1. Sync the pinned versions:
 
@@ -52,7 +52,7 @@ Prerequisites: AWS credentials that read `mermaid-ic-datasets`, and disk space f
 
 The sync checks each manifest against its pinned sha256, each table against the manifest, and each image or mask against its recorded size and checksums. It then writes a marker for each synced version. A reader raises `NotSynced` for a version, group selection or resize that has no marker, so sync with the data config that the run uses. A second sync into the same cache downloads only what is missing.
 
-The launchers sync for you: [Slurm](train-on-slurm.md#fill-the-data-cache) syncs on the login node, and the [SageMaker](train-on-sagemaker.md) entrypoint syncs into `/opt/ml/cache` before training.
+The launchers sync for you: [Slurm](train-on-slurm.md#fill-the-data-cache) syncs on the login node, and the [SageMaker](train-on-sagemaker.md) entrypoint checks a prebuilt cache from S3 for the production runs, or syncs into `/opt/ml/cache` for the dev runs.
 
 ## Add a dataset
 

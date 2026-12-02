@@ -514,6 +514,19 @@ def test_resume_creates_the_job_on_the_sources_checkpoint_uri(aws, status):
     assert aws.calls[-2:] == ["s3.upload_file", "sagemaker.create_training_job"]
 
 
+def test_resume_accepts_a_source_run_yaml_written_before_data_cache_existed(aws):
+    _stage_resume_source(aws)
+    older = load_run_config(_RES768).model_dump()
+    del older["job"]["data_cache"]
+    aws.s3.objects[("fake-bucket", f"runs/{_RESUME_JOB}/config/run0.yaml")] = json.dumps(
+        older
+    ).encode()
+
+    assert launch.main(_resume_args()) == 0
+
+    assert aws.sm.created[0]["CheckpointConfig"]["S3Uri"] == _CHAIN_URI
+
+
 @pytest.mark.parametrize("status", ["InProgress", "Stopping", "Completed"])
 def test_resume_of_a_job_that_is_not_stopped_or_failed_exits_naming_the_status(aws, status):
     _stage_resume_source(aws, status=status)

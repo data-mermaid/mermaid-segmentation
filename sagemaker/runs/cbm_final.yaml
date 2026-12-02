@@ -2,7 +2,7 @@
 job:
   name_prefix: mermaidseg-cbm-final
   image: mermaid-segmentation-jobs:training-latest
-  instance_type: ml.g6e.8xlarge
+  instance_type: ml.g6e.16xlarge
   volume_gb: 900
   max_runtime_hours: 480
   data_cache: s3://dev-datamermaid-sm-sources/segmentation-cache/20261127-1534d87/cache/

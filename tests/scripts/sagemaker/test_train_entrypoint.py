@@ -9,9 +9,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 from botocore.exceptions import ClientError
 
 import scripts.sagemaker.train_entrypoint as entrypoint
+from mermaidseg.data.config import DataSection, sync_plan
+from mermaidseg.data.sync import run_table_sync
 from mermaidseg.lineage import BUILD_GIT_SHA_ENV
 from scripts.sagemaker.run_config import TrainConfig, load_run_config
 from scripts.sagemaker.train_entrypoint import (
@@ -21,6 +24,9 @@ from scripts.sagemaker.train_entrypoint import (
     num_workers,
     resolve_secrets,
 )
+from segdata_spec import DATASET_BUCKET
+from segdata_spec.read import open_tables
+from tests.mermaidseg.data.conftest import ImageSpec, publish_points, publish_taxonomy_version
 from tests.slurm import test_launchers as launchers
 
 repo = launchers.repo
@@ -420,19 +426,27 @@ def test_main_syncs_no_image_when_the_estimate_exceeds_the_free_space(
 @pytest.mark.parametrize(
     ("shared", "needed", "fits"),
     [
-        pytest.param(True, 70, True, id="shared-fits-with-headroom"),
-        pytest.param(True, 71, False, id="shared-one-byte-into-headroom"),
-        pytest.param(False, 100, True, id="separate-fills-the-device"),
-        pytest.param(False, 101, False, id="separate-one-byte-over"),
+        pytest.param(True, 60, True, id="shared-fits-with-both-headrooms"),
+        pytest.param(True, 61, False, id="shared-one-byte-into-headroom"),
+        pytest.param(False, 90, True, id="separate-fits-with-cache-headroom"),
+        pytest.param(False, 91, False, id="separate-one-byte-into-headroom"),
     ],
 )
 def test_space_problem_keeps_checkpoint_headroom_only_on_a_shared_device(
     monkeypatch, tmp_path, shared, needed, fits
 ):
+    monkeypatch.setattr(entrypoint, "CACHE_HEADROOM_BYTES", 10)
     monkeypatch.setattr(entrypoint, "CHECKPOINT_HEADROOM_BYTES", 30)
     monkeypatch.setattr(entrypoint.shutil, "disk_usage", lambda p: SimpleNamespace(free=100))
     devices = {tmp_path / "cache": 1, tmp_path / "out": 1 if shared else 2}
-    monkeypatch.setattr(entrypoint.os, "stat", lambda p: SimpleNamespace(st_dev=devices[p]))
+    real_stat = os.stat
+    monkeypatch.setattr(
+        entrypoint.os,
+        "stat",
+        lambda p, *a, **k: (
+            SimpleNamespace(st_dev=devices[p]) if p in devices else real_stat(p, *a, **k)
+        ),
+    )
 
     problem = entrypoint.space_problem(needed, tmp_path / "cache", tmp_path / "out")
 
@@ -568,3 +582,33 @@ def test_main_exports_the_fetched_secret_at_exec_without_leaking_it(tmp_path, mo
     assert len(execs) == 1
     assert not any("hf-sekret" in arg for arg in execs[0])
     assert "hf-sekret" not in capsys.readouterr().out
+
+
+def test_estimate_cache_bytes_reads_the_data_config_and_the_synced_tables(tmp_path):
+    fake, pin = publish_points(
+        tmp_path / "pub",
+        images=[ImageSpec("i1", group="g1"), ImageSpec("i2", group="g2")],
+        labels={5: "five"},
+        points=[("i1", 2, 3, 5), ("i2", 4, 4, 5)],
+    )
+    taxonomy = publish_taxonomy_version(fake, tmp_path / "pub", "20261120-1234567")
+    data_cfg = {
+        "taxonomy": {"version": taxonomy.version, "manifest_sha256": taxonomy.manifest_sha256},
+        "datasets": {
+            "ds": {
+                "version": pin.version,
+                "manifest_sha256": pin.manifest_sha256,
+                "train": {"groups": ["g1"]},
+            }
+        },
+    }
+    config = tmp_path / "data_config.yaml"
+    config.write_text(yaml.safe_dump({"data": data_cfg}))
+    cache_dir = tmp_path / "cache"
+    run_table_sync(sync_plan(DataSection.model_validate(data_cfg), tmp_path), cache_dir, fake)
+    sizes = {
+        row["image_id"]: row["size"]
+        for row in open_tables(cache_dir, DATASET_BUCKET, pin).images.to_pylist()
+    }
+
+    assert entrypoint.estimate_cache_bytes(str(config), cache_dir) == sizes["i1"]
