@@ -18,6 +18,7 @@ _RUNS = Path(__file__).resolve().parents[3] / "sagemaker" / "runs"
 _CBM = _RUNS / "cbm_final.yaml"
 _RES768 = _RUNS / "cbm_final_res768.yaml"
 _SOURCE_JOB = "mermaidseg-cbm-final-20260101T000000Z-abc123"
+_DATA_CACHE = load_run_config(_CBM).job.data_cache
 
 _ENV_VARS = (
     "SM_ROLE_ARN",
@@ -133,6 +134,7 @@ def test_build_request_for_res768_points_the_channels_output_and_checkpoints_at_
             "s3://fake-bucket/runs/mermaidseg-cbm-final-20260101T000000Z-abc123/"
             "checkpoints/model_checkpoints/cbm_final/model_final"
         ),
+        "cache": _DATA_CACHE,
     }
     assert request["OutputDataConfig"] == {
         "S3OutputPath": "s3://fake-bucket/runs/mermaidseg-cbm-final-res768-job/output/"
@@ -150,8 +152,17 @@ def test_build_request_for_res768_points_the_channels_output_and_checkpoints_at_
     }
 
 
-def test_build_request_without_init_weights_has_only_the_config_channel():
+def test_build_request_without_init_weights_has_the_config_and_cache_channels():
     request = launch.build_request(load_run_config(_CBM), "job", _FAKE_ENV, None)
+    assert [ch["ChannelName"] for ch in request["InputDataConfig"]] == ["config", "cache"]
+
+
+def test_a_run_without_data_cache_gets_no_cache_channel():
+    cfg = load_run_config(_CBM)
+    cfg = cfg.model_copy(update={"job": cfg.job.model_copy(update={"data_cache": None})})
+
+    request = launch.build_request(cfg, "job", _FAKE_ENV, None)
+
     assert [ch["ChannelName"] for ch in request["InputDataConfig"]] == ["config"]
 
 
@@ -487,7 +498,7 @@ def test_dry_run_of_a_resume_writes_to_the_source_jobs_checkpoints_without_init(
     assert printed["CheckpointConfig"]["S3Uri"] == (
         f"s3://fake-bucket/runs/{_RESUME_JOB}/checkpoints/"
     )
-    assert [ch["ChannelName"] for ch in printed["InputDataConfig"]] == ["config"]
+    assert [ch["ChannelName"] for ch in printed["InputDataConfig"]] == ["config", "cache"]
 
 
 @pytest.mark.parametrize("status", ["Stopped", "Failed"])
@@ -498,7 +509,7 @@ def test_resume_creates_the_job_on_the_sources_checkpoint_uri(aws, status):
 
     created = aws.sm.created[0]
     assert created["CheckpointConfig"] == {"S3Uri": _CHAIN_URI, "LocalPath": "/opt/ml/checkpoints"}
-    assert [ch["ChannelName"] for ch in created["InputDataConfig"]] == ["config"]
+    assert [ch["ChannelName"] for ch in created["InputDataConfig"]] == ["config", "cache"]
     assert aws.sm.described == [_RESUME_JOB]
     assert aws.calls[-2:] == ["s3.upload_file", "sagemaker.create_training_job"]
 

@@ -7,6 +7,7 @@ job:
   instance_type: ml.g6e.12xlarge
   volume_gb: 200
   max_runtime_hours: 2
+  data_cache: null
 train:
   run_name: dev_smoke_res768
   init_weights: model_checkpoints/dev_smoke/model_final

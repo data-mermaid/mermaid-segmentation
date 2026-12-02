@@ -265,13 +265,23 @@ _MAIN_WRITTEN_VARS = (
 )
 
 
-def _stub_main(tmp_path, monkeypatch, ngpu, run="cbm_final", events=None, sync_rc=0):
-    """Point main at a run YAML and stub every effect; return the execvp calls."""
+def _stub_main(
+    tmp_path, monkeypatch, ngpu, run="cbm_final", events=None, sync_rc=0, channel=False, needed=0
+):
+    """Point main at a run YAML and stub every effect; return the execvp calls.
+
+    ``channel`` creates the cache channel directory; ``needed`` is the estimated image bytes.
+    Each cache step is logged as ``check``, ``tables`` or ``sync``, and exits with ``sync_rc``.
+    """
     (tmp_path / "run.yaml").write_text((_RUNS / f"{run}.yaml").read_text())
     monkeypatch.setattr(entrypoint, "CONFIG_DIR", tmp_path)
     monkeypatch.setattr(entrypoint, "OUTPUT_DIR", tmp_path / "out")
     (tmp_path / "out").mkdir()  # SageMaker always creates the checkpoint dir
     monkeypatch.setattr(entrypoint, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(entrypoint, "CHANNEL_CACHE_DIR", tmp_path / "channel")
+    if channel:
+        (tmp_path / "channel").mkdir()
+    monkeypatch.setattr(entrypoint, "estimate_cache_bytes", lambda *a: needed)
     monkeypatch.setattr("torch.cuda.device_count", lambda: ngpu)
     monkeypatch.setattr(os, "cpu_count", lambda: 48)
     monkeypatch.setattr(os, "chdir", lambda *a: None)
@@ -284,7 +294,11 @@ def _stub_main(tmp_path, monkeypatch, ngpu, run="cbm_final", events=None, sync_r
     log = events if events is not None else []
 
     def fake_run(argv, **kwargs):
-        log.append(("sync", list(argv)))
+        if entrypoint.CHECK_SCRIPT in argv:
+            kind = "check"
+        else:
+            kind = "tables" if "--tables-only" in argv else "sync"
+        log.append((kind, list(argv)))
         return SimpleNamespace(returncode=sync_rc)
 
     def fake_exec(file, argv):
@@ -315,8 +329,8 @@ def test_main_syncs_the_cache_with_the_trainers_data_config_before_training(tmp_
 
     entrypoint.main([])
 
-    assert [kind for kind, _ in events] == ["sync", "train"]
-    sync_argv = events[0][1]
+    assert [kind for kind, _ in events] == ["tables", "sync", "train"]
+    sync_argv = events[1][1]
     assert sync_argv[1].endswith("scripts/sync_data.py")
     assert launchers._arg(sync_argv, "--data-config") == "configs/data_config.yaml"
     assert launchers._arg(sync_argv, "--cache-dir") == str(tmp_path / "cache")
@@ -360,8 +374,69 @@ def test_main_does_not_train_when_the_sync_fails(tmp_path, monkeypatch):
 
     assert entrypoint.main([]) == 3
 
-    assert [kind for kind, _ in events] == ["sync"]
+    assert [kind for kind, _ in events] == ["tables"]
     assert execs == []
+
+
+def test_main_checks_the_channel_cache_and_trains_on_it_without_a_sync(tmp_path, monkeypatch):
+    events: list = []
+    _stub_main(tmp_path, monkeypatch, ngpu=1, events=events, channel=True)
+    monkeypatch.setenv(BUILD_GIT_SHA_ENV, "abc123")
+
+    entrypoint.main([])
+
+    assert [kind for kind, _ in events] == ["check", "train"]
+    check_argv = events[0][1]
+    assert launchers._arg(check_argv, "--data-config") == "configs/data_config.yaml"
+    assert launchers._arg(check_argv, "--cache-dir") == str(tmp_path / "channel")
+    assert launchers._arg(events[1][1], "--cache-dir") == str(tmp_path / "channel")
+
+
+def test_main_does_not_train_when_the_channel_check_fails(tmp_path, monkeypatch):
+    events: list = []
+    execs = _stub_main(tmp_path, monkeypatch, ngpu=1, events=events, sync_rc=1, channel=True)
+    monkeypatch.setenv(BUILD_GIT_SHA_ENV, "abc123")
+
+    assert entrypoint.main([]) == 1
+
+    assert [kind for kind, _ in events] == ["check"]
+    assert execs == []
+
+
+def test_main_syncs_no_image_when_the_estimate_exceeds_the_free_space(
+    tmp_path, monkeypatch, capsys
+):
+    events: list = []
+    execs = _stub_main(tmp_path, monkeypatch, ngpu=1, events=events, needed=10**18)
+    monkeypatch.setenv(BUILD_GIT_SHA_ENV, "abc123")
+
+    assert entrypoint.main([]) == 1
+
+    assert [kind for kind, _ in events] == ["tables"]
+    assert execs == []
+    assert "job.data_cache" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("shared", "needed", "fits"),
+    [
+        pytest.param(True, 70, True, id="shared-fits-with-headroom"),
+        pytest.param(True, 71, False, id="shared-one-byte-into-headroom"),
+        pytest.param(False, 100, True, id="separate-fills-the-device"),
+        pytest.param(False, 101, False, id="separate-one-byte-over"),
+    ],
+)
+def test_space_problem_keeps_checkpoint_headroom_only_on_a_shared_device(
+    monkeypatch, tmp_path, shared, needed, fits
+):
+    monkeypatch.setattr(entrypoint, "CHECKPOINT_HEADROOM_BYTES", 30)
+    monkeypatch.setattr(entrypoint.shutil, "disk_usage", lambda p: SimpleNamespace(free=100))
+    devices = {tmp_path / "cache": 1, tmp_path / "out": 1 if shared else 2}
+    monkeypatch.setattr(entrypoint.os, "stat", lambda p: SimpleNamespace(st_dev=devices[p]))
+
+    problem = entrypoint.space_problem(needed, tmp_path / "cache", tmp_path / "out")
+
+    assert (problem is None) == fits
 
 
 def test_main_creates_the_nccl_trace_dir_for_several_gpus(tmp_path, monkeypatch):

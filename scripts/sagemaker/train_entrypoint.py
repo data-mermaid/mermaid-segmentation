@@ -8,6 +8,10 @@ with the same trainer command the Slurm job runs:
 with ``python -m torch.distributed.run`` in front when the instance has more than one GPU.
 When the checkpoint channel already holds the run's checkpoints, the trainer resumes from the
 latest one with ``--checkpoint`` (see ``latest_checkpoint``).
+Before the trainer starts, the data cache is checked or filled. A job launched with
+``job.data_cache`` finds the prebuilt cache in the ``cache`` channel and checks it with
+``scripts/check_cache.py``. Any other job syncs the cache with ``scripts/sync_data.py``, and
+refuses to sync images that the cache directory's free space cannot hold.
 The secret named by ``HF_TOKEN_SECRET_ID`` is fetched from Secrets Manager and exported as
 ``HF_TOKEN``.
 
@@ -34,11 +38,20 @@ from scripts.sagemaker.run_config import TrainConfig, load_run_config
 CONFIG_DIR = Path("/opt/ml/input/data/config")
 INIT_DIR = Path("/opt/ml/input/data/init")
 OUTPUT_DIR = Path("/opt/ml/checkpoints")
+CACHE_CHANNEL = "cache"
+# File-mode channels land on the job's ML storage volume, which holds the full data config.
+CHANNEL_CACHE_DIR = Path("/opt/ml/input/data") / CACHE_CHANNEL
+# /opt/ml itself is on the container's root disk (about 120 GiB), not the ML storage volume.
 CACHE_DIR = Path("/opt/ml/cache")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TRAINER_SCRIPT = "scripts/train.py"
 SYNC_SCRIPT = "scripts/sync_data.py"
+CHECK_SCRIPT = "scripts/check_cache.py"
+
+# Space kept free for checkpoints (1.7 GB each with optimizer state) when they share the
+# cache's device.
+CHECKPOINT_HEADROOM_BYTES = 30 * 1024**3
 
 OWNED_FLAGS = (
     "--run-name",
@@ -158,7 +171,12 @@ def _owned_flags_in(args: Sequence[str]) -> list[str]:
 
 
 def build_trainer_argv(
-    train: TrainConfig, ngpu: int, cpus: int, python: str, resume_from: Path | None = None
+    train: TrainConfig,
+    ngpu: int,
+    cpus: int,
+    python: str,
+    resume_from: Path | None = None,
+    cache_dir: Path = CACHE_DIR,
 ) -> list[str]:
     """Build the trainer command for a run, as slurm/train.sbatch builds PIPELINE.
 
@@ -169,6 +187,7 @@ def build_trainer_argv(
         python: Python interpreter to run.
         resume_from: The run's own checkpoint to resume from. It replaces ``--init-weights``,
             as in slurm/train.sbatch.
+        cache_dir: The data cache the trainer reads.
 
     Returns:
         The full argv, starting with ``python``.
@@ -195,7 +214,7 @@ def build_trainer_argv(
         "--output-dir",
         str(OUTPUT_DIR),
         "--cache-dir",
-        str(CACHE_DIR),
+        str(cache_dir),
     ]
     if resume_from is not None:
         pipeline += ["--checkpoint", str(resume_from)]
@@ -262,19 +281,91 @@ def data_config_arg(args: Sequence[str]) -> str:
             return args[index + 1]
         if arg.startswith("--data-config="):
             return arg.split("=", 1)[1]
-    raise ValueError("train.args must set --data-config; the cache is synced from it")
+    raise ValueError("train.args must set --data-config; the cache is synced or checked against it")
 
 
-def build_sync_argv(train: TrainConfig, python: str) -> list[str]:
-    """Build the command that fills the cache the trainer reads, from the run's data config."""
+def build_sync_argv(train: TrainConfig, python: str, tables_only: bool = False) -> list[str]:
+    """Build the command that fills the cache the trainer reads, from the run's data config.
+
+    With ``tables_only`` it syncs only the manifests, tables and taxonomy.
+    """
+    argv = [python, SYNC_SCRIPT, "--data-config", data_config_arg(train.args)]
+    argv += ["--cache-dir", str(CACHE_DIR)]
+    return [*argv, "--tables-only"] if tables_only else argv
+
+
+def build_check_argv(train: TrainConfig, python: str) -> list[str]:
+    """Build the command that checks the channel's prebuilt cache against the run's data config."""
     return [
         python,
-        SYNC_SCRIPT,
+        CHECK_SCRIPT,
         "--data-config",
         data_config_arg(train.args),
         "--cache-dir",
-        str(CACHE_DIR),
+        str(CHANNEL_CACHE_DIR),
     ]
+
+
+def estimate_cache_bytes(data_config: str, cache_dir: Path) -> int:
+    """Estimate the image and mask bytes of ``data_config``'s selection, from the synced tables."""
+    from mermaidseg.data.config import sync_plan
+    from mermaidseg.data.sync import estimate_cache_bytes as estimate
+    from mermaidseg.io import load_section, resolve_repo_path
+
+    plan = sync_plan(load_section(resolve_repo_path(data_config), "data"), REPO_ROOT)
+    return estimate(plan, cache_dir)
+
+
+def space_problem(needed: int, cache_dir: Path, output_dir: Path) -> str | None:
+    """Describe why ``cache_dir`` cannot hold ``needed`` more bytes, or return None.
+
+    When the checkpoints share the cache's device, ``CHECKPOINT_HEADROOM_BYTES`` stays free.
+    """
+    free = shutil.disk_usage(cache_dir).free
+    shared = os.stat(cache_dir).st_dev == os.stat(output_dir).st_dev
+    reserve = CHECKPOINT_HEADROOM_BYTES if shared else 0
+    if needed + reserve <= free:
+        return None
+    gib = 1024**3
+    return (
+        f"the data config needs about {needed / gib:.1f}GiB of images"
+        + (f" plus {reserve / gib:.0f}GiB for checkpoints" if reserve else "")
+        + f", but {cache_dir} has {free / gib:.1f}GiB free; set job.data_cache in the run YAML "
+        "to give the job a prebuilt cache as a channel"
+    )
+
+
+def _run_step(argv: list[str], what: str) -> int:
+    """Run one cache step, logging its command; return its exit code."""
+    print(f"[sagemaker] {shlex.join(argv)}", flush=True)
+    code = subprocess.run(argv, check=False).returncode
+    if code != 0:
+        print(f"[sagemaker] {what} failed (exit {code}); not training", flush=True)
+    return code
+
+
+def prepare_cache(train: TrainConfig, python: str) -> int:
+    """Check the channel's prebuilt cache, or sync the cache when the job has no channel.
+
+    Runs from the repository root. Without a channel it syncs the tables, refuses to go on when
+    the estimated images do not fit in ``CACHE_DIR``, then syncs the images.
+
+    Returns:
+        0 when the trainer can start; otherwise the failed step's exit code, or 1 when the
+        images do not fit.
+    """
+    if CHANNEL_CACHE_DIR.is_dir():
+        return _run_step(build_check_argv(train, python), "cache check")
+    code = _run_step(build_sync_argv(train, python, tables_only=True), "table sync")
+    if code != 0:
+        return code
+    needed = estimate_cache_bytes(data_config_arg(train.args), CACHE_DIR)
+    problem = space_problem(needed, CACHE_DIR, OUTPUT_DIR)
+    print(f"[sagemaker] images need about {needed / 1024**3:.1f}GiB", flush=True)
+    if problem is not None:
+        print(f"[sagemaker] {problem}; not training", flush=True)
+        return 1
+    return _run_step(build_sync_argv(train, python), "cache sync")
 
 
 def _disk_report(path: Path) -> str:
@@ -295,8 +386,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv: Command-line arguments; ``sys.argv[1:]`` when None.
 
     Returns:
-        The cache sync's exit code when it fails; otherwise nothing, as the process is
-        replaced by the trainer.
+        The exit code of a failed cache step (see ``prepare_cache``); otherwise nothing, as the
+        process is replaced by the trainer.
 
     Raises:
         ValueError: If the build git SHA variable is empty or unset, ``train.init_weights``
@@ -312,7 +403,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     # A job launched with --resume-from-job, or restarted by SageMaker, finds the run's
     # checkpoints already restored into the checkpoint channel.
     resume_from = latest_checkpoint(checkpoint_dir(OUTPUT_DIR, train.run_name))
-    command = build_trainer_argv(train, ngpu, os.cpu_count() or 0, sys.executable, resume_from)
+    cache_dir = CHANNEL_CACHE_DIR if CHANNEL_CACHE_DIR.is_dir() else CACHE_DIR
+    command = build_trainer_argv(
+        train, ngpu, os.cpu_count() or 0, sys.executable, resume_from, cache_dir
+    )
 
     if not os.environ.get(BUILD_GIT_SHA_ENV):
         raise ValueError(
@@ -323,24 +417,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         _require_init_file(train)
     else:
         print(f"[sagemaker] resuming {train.run_name} from {resume_from}", flush=True)
-    sync_argv = build_sync_argv(train, sys.executable)
+    data_config_arg(train.args)  # raises before the secrets fetch when --data-config is absent
     env = trainer_env(train, ngpu)
     import boto3
 
     resolve_secrets(os.environ, boto3.client("secretsmanager"))
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
     if ngpu > 1:
         Path(env["TORCH_NCCL_DEBUG_INFO_TEMP_FILE"]).parent.mkdir(parents=True, exist_ok=True)
-    # Differing dev ids show the cache is off the ML volume (e.g. the container's writable layer).
-    for directory in (CACHE_DIR, OUTPUT_DIR):
+    # A dev id that differs from the checkpoints' shows the cache is off the ML volume.
+    for directory in (cache_dir, OUTPUT_DIR):
         print(_disk_report(directory), flush=True)
     os.environ.update(env)
     os.chdir(REPO_ROOT)
-    print(f"[sagemaker] {shlex.join(sync_argv)}", flush=True)
-    sync = subprocess.run(sync_argv, check=False)
-    if sync.returncode != 0:
-        print(f"[sagemaker] cache sync failed (exit {sync.returncode}); not training", flush=True)
-        return sync.returncode
+    code = prepare_cache(train, sys.executable)
+    if code != 0:
+        return code
     print(f"[sagemaker] {shlex.join(command)}", flush=True)
     # exec replaces this process, so tini (PID 1) delivers StopTrainingJob's SIGTERM
     # straight to the trainer (or torchrun).

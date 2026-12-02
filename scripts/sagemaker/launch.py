@@ -354,7 +354,8 @@ def build_request(
             job its own ``runs/<job>/checkpoints/``.
 
     Returns:
-        Keyword arguments of boto3's ``create_training_job``.
+        Keyword arguments of boto3's ``create_training_job``. A run with ``job.data_cache``
+        gets it as the File-mode ``cache`` channel.
 
     Raises:
         ValueError: If ``job.image`` is a full ECR URI.
@@ -365,6 +366,8 @@ def build_request(
         key = _init_checkpoint_key(init_from_job, cfg.train.init_weights)
         init_uri = f"s3://{env['SM_STAGING_BUCKET']}/{key}"
         channels.append(_s3_channel("init", init_uri))
+    if cfg.job.data_cache is not None:
+        channels.append(_s3_channel(train_entrypoint.CACHE_CHANNEL, cfg.job.data_cache))
     return {
         "TrainingJobName": job_name,
         "RoleArn": env["SM_ROLE_ARN"],

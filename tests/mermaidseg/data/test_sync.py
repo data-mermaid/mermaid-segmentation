@@ -10,7 +10,14 @@ import pytest
 
 from mermaidseg.data import PointDataset
 from mermaidseg.data.config import DataSection, SyncPlan, sync_plan
-from mermaidseg.data.sync import format_summary, run_sync, run_table_sync
+from mermaidseg.data.sync import (
+    RESIZED_BYTES_FACTOR,
+    estimate_cache_bytes,
+    estimate_row_bytes,
+    format_summary,
+    run_sync,
+    run_table_sync,
+)
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import SplitCoverageError
 from segdata_spec.manifest import Pin
@@ -176,3 +183,49 @@ def test_run_sync_forwards_each_datasets_resize(tmp_path: Path) -> None:
     )
     image, _ = ds[0]
     assert image.shape == (4, 4, 3)
+
+
+# ---------- estimate_cache_bytes ----------
+
+
+def _synced_tables(tmp_path: Path) -> tuple[Path, Pin, Pin, dict[str, int]]:
+    """Sync the fixture's tables; return the cache, both pins and each image's stored size."""
+    fake, pin = _publish(tmp_path / "pub")
+    taxonomy = publish_taxonomy_version(fake, tmp_path / "pub", "20261120-1234567")
+    cache_dir = tmp_path / "synced"
+    run_table_sync(_plan(pin, taxonomy, None), cache_dir, fake)
+    images = open_tables(cache_dir, DATASET_BUCKET, pin).images.to_pylist()
+    return cache_dir, pin, taxonomy, {row["image_id"]: row["size"] for row in images}
+
+
+def test_estimate_counts_the_stored_bytes_of_the_selected_groups(tmp_path: Path) -> None:
+    cache_dir, pin, taxonomy, sizes = _synced_tables(tmp_path)
+
+    assert estimate_cache_bytes(_plan(pin, taxonomy, None), cache_dir) == sizes["i1"] + sizes["i2"]
+    assert estimate_cache_bytes(_plan(pin, taxonomy, {"g1"}), cache_dir) == sizes["i1"]
+
+
+def test_estimate_scales_a_resized_dataset_by_its_pixel_ratio_and_margin(tmp_path: Path) -> None:
+    cache_dir, pin, taxonomy, sizes = _synced_tables(tmp_path)
+    plan = _plan(pin, taxonomy, {"g1"}, resize=ResizeSpec(max_edge=4))  # 8x8 -> 4x4
+
+    assert estimate_cache_bytes(plan, cache_dir) == int(sizes["i1"] * 0.25 * 1.10)
+
+
+def test_estimate_does_not_shrink_an_image_already_within_the_resize(tmp_path: Path) -> None:
+    cache_dir, pin, taxonomy, sizes = _synced_tables(tmp_path)
+    plan = _plan(pin, taxonomy, {"g1"}, resize=_RESIZE_1024)
+
+    assert estimate_cache_bytes(plan, cache_dir) == int(sizes["i1"] * RESIZED_BYTES_FACTOR)
+
+
+def test_a_resized_rows_mask_scales_with_its_image() -> None:
+    row = {"size": 1000, "mask_size": 200, "width": 100, "height": 100}
+
+    assert estimate_row_bytes(row, ResizeSpec(max_edge=50)) == pytest.approx(1200 * 0.25 * 1.10)
+
+
+def test_a_row_without_a_mask_counts_only_its_image() -> None:
+    row = {"size": 1000, "mask_size": None, "width": 100, "height": 100}
+
+    assert estimate_row_bytes(row, None) == 1000

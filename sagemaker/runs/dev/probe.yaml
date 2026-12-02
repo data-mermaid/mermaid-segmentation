@@ -6,6 +6,7 @@ job:
   instance_type: ml.g6e.8xlarge
   volume_gb: 200
   max_runtime_hours: 3
+  data_cache: null
 train:
   run_name: dev_probe
   init_weights: null

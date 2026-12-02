@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
+from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError, field_validator
 
 
 class JobConfig(BaseModel):
@@ -19,8 +19,14 @@ class JobConfig(BaseModel):
         name_prefix: Prefix of the TrainingJob name.
         image: Training image, as ``repository:tag``.
         instance_type: SageMaker instance type, e.g. ``ml.g6e.8xlarge``.
-        volume_gb: Size of the ML storage volume in GB.
+        volume_gb: Size of the ML storage volume in GB. On an instance type with local NVMe
+            storage (every ml.g6e type) the storage is the NVMe and its size is fixed, but
+            SageMaker still refuses a value above that size or above the account's volume quota.
         max_runtime_hours: Hard limit on the job's runtime in hours.
+        data_cache: ``s3://`` prefix, ending in ``/``, of a prebuilt data cache in the layout
+            ``scripts/sync_data.py`` writes. The job gets it as the File-mode ``cache`` channel
+            and checks it with ``scripts/check_cache.py`` in place of syncing. None syncs the
+            cache in the job. The key is required.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -30,6 +36,18 @@ class JobConfig(BaseModel):
     instance_type: str
     volume_gb: PositiveInt
     max_runtime_hours: PositiveInt
+    data_cache: str | None
+
+    @field_validator("data_cache")
+    @classmethod
+    def _s3_prefix(cls, value: str | None) -> str | None:
+        """Refuse a ``data_cache`` that is not an ``s3://bucket/prefix/`` URI."""
+        if value is None:
+            return value
+        bucket, _, key = value.removeprefix("s3://").partition("/")
+        if not value.startswith("s3://") or not bucket or not key or not value.endswith("/"):
+            raise ValueError(f"data_cache must be an s3://<bucket>/<prefix>/ URI; got {value!r}")
+        return value
 
 
 class TrainConfig(BaseModel):

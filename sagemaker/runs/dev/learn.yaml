@@ -6,6 +6,7 @@ job:
   instance_type: ml.g6e.4xlarge
   volume_gb: 300
   max_runtime_hours: 4
+  data_cache: null
 train:
   run_name: dev_learn
   init_weights: null

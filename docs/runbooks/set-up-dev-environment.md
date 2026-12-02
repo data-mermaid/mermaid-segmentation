@@ -115,7 +115,7 @@ uv run python scripts/sync_data.py --data-config configs/data_config.yaml --cach
 uv run python scripts/train.py --num-workers 4 --cache-dir /path/to/cache
 ```
 
-The sync downloads every pinned dataset version. The final-run data config needs up to the 1500 GB that the SageMaker volume provides, and AWS credentials that read `mermaid-ic-datasets`. See [Get the training datasets](training-datasets.md).
+The sync downloads every pinned dataset version. The final-run data config needs about 800 GB of disk, and AWS credentials that read `mermaid-ic-datasets`. See [Get the training datasets](training-datasets.md).
 
 Checkpoints go to `outputs/model_checkpoints/<run>/`. `--output-dir` changes `outputs`. The run writes these there:
 
