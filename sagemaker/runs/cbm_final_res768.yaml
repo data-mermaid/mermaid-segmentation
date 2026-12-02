@@ -3,8 +3,9 @@ job:
   name_prefix: mermaidseg-cbm-final-res768
   image: mermaid-segmentation-jobs:training-latest
   instance_type: ml.g6e.12xlarge
-  volume_gb: 1500
+  volume_gb: 900
   max_runtime_hours: 168
+  data_cache: s3://dev-datamermaid-sm-sources/segmentation-cache/20261127-1534d87/cache/
 train:
   run_name: cbm_final_res768
   init_weights: model_checkpoints/cbm_final/model_final

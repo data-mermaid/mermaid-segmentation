@@ -37,7 +37,7 @@ import yaml
 
 from mermaidseg.io import build_train_parser, check_train_args, resolve_repo_path
 from scripts.sagemaker import train_entrypoint
-from scripts.sagemaker.run_config import RunConfig, load_run_config
+from scripts.sagemaker.run_config import RunConfig, TrainConfig, load_run_config
 
 REGION = "us-east-1"
 
@@ -267,14 +267,18 @@ def _list_names(s3: Any, bucket: str, prefix: str) -> list[str]:
     return names
 
 
-def _source_run_config(s3: Any, bucket: str, job: str) -> RunConfig:
-    """Return the run YAML a job was launched with, from its uploaded ``config`` channel."""
+def _source_train_config(s3: Any, bucket: str, job: str) -> TrainConfig:
+    """Return the ``train`` block a job was launched with, from its uploaded ``config`` channel.
+
+    Only the ``train`` block is read, so a run YAML written before a ``job`` key was added
+    still resumes.
+    """
     prefix = f"runs/{job}/config/"
     names = _list_names(s3, bucket, prefix)
     if len(names) != 1:
         raise ValueError(f"s3://{bucket}/{prefix} holds {names}, not one run YAML")
     body = s3.get_object(Bucket=bucket, Key=prefix + names[0])["Body"].read()
-    return RunConfig.model_validate(yaml.safe_load(body))
+    return TrainConfig.model_validate(yaml.safe_load(body)["train"])
 
 
 def _resume_checkpoint_uri(
@@ -302,7 +306,7 @@ def _resume_checkpoint_uri(
             f"--resume-from-job {resume_from_job!r} is {status}; only a Stopped or Failed job "
             "is resumed"
         )
-    launched = _source_run_config(s3, bucket, resume_from_job).train
+    launched = _source_train_config(s3, bucket, resume_from_job)
     for field in ("run_name", "args"):
         if getattr(launched, field) != getattr(cfg.train, field):
             raise ValueError(
@@ -354,7 +358,8 @@ def build_request(
             job its own ``runs/<job>/checkpoints/``.
 
     Returns:
-        Keyword arguments of boto3's ``create_training_job``.
+        Keyword arguments of boto3's ``create_training_job``. A run with ``job.data_cache``
+        gets it as the File-mode ``cache`` channel.
 
     Raises:
         ValueError: If ``job.image`` is a full ECR URI.
@@ -365,6 +370,8 @@ def build_request(
         key = _init_checkpoint_key(init_from_job, cfg.train.init_weights)
         init_uri = f"s3://{env['SM_STAGING_BUCKET']}/{key}"
         channels.append(_s3_channel("init", init_uri))
+    if cfg.job.data_cache is not None:
+        channels.append(_s3_channel(train_entrypoint.CACHE_CHANNEL, cfg.job.data_cache))
     return {
         "TrainingJobName": job_name,
         "RoleArn": env["SM_ROLE_ARN"],

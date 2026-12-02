@@ -14,6 +14,7 @@ _VALID: dict[str, dict[str, object]] = {
         "instance_type": "ml.g6e.8xlarge",
         "volume_gb": 100,
         "max_runtime_hours": 1,
+        "data_cache": None,
     },
     "train": {"run_name": "r", "init_weights": None, "args": []},
 }
@@ -36,8 +37,25 @@ def _variant(section: str | None, key: str, value: object = None, drop: bool = F
     [
         _variant("job", "spot", True),
         _variant("train", "init_weights", drop=True),
+        _variant("job", "data_cache", drop=True),
+        _variant("job", "data_cache", "bucket/prefix/"),
+        _variant("job", "data_cache", "s3://bucket/prefix"),
+        _variant("job", "data_cache", "s3://bucket/"),
+        _variant("job", "data_cache", "s3:///prefix/"),
+        _variant("job", "data_cache", "s3://bucket/a//"),
+        _variant("job", "data_cache", "s3://bucket/a/b"),
     ],
-    ids=["unknown-job-key", "init-weights-absent"],
+    ids=[
+        "unknown-job-key",
+        "init-weights-absent",
+        "data-cache-absent",
+        "data-cache-not-s3",
+        "data-cache-no-trailing-slash",
+        "data-cache-no-prefix",
+        "data-cache-no-bucket",
+        "data-cache-empty-segment",
+        "data-cache-nested-no-trailing-slash",
+    ],
 )
 def test_invalid_run_yaml_raises_naming_the_file(tmp_path, data):
     path = tmp_path / "run.yaml"
