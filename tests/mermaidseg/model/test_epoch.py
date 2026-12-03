@@ -59,11 +59,11 @@ def _logged(updates: int) -> dict[str, object]:
     """Run one epoch on the stub and return every metric it logged, merged."""
     logger = _RecordingLogger()
     run_train_val_epoch(
-        _StubMetaModel(updates),
-        evaluator=None,
-        train_loader=None,
-        val_loader=object(),
-        logger=logger,
+        _StubMetaModel(updates),  # type: ignore[arg-type]
+        evaluator=None,  # type: ignore[arg-type]
+        train_loader=None,  # type: ignore[arg-type]
+        val_loader=object(),  # type: ignore[arg-type]
+        logger=logger,  # type: ignore[arg-type]
         epoch=0,
         train_log_interval=1,
         on_optimizer_step=None,
