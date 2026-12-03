@@ -61,10 +61,10 @@ ENV MERMAIDSEG_GIT_SHA=$GIT_SHA
 COPY docker/jobs/entrypoint.sh /opt/ml/code/entrypoint.sh
 RUN chmod +x /opt/ml/code/entrypoint.sh
 
+# No AWS_DEFAULT_REGION here: the launcher passes the job's region in the job environment.
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONFAULTHANDLER=1 \
-    AWS_DEFAULT_REGION=us-east-1
+    PYTHONFAULTHANDLER=1
 
 # tini is PID 1 so StopTrainingJob's SIGTERM reaches the trainer (a PID-1 process with no handler
 # ignores SIGTERM).

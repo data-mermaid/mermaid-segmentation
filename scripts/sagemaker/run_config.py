@@ -23,10 +23,12 @@ class JobConfig(BaseModel):
             storage (every ml.g6e type) the storage is the NVMe and its size is fixed, but
             SageMaker still refuses a value above that size or above the account's volume quota.
         max_runtime_hours: Hard limit on the job's runtime in hours.
-        data_cache: ``s3://`` prefix, ending in ``/``, of a prebuilt data cache in the layout
-            ``scripts/sync_data.py`` writes. The job gets it as the File-mode ``cache`` channel
-            and checks it with ``scripts/check_cache.py`` in place of syncing. None syncs the
-            cache in the job. The key is required.
+        data_cache: Key prefix, ending in ``/``, of a prebuilt data cache in the layout
+            ``scripts/sync_data.py`` writes. The bucket is the launch region's
+            ``SM_DATA_CACHE_BUCKET``, so one run YAML serves every region. The job gets the
+            cache as the File-mode ``cache`` channel and checks it with
+            ``scripts/check_cache.py`` in place of syncing. None syncs the cache in the job.
+            The key is required.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -40,15 +42,16 @@ class JobConfig(BaseModel):
 
     @field_validator("data_cache")
     @classmethod
-    def _s3_prefix(cls, value: str | None) -> str | None:
-        """Refuse a ``data_cache`` that is not an ``s3://bucket/prefix/`` URI."""
+    def _key_prefix(cls, value: str | None) -> str | None:
+        """Refuse a ``data_cache`` that is not a ``<prefix>/`` key prefix without a bucket."""
         if value is None:
             return value
-        bucket, _, key = value.removeprefix("s3://").partition("/")
-        segments = key.split("/")[:-1]
-        valid = value.startswith("s3://") and value.endswith("/") and bucket and segments
-        if not valid or not all(segments):
-            raise ValueError(f"data_cache must be an s3://<bucket>/<prefix>/ URI; got {value!r}")
+        segments = value.split("/")[:-1]
+        if not value.endswith("/") or not segments or not all(segments):
+            raise ValueError(
+                f"data_cache must be a key prefix such as segmentation-cache/<version>/cache/, "
+                f"with no bucket (SM_DATA_CACHE_BUCKET names it); got {value!r}"
+            )
         return value
 
 

@@ -24,6 +24,7 @@ Each job start downloads the channel again, also on a resume. The download is bi
 - [Launch the 768 px fine-tune](#launch-the-768-px-fine-tune)
 - [Follow a job](#follow-a-job)
 - [Resume a stopped or failed job](#resume-a-stopped-or-failed-job)
+- [Run in another region](#run-in-another-region)
 - [Get the checkpoints](#get-the-checkpoints)
 
 ## Before you start
@@ -36,9 +37,11 @@ Each job start downloads the channel again, also on a resume. The download is bi
 
   | Variable | What it is |
   |---|---|
+  | `AWS_DEFAULT_REGION` | The region the job runs in. Unset, the region of `SM_AWS_PROFILE` applies. See [Run in another region](#run-in-another-region) |
   | `SM_ROLE_ARN` | The IAM role that the training job assumes |
-  | `SM_STAGING_BUCKET` | The S3 bucket for job output and checkpoints |
-  | `SM_ECR_REGISTRY` | The ECR registry that holds the training image |
+  | `SM_STAGING_BUCKET` | The S3 bucket for job output and checkpoints, in the job's region |
+  | `SM_DATA_CACHE_BUCKET` | The S3 bucket that holds the prebuilt data caches, in the job's region. `job.data_cache` is a prefix in it |
+  | `SM_ECR_REGISTRY` | The ECR registry that holds the training image, in the job's region |
   | `SM_AWS_PROFILE` | The AWS profile that the launcher uses to submit jobs |
   | `HF_TOKEN_SECRET_ID` | The Secrets Manager secret that holds the Hugging Face token |
   | `SM_MLFLOW_TRACKING_ARN` | The ARN of the SageMaker MLflow App that the job logs to |
@@ -102,7 +105,7 @@ Launch them as in the sections below, with `SM_RUN_CONFIG=sagemaker/runs/dev/<fi
 
 ## Build or refresh the data cache
 
-The production run YAMLs set `job.data_cache` to an S3 prefix that holds a cache in the layout `scripts/sync_data.py` writes. Build a new prefix when `configs/data_config.yaml` changes a pin. The job role must be able to read the bucket.
+The production run YAMLs set `job.data_cache` to a key prefix in `SM_DATA_CACHE_BUCKET`, for example `segmentation-cache/20261127-1534d87/cache/`. The prefix holds a cache in the layout `scripts/sync_data.py` writes. The run YAML names no bucket, so the same YAML runs in any region that has a copy of the prefix. Build a new prefix when `configs/data_config.yaml` changes a pin. The job role must be able to read the bucket.
 
 1. On an EC2 instance with enough local disk for the cache, fill a cache directory:
 
@@ -118,9 +121,9 @@ The production run YAMLs set `job.data_cache` to an S3 prefix that holds a cache
    uv run python scripts/check_cache.py --data-config configs/data_config.yaml --cache-dir /data/cache
    ```
 
-3. Upload the directory to a new prefix that names the date and the commit, for example `s3://<bucket>/segmentation-cache/<YYYYMMDD>-<sha>/cache/`.
+3. Upload the directory to a new prefix that names the date and the commit, for example `s3://$SM_DATA_CACHE_BUCKET/segmentation-cache/<YYYYMMDD>-<sha>/cache/`.
 4. After the upload completes, write an empty `_COMPLETE` object next to `cache/`. The marker is for people: no tool reads it, so check it before you point a run YAML at a prefix.
-5. Set `job.data_cache` in `cbm_final.yaml` and `cbm_final_res768.yaml` to the new `cache/` prefix, and merge that change before you build the image.
+5. Set `job.data_cache` in `cbm_final.yaml` and `cbm_final_res768.yaml` to the new prefix (`segmentation-cache/<YYYYMMDD>-<sha>/cache/`, with no bucket), and merge that change before you build the image.
 
 If a pin changes but its images do not, start from a copy of the current cache. The sync then downloads only the new tables and writes new markers.
 
@@ -195,6 +198,38 @@ The launcher refuses a resume when:
 - the source job wrote no `model_step*` or `model_preempt*` checkpoint (launch the run again from the start).
 
 The new job writes to the source job's checkpoint prefix, so SageMaker restores those checkpoints when the job starts. The entrypoint then passes the latest to the trainer with `--checkpoint`: `model_final` first, then the largest step. The trainer refuses a checkpoint whose data pins differ from the run's. The image may differ from the source job's, so a fix can be merged and built before the resume. The entrypoint writes a rolling `model_preempt*` checkpoint every 2,000 updates, as Slurm does, so a resume loses at most 2,000 updates.
+
+## Run in another region
+
+A job runs in the region of the shell that launches it, so a region with free GPU capacity needs only setup and different `.env` values, not a code or run YAML change. The launcher passes the region to the job as `AWS_DEFAULT_REGION`, so the job reads the Hugging Face secret in its own region. MLflow stays where `SM_MLFLOW_TRACKING_ARN` points.
+
+Before the first launch in a region, it needs:
+
+| What | Why |
+|---|---|
+| A staging bucket | The job writes its output and checkpoints in its own region |
+| A copy of the data cache prefix in a bucket there | A File-mode channel must be in the job's region. Copy the prefix that `job.data_cache` names, with `aws s3 sync s3://<home cache bucket>/<prefix> s3://<new cache bucket>/<prefix> --source-region <home region> --region <region>`. A run with `job.data_cache: null` syncs across regions instead, which fits only a small data config |
+| The training image in an ECR repository `mermaid-segmentation-jobs` there | SageMaker pulls only from ECR in the job's region. An ECR replication rule from the home region copies each later `sagemaker-image` push, with its tags. It does not copy images pushed before the rule exists, and the workflow cannot push the same commit again (the `training-<sha>` tag is immutable). Copy the current image once, after `docker login` to both registries: `docker buildx imagetools create --tag <new registry>/mermaid-segmentation-jobs:training-<sha> --tag <new registry>/mermaid-segmentation-jobs:training-latest <home registry>/mermaid-segmentation-jobs:training-<sha>` |
+| A replica of the Hugging Face token secret | The entrypoint reads `HF_TOKEN_SECRET_ID` in the job's region |
+| Grants on the job role and the launcher's profile | The role needs the new staging bucket, cache bucket, ECR repository, log group and secret replica. The profile needs `CreateTrainingJob`, `DescribeTrainingJob` and `DescribeImages` there. See [docker/jobs/README.md](../../docker/jobs/README.md#prerequisites) |
+| The training-job quotas | Instance-type and "Longest run time for a training job" quotas are per region |
+
+Then put the region's values in a second env file, and source it after `.env`:
+
+```bash
+# .env.<region>, git-ignored like .env
+AWS_DEFAULT_REGION=<region>
+SM_STAGING_BUCKET=<staging bucket in the region>
+SM_DATA_CACHE_BUCKET=<cache bucket in the region>
+SM_ECR_REGISTRY=<account-id>.dkr.ecr.<region>.amazonaws.com
+```
+
+```bash
+set -a; source .env; source .env.<region>; set +a
+make sm-dry-run
+```
+
+The launcher refuses an `SM_ECR_REGISTRY` in another region. The monitoring targets (`make sm-jobs`, `sm-logs` and the others) use the same shell region. An init or resume source job must have run in the launch region: the launcher looks it up there, and its checkpoints are in that region's staging bucket.
 
 ## Get the checkpoints
 

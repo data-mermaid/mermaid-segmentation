@@ -18,11 +18,14 @@ _RUNS = Path(__file__).resolve().parents[3] / "sagemaker" / "runs"
 _CBM = _RUNS / "cbm_final.yaml"
 _RES768 = _RUNS / "cbm_final_res768.yaml"
 _SOURCE_JOB = "mermaidseg-cbm-final-20260101T000000Z-abc123"
-_DATA_CACHE = load_run_config(_CBM).job.data_cache
+_DATA_CACHE = f"s3://fake-cache-bucket/{load_run_config(_CBM).job.data_cache}"
+# Not the account's home region, so a hard-coded region fails these tests.
+_REGION = "us-west-2"
 
 _ENV_VARS = (
     "SM_ROLE_ARN",
     "SM_STAGING_BUCKET",
+    "SM_DATA_CACHE_BUCKET",
     "SM_ECR_REGISTRY",
     "HF_TOKEN_SECRET_ID",
     "SM_MLFLOW_TRACKING_ARN",
@@ -30,22 +33,32 @@ _ENV_VARS = (
 _FAKE_ENV = {
     "SM_ROLE_ARN": "arn:fake:role",
     "SM_STAGING_BUCKET": "fake-bucket",
-    "SM_ECR_REGISTRY": "123.dkr.ecr.fake.amazonaws.com",
+    "SM_DATA_CACHE_BUCKET": "fake-cache-bucket",
+    "SM_ECR_REGISTRY": f"123.dkr.ecr.{_REGION}.amazonaws.com",
     "HF_TOKEN_SECRET_ID": "fake/hf",
     "SM_MLFLOW_TRACKING_ARN": "arn:fake:mlflow-app/app-x",
 }
 
 
 @pytest.fixture
-def no_sm_env(monkeypatch):
+def no_region(monkeypatch, tmp_path):
+    """An environment in which boto3 finds no region: no variable, no profile, no config file."""
+    for var in ("AWS_DEFAULT_REGION", "AWS_REGION", "AWS_PROFILE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-config"))
+
+
+@pytest.fixture
+def no_sm_env(monkeypatch, no_region):
     for var in (*_ENV_VARS, "SM_AWS_PROFILE"):
         monkeypatch.delenv(var, raising=False)
 
 
 @pytest.fixture
-def fake_env(monkeypatch):
+def fake_env(monkeypatch, no_region):
     for var, value in _FAKE_ENV.items():
         monkeypatch.setenv(var, value)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", _REGION)
 
 
 def _config(path: Path = _CBM, **train: Any) -> RunConfig:
@@ -121,7 +134,7 @@ def test_nonexistent_config_path_fails_naming_it():
 
 def test_build_request_for_res768_points_the_channels_output_and_checkpoints_at_the_job():
     request = launch.build_request(
-        load_run_config(_RES768), "mermaidseg-cbm-final-res768-job", _FAKE_ENV, _SOURCE_JOB
+        load_run_config(_RES768), "mermaidseg-cbm-final-res768-job", _FAKE_ENV, _REGION, _SOURCE_JOB
     )
 
     uris = {
@@ -145,6 +158,7 @@ def test_build_request_for_res768_points_the_channels_output_and_checkpoints_at_
     }
     assert request["StoppingCondition"] == {"MaxRuntimeInSeconds": 604800}
     assert request["Environment"] == {
+        "AWS_DEFAULT_REGION": _REGION,
         "HF_TOKEN_SECRET_ID": "fake/hf",
         "MLFLOW_TRACKING_URI": "arn:fake:mlflow-app/app-x",
         "MLFLOW_HTTP_REQUEST_TIMEOUT": "30",
@@ -153,7 +167,7 @@ def test_build_request_for_res768_points_the_channels_output_and_checkpoints_at_
 
 
 def test_build_request_without_init_weights_has_the_config_and_cache_channels():
-    request = launch.build_request(load_run_config(_CBM), "job", _FAKE_ENV, None)
+    request = launch.build_request(load_run_config(_CBM), "job", _FAKE_ENV, _REGION, None)
     assert [ch["ChannelName"] for ch in request["InputDataConfig"]] == ["config", "cache"]
 
 
@@ -161,7 +175,7 @@ def test_a_run_without_data_cache_gets_no_cache_channel():
     cfg = load_run_config(_CBM)
     cfg = cfg.model_copy(update={"job": cfg.job.model_copy(update={"data_cache": None})})
 
-    request = launch.build_request(cfg, "job", _FAKE_ENV, None)
+    request = launch.build_request(cfg, "job", _FAKE_ENV, _REGION, None)
 
     assert [ch["ChannelName"] for ch in request["InputDataConfig"]] == ["config"]
 
@@ -170,7 +184,7 @@ def test_full_ecr_uri_in_job_image_raises():
     cfg = load_run_config(_CBM)
     job = cfg.job.model_copy(update={"image": "1.dkr.ecr.us-east-1.amazonaws.com/repo:tag"})
     with pytest.raises(ValueError, match="repository:tag|<repo>:<tag>"):
-        launch.build_request(cfg.model_copy(update={"job": job}), "job", _FAKE_ENV, None)
+        launch.build_request(cfg.model_copy(update={"job": job}), "job", _FAKE_ENV, _REGION, None)
 
 
 # ---------- env, dry-run, submit ----------
@@ -205,6 +219,32 @@ def test_dry_run_prints_the_request_without_boto3(fake_env, monkeypatch, capsys)
     printed = json.loads(capsys.readouterr().out)
     assert printed["TrainingJobName"] == "fixed-job"
     assert printed["RoleArn"] == "arn:fake:role"
+    assert printed["Environment"]["AWS_DEFAULT_REGION"] == _REGION
+
+
+def test_a_launch_with_no_aws_region_exits_before_any_aws_call(fake_env, monkeypatch):
+    monkeypatch.delenv("AWS_DEFAULT_REGION")
+    monkeypatch.setattr("boto3.client", lambda *a, **k: pytest.fail("no AWS call"))
+
+    with pytest.raises(SystemExit, match="^ERROR: no AWS region"):
+        launch.main(["--run-config", str(_CBM)])
+
+
+@pytest.mark.parametrize(
+    "registry",
+    ["123.dkr.ecr.us-east-1.amazonaws.com", "registry.example.com"],
+    ids=["other-region", "not-ecr"],
+)
+def test_a_registry_outside_the_launch_region_exits_before_any_aws_call(
+    fake_env, monkeypatch, registry
+):
+    monkeypatch.setenv("SM_ECR_REGISTRY", registry)
+    monkeypatch.setattr("boto3.client", lambda *a, **k: pytest.fail("no AWS call"))
+
+    with pytest.raises(
+        SystemExit, match=rf"^ERROR: SM_ECR_REGISTRY {re.escape(registry)}.*{_REGION}"
+    ):
+        launch.main(["--run-config", str(_CBM)])
 
 
 _DIGEST = "sha256:" + "a" * 64
@@ -310,7 +350,7 @@ def aws(fake_env, monkeypatch):
     harness = _Aws()
     clients = {"ecr": harness.ecr, "s3": harness.s3, "sagemaker": harness.sm}
 
-    def fake_client(service: str, region_name: str) -> object:
+    def fake_client(service: str, *, region_name: str) -> object:
         harness.regions.append(region_name)
         return clients[service]
 
@@ -320,7 +360,9 @@ def aws(fake_env, monkeypatch):
 
 
 def _pinned_request(path: Path, init_from_job: str | None) -> dict[str, Any]:
-    request = launch.build_request(load_run_config(path), "fixed-job", _FAKE_ENV, init_from_job)
+    request = launch.build_request(
+        load_run_config(path), "fixed-job", _FAKE_ENV, _REGION, init_from_job
+    )
     request["AlgorithmSpecification"]["TrainingImage"] = (
         f"{_FAKE_ENV['SM_ECR_REGISTRY']}/{_IMAGE_REPO}@{_DIGEST}"
     )
@@ -341,12 +383,12 @@ def test_submit_pins_the_image_by_digest_then_uploads_then_creates(aws, capsys):
     assert aws.s3.uploads == [(str(_CBM), "fake-bucket", "runs/fixed-job/config/cbm_final.yaml")]
     assert aws.sm.created == [_pinned_request(_CBM, None)]
     assert aws.calls == ["ecr.describe_images", "s3.upload_file", "sagemaker.create_training_job"]
-    assert set(aws.regions) == {"us-east-1"}
+    assert set(aws.regions) == {_REGION}
     out = capsys.readouterr().out
     assert f"Image: {_IMAGE_REPO}:training-latest -> {_DIGEST}\n" in out
     assert "fixed-job" in out
-    assert "console.aws.amazon.com/sagemaker" in out
-    assert "console.aws.amazon.com/cloudwatch" in out
+    assert f"https://{_REGION}.console.aws.amazon.com/sagemaker/home?region={_REGION}#" in out
+    assert f"https://{_REGION}.console.aws.amazon.com/cloudwatch/home?region={_REGION}#" in out
 
 
 def test_digest_form_image_passes_through_without_an_ecr_call(aws, tmp_path):
@@ -409,7 +451,9 @@ def test_undescribable_source_job_exits_naming_job_and_code(aws):
     aws.sm.describe_error = _client_error(code)
     args = ["--run-config", str(_RES768), "--init-from-job", _SOURCE_JOB]
 
-    with pytest.raises(SystemExit, match=rf"^ERROR: cannot describe.*{_SOURCE_JOB}.*{code}"):
+    with pytest.raises(
+        SystemExit, match=rf"^ERROR: cannot describe.*{_SOURCE_JOB}.*{code}.*in {_REGION}"
+    ):
         launch.main(args)
 
     _assert_nothing_written(aws)
@@ -572,7 +616,9 @@ def test_resume_without_the_sources_run_yaml_exits(aws):
 def test_undescribable_resume_source_exits_naming_job_and_code(aws):
     aws.sm.describe_error = _client_error("ValidationException")
 
-    with pytest.raises(SystemExit, match=rf"^ERROR: cannot describe.*{_RESUME_JOB}.*Validation"):
+    with pytest.raises(
+        SystemExit, match=rf"^ERROR: cannot describe.*{_RESUME_JOB}.*Validation.*in {_REGION}"
+    ):
         launch.main(_resume_args())
 
     _assert_nothing_written(aws)
