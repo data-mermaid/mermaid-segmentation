@@ -32,7 +32,7 @@ Each job start downloads the channel again, also on a resume. The download is bi
 - Complete [Set up a development environment](set-up-dev-environment.md), with the AWS CLI.
 - Make sure the account has the IAM grants, the Hugging Face secret and the GitHub environment. They are listed under Prerequisites in [docker/jobs/README.md](../../docker/jobs/README.md#prerequisites).
 - Make sure the job execution role can read `mermaid-ic-datasets`, the bucket that the data sync downloads from.
-- Raise the account quota "Longest run time for a training job" to at least 480 h. `cbm_final` needs 480 h and `cbm_final_res768` needs 168 h. The default is 5 days.
+- Make sure the account quota "Longest run time for a training job" is at least 480 h (1,728,000 s) in the region you launch in. `cbm_final` needs 480 h and `cbm_final_res768` needs 168 h. The default is 5 days, and the quota is per region. The account has 480 h in us-east-1 and us-west-2. To raise it elsewhere, open Service Quotas in that region, select Amazon SageMaker, open "Longest run time for a training job", and request an increase at account level.
 - Set the SageMaker variables in `.env`. They are in the "SageMaker launcher" block of `.env.example`:
 
   | Variable | What it is |

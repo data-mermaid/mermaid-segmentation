@@ -57,8 +57,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = p.parse_args(argv)
     plan = sync_plan(load_section(args.data_config, "data"), REPO_ROOT)
-    # The client's connection pool must hold one connection per worker.
-    client = boto3.client("s3", config=Config(max_pool_connections=max(args.workers, 10)))
+    # The pool holds one connection per worker. botocore retries a failed request;
+    # segdata_spec retries a body read that fails after the response headers.
+    config = Config(
+        max_pool_connections=max(args.workers, 10),
+        retries={"max_attempts": 10, "mode": "adaptive"},
+    )
+    client = boto3.client("s3", config=config)
     if args.tables_only:
         result = run_table_sync(plan, args.cache_dir, client)
     else:

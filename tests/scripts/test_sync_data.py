@@ -102,6 +102,7 @@ def test_workers_flag_sets_max_workers_and_the_pool_size(
 
     assert seen["workers"] == workers
     assert seen["client"][1].max_pool_connections == pool
+    assert seen["client"][1].retries == {"max_attempts": 10, "mode": "adaptive"}
 
 
 def test_tables_only_runs_the_tables_path_and_not_the_full_sync(
