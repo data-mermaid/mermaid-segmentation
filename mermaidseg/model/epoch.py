@@ -44,7 +44,8 @@ def run_train_val_epoch(
     Returns:
         This epoch's metrics: ``train_metrics``, ``validation_metrics`` (if ``val_loader`` is
         given), and ``loss``. The ``loss`` sub-dict includes training loss plus timing metrics
-        kept locally for debugging.
+        kept locally for debugging. An epoch that applied no optimizer update has no
+        ``train_metrics`` and no ``train/*`` entry in ``loss``, and logs only ``train/lr``.
     """
     epoch_start_time = time.time()
     epoch_start_perf = time.perf_counter()
@@ -52,6 +53,7 @@ def run_train_val_epoch(
     logging.info("EPOCH: %d", epoch)
 
     meta_model.model.train(True)
+    start_step = meta_model.global_step
     train_loss, train_metric_results, train_timing = meta_model.train_epoch(
         train_loader,
         evaluator,
@@ -62,14 +64,19 @@ def run_train_val_epoch(
     )
     # Monotonic global-step (iteration) axis for the experiment tracker.
     step = meta_model.global_step
+    # An epoch with no applied update (a resume at the epoch's end, or every window skipped)
+    # reports zeros for its train loss and timing, so none of it is kept.
+    trained = step > start_step
     logging.info("LOSS train %s", train_loss)
     logging.info("TRAIN METRICS: %s", train_metric_results)
     epoch_loss_dict["train/loss"] = train_loss
     epoch_loss_dict["train/data_loading_sec"] = train_timing["data_loading_sec"]
     epoch_loss_dict["train/forward_sec"] = train_timing["forward_sec"]
     epoch_loss_dict["train/backward_sec"] = train_timing["backward_sec"]
-    epoch_metrics: dict[str, Any] = {"train_metrics": train_metric_results}
-    _log_metric_dict(logger, "train", train_metric_results, step)
+    epoch_metrics: dict[str, Any] = {}
+    if trained:
+        epoch_metrics["train_metrics"] = train_metric_results
+        _log_metric_dict(logger, "train", train_metric_results, step)
 
     if val_loader is not None:
         val_start = time.time()
@@ -96,6 +103,8 @@ def run_train_val_epoch(
         torch.cuda.reset_peak_memory_stats()
 
     epoch_loss_dict["train/total_training_sec"] = time.perf_counter() - epoch_start_perf
+    if not trained:
+        epoch_loss_dict = {k: v for k, v in epoch_loss_dict.items() if not k.startswith("train/")}
 
     # Surface the epoch index on the iteration axis so it is available in the experiment tracker.
     epoch_loss_dict["epoch"] = float(epoch)
