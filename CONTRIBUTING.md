@@ -1,6 +1,6 @@
 # Contributing to MermaidSeg
 
-This document lists ways to contribute. For setup and commands see [README.md](README.md); for code rules see [AGENTS.md](AGENTS.md). For onboarding, team process, and workflow guides, see the [project Wiki](https://github.com/data-mermaid/mermaid-segmentation/wiki).
+This document lists ways to contribute. For setup and commands see [README.md](README.md); for architecture and conventions see [AGENTS.md](AGENTS.md). For onboarding, team process, and workflow guides, see the [project Wiki](https://github.com/data-mermaid/mermaid-segmentation/wiki).
 
 ## Ways to contribute
 

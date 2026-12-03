@@ -1,8 +1,9 @@
 """The ``architecture`` section of ``model.json`` is a wire contract with delivered bundles.
 
 ``load_bundle`` rebuilds a model as ``MODEL_CLASSES[class](base_encoder=..., **kwargs)``, so the
-class name and the kwarg keys are a contract with the bundle's consumers (AGENTS.md 6.8). The
-fixtures in ``fixtures/model_json_architecture/`` record that shape, one file per schema version.
+class name and the kwarg keys are a contract with the bundle's consumers (see 'The deployed model'
+in AGENTS.md). The fixtures in ``fixtures/model_json_architecture/`` record that shape, one file per
+schema version.
 
 Before the first deployment, change the kwargs and ``v{SCHEMA_VERSION}.json`` in place;
 ``SCHEMA_VERSION`` stays 1. After it, a kwargs change bumps ``SCHEMA_VERSION`` in
