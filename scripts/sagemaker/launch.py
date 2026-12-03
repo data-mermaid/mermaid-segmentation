@@ -18,6 +18,11 @@ before an upload.
 request without calling AWS; it prints the image as a tag URI. Account values, including the
 MLflow tracking server ARN (``SM_MLFLOW_TRACKING_ARN``, passed to the job as
 ``MLFLOW_TRACKING_URI``), come from the environment (see ``REQUIRED_ENV``).
+
+The job runs in the launching shell's AWS region (``AWS_DEFAULT_REGION`` or the profile's
+region), which the job also gets as ``AWS_DEFAULT_REGION``. The per-region account values
+(``SM_STAGING_BUCKET``, ``SM_DATA_CACHE_BUCKET``, ``SM_ECR_REGISTRY``) must name resources in
+that region, and an init or resume source job must have run there.
 """
 
 from __future__ import annotations
@@ -39,11 +44,10 @@ from mermaidseg.io import build_train_parser, check_train_args, resolve_repo_pat
 from scripts.sagemaker import train_entrypoint
 from scripts.sagemaker.run_config import RunConfig, TrainConfig, load_run_config
 
-REGION = "us-east-1"
-
 REQUIRED_ENV = (
     "SM_ROLE_ARN",
     "SM_STAGING_BUCKET",
+    "SM_DATA_CACHE_BUCKET",
     "SM_ECR_REGISTRY",
     "HF_TOKEN_SECRET_ID",
     "SM_MLFLOW_TRACKING_ARN",
@@ -182,6 +186,58 @@ def read_env(environ: Mapping[str, str]) -> dict[str, str]:
     return {var: environ[var] for var in REQUIRED_ENV}
 
 
+def launch_region() -> str:
+    """Return the AWS region of the launching shell, which the job runs in.
+
+    Raises:
+        ValueError: If boto3 finds no region in the environment or the profile.
+    """
+    import boto3
+
+    region: str | None = boto3.session.Session().region_name
+    if not region:
+        raise ValueError(
+            "no AWS region set: set AWS_DEFAULT_REGION, or the region of the AWS profile, to "
+            "the region the job runs in"
+        )
+    return region
+
+
+_ECR_REGISTRY_RE = re.compile(r"\d+\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com")
+
+
+def _check_registry_region(registry: str, region: str) -> None:
+    """Raise ValueError unless ``registry`` is an ECR registry in ``region``.
+
+    SageMaker pulls a training image only from ECR in the job's region.
+    """
+    match = _ECR_REGISTRY_RE.fullmatch(registry)
+    if match is None or match.group(1) != region:
+        raise ValueError(
+            f"SM_ECR_REGISTRY {registry} is not an ECR registry "
+            f"(<account>.dkr.ecr.<region>.amazonaws.com) in the launch region {region}"
+        )
+
+
+def _describe_source(sagemaker: Any, flag: str, job: str, region: str) -> dict[str, Any]:
+    """Return ``describe_training_job`` of an init or resume source job.
+
+    Raises:
+        ValueError: Naming the job, the error code and the launch region, when it fails.
+    """
+    from botocore.exceptions import ClientError
+
+    try:
+        source: dict[str, Any] = sagemaker.describe_training_job(TrainingJobName=job)
+    except ClientError as exc:
+        code = exc.response["Error"]["Code"]
+        raise ValueError(
+            f"cannot describe {flag} {job!r}: {code}; the source job must have run in the "
+            f"launch region, and this launch is in {region}"
+        ) from exc
+    return source
+
+
 def _image_uri(registry: str, image: str) -> str:
     """Return the training image's full URI from its short ``repository:tag`` form."""
     if ".dkr.ecr." in image:
@@ -225,7 +281,7 @@ def _init_checkpoint_key(init_from_job: str, init_weights: str) -> str:
 
 
 def _check_init_source(
-    sagemaker: Any, s3: Any, bucket: str, init_from_job: str, init_weights: str
+    sagemaker: Any, s3: Any, bucket: str, init_from_job: str, init_weights: str, region: str
 ) -> None:
     """Check that the source job completed and its init checkpoint is readable.
 
@@ -235,11 +291,8 @@ def _check_init_source(
     """
     from botocore.exceptions import ClientError
 
-    try:
-        status = sagemaker.describe_training_job(TrainingJobName=init_from_job)["TrainingJobStatus"]
-    except ClientError as exc:
-        code = exc.response["Error"]["Code"]
-        raise ValueError(f"cannot describe --init-from-job {init_from_job!r}: {code}") from exc
+    source = _describe_source(sagemaker, "--init-from-job", init_from_job, region)
+    status = source["TrainingJobStatus"]
     if status != "Completed":
         raise ValueError(f"--init-from-job {init_from_job!r} is {status}, not Completed")
     key = _init_checkpoint_key(init_from_job, init_weights)
@@ -282,7 +335,7 @@ def _source_train_config(s3: Any, bucket: str, job: str) -> TrainConfig:
 
 
 def _resume_checkpoint_uri(
-    sagemaker: Any, s3: Any, bucket: str, resume_from_job: str, cfg: RunConfig
+    sagemaker: Any, s3: Any, bucket: str, resume_from_job: str, cfg: RunConfig, region: str
 ) -> str:
     """Check that a job can be resumed by ``cfg`` and return its checkpoint S3 URI.
 
@@ -290,16 +343,10 @@ def _resume_checkpoint_uri(
     checkpoint directory.
 
     Raises:
-        ValueError: If the job cannot be described, is not stopped or failed, ran a different
-            ``run_name`` or ``train.args``, or has no step checkpoint of the run.
+        ValueError: If the job cannot be described in ``region``, is not stopped or failed, ran
+            a different ``run_name`` or ``train.args``, or has no step checkpoint of the run.
     """
-    from botocore.exceptions import ClientError
-
-    try:
-        source = sagemaker.describe_training_job(TrainingJobName=resume_from_job)
-    except ClientError as exc:
-        code = exc.response["Error"]["Code"]
-        raise ValueError(f"cannot describe --resume-from-job {resume_from_job!r}: {code}") from exc
+    source = _describe_source(sagemaker, "--resume-from-job", resume_from_job, region)
     status = source["TrainingJobStatus"]
     if status not in _RESUMABLE_STATUSES:
         raise ValueError(
@@ -343,6 +390,7 @@ def build_request(
     cfg: RunConfig,
     job_name: str,
     env: Mapping[str, str],
+    region: str,
     init_from_job: str | None,
     checkpoint_uri: str | None = None,
 ) -> dict[str, Any]:
@@ -352,6 +400,7 @@ def build_request(
         cfg: The run YAML.
         job_name: The TrainingJob name.
         env: The launch variables, as ``read_env`` returns them.
+        region: The launch region, passed to the job as ``AWS_DEFAULT_REGION``.
         init_from_job: The TrainingJob whose checkpoints hold ``train.init_weights``; None
             mounts no init channel.
         checkpoint_uri: The checkpoint S3 URI of the job a resume continues; None gives the
@@ -359,7 +408,7 @@ def build_request(
 
     Returns:
         Keyword arguments of boto3's ``create_training_job``. A run with ``job.data_cache``
-        gets it as the File-mode ``cache`` channel.
+        gets that prefix of ``SM_DATA_CACHE_BUCKET`` as the File-mode ``cache`` channel.
 
     Raises:
         ValueError: If ``job.image`` is a full ECR URI.
@@ -371,7 +420,8 @@ def build_request(
         init_uri = f"s3://{env['SM_STAGING_BUCKET']}/{key}"
         channels.append(_s3_channel("init", init_uri))
     if cfg.job.data_cache is not None:
-        channels.append(_s3_channel(train_entrypoint.CACHE_CHANNEL, cfg.job.data_cache))
+        cache_uri = f"s3://{env['SM_DATA_CACHE_BUCKET']}/{cfg.job.data_cache}"
+        channels.append(_s3_channel(train_entrypoint.CACHE_CHANNEL, cache_uri))
     return {
         "TrainingJobName": job_name,
         "RoleArn": env["SM_ROLE_ARN"],
@@ -396,6 +446,8 @@ def build_request(
         # MLflow timeout and retries are below the client defaults (120 s, 7 retries) so an
         # unreachable tracking server fails fast instead of stalling a billed job.
         "Environment": {
+            # Region-less boto3 clients in the job, such as the secret read, use the job's region.
+            "AWS_DEFAULT_REGION": region,
             "HF_TOKEN_SECRET_ID": env["HF_TOKEN_SECRET_ID"],
             "MLFLOW_TRACKING_URI": env["SM_MLFLOW_TRACKING_ARN"],
             "MLFLOW_HTTP_REQUEST_TIMEOUT": "30",
@@ -404,18 +456,18 @@ def build_request(
     }
 
 
-def _console_url(job_name: str) -> str:
+def _console_url(job_name: str, region: str) -> str:
     """Return the SageMaker console URL of a TrainingJob."""
     return (
-        f"https://{REGION}.console.aws.amazon.com/sagemaker/home?region={REGION}#/jobs/{job_name}"
+        f"https://{region}.console.aws.amazon.com/sagemaker/home?region={region}#/jobs/{job_name}"
     )
 
 
-def _cloudwatch_url(job_name: str) -> str:
+def _cloudwatch_url(job_name: str, region: str) -> str:
     """Return the CloudWatch URL of a TrainingJob's log streams."""
     return (
-        f"https://{REGION}.console.aws.amazon.com/cloudwatch/home"
-        f"?region={REGION}#logsV2:log-groups/log-group/"
+        f"https://{region}.console.aws.amazon.com/cloudwatch/home"
+        f"?region={region}#logsV2:log-groups/log-group/"
         f"$252Faws$252Fsagemaker$252FTrainingJobs$3FlogStreamNameFilter$3D{job_name}"
     )
 
@@ -425,12 +477,14 @@ def _submit(
     request: Mapping[str, Any],
     cfg: RunConfig,
     env: Mapping[str, str],
+    region: str,
     init_from_job: str | None,
     resume_from_job: str | None = None,
 ) -> None:
     """Check the image and the init or resume source, upload the run YAML, then create the job.
 
-    A resume takes the source job's checkpoint URI for ``CheckpointConfig``.
+    A resume takes the source job's checkpoint URI for ``CheckpointConfig``. Every AWS client
+    is in ``region``.
 
     Raises:
         ValueError: If the image, init source or resume source check fails; nothing is
@@ -440,26 +494,26 @@ def _submit(
 
     bucket = env["SM_STAGING_BUCKET"]
     job_name = request["TrainingJobName"]
-    s3 = boto3.client("s3", region_name=REGION)
-    sagemaker = boto3.client("sagemaker", region_name=REGION)
+    s3 = boto3.client("s3", region_name=region)
+    sagemaker = boto3.client("sagemaker", region_name=region)
     image = _pin_image(
-        boto3.client("ecr", region_name=REGION), env["SM_ECR_REGISTRY"], cfg.job.image
+        boto3.client("ecr", region_name=region), env["SM_ECR_REGISTRY"], cfg.job.image
     )
     if init_from_job is not None and cfg.train.init_weights is not None:
-        _check_init_source(sagemaker, s3, bucket, init_from_job, cfg.train.init_weights)
+        _check_init_source(sagemaker, s3, bucket, init_from_job, cfg.train.init_weights, region)
     pinned = {
         **request,
         "AlgorithmSpecification": {**request["AlgorithmSpecification"], "TrainingImage": image},
     }
     if resume_from_job is not None:
-        uri = _resume_checkpoint_uri(sagemaker, s3, bucket, resume_from_job, cfg)
+        uri = _resume_checkpoint_uri(sagemaker, s3, bucket, resume_from_job, cfg, region)
         pinned["CheckpointConfig"] = {**request["CheckpointConfig"], "S3Uri": uri}
         print(f"Resuming {resume_from_job}: checkpoints {uri}")
     s3.upload_file(str(run_config), bucket, f"runs/{job_name}/config/{run_config.name}")
     sagemaker.create_training_job(**pinned)
-    print(f"Submitted TrainingJob {job_name}")
-    print(f"Console:    {_console_url(job_name)}")
-    print(f"CloudWatch: {_cloudwatch_url(job_name)}")
+    print(f"Submitted TrainingJob {job_name} in {region}")
+    print(f"Console:    {_console_url(job_name, region)}")
+    print(f"CloudWatch: {_cloudwatch_url(job_name, region)}")
 
 
 def _parse_cli(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -504,6 +558,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"OK: {args.run_config}")
             return 0
         env = read_env(os.environ)
+        region = launch_region()
+        _check_registry_region(env["SM_ECR_REGISTRY"], region)
         # A dry run makes no AWS call, so it shows the source job's own checkpoint URI; a real
         # launch reads the URI from the source job, which differs after a chain of resumes.
         checkpoint_uri = (
@@ -512,7 +568,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else None
         )
         request = build_request(
-            cfg, make_run_id(cfg.job.name_prefix), env, args.init_from_job, checkpoint_uri
+            cfg, make_run_id(cfg.job.name_prefix), env, region, args.init_from_job, checkpoint_uri
         )
     except ValueError as exc:
         sys.exit(f"ERROR: {exc}")
@@ -520,7 +576,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(request, indent=2))
         return 0
     try:
-        _submit(args.run_config, request, cfg, env, args.init_from_job, args.resume_from_job)
+        _submit(
+            args.run_config, request, cfg, env, region, args.init_from_job, args.resume_from_job
+        )
     except ValueError as exc:
         sys.exit(f"ERROR: {exc}")
     return 0

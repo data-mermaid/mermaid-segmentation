@@ -4,10 +4,11 @@
 # --- SageMaker TrainingJob: backup to Slurm; same trainer command ---
 # Images come only from the sagemaker-image CI workflow. Account values (role, bucket,
 # registry, secret ids, MLflow ARN, profile) come from the git-ignored .env, never from this file.
+# Every target uses the shell's AWS region (AWS_DEFAULT_REGION or the profile's region).
 SM_RUN_CONFIG ?= sagemaker/runs/cbm_final.yaml
-SM_ENV_VARS = SM_ROLE_ARN SM_STAGING_BUCKET SM_ECR_REGISTRY HF_TOKEN_SECRET_ID \
-	SM_MLFLOW_TRACKING_ARN SM_AWS_PROFILE
-SM_AWS_ENV = AWS_PROFILE=$(SM_AWS_PROFILE) AWS_DEFAULT_REGION=us-east-1
+SM_ENV_VARS = SM_ROLE_ARN SM_STAGING_BUCKET SM_DATA_CACHE_BUCKET SM_ECR_REGISTRY \
+	HF_TOKEN_SECRET_ID SM_MLFLOW_TRACKING_ARN SM_AWS_PROFILE
+SM_AWS_ENV = AWS_PROFILE=$(SM_AWS_PROFILE)
 # Pass INIT_FROM_JOB=<training-job-name> for a run YAML that sets train.init_weights, or
 # RESUME_FROM_JOB=<training-job-name> to resume a stopped or failed job of the same run YAML.
 SM_LAUNCH = uv run python -m scripts.sagemaker.launch --run-config $(SM_RUN_CONFIG) \
@@ -36,9 +37,8 @@ sm-smoke:
 # --- SageMaker job monitoring: read-only ---
 # Pass JOB=<training-job-name> (printed at launch, or see `make sm-jobs`).
 # Uses SM_AWS_PROFILE when set; otherwise inherits ambient AWS credentials.
-SM_REGION ?= us-east-1
 SM_LOG_GROUP ?= /aws/sagemaker/TrainingJobs
-SM_DEBUG_ENV = AWS_DEFAULT_REGION=$(SM_REGION) $(if $(SM_AWS_PROFILE),AWS_PROFILE=$(SM_AWS_PROFILE),)
+SM_DEBUG_ENV = $(if $(SM_AWS_PROFILE),AWS_PROFILE=$(SM_AWS_PROFILE),)
 
 sm-require-job:
 	@test -n "$(JOB)" || (echo "JOB not set: pass JOB=<training-job-name> (see make sm-jobs)" && exit 1)
