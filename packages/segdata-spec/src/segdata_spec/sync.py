@@ -64,6 +64,7 @@ from segdata_spec.s3 import (
     is_not_found,
     is_precondition_failed,
     norm_etag,
+    read_object,
 )
 from segdata_spec.schema import IMAGES_TABLE
 
@@ -214,7 +215,7 @@ def _object_problem(data: bytes, etag: str, size: int, crc64nvme: str | None) ->
 
 def _download_object(client: Any, bucket: str, key: str, etag: str) -> bytes:
     try:
-        data: bytes = client.get_object(Bucket=bucket, Key=key, IfMatch=etag)["Body"].read()
+        data = read_object(client, Bucket=bucket, Key=key, IfMatch=etag)
     except ClientError as exc:
         if is_precondition_failed(exc):
             raise ImageChanged(f"s3://{bucket}/{key} no longer matches ETag {etag}") from exc

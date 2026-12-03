@@ -114,6 +114,31 @@ class FakeS3:
         return {"Body": _Body(data), "ContentLength": len(data), "ETag": etag}
 
 
+class FlakyBodyS3(FakeS3):
+    """FakeS3 whose first ``failures`` body reads raise ``error``."""
+
+    def __init__(self, failures: int, error: Exception) -> None:
+        super().__init__()
+        self.failures = failures
+        self.error = error
+
+    def get_object(self, **kwargs: Any) -> dict[str, Any]:
+        response = super().get_object(**kwargs)
+        if self.failures:
+            self.failures -= 1
+            error = self.error
+
+            class _Failing:
+                def read(self) -> bytes:
+                    raise error
+
+            response["Body"] = _Failing()
+        return response
+
+    def gets(self) -> int:
+        return sum(call[0] == "get" for call in self.calls)
+
+
 BUCKET = "seg-bucket"
 IMG_BUCKET = "img-bucket"
 IMG_PREFIX = "images/ds/"

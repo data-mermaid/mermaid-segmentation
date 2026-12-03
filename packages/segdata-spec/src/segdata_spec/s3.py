@@ -6,9 +6,13 @@ import base64
 from typing import Any
 
 import awscrt.checksums
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError, ResponseStreamingError
 
 _NOT_FOUND_CODES = {"404", "NoSuchKey", "NotFound"}
+
+# GETs per object read. botocore retries a failed request but not a body read that times out
+# or breaks after the response headers arrived, so ``read_object`` repeats the whole GET.
+BODY_READ_ATTEMPTS = 4
 
 
 def _error_code(exc: ClientError) -> str:
@@ -59,8 +63,28 @@ def get_bytes(client: Any, bucket: str, key: str) -> bytes:
     Raises:
         botocore.exceptions.ClientError: The GET failed, including a missing object.
     """
-    data: bytes = client.get_object(Bucket=bucket, Key=key)["Body"].read()
-    return data
+    return read_object(client, Bucket=bucket, Key=key)
+
+
+def read_object(client: Any, **get_object_kwargs: Any) -> bytes:
+    """Return the body of ``client.get_object(**get_object_kwargs)``.
+
+    A body read that times out or breaks in transit is retried with a new GET, up to
+    ``BODY_READ_ATTEMPTS`` GETs in all.
+
+    Raises:
+        botocore.exceptions.ClientError: The GET failed; it is not retried here.
+        botocore.exceptions.ReadTimeoutError: The last attempt's body read timed out.
+        botocore.exceptions.ResponseStreamingError: The last attempt's body read broke.
+    """
+    for _ in range(BODY_READ_ATTEMPTS - 1):
+        try:
+            data: bytes = client.get_object(**get_object_kwargs)["Body"].read()
+        except (ReadTimeoutError, ResponseStreamingError):
+            continue
+        return data
+    last: bytes = client.get_object(**get_object_kwargs)["Body"].read()
+    return last
 
 
 def norm_etag(etag: str) -> str:

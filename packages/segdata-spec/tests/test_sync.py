@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
 from PIL import Image
 from spec_helpers import (
     BUCKET,
@@ -21,6 +21,7 @@ from spec_helpers import (
     TAX_VERSION,
     VERSION,
     FakeS3,
+    FlakyBodyS3,
     _client_error,
     feature_key_of,
     jpeg_bytes,
@@ -46,6 +47,7 @@ from segdata_spec.resize import ResizeSpec
 from segdata_spec.sync import (
     _IN_FLIGHT_PER_WORKER,
     DatasetSyncResult,
+    _download_object,
     check_published_manifest,
     sync,
     sync_feature_set,
@@ -780,3 +782,12 @@ def test_write_sync_marker_refuses_groups_or_resize_on_a_tables_marker(pin, cach
         write_sync_marker(cache, BUCKET, pin, resize, groups, namespace="tables")
 
     assert not (cache / "synced").exists()
+
+
+def test_download_object_retries_a_timed_out_read_with_the_same_etag_condition():
+    client = FlakyBodyS3(failures=1, error=ReadTimeoutError(endpoint_url="x"))
+    client.put("b", "img.jpg", b"pixels")
+    etag = client.head_object(Bucket="b", Key="img.jpg")["ETag"]
+
+    assert _download_object(client, "b", "img.jpg", etag) == b"pixels"
+    assert [call[3] for call in client.calls if call[0] == "get"] == [{"IfMatch": etag}] * 2

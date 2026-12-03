@@ -1,8 +1,8 @@
 import pytest
-from botocore.exceptions import ClientError
-from spec_helpers import FakeS3, _client_error
+from botocore.exceptions import ClientError, ReadTimeoutError, ResponseStreamingError
+from spec_helpers import FakeS3, FlakyBodyS3, _client_error
 
-from segdata_spec.s3 import exists, is_not_found
+from segdata_spec.s3 import BODY_READ_ATTEMPTS, exists, get_bytes, is_not_found
 
 
 def _error(code: str, status: int) -> ClientError:
@@ -42,3 +42,32 @@ def test_exists_propagates_other_client_errors():
 
     with pytest.raises(ClientError):
         exists(Denied(), "b", "k")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ReadTimeoutError(endpoint_url="https://s3"), ResponseStreamingError(error="reset")],
+)
+def test_get_bytes_retries_a_body_read_that_fails_in_transit(error):
+    client = FlakyBodyS3(failures=BODY_READ_ATTEMPTS - 1, error=error)
+    client.put("b", "k", b"data")
+
+    assert get_bytes(client, "b", "k") == b"data"
+    assert client.gets() == BODY_READ_ATTEMPTS
+
+
+def test_get_bytes_raises_after_the_last_attempt_fails():
+    client = FlakyBodyS3(failures=BODY_READ_ATTEMPTS, error=ReadTimeoutError(endpoint_url="x"))
+    client.put("b", "k", b"data")
+
+    with pytest.raises(ReadTimeoutError):
+        get_bytes(client, "b", "k")
+    assert client.gets() == BODY_READ_ATTEMPTS
+
+
+def test_get_bytes_does_not_retry_a_client_error():
+    client = FlakyBodyS3(failures=0, error=ReadTimeoutError(endpoint_url="x"))
+
+    with pytest.raises(ClientError):
+        get_bytes(client, "b", "missing")
+    assert client.gets() == 1
