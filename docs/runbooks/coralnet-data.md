@@ -206,7 +206,7 @@ Training pins a published `coralnet` version in `configs/data_config.yaml`. The 
 3. Regenerate the derived configs. See [Regenerate the derived configs](derived-configs.md).
 4. Sync the cache. See [Get the data](training-datasets.md#get-the-data).
 
-A new version changes model outputs, so item 7 of the working agreement in [AGENTS.md](../../AGENTS.md#2-working-agreement) applies. Run the evaluation, and put the metrics and the baseline they compare against in the PR.
+A new version changes model outputs (see [Experiments in AGENTS.md](../../AGENTS.md#experiments)). Run the evaluation, and put the metrics and the baseline they compare against in the PR.
 
 ### Add new sources to the splits
 

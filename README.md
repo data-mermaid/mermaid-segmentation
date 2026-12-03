@@ -60,7 +60,7 @@ scripts/train.py
        used by scripts/evaluate.py
 ```
 
-`scripts/train.py` is the only training entrypoint. Each compute substrate has a thin launcher that runs it with the same config: your shell (local), `slurm/launch_final.sh` (Slurm) and `scripts/sagemaker/` (SageMaker). `AGENTS.md` section 1 has the directory map.
+`scripts/train.py` is the only training entrypoint. Each compute substrate has a thin launcher that runs it with the same config: your shell (local), `slurm/launch_final.sh` (Slurm) and `scripts/sagemaker/` (SageMaker). The Architecture section of `AGENTS.md` describes how the parts fit together.
 
 ### Running Tests
 
@@ -113,7 +113,7 @@ The commands that sync the data cache (`scripts/sync_data.py`), launch training 
 
 The project uses two formats.
 
-**Checkpoints.** Training and resume checkpoints are `torch.save` pickles. They hold the full state (model, optimizer and scheduler) that a resume needs. The code loads them with `weights_only=True` (`read_checkpoint` in `mermaidseg/checkpoint.py`). `AGENTS.md` 9.6 allows `weights_only=False` only for a resume checkpoint that this project's own training wrote, with a comment at the call site. No production call site uses it. Load every other checkpoint with `weights_only=True`.
+**Checkpoints.** Training and resume checkpoints are `torch.save` pickles. They hold the full state (model, optimizer and scheduler) that a resume needs. The code loads them with `weights_only=True` (`read_checkpoint` in `mermaidseg/checkpoint.py`). No production call site uses `weights_only=False`. Load every checkpoint with `weights_only=True`.
 
 **Bundle.** The deployable bundle is SafeTensors, `model.json` and a `label_space/` directory (`export_bundle` in `mermaidseg/export.py`, `load_bundle` in `mermaidseg/inference/bundle.py`). `model.json` carries the architecture, label and concept maps, preprocessing, lineage and the sha256 of the weights, so a bundle describes itself. `label_space/` holds the label space files that the run trained on; `load_bundle` ignores it.
 
@@ -135,10 +135,9 @@ Non-taxonomic concept metrics in `mermaidseg/model/eval.py` are multiclass `Accu
 | [docs/runbooks/train-on-sagemaker.md](docs/runbooks/train-on-sagemaker.md) | Training on SageMaker |
 | [docs/runbooks/export-a-model.md](docs/runbooks/export-a-model.md) | Exporting a checkpoint to a bundle |
 | [docs/runbooks/evaluate-a-model.md](docs/runbooks/evaluate-a-model.md) | Evaluating a bundle |
-| [docs/agents-md-sources.md](docs/agents-md-sources.md) | The source of each `AGENTS.md` rule |
 | [packages/coralnet-scraper/README.md](packages/coralnet-scraper/README.md) | The CoralNet scraper |
 | [packages/segdata-etl/README.md](packages/segdata-etl/README.md) | The CoralNet build, the external datasets with their sources and licences, and publishing dataset versions |
 | [packages/segdata-spec/README.md](packages/segdata-spec/README.md) | The versioned dataset contract: manifest, S3 layout, publish and sync |
 | [docker/jobs/README.md](docker/jobs/README.md) | The SageMaker job image, its build, IAM and quota |
-| [AGENTS.md](AGENTS.md) | Rules for coding agents |
+| [AGENTS.md](AGENTS.md) | Guidance for coding agents: commands, architecture, conventions |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Ways to contribute |
