@@ -115,7 +115,8 @@ and the API-boundary validation. Do not duplicate them here.
 
 ## Experiments
 
-Research happens on branches, as configs:
+Research happens on `exp/<topic>` branches, as configs. The human workflow (branch, train,
+evaluate, merge only what the model needs) is in `CONTRIBUTING.md`.
 
 - Add a run as a committed config: training and data configs under `configs/`, small test runs
   under `configs/dev/`, and SageMaker run YAMLs under `sagemaker/runs/`.
