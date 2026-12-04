@@ -1,0 +1,80 @@
+# The attested Nov 16 model (configs/attestations/final_nov16_2026.yaml): data_config.yaml's pins
+# with the split roles of its run. CoralNet trained on train only, so val and test are held out;
+# Coralscapes v2 trained on train (6 copies), with validation and test held out.
+data:
+  taxonomy:
+    version: 20261124-e6abfad
+    manifest_sha256: fc12b99c119b0151e6fb02ea7bb9870f423bd220764d5f47b57d2305fc3f6b43
+  default:
+    train:
+      transform:
+        SmallestMaxSize:
+          max_size: 1024
+        RandomResizedCrop:
+          size: [256, 256]
+          scale: [0.2, 1]
+          ratio: [0.75, 1.33]
+        HorizontalFlip:
+          p: 0.5
+        VerticalFlip:
+          p: 0.5
+        ColorJitter:
+          brightness: 0.1
+          contrast: 0.1
+          saturation: 0.1
+          hue: 0.03
+  datasets:
+    coralnet:
+      version: 20261124-cfc389d
+      manifest_sha256: a9de45e16219340929e1fdfb908759cd560407bcff7fb636b8ddd812b269e8a4
+      split_file: configs/splits/coralnet.csv
+      resize: {max_edge: 2048, filter: lanczos, jpeg_quality: 95}
+      train: {use: [train]}
+      val: {use: [val]}
+      test: {use: [test]}
+    mermaid:
+      version: 20261124-cfc389d
+      manifest_sha256: f7a1495475bcf0feeedfe91230e376233a41a00d22c57209eac8142865b049a8
+      train: {groups: all}
+    coralscapes_v2:
+      version: 20261124-cfc389d
+      manifest_sha256: ec8c584a21bb71bff0d4894dfb62a9d273f2abf9ce24b9666a59617b4a9d208d
+      train:
+        groups: [train]
+        repeat: 6
+        transform:
+          RandomResizedCrop:
+            size: [256, 256]
+            scale: [0.2, 1]
+            ratio: [0.75, 1.33]
+          HorizontalFlip:
+            p: 0.5
+          VerticalFlip:
+            p: 0.5
+          ColorJitter:
+            brightness: 0.1
+            contrast: 0.1
+            saturation: 0.1
+            hue: 0.03
+      val: {groups: [validation]}
+      test: {groups: [test]}
+    benthos_yuval:
+      version: 20261124-cfc389d
+      manifest_sha256: 66b77129bcdea58706f04c16084146ff3519db1ab4f0b6afdc06c7dcbb33ec38
+      val: {groups: all}
+    catlin_seaview:
+      version: 20261127-4a6492a
+      manifest_sha256: 2e6032a7c2fc9664a01f9639b045d0741c8720b28e82936ad484aee0d35f5414
+      train: {groups: all}
+    moorea_labeled_corals:
+      version: 20261124-cfc389d
+      manifest_sha256: 0f5d7ad98c478558d1018bfff293257fca9179c09b60f9932d846a6fb21d0230
+      train: {groups: all}
+    pacific_labeled_corals:
+      version: 20261124-cfc389d
+      manifest_sha256: 9b4d482e96a7a6d1fd9266c3a46acce9f0c8a4759bc5222921d200ea9b26cd6a
+      val: {groups: all, annotators: [host, archived]}
+    ucsd_mosaics:
+      version: 20261124-cfc389d
+      manifest_sha256: cba5e5c2a58f3dea6b59f825e3d963cc13a934f19988e6c8b7563e3f7f370a27
+      train: {groups: all}
