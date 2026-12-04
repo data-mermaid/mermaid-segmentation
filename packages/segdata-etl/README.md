@@ -189,7 +189,7 @@ The command reads `coralnet_annotations_<run>.parquet`, `coralnet_images_<run>.p
 
 One flag of the parent pin without the other is a usage error (exit 2) before any S3 read.
 
-The command reads the `_complete.json` marker of each source in the build run. If any marker has a `parent` key, the command raises `ParentRequired` unless you give a parent pin; the message names the pinned sources. Give the pin that the scraper used. A marker that cannot be read raises `RuntimeError`.
+The command reads the `_complete.json` marker of each source in the build run. If any marker has a `parent` key, the command raises `ParentRequired` unless you give a parent pin; the message names the pinned sources. Give the pin that the scraper used: a pin that differs from a marker's `parent` in dataset, version or manifest sha256 raises `ParentMismatch` before the parent is read. The message names those sources and the parent each marker records. A marker that cannot be read raises `RuntimeError`.
 
 With a parent pin and without `--source-ids`, every source the parent holds must be in the new version or in [`known_exclusions.csv`](#known-exclusions). A missing source that the file does not list raises `ParentSourceDropped`, which names the sources and their image counts in the parent. A parent source with no row in the build is refused before any image is probed; one whose images all drop during the probe is refused after it, before anything is staged. A listed source is dropped and logged as `Dropping parent source s<id>: <reason>`. With `--source-ids` the check does not run.
 

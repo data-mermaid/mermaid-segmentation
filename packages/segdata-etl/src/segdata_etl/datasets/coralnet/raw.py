@@ -111,6 +111,10 @@ class ParentRequired(ValueError):
     """A build includes pinned sources but no parent version was given."""
 
 
+class ParentMismatch(ValueError):
+    """The given parent version differs from the one a pinned source's marker records."""
+
+
 class ParentSourceDropped(ValueError):
     """The parent holds a source the new version lacks, and known_exclusions.csv does not list it."""
 
@@ -125,6 +129,24 @@ def _marker_records(source_id: int, parent: MarkerParent) -> str:
         f"s{source_id} marker records {parent.dataset}@{parent.version} "
         f"(manifest_sha256 {parent.manifest_sha256})"
     )
+
+
+def _check_parent_matches_pins(parent: ParentRef, pinned: Mapping[int, MarkerParent]) -> None:
+    """Refuse a ``parent`` other than the one each pinned source's marker records.
+
+    Raises:
+        ParentMismatch: A marker records another dataset, version or manifest sha256.
+    """
+    given = MarkerParent(
+        dataset=parent.dataset, version=parent.version, manifest_sha256=parent.manifest_sha256
+    )
+    differing = sorted(sid for sid, pin in pinned.items() if pin != given)
+    if differing:
+        records = "; ".join(_marker_records(sid, pinned[sid]) for sid in differing)
+        raise ParentMismatch(
+            f"parent {given.dataset}@{given.version} (manifest_sha256 {given.manifest_sha256}) "
+            f"is not the parent the scraper verified sources {differing} against: {records}"
+        )
 
 
 def _pinned_loss(
@@ -877,6 +899,7 @@ def run_raw(args: argparse.Namespace) -> int:
         SourceChanged: An original was replaced between its HEAD and its read.
         RuntimeError: A source's completion marker is unreadable.
         ParentRequired: A source's marker pins a parent version and no parent was given.
+        ParentMismatch: The given parent differs from the one a source's marker pins.
         PinnedImageLost: A pinned source has an image in neither the scrape bucket nor the parent.
         ParentSourceDropped: Without ``--source-ids``, the new version lacks a source that the
             parent holds and ``known_exclusions.csv`` does not list.
@@ -901,6 +924,8 @@ def run_raw(args: argparse.Namespace) -> int:
             f"sources {sorted(pinned)} are complete only given a parent version; "
             "pass --parent-version and --parent-manifest-sha256"
         )
+    if parent is not None:
+        _check_parent_matches_pins(parent, pinned)
     parent_images = (
         None
         if parent is None
