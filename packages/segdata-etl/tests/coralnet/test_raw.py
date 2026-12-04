@@ -23,6 +23,7 @@ from coralnet_scraper.s3_io import MarkerParent
 from segdata_etl import cli, promote
 from segdata_etl.datasets.coralnet import raw
 from segdata_etl.datasets.coralnet.io import make_csv_reader_s3
+from segdata_etl.datasets.coralnet.known_exclusions import KnownExclusion
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState
@@ -1020,6 +1021,60 @@ def test_a_staged_parent_pin_carries_an_image_whose_scrape_original_is_gone(
     old = {r["image_id"]: r for r in pq.read_table(parent / "images.parquet").to_pylist()}
     new = {r["image_id"]: r for r in pq.read_table(child / "images.parquet").to_pylist()}
     assert new["10"] == old["10"]
+
+
+def _stage_parent_then_drop_source_2(staging: RecordingS3, stage: Path) -> tuple[Path, str]:
+    """Stage a parent from run1, then rewrite run1 without source 2 and clear the checkpoint."""
+    _stage_raw(stage)
+    parent = _only_version(stage)
+    sha = manifest_sha256((parent / "manifest.json").read_bytes())
+    (stage / "checkpoints" / "coralnet-raw-run1-abcdef1.parquet").unlink()
+    build = _fixture_build()
+    base = "etl-outputs/coralnet/run1/coralnet_"
+    for kind, frame in (("annotations", build.annotations), ("images", build.images)):
+        kept = frame[frame["source_id"] != 2]
+        staging.put(SRC, f"{base}{kind}_run1.parquet", kept.to_parquet(index=False))
+    staging.heads.clear()
+    staging.gets.clear()
+    return parent, sha
+
+
+def test_an_unlisted_parent_source_missing_from_the_build_is_refused_before_any_probe(
+    staging: RecordingS3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = tmp_path / "stage"
+    parent, sha = _stage_parent_then_drop_source_2(staging, stage)
+    monkeypatch.setattr(raw, "load_known_exclusions", dict)
+    argv = ["build", "coralnet", "raw", "--stage-dir", str(stage), "--build-run", "run1"]
+
+    with pytest.raises(raw.ParentSourceDropped, match=r"s2 \(1 images\)"):
+        cli.main(
+            [*argv, "--workers", "1", "--parent-version", parent.name]
+            + ["--parent-manifest-sha256", sha]
+        )
+
+    assert staging.image_heads() == [] and staging.image_gets() == []
+    assert [p.name for p in parent.parent.iterdir()] == [parent.name]
+
+
+def test_a_listed_parent_source_missing_from_the_build_is_dropped_and_logged(
+    staging: RecordingS3,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stage = tmp_path / "stage"
+    parent, sha = _stage_parent_then_drop_source_2(staging, stage)
+    known = {2: KnownExclusion(2, "private", "made private")}
+    monkeypatch.setattr(raw, "load_known_exclusions", lambda: known)
+
+    with caplog.at_level("INFO"):
+        _stage_raw(stage, "--parent-version", parent.name, "--parent-manifest-sha256", sha)
+
+    (child,) = [p for p in parent.parent.iterdir() if p != parent]
+    rows = pq.read_table(child / "images.parquet").to_pylist()
+    assert {row["group"] for row in rows} == {"s1"}
+    assert "Dropping parent source s2: made private" in caplog.text
 
 
 def test_a_pinned_source_without_a_parent_is_refused_before_any_probe(

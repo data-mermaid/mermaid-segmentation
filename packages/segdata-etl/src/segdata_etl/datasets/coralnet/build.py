@@ -158,6 +158,7 @@ def _step_build_annotations(run: _Run, source_ids: list[int] | None) -> int:
         1 when a source not listed in ``known_exclusions.csv`` was excluded or no source
         produced annotation rows, else 0.
     """
+    known = load_known_exclusions()
     if source_ids is None:
         source_ids = list_source_folders(
             make_s3_client(workers=run.workers), run.bucket, run.prefix
@@ -174,7 +175,7 @@ def _step_build_annotations(run: _Run, source_ids: list[int] | None) -> int:
     _maybe_upload(run, out_path)
     _maybe_upload(run, json_path)
     included = {int(sid) for sid in build.annotations["source_id"].unique()}
-    unlisted = _log_exclusions(build.exclusions, load_known_exclusions(), included)
+    unlisted = _log_exclusions(build.exclusions, known, included)
     if build.annotations.empty:
         logger.error("No annotation rows built from s3://%s/%s/", run.bucket, run.prefix)
         return 1

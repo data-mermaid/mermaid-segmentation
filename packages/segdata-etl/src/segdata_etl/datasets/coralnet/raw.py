@@ -20,7 +20,7 @@ import math
 import os
 import shlex
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -749,16 +749,16 @@ def _group_counts(images: pa.Table) -> Counter[int]:
 
 
 def check_parent_sources(
-    parent_images: pa.Table, images: pa.Table, known: Mapping[int, KnownExclusion]
+    parent_images: pa.Table, present: Collection[int], known: Mapping[int, KnownExclusion]
 ) -> list[int]:
-    """Return the parent's sources that ``images`` lacks and ``known`` lists, sorted.
+    """Return the parent's sources that ``present`` lacks and ``known`` lists, sorted.
 
     Raises:
-        ParentSourceDropped: A source the parent holds is absent from ``images`` and ``known``
+        ParentSourceDropped: A source the parent holds is absent from ``present`` and ``known``
             does not list it. The message names the sources and their parent image counts.
     """
     parent = _group_counts(parent_images)
-    dropped = sorted(set(parent) - set(_group_counts(images)))
+    dropped = sorted(set(parent) - set(present))
     unlisted = [sid for sid in dropped if sid not in known]
     if unlisted:
         counts = ", ".join(f"s{sid} ({parent[sid]} images)" for sid in unlisted)
@@ -882,6 +882,7 @@ def run_raw(args: argparse.Namespace) -> int:
             parent holds and ``known_exclusions.csv`` does not list.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
+    known = load_known_exclusions()
     parent = _parent_ref(args)
     workers = _workers(args.workers)
     source_bucket, prefix = _source_bucket(), get_prefix()
@@ -907,6 +908,12 @@ def run_raw(args: argparse.Namespace) -> int:
             pq.read_table(io.BytesIO(_read_parent_tables(args, client, parent)[IMAGES_TABLE]))
         )
     )
+    if parent_images is not None and args.source_ids is None:
+        # A parent source with no row in the build cannot be carried, so refuse it before the
+        # probe: listing it in known_exclusions.csv takes a commit, which voids the checkpoint.
+        check_parent_sources(
+            parent_images, {int(sid) for sid in build.images["source_id"].unique()}, known
+        )
     result = build_raw(
         client,
         build,
@@ -918,12 +925,12 @@ def run_raw(args: argparse.Namespace) -> int:
         pinned_sources=pinned,
         skipped=skipped_of(markers),
     )
-    if parent_images is not None and args.source_ids is not None:
-        logger.info("--source-ids narrows the build; parent sources are not checked")
-    elif parent_images is not None:
-        known = load_known_exclusions()
-        for sid in check_parent_sources(parent_images, result.tables.images, known):
+    if parent_images is not None and args.source_ids is None:
+        present = _group_counts(result.tables.images)
+        for sid in check_parent_sources(parent_images, present, known):
             logger.info("Dropping parent source s%d: %s", sid, known[sid].reason)
+    elif parent_images is not None:
+        logger.info("--source-ids narrows the build; parent sources are not checked")
     stage_version(
         args.stage_dir,
         repo=repo,
