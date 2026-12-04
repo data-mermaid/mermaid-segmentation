@@ -15,6 +15,7 @@ from PIL import Image
 from segdata_etl import cli
 from segdata_etl.datasets.coralnet import build
 from segdata_etl.datasets.coralnet.io import make_csv_reader_s3
+from segdata_etl.datasets.coralnet.known_exclusions import KnownExclusion
 from segdata_etl.datasets.coralnet.schemas import ANNOTATIONS_SCHEMA
 
 _BUCKET = "b"
@@ -354,6 +355,62 @@ def test_build_annotations_logs_exclusion_summary_and_exits_1(
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     assert "3 source(s) excluded" in errors
     assert "labelset_missing: [3, 4]" in errors
+
+
+def _exclude_sources_2_and_3(fake_s3, sample_csv_factory, populate) -> None:
+    for sid in (1, 2, 3):
+        files = sample_csv_factory(source_id=sid, n_images=1, n_points_per_image=1)
+        if sid > 1:
+            files.pop("labelset.csv")
+        populate(fake_s3, _BUCKET, _PREFIX, sid, files)
+
+
+def test_build_annotations_exits_0_when_every_exclusion_is_listed(
+    monkeypatch, fake_s3, sample_csv_factory, populate, tmp_path, caplog
+):
+    _exclude_sources_2_and_3(fake_s3, sample_csv_factory, populate)
+    known = {sid: KnownExclusion(sid, "content_error", "r") for sid in (2, 3)}
+    monkeypatch.setattr(build, "load_known_exclusions", lambda: known)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+    caplog.set_level("INFO", logger="segdata_etl.datasets.coralnet")
+
+    rc = cli.main(["build", "coralnet", "build-annotations", *_common(tmp_path)])
+
+    assert rc == 0
+    assert "2 source(s) excluded as listed in known_exclusions.csv" in caplog.text
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_build_annotations_exits_1_and_prints_rows_for_an_unlisted_exclusion(
+    monkeypatch, fake_s3, sample_csv_factory, populate, tmp_path, caplog
+):
+    _exclude_sources_2_and_3(fake_s3, sample_csv_factory, populate)
+    known = {2: KnownExclusion(2, "content_error", "r")}
+    monkeypatch.setattr(build, "load_known_exclusions", lambda: known)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    rc = cli.main(["build", "coralnet", "build-annotations", *_common(tmp_path)])
+
+    assert rc == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert "labelset_missing: [3]" in errors
+    assert "3,<kind>,labelset_missing" in errors
+    assert "2,<kind>,labelset_missing" not in errors
+
+
+def test_build_annotations_warns_about_a_listed_source_it_included(
+    monkeypatch, fake_s3, sample_csv_factory, populate, tmp_path, caplog
+):
+    _exclude_sources_2_and_3(fake_s3, sample_csv_factory, populate)
+    known = {sid: KnownExclusion(sid, "private", "r") for sid in (1, 2, 3)}
+    monkeypatch.setattr(build, "load_known_exclusions", lambda: known)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    rc = cli.main(["build", "coralnet", "build-annotations", *_common(tmp_path)])
+
+    assert rc == 0
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "known_exclusions.csv lists sources the build included: [1]" in warnings
 
 
 @pytest.mark.parametrize(

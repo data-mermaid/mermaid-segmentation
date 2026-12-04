@@ -20,7 +20,7 @@ import math
 import os
 import shlex
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,6 +71,7 @@ from segdata_spec.sync import sync_tables
 from .annotations import _IMAGE_LIST_NAME, derive_image_id
 from .config import DEFAULT_OUTPUT_S3_PREFIX, get_workers
 from .io import CsvReader, make_csv_reader_s3
+from .known_exclusions import KnownExclusion, load_known_exclusions
 from .markers import pinned_of, read_markers, skipped_mask, skipped_of
 
 logger = logging.getLogger(__name__)
@@ -112,6 +113,10 @@ class ParentRequired(ValueError):
 
 class ParentMismatch(ValueError):
     """The given parent version differs from the one a pinned source's marker records."""
+
+
+class ParentSourceDropped(ValueError):
+    """The parent holds a source the new version lacks, and known_exclusions.csv does not list it."""
 
 
 class PinnedImageLost(ValueError):
@@ -760,6 +765,32 @@ def build_raw(
     return RawTables(tables=tables, dropped=dropped, carried=frozenset(carried))
 
 
+def _group_counts(images: pa.Table) -> Counter[int]:
+    """Image count per source id, from the ``s<id>`` group column."""
+    return Counter(int(str(g).removeprefix("s")) for g in images.column("group").to_pylist())
+
+
+def check_parent_sources(
+    parent_images: pa.Table, present: Collection[int], known: Mapping[int, KnownExclusion]
+) -> list[int]:
+    """Return the parent's sources that ``present`` lacks and ``known`` lists, sorted.
+
+    Raises:
+        ParentSourceDropped: A source the parent holds is absent from ``present`` and ``known``
+            does not list it. The message names the sources and their parent image counts.
+    """
+    parent = _group_counts(parent_images)
+    dropped = sorted(set(parent) - set(present))
+    unlisted = [sid for sid in dropped if sid not in known]
+    if unlisted:
+        counts = ", ".join(f"s{sid} ({parent[sid]} images)" for sid in unlisted)
+        raise ParentSourceDropped(
+            f"{len(unlisted)} sources of the parent are missing from this version and not "
+            f"listed in known_exclusions.csv: {counts}"
+        )
+    return [sid for sid in dropped if sid in known]
+
+
 def _build_key(build_run: str, kind: str, suffix: str) -> str:
     return f"{DEFAULT_OUTPUT_S3_PREFIX}/{build_run}/coralnet_{kind}_{build_run}.{suffix}"
 
@@ -870,8 +901,11 @@ def run_raw(args: argparse.Namespace) -> int:
         ParentRequired: A source's marker pins a parent version and no parent was given.
         ParentMismatch: The given parent differs from the one a source's marker pins.
         PinnedImageLost: A pinned source has an image in neither the scrape bucket nor the parent.
+        ParentSourceDropped: Without ``--source-ids``, the new version lacks a source that the
+            parent holds and ``known_exclusions.csv`` does not list.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
+    known = load_known_exclusions()
     parent = _parent_ref(args)
     workers = _workers(args.workers)
     source_bucket, prefix = _source_bucket(), get_prefix()
@@ -899,6 +933,12 @@ def run_raw(args: argparse.Namespace) -> int:
             pq.read_table(io.BytesIO(_read_parent_tables(args, client, parent)[IMAGES_TABLE]))
         )
     )
+    if parent_images is not None and args.source_ids is None:
+        # A parent source with no row in the build cannot be carried, so refuse it before the
+        # probe: listing it in known_exclusions.csv takes a commit, which voids the checkpoint.
+        check_parent_sources(
+            parent_images, {int(sid) for sid in build.images["source_id"].unique()}, known
+        )
     result = build_raw(
         client,
         build,
@@ -910,6 +950,12 @@ def run_raw(args: argparse.Namespace) -> int:
         pinned_sources=pinned,
         skipped=skipped_of(markers),
     )
+    if parent_images is not None and args.source_ids is None:
+        present = _group_counts(result.tables.images)
+        for sid in check_parent_sources(parent_images, present, known):
+            logger.info("Dropping parent source s%d: %s", sid, known[sid].reason)
+    elif parent_images is not None:
+        logger.info("--source-ids narrows the build; parent sources are not checked")
     stage_version(
         args.stage_dir,
         repo=repo,

@@ -31,6 +31,7 @@ from .config import (
 )
 from .images import build_images
 from .io import compute_version_tag, upload_to_s3, write_parquet_deterministic
+from .known_exclusions import KnownExclusion, load_known_exclusions, split_exclusions
 from .markers import pinned_of, read_markers, skipped_mask, skipped_of
 from .schemas import (
     ANNOTATIONS_PRIMARY_KEY,
@@ -102,16 +103,17 @@ def _maybe_upload(run: _Run, local_path: Path) -> None:
     upload_to_s3(client, local_path, run.bucket, key)
 
 
-def _summarize_exclusions(exclusions: dict[str, list[int]]) -> list[str]:
+def _summarize_exclusions(exclusions: dict[str, list[int]], what: str = "excluded") -> list[str]:
     """Return the exclusion summary lines, or an empty list when no source was excluded.
 
-    The first line is the number of excluded sources. One line follows per kind, kinds sorted,
-    listing that kind's source ids sorted, e.g. ``labelset_missing: [3, 4]``.
+    The first line is the number of excluded sources, e.g. ``3 source(s) excluded`` (``what``
+    names the group). One line follows per kind, kinds sorted, listing that kind's source ids
+    sorted, e.g. ``labelset_missing: [3, 4]``.
     """
     if not exclusions:
         return []
     n_excluded = sum(len(ids) for ids in exclusions.values())
-    lines = [f"{n_excluded} source(s) excluded"]
+    lines = [f"{n_excluded} source(s) {what}"]
     lines += [f"{kind}: {sorted(exclusions[kind])}" for kind in sorted(exclusions)]
     return lines
 
@@ -122,12 +124,41 @@ def _write_id2name(id2name: dict[str, str], out_path: Path) -> None:
     out_path.write_text(json.dumps(id2name, sort_keys=True, indent=2) + "\n")
 
 
+def _log_exclusions(
+    exclusions: dict[str, list[int]],
+    known: dict[int, KnownExclusion],
+    included: set[int],
+) -> bool:
+    """Log the build's exclusions against ``known``; return whether any is not listed there.
+
+    Listed exclusions are logged at INFO. Unlisted ones are logged at ERROR, followed by
+    ``source_id,kind,reason`` rows to paste into ``known_exclusions.csv`` once the kind is
+    filled in. A listed source the build included is logged as a stale entry at WARNING.
+    """
+    expected, unexpected = split_exclusions(exclusions, known)
+    for line in _summarize_exclusions(expected, "excluded as listed in known_exclusions.csv"):
+        logger.info("%s", line)
+    for line in _summarize_exclusions(unexpected):
+        logger.error("%s", line)
+    if unexpected:
+        logger.error("If permanent, add to known_exclusions.csv (fill in the kind):")
+        for kind, ids in sorted(unexpected.items()):
+            for sid in ids:
+                logger.error("%d,<kind>,%s", sid, kind)
+    stale = sorted(included & set(known))
+    if stale:
+        logger.warning("known_exclusions.csv lists sources the build included: %s", stale)
+    return bool(unexpected)
+
+
 def _step_build_annotations(run: _Run, source_ids: list[int] | None) -> int:
     """Write the annotations parquet and the id2name JSON.
 
     Returns:
-        1 when a source was excluded or no source produced annotation rows, else 0.
+        1 when a source not listed in ``known_exclusions.csv`` was excluded or no source
+        produced annotation rows, else 0.
     """
+    known = load_known_exclusions()
     if source_ids is None:
         source_ids = list_source_folders(
             make_s3_client(workers=run.workers), run.bucket, run.prefix
@@ -143,13 +174,12 @@ def _step_build_annotations(run: _Run, source_ids: list[int] | None) -> int:
     logger.info("Wrote id2name: %s (%d labels)", json_path, len(build.id2name))
     _maybe_upload(run, out_path)
     _maybe_upload(run, json_path)
-    summary = _summarize_exclusions(build.exclusions)
-    for line in summary:
-        logger.error("%s", line)
+    included = {int(sid) for sid in build.annotations["source_id"].unique()}
+    unlisted = _log_exclusions(build.exclusions, known, included)
     if build.annotations.empty:
         logger.error("No annotation rows built from s3://%s/%s/", run.bucket, run.prefix)
         return 1
-    return 1 if summary else 0
+    return 1 if unlisted else 0
 
 
 def _log_header_statuses(

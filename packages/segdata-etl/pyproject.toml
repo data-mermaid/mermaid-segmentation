@@ -43,7 +43,11 @@ segdata-spec = { workspace = true }
 where = ["src"]
 
 [tool.setuptools.package-data]
-segdata_etl = ["label_maps/curated/*.csv", "datasets/coralnet/curate/data/*.parquet"]
+segdata_etl = [
+    "label_maps/curated/*.csv",
+    "datasets/coralnet/curate/data/*.parquet",
+    "datasets/coralnet/data/*.csv",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
