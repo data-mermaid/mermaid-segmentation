@@ -54,6 +54,7 @@ Flags:
 | `--breaker-cooldown SECONDS` | `600` | Pause after the [circuit breaker](#retries-and-circuit-breaker) trips, before the run probes the next source. `0` stops the run at the trip. A negative or non-finite value exits with code 2. Default run only; a subcommand rejects it with exit code 2. |
 | `--allow-source-drop` | off | Continue when CoralNet lists fewer than 95% of the sources of the previous run. See [Discovery guard](#discovery-guard). Default run only; a subcommand rejects it with exit code 2. |
 | `--parent-version`, `--parent-manifest-sha256` | none | Pin a published `coralnet-raw` version in `mermaid-ic-datasets`. An image that has no scrape object and that the pinned version holds counts as present: [verification](#verification) passes without a scrape object for it, and the run does not download it. A zero-byte scrape object counts as missing even when pinned, and the run downloads it again. Give both or neither; one without the other exits with code 2. Valid on the default run and `verify-existing`, before the subcommand name: `coralnet-scrape --parent-version <v> --parent-manifest-sha256 <sha> verify-existing`. `invalidate` rejects them with exit code 2. The run syncs the version's tables into `--cache-dir` before it starts, so it needs S3 read access to `mermaid-ic-datasets`. |
+| `--skip-images`, `--skip-reason` | none | Name images that CoralNet cannot serve, as `SID:IMAGE_ID` pairs joined by commas, for example `--skip-images 12:345,12:678 --skip-reason "<why>"`. The run does not download them, and [verification](#verification) passes without an object for them. The marker records them. A zero-byte object counts as missing even when skipped. Give both flags or neither. Valid on the default run and `verify-existing`, before the subcommand name. `invalidate` rejects them with exit code 2. Use them only after you have confirmed on CoralNet that the images cannot be fetched. |
 | `--cache-dir` | `outputs/segdata-cache` | Local cache of the pinned version's tables. |
 | `-v`, `--verbose` | off | Debug logging. |
 
@@ -193,7 +194,7 @@ S3 access uses the default boto3 credential chain, for example `AWS_PROFILE`.
   - `page-<n>.csv`: one chunk for each exported page of a source with more than 5000 images.
 - The next run reuses `_partial/` and skips the finished stages, the walked pages, and the exported pages. A saved `page-<n>.csv` that cannot be read, has no `Name` column, or has no rows for a page with a Confirmed image is deleted, and its page is exported again. If CoralNet's image count for the source changed since `_partial/` was started, the next run discards `_partial/` and starts the source again.
 - Recovery from any failure or kill is to run the same command again. Image objects already on S3 are skipped.
-- With `--parent-version` and `--parent-manifest-sha256`, images that have no scrape object and that the pinned `coralnet-raw` version holds are skipped too. A zero-byte object is downloaded again even when pinned. The log line `Source <id>: <n> of <total> images already on S3, <m> pinned` counts them.
+- With `--parent-version` and `--parent-manifest-sha256`, images that have no scrape object and that the pinned `coralnet-raw` version holds are skipped too. A zero-byte object is downloaded again even when pinned. The log line `Source <id>: <n> of <total> images already on S3, <m> pinned, <k> skipped` counts them. Images named by `--skip-images` that have no object are not downloaded either, and are counted as skipped.
 - A source with a failed stage, for example an image that could not be downloaded, keeps its progress and is not verified. The next run redoes the failed stage and every stage after it. Finished earlier stages, saved walk pages, saved export pages and images already on S3 are kept.
 - Verification runs only when every stage succeeded. A source that fails verification has its `_partial/` discarded and no marker. The next run redoes the walk and the export. Image objects already on S3 are skipped.
 - A source with zero Confirmed images, or zero images, gets no marker and nothing is written for it. The next run checks it again, and the run report lists it under `skipped`.
@@ -212,7 +213,8 @@ Before the marker is written, the scraper reads the source back from S3 and comp
 | `annotations_bad_columns` | `annotations.csv` has no `Name` column, or has an HTML or `Unnamed` column. |
 | `annotations_null_name` | An annotation row has no `Name`. |
 | `annotations_name_not_in_list:N` | N image names in `annotations.csv` are not in the image list. |
-| `image_objects_missing:N` | N listed images have no object on S3, or a 0-byte object, and are not in the pinned `coralnet-raw` version. Without a pin, no image is exempt. |
+| `image_objects_missing:N` | N listed images have no object on S3, or a 0-byte object, and are neither in the pinned `coralnet-raw` version nor named by `--skip-images`. Without a pin or skips, no image is exempt. |
+| `skip_not_listed:N` | N ids that `--skip-images` names for the source are not in its image list. |
 
 These warnings are recorded in the marker and do not block it:
 
@@ -222,7 +224,7 @@ These warnings are recorded in the marker and do not block it:
 | `orphan_image_objects:N` | N image objects on S3 are not in the image list. `--prune` deletes them. The check reads the scrape only, not the pinned version. |
 | `duplicate_names:N` | N image names occur more than once. |
 
-The marker holds the source id, the scraper version, the completion time, the counts `total_images`, `annotation_rows`, `annotated_images`, `image_objects` and `pinned_images`, and the warnings. `pinned_images` counts the listed images that are present only through the pinned version; it is 0 without a pin.
+The marker holds the source id, the scraper version, the completion time, the counts `total_images`, `annotation_rows`, `annotated_images`, `image_objects`, `pinned_images` and `skipped_images`, and the warnings. `pinned_images` counts the listed images that are present only through the pinned version; it is 0 without a pin. `skipped_images` counts the listed images that have no object and that `--skip-images` names; when it is more than 0, the marker also holds `skipped_image_ids` (sorted) and `skip_reason`. `segdata-etl` drops those images and keeps the rest of the source.
 
 When `pinned_images` is more than 0, the marker also holds `parent`: `{"dataset": "coralnet-raw", "version": <v>, "manifest_sha256": <sha>}`. A source with `parent` is complete only together with that version. `segdata build coralnet raw` refuses such a source unless you give it a parent pin; see the [segdata-etl README](../segdata-etl/README.md#stage-coralnet-raw).
 

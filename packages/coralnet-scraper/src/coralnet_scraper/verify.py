@@ -28,11 +28,14 @@ class Verification:
         failures: Failures that block the completion marker.
         warnings: Codes recorded in the marker that do not block it.
         stats: Counts written into the marker.
+        skipped: Ids of listed images with no object that pass only because they were named
+            as skipped, sorted.
     """
 
     failures: list[Failure] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     stats: dict[str, int] = field(default_factory=dict)
+    skipped: list[int] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -117,6 +120,7 @@ def verify_source(
     *,
     expected_total: int,
     pinned: frozenset[int] = frozenset(),
+    skipped: frozenset[int] = frozenset(),
 ) -> Verification:
     """Check a source's objects on S3 against each other and against CoralNet's image count.
 
@@ -129,10 +133,15 @@ def verify_source(
         pinned: Image ids a pinned ``coralnet-raw`` version holds; a listed image with no
             object at all counts as present when its id is here. A zero-byte object is
             missing even when pinned.
+        skipped: Image ids named as unfetchable; a listed image with no object at all passes
+            when its id is here and not in ``pinned``, and is recorded in ``skipped``. A
+            zero-byte object is missing even when skipped. An id here that the image list
+            lacks fails the source with ``skip_not_listed``.
 
     Returns:
         The failures, warnings and counts (``pinned_images`` counts listed images with no object
-        that are present only through ``pinned``). A missing ``annotations.csv`` or ``image_list.csv``,
+        that are present only through ``pinned``; ``skipped_images`` counts those that pass only
+        through ``skipped``). A missing ``annotations.csv`` or ``image_list.csv``,
         or unusable annotation columns, end the checks early with no counts.
     """
     v = Verification()
@@ -164,7 +173,11 @@ def verify_source(
     image_sizes = _image_object_sizes(objects, s3_io.images_prefix(prefix, source_id))
     absent = [i for i in ids if image_sizes.get(i, 0) <= 0]
     exempt = [i for i in absent if i in pinned and i not in image_sizes]
-    missing = [i for i in absent if i not in exempt]
+    skip = [i for i in absent if i in skipped and i not in pinned and i not in image_sizes]
+    missing = [i for i in absent if i not in exempt and i not in skip]
+    not_listed = skipped - set(ids)
+    if not_listed:
+        v.failures.append(Failure(FailureCode.SKIP_NOT_LISTED, str(len(not_listed))))
     if missing:
         v.failures.append(Failure(FailureCode.IMAGE_OBJECTS_MISSING, str(len(missing))))
     orphans = set(image_sizes) - set(ids)
@@ -177,7 +190,9 @@ def verify_source(
         "annotated_images": len(annotated),
         "image_objects": len(image_sizes),
         "pinned_images": len(exempt),
+        "skipped_images": len(skip),
     }
+    v.skipped = sorted(skip)
     return v
 
 

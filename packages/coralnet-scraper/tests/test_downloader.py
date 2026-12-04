@@ -734,3 +734,53 @@ def test_a_download_skips_the_pinned_image_and_records_the_parent(http_server, f
     marker = json.loads(fake_s3.objects[("b", _MARKER)])
     assert marker["parent"] == _PARENT
     assert marker["pinned_images"] == 1
+
+
+def _skipping(http_server, fake_s3, ids: dict[int, frozenset[int]]) -> CoralNetDownloader:
+    dl = _site_downloader(http_server, fake_s3)
+    dl.skip, dl.skip_reason = ids, "404 on CoralNet"
+    return dl
+
+
+def test_verify_existing_marks_a_source_and_records_its_skipped_image(http_server, fake_s3):
+    _script_source(http_server, [[1]])
+    _store_one_image_source(fake_s3, image=False)
+
+    res = _skipping(http_server, fake_s3, {1: frozenset({1})}).verify_existing(1, "b", "p")
+
+    assert res.ok is True
+    marker = json.loads(fake_s3.objects[("b", _MARKER)])
+    assert marker["skipped_image_ids"] == [1]
+    assert marker["skip_reason"] == "404 on CoralNet"
+    assert marker["skipped_images"] == 1
+    assert "parent" not in marker
+
+
+def test_a_marker_without_a_skipped_image_records_no_skip(http_server, fake_s3):
+    _script_source(http_server, [[1]])
+    _store_one_image_source(fake_s3, image=True)
+
+    res = _skipping(http_server, fake_s3, {1: frozenset({1})}).verify_existing(1, "b", "p")
+
+    assert res.ok is True
+    marker = json.loads(fake_s3.objects[("b", _MARKER)])
+    assert "skipped_image_ids" not in marker
+    assert "skip_reason" not in marker
+
+
+def test_a_download_does_not_fetch_the_skipped_image_and_records_it(http_server, fake_s3):
+    _script_source(http_server, [[1, 2]])
+    dl = _skipping(http_server, fake_s3, {1: frozenset({1})})
+
+    res = dl.download_source(1, bucket_name="b", s3_prefix="p")
+
+    assert (res.ok, res.errors) == (True, [])
+    assert http_server.requests_to("/image/1/view/") == []
+    assert len(http_server.requests_to("/image/2/view/")) == 1
+    marker = json.loads(fake_s3.objects[("b", _MARKER)])
+    assert marker["skipped_image_ids"] == [1]
+
+
+def test_skip_without_a_reason_is_refused():
+    with pytest.raises(ValueError, match="skip_reason"):
+        CoralNetDownloader("u", "p", skip={1: frozenset({1})})

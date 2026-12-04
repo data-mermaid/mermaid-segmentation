@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
@@ -77,6 +77,8 @@ class CoralNetDownloader:
         requests_per_second: float | None = None,
         s3: Any | None = None,
         pin: RawPin | None = None,
+        skip: Mapping[int, frozenset[int]] | None = None,
+        skip_reason: str = "",
     ) -> None:
         """Create the client and its HTTP and S3 sessions; no network call is made.
 
@@ -92,11 +94,17 @@ class CoralNetDownloader:
             s3: S3 client every component writes with; ``None`` builds the boto3 client.
             pin: A published ``coralnet-raw`` version whose images count as present and are
                 not downloaded; ``None`` uses the scrape prefix alone.
+            skip: Image ids per source id, named as unfetchable from CoralNet. They are not
+                downloaded, and a source passes verification without their objects; its marker
+                records them with ``skip_reason``.
+            skip_reason: Why the ``skip`` images cannot be fetched; required with ``skip``.
 
         Raises:
-            ValueError: If a worker count is not an integer of at least 1, or the rate is
-                not a positive number.
+            ValueError: If a worker count is not an integer of at least 1, the rate is
+                not a positive number, or ``skip`` is given without ``skip_reason``.
         """
+        if skip and not skip_reason.strip():
+            raise ValueError("skip needs a skip_reason")
         self.max_workers = (
             validate_workers(max_workers) if max_workers is not None else get_scraper_workers()
         )
@@ -120,6 +128,8 @@ class CoralNetDownloader:
             else boto3.client("s3", config=BotoConfig(max_pool_connections=self.max_workers + 4))
         )
         self.pin = pin
+        self.skip: Mapping[int, frozenset[int]] = dict(skip or {})
+        self.skip_reason = skip_reason
         self.exporter = AnnotationExporter(self.auth, self.s3, export_workers=self.export_workers)
         self.walker = SourceWalker(self.auth, self.s3)
         self.images = ImageFetcher(self.auth, self.s3, max_workers=self.max_workers)
@@ -225,6 +235,10 @@ class CoralNetDownloader:
         """Return the image ids the pin holds for the source; empty without a pin."""
         return self.pin.ids_for(source_id) if self.pin is not None else frozenset()
 
+    def _skipped_ids(self, source_id: int) -> frozenset[int]:
+        """Return the image ids named as unfetchable for the source; empty when none."""
+        return self.skip.get(source_id, frozenset())
+
     def _mark_complete(
         self, source_id: int, bucket_name: str, s3_prefix: str, verification: Verification
     ) -> None:
@@ -248,6 +262,8 @@ class CoralNetDownloader:
             stats=stats,
             warnings=verification.warnings,
             parent=parent,
+            skipped_image_ids=list(verification.skipped),
+            skip_reason=self.skip_reason if verification.skipped else "",
         )
         key = s3_io.object_key_complete_marker(s3_prefix, source_id)
         s3_io.write_json_s3(self.s3, bucket_name, key, marker.to_json())
@@ -344,6 +360,7 @@ class CoralNetDownloader:
             source_id,
             expected_total=total_images,
             pinned=self._pinned_ids(source_id),
+            skipped=self._skipped_ids(source_id),
         )
         if not verification.ok:
             return DownloadResult(False, errors=verification.failures)
@@ -525,7 +542,12 @@ class CoralNetDownloader:
         image_failures = ImageFailures()
         if not progress.is_done(Stage.IMAGES):
             image_failures = self.images.download_missing_images(
-                refs, sid, bucket_name, s3_prefix, pinned=self._pinned_ids(sid)
+                refs,
+                sid,
+                bucket_name,
+                s3_prefix,
+                pinned=self._pinned_ids(sid),
+                skipped=self._skipped_ids(sid),
             )
             errs += image_failures.failures()
             if image_failures == ImageFailures():
@@ -561,6 +583,7 @@ class CoralNetDownloader:
             source_id,
             expected_total=total_images,
             pinned=self._pinned_ids(source_id),
+            skipped=self._skipped_ids(source_id),
         )
         if (
             verification.ok
@@ -574,6 +597,7 @@ class CoralNetDownloader:
                 source_id,
                 expected_total=total_images,
                 pinned=self._pinned_ids(source_id),
+                skipped=self._skipped_ids(source_id),
             )
         if not verification.ok:
             logger.error(
