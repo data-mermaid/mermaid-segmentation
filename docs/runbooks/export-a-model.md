@@ -5,6 +5,7 @@ This runbook turns a training checkpoint into a bundle: `model.json`, `weights.s
 - [Before you start](#before-you-start)
 - [Export the checkpoint](#export-the-checkpoint)
 - [When the export refuses a checkpoint](#when-the-export-refuses-a-checkpoint)
+- [The attested model](#the-attested-model)
 - [Checkpoints and bundles](#checkpoints-and-bundles)
 
 ## Before you start
@@ -42,6 +43,16 @@ Bundles exported before the `weights_sha256` key existed have no key, and `load_
 | No remote branch contains `git_sha` | Run `git fetch`. If the commit is still missing, push it. |
 | The output directory is not empty | Choose an empty or new directory. |
 | The parent of the output directory does not exist | Create the parent directory. |
+
+## The attested model
+
+One model, `final_nov16_2026`, trained before checkpoints recorded lineage. Its export checkpoint was written from a clean, pushed commit that holds the configs that describe it:
+
+- `configs/training_config_final_nov16_2026.yaml` and `configs/data_config_final_nov16_2026.yaml`
+- `configs/concept_removals/final_nov16_2026.csv`
+- `configs/label_spaces/final_nov16_2026/`
+
+`lineage.git_sha` names that commit. `lineage.data_version` holds the published versions closest to the data the model trained on. `lineage.attestation` copies `configs/attestations/final_nov16_2026.yaml`, which records the commit the model trained from and every known difference. The checkpoint then went through `scripts/export.py` with no changes to its checks. No other model is attested.
 
 ## Data lineage
 
