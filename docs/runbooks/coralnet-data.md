@@ -65,7 +65,7 @@ Use an unused tag; see [Run](../../packages/segdata-etl/README.md#run).
 
 ### Check the build
 
-1. Read the summary that each stage logs: the excluded sources from `build-annotations` (it excludes a source with no `_complete.json` as `not_complete`), and the count per `header_status` from `build-images`.
+1. Read the summary that each stage logs: the excluded sources from `build-annotations` (it excludes a source with no `_complete.json` as `not_complete`), and the count per `header_status` from `build-images`. Exclusions that [`known_exclusions.csv`](../../packages/segdata-etl/README.md#known-exclusions) lists are expected. Any other exclusion sets exit code 1 and prints rows to paste; add a row only when the exclusion is permanent, for example a source that is now private or deleted on CoralNet.
 2. Check the exit code. Exit code 1 from `all` means at least one stage reported failures. Every stage still runs and writes its outputs.
 3. Confirm that `etl-outputs/coralnet/<run>/` in the bucket holds three files:
    - `coralnet_annotations_<run>.parquet`
@@ -346,6 +346,7 @@ Each version folder holds `manifest.json` and the tables. `segdata split build` 
 | `PublishRefused: plan keys differ from images.parquet` (`promote`) | `copies.jsonl` or `uploads.jsonl` names a key that is not in `images.parquet`, or names a key twice. Stage the version again. |
 | `ValueError` from `build coralnet raw` naming carried images (size differs from the parent's, or "carried images have points outside the parent's size") | The scrape build disagrees with the published parent for an image it would carry. Each error names at most 10 ids. Do not carry the image. Investigate it. Restore or upload its original so the build probes it, or drop the parent pin. |
 | `ParentRequired` from `build coralnet raw` | An included source's marker has `parent`, so its images are complete only together with that version. Run again with `--parent-version` and `--parent-manifest-sha256`. |
+| `ParentSourceDropped` from `build coralnet raw` | The parent holds sources that the new build lacks. The message names them. If a source is gone for good (private, deleted, or CoralNet serves bad content), add it to `known_exclusions.csv` with the reason, and run again. Otherwise get it marked by the scraper, rebuild, and run again. |
 | `PinnedImageLost` from `build coralnet raw` | A pinned source has an image that is in neither the scrape bucket nor the parent. The message names the sources and at most 10 image ids. Check that the parent pin is the one in the sources' markers. Otherwise run `invalidate --source-ids <id>` and rescrape those sources. |
 | `PinMismatch` | A pin's sha256 does not match the manifest in the store. Copy the pin again from the output of the command that published it. |
 | `ValueError` from `curate` listing benthic attribute or growth form ids missing from the taxonomy | The API maps a label to an attribute or growth form that the pinned taxonomy lacks. Nothing was staged. Stage and publish a newer taxonomy, then pin it. |

@@ -71,6 +71,7 @@ from segdata_spec.sync import sync_tables
 from .annotations import _IMAGE_LIST_NAME, derive_image_id
 from .config import DEFAULT_OUTPUT_S3_PREFIX, get_workers
 from .io import CsvReader, make_csv_reader_s3
+from .known_exclusions import KnownExclusion, load_known_exclusions
 from .markers import pinned_of, read_markers, skipped_mask, skipped_of
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,10 @@ _OBJECT_COLUMNS = [
 
 class ParentRequired(ValueError):
     """A build includes pinned sources but no parent version was given."""
+
+
+class ParentSourceDropped(ValueError):
+    """The parent holds a source the new version lacks, and known_exclusions.csv does not list it."""
 
 
 class PinnedImageLost(ValueError):
@@ -738,6 +743,32 @@ def build_raw(
     return RawTables(tables=tables, dropped=dropped, carried=frozenset(carried))
 
 
+def _group_counts(images: pa.Table) -> Counter[int]:
+    """Image count per source id, from the ``s<id>`` group column."""
+    return Counter(int(str(g).removeprefix("s")) for g in images.column("group").to_pylist())
+
+
+def check_parent_sources(
+    parent_images: pa.Table, images: pa.Table, known: Mapping[int, KnownExclusion]
+) -> list[int]:
+    """Return the parent's sources that ``images`` lacks and ``known`` lists, sorted.
+
+    Raises:
+        ParentSourceDropped: A source the parent holds is absent from ``images`` and ``known``
+            does not list it. The message names the sources and their parent image counts.
+    """
+    parent = _group_counts(parent_images)
+    dropped = sorted(set(parent) - set(_group_counts(images)))
+    unlisted = [sid for sid in dropped if sid not in known]
+    if unlisted:
+        counts = ", ".join(f"s{sid} ({parent[sid]} images)" for sid in unlisted)
+        raise ParentSourceDropped(
+            f"{len(unlisted)} sources of the parent are missing from this version and not "
+            f"listed in known_exclusions.csv: {counts}"
+        )
+    return [sid for sid in dropped if sid in known]
+
+
 def _build_key(build_run: str, kind: str, suffix: str) -> str:
     return f"{DEFAULT_OUTPUT_S3_PREFIX}/{build_run}/coralnet_{kind}_{build_run}.{suffix}"
 
@@ -847,6 +878,8 @@ def run_raw(args: argparse.Namespace) -> int:
         RuntimeError: A source's completion marker is unreadable.
         ParentRequired: A source's marker pins a parent version and no parent was given.
         PinnedImageLost: A pinned source has an image in neither the scrape bucket nor the parent.
+        ParentSourceDropped: Without ``--source-ids``, the new version lacks a source that the
+            parent holds and ``known_exclusions.csv`` does not list.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
     parent = _parent_ref(args)
@@ -885,6 +918,12 @@ def run_raw(args: argparse.Namespace) -> int:
         pinned_sources=pinned,
         skipped=skipped_of(markers),
     )
+    if parent_images is not None and args.source_ids is not None:
+        logger.info("--source-ids narrows the build; parent sources are not checked")
+    elif parent_images is not None:
+        known = load_known_exclusions()
+        for sid in check_parent_sources(parent_images, result.tables.images, known):
+            logger.info("Dropping parent source s%d: %s", sid, known[sid].reason)
     stage_version(
         args.stage_dir,
         repo=repo,

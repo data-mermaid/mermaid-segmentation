@@ -104,7 +104,16 @@ A source folder without a marker is excluded as `not_complete`. To mark such sou
 
 Rows with a non-numeric `Row`, `Column` or `Label ID` are dropped with a warning; they do not exclude the source. A Label ID with two different names across the included sources raises `ValueError` and stops the build.
 
-At the end, `build-annotations` logs a summary at error level: the number of excluded sources, then one line per kind with the sorted source ids, for example `labelset_missing: [3, 4]`.
+#### Known exclusions
+
+Some sources are excluded on purpose, for example sources that are now private or deleted on CoralNet. `src/segdata_etl/datasets/coralnet/data/known_exclusions.csv` lists them, one row per source: `source_id`, `kind` and `reason`, sorted by `source_id`. `kind` is one of `private`, `deleted`, `no_confirmed` or `content_error`. The file is edited by hand and reviewed in git. It also records which sources a `coralnet-raw` version drops on purpose; see [Stage coralnet-raw](#stage-coralnet-raw).
+
+At the end, `build-annotations` logs two summaries. Each gives the number of sources, then one line per kind with the sorted source ids, for example `labelset_missing: [3, 4]`:
+
+- At INFO level, the excluded sources that the file lists.
+- At ERROR level, the excluded sources that it does not list. Rows ready to paste follow, as `<source_id>,<kind>,<exclusion kind>`. Replace `<kind>` with the CoralNet reason, and the exclusion kind with a reason, before you add a row.
+
+A listed source that the build included is logged at WARNING as a stale entry. Remove its row.
 
 `build-images` logs the image count per `header_status`. `ok`, `sof_not_found_extended` and `pil_fallback` carry dimensions. `not_found`, `corrupt`, `s3_error` and `worker_exception` do not, and `segdata build coralnet raw` drops those images. A `not_found` image is carried instead when a parent pin holds its `image_id`; see [Stage coralnet-raw](#stage-coralnet-raw). A `not_found` image that its source's marker lists in `skipped_image_ids` is expected: it is logged as `not_found and skipped by the scraper: <n>` and does not set exit code 1.
 
@@ -114,8 +123,8 @@ Exit codes:
 
 | Stage | Exit code 1 when |
 |---|---|
-| `build-annotations` | Any source is excluded, or no annotation rows are built. |
-| `build-images` | Any image has no dimensions, except a `not_found` image in a pinned source. |
+| `build-annotations` | A source that `known_exclusions.csv` does not list is excluded, or no annotation rows are built. |
+| `build-images` | Any image has no dimensions, except a `not_found` image in a pinned source or one its marker lists as skipped. |
 | `all` | Any step returns 1. Every step runs. |
 
 Every stage also ends with a non-zero code on an uncaught error, such as invalid configuration or an upload refused as above. The output files are written before the exit code is set, so a run with exit code 1 still leaves its outputs.
@@ -181,6 +190,8 @@ The command reads `coralnet_annotations_<run>.parquet`, `coralnet_images_<run>.p
 One flag of the parent pin without the other is a usage error (exit 2) before any S3 read.
 
 The command reads the `_complete.json` marker of each source in the build run. If any marker has a `parent` key, the command raises `ParentRequired` unless you give a parent pin; the message names the pinned sources. Give the pin that the scraper used. A marker that cannot be read raises `RuntimeError`.
+
+With a parent pin and without `--source-ids`, every source the parent holds must be in the new version or in [`known_exclusions.csv`](#known-exclusions). A missing source that the file does not list raises `ParentSourceDropped`, which names the sources and their image counts in the parent, before anything is staged. A listed source is dropped and logged as `Dropping parent source s<id>: <reason>`. With `--source-ids` the check does not run.
 
 A parent staged under `--stage-dir` is read from there and needs no S3 access. Otherwise the command syncs the parent's manifest and tables from `mermaid-ic-datasets` into `--cache-dir` and checks them against the pin, so a published parent needs S3 read access. The stage dir wins when both hold the parent. A manifest that differs from the pin raises `PinMismatch`.
 
