@@ -1036,6 +1036,25 @@ def test_a_pinned_source_without_a_parent_is_refused_before_any_probe(
 
 
 @pytest.mark.parametrize(
+    ("version", "sha"),
+    [("20261201-1234567", "a" * 64), ("20261124-5ab21b3", "b" * 64)],
+    ids=["other-version", "other-sha"],
+)
+def test_a_parent_other_than_the_marker_pin_is_refused_before_any_read(
+    staging: RecordingS3, tmp_path: Path, version: str, sha: str
+) -> None:
+    pin = {"dataset": "coralnet-raw", "version": "20261124-5ab21b3", "manifest_sha256": "a" * 64}
+    staging.put(SRC, f"{PREFIX}/s1/_complete.json", json.dumps({"parent": pin}).encode())
+    argv = ["build", "coralnet", "raw", "--stage-dir", str(tmp_path / "stage")]
+    pin_args = ["--parent-version", version, "--parent-manifest-sha256", sha]
+
+    with pytest.raises(raw.ParentMismatch, match=r"sources \[1\].*20261124-5ab21b3"):
+        cli.main([*argv, "--build-run", "run1", "--workers", "1", *pin_args])
+
+    assert staging.image_heads() == [] and staging.image_gets() == []
+
+
+@pytest.mark.parametrize(
     ("git", "message"),
     [
         (GitState(sha="abcdef1234567", dirty=True, pushed=True), "uncommitted changes"),
