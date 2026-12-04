@@ -25,8 +25,12 @@ _EXPORT_FORM_ID = "export-annotations-prep-form"
 def parse_source_access(html: str) -> tuple[bool, str | None]:
     """Interpret a CoralNet source main page HTTP body for accessibility.
 
-    The body is unescaped first: CoralNet writes the permission page's apostrophe as ``&#x27;``.
+    A page with the ``Image Status`` table is a source overview, so it is accessible whatever its
+    text says: a source description can contain the error phrases below. Otherwise the body is
+    unescaped first, because CoralNet writes the permission page's apostrophe as ``&#x27;``.
     """
+    if _image_status_detail_table(BeautifulSoup(html, "html.parser")) is not None:
+        return True, None
     text = unescape(html)
     if "Page could not be found" in text:
         return False, "Source does not exist"
