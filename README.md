@@ -14,7 +14,7 @@ The codebase contains data loaders, augmentations, preprocessors, models, traini
 
 ## Usage
 
-The step-by-step procedures are in [docs/runbooks/](docs/runbooks/README.md): setup, data, training on Slurm and SageMaker, export and evaluation.
+The step-by-step procedures are in [docs/runbooks/](docs/runbooks/README.md): setup, data, training on Slurm and SageMaker, export and evaluation. To propose a change to the model, see [Propose a model change](CONTRIBUTING.md#propose-a-model-change).
 
 ### Quick start
 
@@ -140,4 +140,4 @@ Non-taxonomic concept metrics in `mermaidseg/model/eval.py` are multiclass `Accu
 | [packages/segdata-spec/README.md](packages/segdata-spec/README.md) | The versioned dataset contract: manifest, S3 layout, publish and sync |
 | [docker/jobs/README.md](docker/jobs/README.md) | The SageMaker job image, its build, IAM and quota |
 | [AGENTS.md](AGENTS.md) | Guidance for coding agents: commands, architecture, conventions |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Ways to contribute |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Ways to contribute, and how to propose a model change through an experiment branch |
