@@ -70,6 +70,12 @@ def test_parse_source_access_fixtures(fixture, exp_ok):
         assert err is not None
 
 
+def test_parse_source_access_reads_the_escaped_permission_page():
+    html = "<body>Sign in Register Sorry, you don&#x27;t have permission to view this page.</body>"
+
+    assert parse_source_access(html) == (False, "Permission denied")
+
+
 def test_parse_export_annotations_prep_form():
     html = (
         '<form id="export-annotations-prep-form">'
