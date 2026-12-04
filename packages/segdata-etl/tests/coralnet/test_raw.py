@@ -177,6 +177,7 @@ def _build(
     build: raw.BuildTables | None = None,
     parent_images: pa.Table | None = None,
     pinned_sources: Mapping[int, MarkerParent] | None = None,
+    skipped: Mapping[int, frozenset[str]] | None = None,
 ) -> raw.RawTables:
     return raw.build_raw(
         source,
@@ -187,6 +188,7 @@ def _build(
         checkpoint=tmp_path / "checkpoint.parquet",
         parent_images=parent_images,
         pinned_sources=pinned_sources or {},
+        skipped=skipped or {},
         csv_reader=make_csv_reader_s3(source),
     )
 
@@ -429,6 +431,57 @@ def test_a_not_found_image_the_parent_lacks_in_a_pinned_source_is_lost(
         _build(source, tmp_path, build, _parent_holding(other), {1: MarkerParent(**PIN)})
 
     assert "s1 marker records coralnet-raw@v1 (manifest_sha256 abc)" in str(exc.value)
+
+
+def test_a_skipped_not_found_image_in_a_pinned_source_is_dropped_with_its_points(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    other = {**CARRIED_ROW, "image_id": "31", "key": "s1/31.jpg"}
+    build = _build_with_unlisted_image("not_found", None, None)
+
+    result = _build(
+        source,
+        tmp_path,
+        build,
+        _parent_holding(other),
+        {1: MarkerParent(**PIN)},
+        {1: frozenset({"30"})},
+    )
+
+    assert "30" not in result.tables.images.column("image_id").to_pylist()
+    assert "30" not in result.tables.points.column("image_id").to_pylist()
+    assert result.dropped["skipped_by_scraper"] == 1
+    assert result.dropped["no_dimensions"] == 1
+
+
+def test_a_skipped_id_in_another_source_does_not_spare_a_pinned_loss(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    other = {**CARRIED_ROW, "image_id": "31", "key": "s1/31.jpg"}
+    build = _build_with_unlisted_image("not_found", None, None)
+
+    with pytest.raises(raw.PinnedImageLost):
+        _build(
+            source,
+            tmp_path,
+            build,
+            _parent_holding(other),
+            {1: MarkerParent(**PIN)},
+            {2: frozenset({"30"})},
+        )
+
+
+def test_a_skipped_not_found_image_the_parent_holds_is_carried(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    build = _build_with_unlisted_image("not_found", None, None)
+
+    result = _build(
+        source, tmp_path, build, _parent_holding(CARRIED_ROW), None, {1: frozenset({"30"})}
+    )
+
+    assert result.dropped["carried_from_parent"] == 1
+    assert result.dropped["skipped_by_scraper"] == 0
 
 
 def test_an_unlisted_image_the_parent_lacks_in_a_pinned_source_is_lost(
@@ -978,6 +1031,25 @@ def test_a_pinned_source_without_a_parent_is_refused_before_any_probe(
 
     with pytest.raises(raw.ParentRequired, match=r"\[1\]"):
         cli.main([*argv, "--build-run", "run1", "--workers", "1"])
+
+    assert staging.image_heads() == [] and staging.image_gets() == []
+
+
+@pytest.mark.parametrize(
+    ("version", "sha"),
+    [("20261201-1234567", "a" * 64), ("20261124-5ab21b3", "b" * 64)],
+    ids=["other-version", "other-sha"],
+)
+def test_a_parent_other_than_the_marker_pin_is_refused_before_any_read(
+    staging: RecordingS3, tmp_path: Path, version: str, sha: str
+) -> None:
+    pin = {"dataset": "coralnet-raw", "version": "20261124-5ab21b3", "manifest_sha256": "a" * 64}
+    staging.put(SRC, f"{PREFIX}/s1/_complete.json", json.dumps({"parent": pin}).encode())
+    argv = ["build", "coralnet", "raw", "--stage-dir", str(tmp_path / "stage")]
+    pin_args = ["--parent-version", version, "--parent-manifest-sha256", sha]
+
+    with pytest.raises(raw.ParentMismatch, match=r"sources \[1\].*20261124-5ab21b3"):
+        cli.main([*argv, "--build-run", "run1", "--workers", "1", *pin_args])
 
     assert staging.image_heads() == [] and staging.image_gets() == []
 

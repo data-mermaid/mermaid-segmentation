@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import json
 import re
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from typing import Any
 
@@ -19,6 +19,8 @@ _SOURCE_FOLDER = re.compile(r"/s(\d+)/$")
 
 MARKER_PARENT_KEY = "parent"
 MARKER_TOTAL_IMAGES_KEY = "total_images"
+MARKER_SKIPPED_IDS_KEY = "skipped_image_ids"
+MARKER_SKIP_REASON_KEY = "skip_reason"
 
 
 @dataclass(frozen=True)
@@ -44,11 +46,14 @@ class CompleteMarker:
     stats: dict[str, int]
     warnings: list[str]
     parent: MarkerParent | None = None
+    skipped_image_ids: list[int] = field(default_factory=list)
+    skip_reason: str = ""
 
     def to_json(self) -> dict[str, Any]:
         """Return the marker document; ``parent`` appears only when set.
 
-        ``stats`` holds the counts other than ``total_images``.
+        ``stats`` holds the counts other than ``total_images``. ``skipped_image_ids`` (sorted)
+        and ``skip_reason`` appear only when an image was skipped.
         """
         document: dict[str, Any] = {
             "source_id": self.source_id,
@@ -60,6 +65,9 @@ class CompleteMarker:
         }
         if self.parent is not None:
             document[MARKER_PARENT_KEY] = {f: getattr(self.parent, f) for f in MARKER_PARENT_FIELDS}
+        if self.skipped_image_ids:
+            document[MARKER_SKIPPED_IDS_KEY] = sorted(self.skipped_image_ids)
+            document[MARKER_SKIP_REASON_KEY] = self.skip_reason
         return document
 
 

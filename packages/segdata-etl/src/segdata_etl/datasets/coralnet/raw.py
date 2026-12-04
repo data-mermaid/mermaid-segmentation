@@ -71,7 +71,7 @@ from segdata_spec.sync import sync_tables
 from .annotations import _IMAGE_LIST_NAME, derive_image_id
 from .config import DEFAULT_OUTPUT_S3_PREFIX, get_workers
 from .io import CsvReader, make_csv_reader_s3
-from .markers import pinned_parents
+from .markers import pinned_of, read_markers, skipped_mask, skipped_of
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +92,7 @@ _CHECKPOINT_EVERY = 20
 _SNIFF_BYTES = 8
 _SOURCE_MISSING = "source_missing"
 _CARRIED = "carried_from_parent"
+_SKIPPED = "skipped_by_scraper"
 _NOT_FOUND = "not_found"
 _UNSUPPORTED = "unsupported_format"
 _OBJECT_COLUMNS = [
@@ -109,6 +110,10 @@ class ParentRequired(ValueError):
     """A build includes pinned sources but no parent version was given."""
 
 
+class ParentMismatch(ValueError):
+    """The given parent version differs from the one a pinned source's marker records."""
+
+
 class PinnedImageLost(ValueError):
     """A pinned source has an image that is in neither the scrape bucket nor the parent."""
 
@@ -119,6 +124,24 @@ def _marker_records(source_id: int, parent: MarkerParent) -> str:
         f"s{source_id} marker records {parent.dataset}@{parent.version} "
         f"(manifest_sha256 {parent.manifest_sha256})"
     )
+
+
+def _check_parent_matches_pins(parent: ParentRef, pinned: Mapping[int, MarkerParent]) -> None:
+    """Refuse a ``parent`` other than the one each pinned source's marker records.
+
+    Raises:
+        ParentMismatch: A marker records another dataset, version or manifest sha256.
+    """
+    given = MarkerParent(
+        dataset=parent.dataset, version=parent.version, manifest_sha256=parent.manifest_sha256
+    )
+    differing = sorted(sid for sid, pin in pinned.items() if pin != given)
+    if differing:
+        records = "; ".join(_marker_records(sid, pinned[sid]) for sid in differing)
+        raise ParentMismatch(
+            f"parent {given.dataset}@{given.version} (manifest_sha256 {given.manifest_sha256}) "
+            f"is not the parent the scraper verified sources {differing} against: {records}"
+        )
 
 
 def _pinned_loss(
@@ -185,15 +208,18 @@ def _select_images(
     build: BuildTables,
     parent_ids: frozenset[str],
     pinned_sources: Mapping[int, MarkerParent],
+    skipped: Mapping[int, frozenset[str]] = MappingProxyType({}),
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, int], list[str]]:
     """Return the annotated images with dimensions, their annotations, the dropped counts and carries.
 
     An annotated image the build reads as ``not_found`` that ``parent_ids`` holds is carried: its
-    points stay and it is not counted as ``no_dimensions``.
+    points stay and it is not counted as ``no_dimensions``. One that ``parent_ids`` lacks and its
+    source's marker lists in ``skipped`` is dropped with its points and counted as
+    ``skipped_by_scraper``, not ``no_dimensions``, even in a pinned source.
 
     Raises:
         PinnedImageLost: An annotated ``not_found`` image in a pinned source that ``parent_ids``
-            lacks.
+            lacks and ``skipped`` does not list.
     """
     images, annotations = build.images, build.annotations
     status = images["header_status"].astype(str)
@@ -206,7 +232,8 @@ def _select_images(
     with_dims = images[has_dims]
     kept = with_dims[with_dims["image_id"].isin(annotations["image_id"][with_image])]
     in_pinned = (status == _NOT_FOUND) & annotated & images["source_id"].isin(list(pinned_sources))
-    gone = in_pinned & ~lost
+    skip = (status == _NOT_FOUND) & ~lost & skipped_mask(images, skipped)
+    gone = in_pinned & ~lost & ~skip
     if gone.any():
         raise _pinned_loss(
             _NOT_FOUND,
@@ -218,7 +245,8 @@ def _select_images(
     wanted = annotations["image_id"].isin(kept["image_id"]) | annotations["image_id"].isin(carried)
     points = annotations[wanted & with_image]
     dropped = {
-        "no_dimensions": int((~has_dims & ~lost).sum()),
+        "no_dimensions": int((~has_dims & ~lost & ~skip).sum()),
+        _SKIPPED: int(skip.sum()),
         "no_annotations": len(with_dims) - len(kept),
         "annotations_without_image": int((~with_image).sum()),
     }
@@ -611,6 +639,7 @@ def _select_rows(
     csv_reader: CsvReader | None,
     parent_images: pa.Table | None,
     pinned_sources: Mapping[int, MarkerParent],
+    skipped: Mapping[int, frozenset[str]],
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, int], list[int], list[str]]:
     """Return the kept rows with source fingerprint and name, their points, drops, unlisted, carried.
 
@@ -621,11 +650,11 @@ def _select_rows(
     Raises:
         ValueError: A carried image's build size differs from the parent's, or a not_found carried
             image has a point outside the parent's size.
-        PinnedImageLost: A pinned source has a ``not_found`` or listing-absent image that the
-            parent lacks.
+        PinnedImageLost: A pinned source has a ``not_found`` image that the parent lacks and the
+            marker does not list as skipped, or a listing-absent image that the parent lacks.
     """
     held = _parent_ids(parent_images)
-    kept, points, dropped, lost = _select_images(build, held, pinned_sources)
+    kept, points, dropped, lost = _select_images(build, held, pinned_sources, skipped)
     source_ids = sorted(int(sid) for sid in kept["source_id"].unique())
     etags, names, unlisted = _gather_sources(
         client, source_bucket, prefix, source_ids, workers=workers, csv_reader=csv_reader
@@ -672,6 +701,7 @@ def build_raw(
     checkpoint: Path,
     parent_images: pa.Table | None = None,
     pinned_sources: Mapping[int, MarkerParent] = MappingProxyType({}),
+    skipped: Mapping[int, frozenset[str]] = MappingProxyType({}),
     csv_reader: CsvReader | None = None,
 ) -> RawTables:
     """Probe the kept originals and return the ``coralnet-raw`` tables.
@@ -683,7 +713,9 @@ def build_raw(
     image the build reads as ``not_found`` whose id the parent holds is carried the same way: the
     parent's row, the build's points, counted in ``carried_from_parent`` and not in
     ``no_dimensions``. In a source of ``pinned_sources``, a ``not_found`` annotated image or a
-    listing-absent image that the parent lacks is an error, not a drop.
+    listing-absent image that the parent lacks is an error, not a drop. A ``not_found`` image
+    that the parent lacks and its source's marker lists in ``skipped`` is dropped with its points
+    and counted in ``dropped["skipped_by_scraper"]``.
 
     Raises:
         ValueError: A label name is not a string, an image_list names an image twice, or a carried
@@ -701,6 +733,7 @@ def build_raw(
         csv_reader=csv_reader,
         parent_images=parent_images,
         pinned_sources=pinned_sources,
+        skipped=skipped,
     )
     done = _read_checkpoint(checkpoint)
     reused, pending = _split_known(rows, _known_rows(parent_images, done))
@@ -835,6 +868,7 @@ def run_raw(args: argparse.Namespace) -> int:
         SourceChanged: An original was replaced between its HEAD and its read.
         RuntimeError: A source's completion marker is unreadable.
         ParentRequired: A source's marker pins a parent version and no parent was given.
+        ParentMismatch: The given parent differs from the one a source's marker pins.
         PinnedImageLost: A pinned source has an image in neither the scrape bucket nor the parent.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
@@ -843,18 +877,21 @@ def run_raw(args: argparse.Namespace) -> int:
     source_bucket, prefix = _source_bucket(), get_prefix()
     client = make_s3_client(workers=workers)
     build = read_build(client, source_bucket, args.build_run, args.source_ids)
-    pinned = pinned_parents(
+    markers = read_markers(
         client,
         source_bucket,
         prefix,
         sorted(int(sid) for sid in build.images["source_id"].unique()),
         workers=workers,
     )
+    pinned = pinned_of(markers)
     if pinned and parent is None:
         raise ParentRequired(
             f"sources {sorted(pinned)} are complete only given a parent version; "
             "pass --parent-version and --parent-manifest-sha256"
         )
+    if parent is not None:
+        _check_parent_matches_pins(parent, pinned)
     parent_images = (
         None
         if parent is None
@@ -871,6 +908,7 @@ def run_raw(args: argparse.Namespace) -> int:
         checkpoint=checkpoint_path(args.stage_dir, args.build_run, repo.git.sha),
         parent_images=parent_images,
         pinned_sources=pinned,
+        skipped=skipped_of(markers),
     )
     stage_version(
         args.stage_dir,

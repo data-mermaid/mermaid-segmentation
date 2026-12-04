@@ -70,6 +70,25 @@ def test_parse_source_access_fixtures(fixture, exp_ok):
         assert err is not None
 
 
+def test_parse_source_access_reads_the_escaped_permission_page():
+    html = "<body>Sign in Register Sorry, you don&#x27;t have permission to view this page.</body>"
+
+    assert parse_source_access(html) == (False, "Permission denied")
+
+
+@pytest.mark.parametrize(
+    "description", ["contact us if you don&#x27;t have permission", "Page could not be found"]
+)
+def test_parse_source_access_ignores_error_phrases_on_an_overview(description):
+    html = (
+        f"<body><p>{description}</p><h4>Image Status</h4>"
+        '<table class="detail_box_table"><tr><td>Total images:</td>'
+        '<td><a href="#">5</a></td></tr></table></body>'
+    )
+
+    assert parse_source_access(html) == (True, None)
+
+
 def test_parse_export_annotations_prep_form():
     html = (
         '<form id="export-annotations-prep-form">'

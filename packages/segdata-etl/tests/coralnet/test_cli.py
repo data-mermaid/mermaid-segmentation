@@ -147,6 +147,48 @@ def test_build_images_exits_1_on_a_corrupt_image_in_a_pinned_source(
     assert _build_images_rc(tmp_path, ann_path) == 1
 
 
+def _skip_in_source_1(fake_s3, *image_ids: int) -> None:
+    marker = {"skipped_image_ids": list(image_ids), "skip_reason": "404 on CoralNet"}
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/_complete.json", json.dumps(marker).encode())
+
+
+def test_build_images_exits_0_when_only_skipped_images_lack_objects(
+    monkeypatch, fake_s3, make_jpeg, tmp_path, caplog
+):
+    ann_path = tmp_path / "ann.parquet"
+    _write_annotations(ann_path, ["10", "11"])
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
+    _skip_in_source_1(fake_s3, 11)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+    caplog.set_level("INFO", logger="segdata_etl.datasets.coralnet")
+
+    assert _build_images_rc(tmp_path, ann_path) == 0
+    assert "not_found and skipped by the scraper: 1" in caplog.text
+
+
+def test_build_images_exits_1_when_an_image_beside_the_skipped_one_lacks_its_object(
+    monkeypatch, fake_s3, make_jpeg, tmp_path
+):
+    ann_path = tmp_path / "ann.parquet"
+    _write_annotations(ann_path, ["10", "11", "12"])
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
+    _skip_in_source_1(fake_s3, 11)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    assert _build_images_rc(tmp_path, ann_path) == 1
+
+
+def test_build_images_exits_1_on_a_corrupt_skipped_image(monkeypatch, fake_s3, make_jpeg, tmp_path):
+    ann_path = tmp_path / "ann.parquet"
+    _write_annotations(ann_path, ["10", "11"])
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/11.jpg", b"not an image at all")
+    _skip_in_source_1(fake_s3, 11)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    assert _build_images_rc(tmp_path, ann_path) == 1
+
+
 def test_cli_all_pipeline_end_to_end(monkeypatch, fake_s3, sample_csv_factory, populate, tmp_path):
     populate(
         fake_s3,

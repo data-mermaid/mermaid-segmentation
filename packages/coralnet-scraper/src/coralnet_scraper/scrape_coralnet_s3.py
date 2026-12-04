@@ -6,6 +6,8 @@ Run: ``uv run --package coralnet-scraper coralnet-scrape``. The destination come
 ``coralnet-scrape invalidate`` deletes completion markers so the next run downloads again.
 ``--parent-version`` with ``--parent-manifest-sha256`` pins a published ``coralnet-raw`` version:
 its images count as present for the default run and ``verify-existing``.
+``--skip-images`` with ``--skip-reason`` names images CoralNet cannot serve: they are not
+downloaded, their source can still be marked, and the marker records them.
 """
 
 from __future__ import annotations
@@ -84,6 +86,26 @@ def _source_id_list(text: str) -> list[int]:
         raise argparse.ArgumentTypeError(
             f"expected comma-separated source ids, got {text!r}"
         ) from None
+
+
+def _skip_image_map(text: str) -> dict[int, frozenset[int]]:
+    """Parse ``SID:IMAGE_ID[,SID:IMAGE_ID...]`` into image ids per source id.
+
+    Raises:
+        argparse.ArgumentTypeError: An entry is not two non-negative integers joined by ``:``,
+            or the text names no image.
+    """
+    skip: dict[int, set[int]] = {}
+    for entry in (e.strip() for e in text.split(",")):
+        if not entry:
+            continue
+        sid, sep, image_id = entry.partition(":")
+        if not (sep and sid.strip().isdigit() and image_id.strip().isdigit()):
+            raise argparse.ArgumentTypeError(f"expected SID:IMAGE_ID, got {entry!r}")
+        skip.setdefault(int(sid), set()).add(int(image_id))
+    if not skip:
+        raise argparse.ArgumentTypeError("--skip-images names no image")
+    return {sid: frozenset(ids) for sid, ids in skip.items()}
 
 
 def _build_run_report(
@@ -199,6 +221,20 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=Path("outputs") / "segdata-cache",
         help="Local cache of the pinned version's tables (default: outputs/segdata-cache)",
     )
+    p.add_argument(
+        "--skip-images",
+        type=_skip_image_map,
+        default=None,
+        help=(
+            "Comma-separated SID:IMAGE_ID images CoralNet cannot serve; they are not downloaded "
+            "and the source's marker records them"
+        ),
+    )
+    p.add_argument(
+        "--skip-reason",
+        default=None,
+        help="Why the --skip-images images cannot be fetched; required with it",
+    )
     p.add_argument("-v", "--verbose", action="store_true")
     commands = p.add_subparsers(dest="command", metavar="{verify-existing,invalidate}")
     verify = commands.add_parser(
@@ -248,6 +284,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         p.error("--parent-version and --parent-manifest-sha256 go together")
     if args.command == "invalidate" and args.parent_version is not None:
         p.error("--parent-version and --parent-manifest-sha256 do not apply to invalidate")
+    if (args.skip_images is None) != (args.skip_reason is None):
+        p.error("--skip-images and --skip-reason go together")
+    if args.skip_reason is not None and not args.skip_reason.strip():
+        p.error("--skip-reason must not be empty")
+    if args.command == "invalidate" and args.skip_images is not None:
+        p.error("--skip-images and --skip-reason do not apply to invalidate")
     if args.command is None and args.dry_run and not args.prune:
         p.error("--dry-run needs --prune")
     if (
@@ -443,6 +485,8 @@ def main(argv: list[str] | None = None) -> int:
         export_workers=args.export_workers,
         requests_per_second=args.requests_per_second,
         pin=pin,
+        skip=args.skip_images,
+        skip_reason=args.skip_reason or "",
     )
     logger.info(
         "Scraper max_workers=%d export_workers=%d requests_per_second=%s",
@@ -489,6 +533,12 @@ def main(argv: list[str] | None = None) -> int:
             "breaker_cooldown_s": breaker_cooldown_s,
             "parent_version": args.parent_version,
             "parent_manifest_sha256": args.parent_manifest_sha256,
+            "skip_images": (
+                None
+                if args.skip_images is None
+                else {str(sid): sorted(ids) for sid, ids in sorted(args.skip_images.items())}
+            ),
+            "skip_reason": args.skip_reason,
         },
         started_at=started_at,
         finished_at=datetime.now(UTC),

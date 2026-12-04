@@ -41,8 +41,12 @@ class _FakeDownloader:
         requests_per_second: float | None,
         login_ok: bool = True,
         pin: RawPin | None = None,
+        skip: dict[int, frozenset[int]] | None = None,
+        skip_reason: str = "",
     ) -> None:
         self.pin = pin
+        self.skip = skip
+        self.skip_reason = skip_reason
         self.max_workers = max_workers if max_workers is not None else 4
         self.export_workers = export_workers if export_workers is not None else 3
         self.requests_per_second = requests_per_second
@@ -248,6 +252,8 @@ def test_main_reports_a_circuit_breaker_stop(monkeypatch, caplog, fake_s3):
         "breaker_cooldown_s": 600.0,
         "parent_version": None,
         "parent_manifest_sha256": None,
+        "skip_images": None,
+        "skip_reason": None,
     }
     assert report["transport"] == _TRANSPORT
     assert report["sources"] == {"5": {"ok": False, "errors": ["walk_count_mismatch:5!=6"]}}
@@ -731,3 +737,51 @@ def test_an_unloadable_pin_returns_1_before_login_and_writes_no_run_report(
     assert fake_s3.objects == {}
     messages = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     assert messages == [f"cannot load coralnet-raw pin 20261124-abc: {error}"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--skip-images", "3371:1"],
+        ["--skip-reason", "404 on CoralNet"],
+        ["--skip-images", "3371:1", "--skip-reason", "  "],
+        ["--skip-images", "3371", "--skip-reason", "r"],
+        ["--skip-images", "a:1", "--skip-reason", "r"],
+        ["--skip-images", ",", "--skip-reason", "r"],
+        ["--skip-images", "3371:1", "--skip-reason", "r", "invalidate", "--all", "--yes"],
+    ],
+)
+def test_bad_skip_flags_are_rejected(argv):
+    with pytest.raises(SystemExit) as exc:
+        cli._parse_args(argv)
+
+    assert exc.value.code == 2
+
+
+def test_skip_images_parse_into_image_ids_per_source():
+    args = cli._parse_args(
+        ["--skip-images", "3371:20, 3371:10,5:1", "--skip-reason", "r", "verify-existing"]
+    )
+
+    assert args.skip_images == {3371: frozenset({10, 20}), 5: frozenset({1})}
+
+
+def test_verify_existing_hands_the_skip_flags_to_the_downloader(monkeypatch, fake_s3):
+    code, dl, _ = _run_command(
+        monkeypatch,
+        fake_s3,
+        ["--skip-images", "1:7", "--skip-reason", "404 on CoralNet", "verify-existing"],
+    )
+
+    assert code == 0
+    assert (dl.skip, dl.skip_reason) == ({1: frozenset({7})}, "404 on CoralNet")
+
+
+def test_a_default_run_reports_the_skip_flags(monkeypatch, fake_s3):
+    argv = ["--skip-images", "1:9,1:7", "--skip-reason", "404 on CoralNet"]
+
+    _run_main(monkeypatch, argv, {1: DownloadResult(ok=True)}, fake_s3=fake_s3)
+
+    settings = _run_report(fake_s3)["settings"]
+    assert settings["skip_images"] == {"1": [7, 9]}
+    assert settings["skip_reason"] == "404 on CoralNet"

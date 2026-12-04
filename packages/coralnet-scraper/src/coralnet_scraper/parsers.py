@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from html import unescape
 from typing import cast
 from urllib.parse import urljoin, urlparse
 
@@ -22,10 +23,18 @@ _EXPORT_FORM_ID = "export-annotations-prep-form"
 
 
 def parse_source_access(html: str) -> tuple[bool, str | None]:
-    """Interpret a CoralNet source main page HTTP body for accessibility."""
-    if "Page could not be found" in html:
+    """Interpret a CoralNet source main page HTTP body for accessibility.
+
+    A page with the ``Image Status`` table is a source overview, so it is accessible whatever its
+    text says: a source description can contain the error phrases below. Otherwise the body is
+    unescaped first, because CoralNet writes the permission page's apostrophe as ``&#x27;``.
+    """
+    if _image_status_detail_table(BeautifulSoup(html, "html.parser")) is not None:
+        return True, None
+    text = unescape(html)
+    if "Page could not be found" in text:
         return False, "Source does not exist"
-    if "don't have permission" in html:
+    if "don't have permission" in text:
         return False, "Permission denied"
     return True, None
 
