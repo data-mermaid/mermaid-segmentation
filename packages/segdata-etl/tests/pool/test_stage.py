@@ -6,18 +6,20 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
+import pytest
 from s3_fake import FakeS3, crc64nvme, md5_hex
 
 from segdata_etl.pool.stage import (
-    find_ingest,
     latest_ingests,
     latest_registry,
     stage_group_part,
     stage_registry,
 )
 from segdata_spec import DATASET_BUCKET
+from segdata_spec.errors import ObjectExists
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import (
     EtlInfo,
@@ -124,31 +126,101 @@ def staged_ingest(stage: Path, group: str, ingest: str) -> Path:
     return stage / DATASET_BUCKET / "pool" / FAMILY / group / ingest / "ingest.json"
 
 
-def test_find_ingest_returns_the_staged_or_published_part_with_that_content(tmp_path: Path):
-    staged = tmp_path / "stage"
-    ref = stage_spec_part(staged, "s1", ["a", "b"])
-    ingest_path = staged_ingest(staged, "s1", ref.ingest_id)
-    content = json.loads(ingest_path.read_bytes())["content_sha256"]
-    expected = IngestRef(
-        group="s1",
-        ingest_id=ref.ingest_id,
-        sha256=hashlib.sha256(ingest_path.read_bytes()).hexdigest(),
-    )
+def test_a_part_equal_to_the_latest_published_part_reuses_it_and_writes_nothing(
+    tmp_path: Path,
+):
+    elsewhere = tmp_path / "elsewhere"
+    ref = stage_spec_part(elsewhere, "s1", ["a", "b"])
     published = FakeS3()
     published.put(
-        DATASET_BUCKET, f"pool/{FAMILY}/s1/{ref.ingest_id}/ingest.json", ingest_path.read_bytes()
+        DATASET_BUCKET,
+        f"pool/{FAMILY}/s1/{ref.ingest_id}/ingest.json",
+        staged_ingest(elsewhere, "s1", ref.ingest_id).read_bytes(),
     )
-    empty = tmp_path / "empty"
+    stage = tmp_path / "stage"
+    stage.mkdir()
 
-    in_stage = find_ingest(FakeS3(), staged, DATASET_BUCKET, FAMILY, "s1", content)
-    in_s3 = find_ingest(published, empty, DATASET_BUCKET, FAMILY, "s1", content)
-    other = find_ingest(published, staged, DATASET_BUCKET, FAMILY, "s1", "0" * 64)
-    other_group = find_ingest(published, staged, DATASET_BUCKET, FAMILY, "s2", content)
+    found = stage_group_part(
+        published,
+        stage,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        group="s1",
+        kind="points",
+        part_tables=part_tables("s1", ["a", "b"]),
+        image_store=STORE,
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        repo=REPO,
+    )
 
-    assert in_stage == expected
-    assert in_s3 == expected
-    assert other is None
-    assert other_group is None
+    assert found == (ref, False)
+    assert _staged_files(stage) == []
+
+
+def _at(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
+    """Make the stage writers read ``moment`` as now."""
+
+    class _Now(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            return moment
+
+    monkeypatch.setattr("segdata_spec.stage.datetime", _Now)
+    monkeypatch.setattr("segdata_etl.pool.stage.datetime", _Now)
+
+
+def _stage_group(client: FakeS3, stage: Path, image_ids: list[str]) -> tuple[IngestRef, bool]:
+    return stage_group_part(
+        client,
+        stage,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        group="s1",
+        kind="points",
+        part_tables=part_tables("s1", image_ids),
+        image_store=STORE,
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        repo=REPO,
+    )
+
+
+def test_a_part_equal_to_an_older_staged_part_under_a_newer_published_part_is_staged_anew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stage, elsewhere, published = tmp_path / "stage", tmp_path / "elsewhere", FakeS3()
+    _at(monkeypatch, datetime(2026, 12, 1, tzinfo=UTC))
+    old, _ = _stage_group(published, stage, ["a"])
+    _at(monkeypatch, datetime(2026, 12, 2, tzinfo=UTC))
+    newer = stage_spec_part(elsewhere, "s1", ["a", "b"])
+    published.put(
+        DATASET_BUCKET,
+        f"pool/{FAMILY}/s1/{newer.ingest_id}/ingest.json",
+        staged_ingest(elsewhere, "s1", newer.ingest_id).read_bytes(),
+    )
+    _at(monkeypatch, datetime(2026, 12, 3, tzinfo=UTC))
+
+    ref, created = _stage_group(published, stage, ["a"])
+
+    assert created
+    assert ref.ingest_id not in (old.ingest_id, newer.ingest_id)
+
+
+def test_a_same_day_revert_onto_a_held_ingest_id_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stage = tmp_path / "stage"
+    _at(monkeypatch, datetime(2026, 12, 1, 8, tzinfo=UTC))
+    first, _ = _stage_group(FakeS3(), stage, ["a"])
+    _at(monkeypatch, datetime(2026, 12, 1, 9, tzinfo=UTC))
+    _stage_group(FakeS3(), stage, ["a", "b"])
+    _at(monkeypatch, datetime(2026, 12, 1, 10, tzinfo=UTC))
+
+    with pytest.raises(ObjectExists, match=f"s1.*{first.ingest_id}"):
+        _stage_group(FakeS3(), stage, ["a"])
 
 
 def test_staging_identical_part_content_twice_returns_the_first_ref_and_writes_nothing(
@@ -156,7 +228,7 @@ def test_staging_identical_part_content_twice_returns_the_first_ref_and_writes_n
 ):
     stage = tmp_path / "stage"
 
-    def stage_once() -> IngestRef:
+    def stage_once() -> tuple[IngestRef, bool]:
         return stage_group_part(
             FakeS3(),
             stage,
@@ -172,10 +244,11 @@ def test_staging_identical_part_content_twice_returns_the_first_ref_and_writes_n
             repo=REPO,
         )
 
-    first = stage_once()
+    first, created = stage_once()
     files = sorted(p.relative_to(stage) for p in stage.rglob("*") if p.is_file())
-    second = stage_once()
+    second, created_again = stage_once()
 
+    assert (created, created_again) == (True, False)
     assert second == first
     assert sorted(p.relative_to(stage) for p in stage.rglob("*") if p.is_file()) == files
     assert [p.name for p in (stage / DATASET_BUCKET / "pool" / FAMILY / "s1").iterdir()] == [

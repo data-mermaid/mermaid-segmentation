@@ -13,11 +13,11 @@ import pytest
 import yaml
 from s3_fake import FakeS3
 
-from pool.test_stage import FAMILY, REPO, STORE, labels_table, part_tables
+from pool.test_stage import FAMILY, REPO, STORE, labels_table, part_tables, stage_spec_part
 from segdata_etl import cli
 from segdata_etl.pool.selection import SelectionConfig, resolve_selection
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import SchemaValidationError
+from segdata_spec.errors import PublishRefused, SchemaValidationError
 from segdata_spec.manifest import ImageStore, IngestRef, LabelMapping, Pin, SourceInfo
 from segdata_spec.schema import DatasetTables, count_labels
 from segdata_spec.stage import stage_dataset
@@ -228,6 +228,25 @@ def test_seeding_a_version_that_changes_one_group_adds_only_that_groups_part(rep
     (s2_second,) = set(ingest_dirs(stage, "s2")) - {s2_first}
     pinned = yaml.safe_load((tmp_path / "s.yaml").read_text())["pinned"]
     assert pinned == {"s1": s1_first.name, "s2": s2_second.name}
+
+
+@pytest.mark.parametrize("where", ["staged", "published"])
+def test_seeding_a_family_that_holds_an_ingest_part_is_refused_and_stages_nothing(
+    repo, tmp_path, where
+):
+    stage = tmp_path / "stage"
+    pin = two_group_source(stage)
+    client = FakeS3()
+    elsewhere = tmp_path / "elsewhere"
+    ref = stage_spec_part(stage if where == "staged" else elsewhere, "s9", ["z"])
+    if where == "published":
+        publish_pool(client, elsewhere)
+    files = staged_files(stage)
+
+    with pytest.raises(PublishRefused, match=f"s9/{ref.ingest_id}"):
+        run_seed(client, tmp_path, pin)
+
+    assert staged_files(stage) == files
 
 
 def test_seeding_labels_that_renumber_an_id_refuses_and_stages_nothing(repo, tmp_path):

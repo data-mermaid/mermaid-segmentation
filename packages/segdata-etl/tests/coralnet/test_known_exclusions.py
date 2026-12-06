@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import pyarrow as pa
 import pytest
 
-from segdata_etl.datasets.coralnet import raw
 from segdata_etl.datasets.coralnet.known_exclusions import (
     PACKAGED_KNOWN_EXCLUSIONS,
     KnownExclusion,
@@ -58,24 +56,3 @@ def test_split_separates_listed_from_unlisted_exclusions_per_kind() -> None:
 
     assert expected == {"not_complete": [2]}
     assert unexpected == {"not_complete": [3], "labelset_missing": [4]}
-
-
-def _images(*groups: str) -> pa.Table:
-    return pa.table({"group": list(groups)})
-
-
-def test_a_dropped_parent_source_that_is_listed_is_returned() -> None:
-    known = {2: KnownExclusion(2, "deleted", "HTTP 404")}
-
-    dropped = raw.check_parent_sources(_images("s1", "s2", "s2"), {1}, known)
-
-    assert dropped == [2]
-
-
-def test_a_dropped_parent_source_that_is_not_listed_is_refused_with_its_image_count() -> None:
-    with pytest.raises(raw.ParentSourceDropped, match=r"s2 \(2 images\)"):
-        raw.check_parent_sources(_images("s1", "s2", "s2"), {1}, {})
-
-
-def test_a_new_source_is_not_a_parent_drop() -> None:
-    assert raw.check_parent_sources(_images("s1"), {1, 9}, {}) == []

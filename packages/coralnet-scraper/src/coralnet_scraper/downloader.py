@@ -12,6 +12,7 @@ import boto3
 import pandas as pd
 import requests
 from botocore.config import Config as BotoConfig
+from botocore.exceptions import ClientError
 
 from coralnet_scraper import s3_io
 from coralnet_scraper.config import (
@@ -34,12 +35,10 @@ from coralnet_scraper.parsers import (
     parse_source_access,
     parse_total_images_from_source_html,
 )
-from coralnet_scraper.pin import RawPin
 from coralnet_scraper.progress import SourceProgress, Stage
 from coralnet_scraper.session import _PAGE_GET_TIMEOUT, CoralNetSession
 from coralnet_scraper.verify import Verification, orphan_image_keys, verify_source
 from coralnet_scraper.walker import ImageRef, SourceWalker
-from segdata_spec import CORALNET_RAW_DATASET
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +75,6 @@ class CoralNetDownloader:
         export_workers: int | None = None,
         requests_per_second: float | None = None,
         s3: Any | None = None,
-        pin: RawPin | None = None,
         skip: Mapping[int, frozenset[int]] | None = None,
         skip_reason: str = "",
     ) -> None:
@@ -92,8 +90,6 @@ class CoralNetDownloader:
             requests_per_second: Rate limit shared by every CoralNet session; ``None`` reads
                 the environment, where unset means no limit.
             s3: S3 client every component writes with; ``None`` builds the boto3 client.
-            pin: A published ``coralnet-raw`` version whose images count as present and are
-                not downloaded; ``None`` uses the scrape prefix alone.
             skip: Image ids per source id, named as unfetchable from CoralNet. They are not
                 downloaded, and a source passes verification without their objects; its marker
                 records them with ``skip_reason``.
@@ -127,7 +123,7 @@ class CoralNetDownloader:
             if s3 is not None
             else boto3.client("s3", config=BotoConfig(max_pool_connections=self.max_workers + 4))
         )
-        self.pin = pin
+        self._pool_cache: dict[int, frozenset[int]] = {}
         self.skip: Mapping[int, frozenset[int]] = dict(skip or {})
         self.skip_reason = skip_reason
         self.exporter = AnnotationExporter(self.auth, self.s3, export_workers=self.export_workers)
@@ -231,9 +227,24 @@ class CoralNetDownloader:
         _upload_csv(self.s3, bucket_name, key, labelset_df)
         logger.info("Labelset saved s3://%s/%s", bucket_name, key)
 
-    def _pinned_ids(self, source_id: int) -> frozenset[int]:
-        """Return the image ids the pin holds for the source; empty without a pin."""
-        return self.pin.ids_for(source_id) if self.pin is not None else frozenset()
+    def _pooled_ids(self, source_id: int) -> frozenset[int]:
+        """Return the image ids the dataset pool holds for the source, listed once per run.
+
+        Raises:
+            botocore.exceptions.ClientError: If the pool listing fails; nothing is cached.
+        """
+        if source_id not in self._pool_cache:
+            self._pool_cache[source_id] = s3_io.pooled_image_ids(self.s3, source_id)
+        return self._pool_cache[source_id]
+
+    def _pool_listing_failure(self, source_id: int) -> Failure | None:
+        """List the source's pool images ahead of any work; return the failure when that fails."""
+        try:
+            self._pooled_ids(source_id)
+        except ClientError:
+            logger.exception("Source %s: could not list the dataset pool", source_id)
+            return Failure(FailureCode.POOL_LISTING_FAILED)
+        return None
 
     def _skipped_ids(self, source_id: int) -> frozenset[int]:
         """Return the image ids named as unfetchable for the source; empty when none."""
@@ -242,17 +253,7 @@ class CoralNetDownloader:
     def _mark_complete(
         self, source_id: int, bucket_name: str, s3_prefix: str, verification: Verification
     ) -> None:
-        """Write the source's ``_complete.json``, then delete its ``_partial/``.
-
-        The marker carries a ``parent`` pin when an image is present only in the pinned version.
-        """
-        parent = None
-        if self.pin is not None and verification.stats.get("pinned_images", 0) > 0:
-            parent = s3_io.MarkerParent(
-                dataset=CORALNET_RAW_DATASET,
-                version=self.pin.version,
-                manifest_sha256=self.pin.manifest_sha256,
-            )
+        """Write the source's ``_complete.json``, then delete its ``_partial/``."""
         stats = dict(verification.stats)
         marker = s3_io.CompleteMarker(
             source_id=source_id,
@@ -261,7 +262,6 @@ class CoralNetDownloader:
             total_images=stats.pop(s3_io.MARKER_TOTAL_IMAGES_KEY),
             stats=stats,
             warnings=verification.warnings,
-            parent=parent,
             skipped_image_ids=list(verification.skipped),
             skip_reason=self.skip_reason if verification.skipped else "",
         )
@@ -353,13 +353,15 @@ class CoralNetDownloader:
         if isinstance(overview, DownloadResult):
             return overview
         _, total_images = overview
+        if (failure := self._pool_listing_failure(source_id)) is not None:
+            return DownloadResult(False, errors=[failure])
         verification = verify_source(
             self.s3,
             bucket_name,
             s3_prefix,
             source_id,
             expected_total=total_images,
-            pinned=self._pinned_ids(source_id),
+            pooled=self._pooled_ids(source_id),
             skipped=self._skipped_ids(source_id),
         )
         if not verification.ok:
@@ -395,8 +397,9 @@ class CoralNetDownloader:
         Returns:
             The outcome, with failures in ``errors`` and per-kind image counts in
             ``image_failures``. A login failure or a failed overview (``overview_forbidden``,
-            ``source_inaccessible``, ``overview_fetch_failed``, ``overview_total_missing``)
-            ends the download before any stage. A failed walk or annotations export ends the download, as does
+            ``source_inaccessible``, ``overview_fetch_failed``, ``overview_total_missing``) or
+            a failed dataset-pool listing (``pool_listing_failed``) ends the download before any
+            stage. A failed walk or annotations export ends the download, as does
             a walk whose image count differs from the overview's
             (``walk_count_mismatch:<found>!=<total>``; the next run walks again). A failed
             verification adds ``verification_failed`` and discards ``_partial/``.
@@ -409,6 +412,8 @@ class CoralNetDownloader:
         if isinstance(overview, DownloadResult):
             return overview
         overview_html, total_images = overview
+        if (failure := self._pool_listing_failure(sid)) is not None:
+            return DownloadResult(False, errors=[failure])
         return self._download_stages(
             sid,
             bucket_name,
@@ -546,7 +551,7 @@ class CoralNetDownloader:
                 sid,
                 bucket_name,
                 s3_prefix,
-                pinned=self._pinned_ids(sid),
+                pooled=self._pooled_ids(sid),
                 skipped=self._skipped_ids(sid),
             )
             errs += image_failures.failures()
@@ -582,7 +587,7 @@ class CoralNetDownloader:
             s3_prefix,
             source_id,
             expected_total=total_images,
-            pinned=self._pinned_ids(source_id),
+            pooled=self._pooled_ids(source_id),
             skipped=self._skipped_ids(source_id),
         )
         if (
@@ -596,7 +601,7 @@ class CoralNetDownloader:
                 s3_prefix,
                 source_id,
                 expected_total=total_images,
-                pinned=self._pinned_ids(source_id),
+                pooled=self._pooled_ids(source_id),
                 skipped=self._skipped_ids(source_id),
             )
         if not verification.ok:

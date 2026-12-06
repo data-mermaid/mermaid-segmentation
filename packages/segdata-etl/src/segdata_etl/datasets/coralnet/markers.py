@@ -1,13 +1,8 @@
-"""What CoralNet ``_complete.json`` markers record beyond completion: parent pins and skipped images.
-
-A pinned source is complete given a published ``coralnet-raw`` version: some of its images live
-only in that version, not in the scrape bucket. The marker's ``parent`` entry names that version
-and carries string ``dataset``, ``version`` and ``manifest_sha256`` fields; any other ``parent``
-value, ``null`` included, is a malformed marker.
+"""What CoralNet ``_complete.json`` markers record beyond completion: skipped images and the time.
 
 A source with skipped images is complete without them: CoralNet could not serve them, and the
 marker's ``skipped_image_ids`` lists their ids as non-negative integers; any other value is a
-malformed marker.
+malformed marker. A ``completed_at`` that is present must be a string.
 """
 
 from __future__ import annotations
@@ -21,13 +16,12 @@ import pandas as pd
 from botocore.exceptions import ClientError
 
 from coralnet_scraper.s3_io import (
-    MARKER_PARENT_FIELDS,
-    MARKER_PARENT_KEY,
     MARKER_SKIPPED_IDS_KEY,
-    MarkerParent,
     object_key_complete_marker,
     read_json_s3,
 )
+
+_COMPLETED_AT_KEY = "completed_at"
 
 
 @dataclass(frozen=True)
@@ -35,19 +29,14 @@ class MarkerInfo:
     """What one source's marker records.
 
     Attributes:
-        parent: The ``parent`` pin, or ``None`` when the marker has no ``parent`` key.
         skipped_image_ids: The image ids (as strings, like the build's ``image_id``) the
             scraper skipped as unfetchable; empty when the marker lists none.
+        completed_at: When the scraper completed the source, as the marker writes it; None when
+            the marker has no ``completed_at``.
     """
 
-    parent: MarkerParent | None
     skipped_image_ids: frozenset[str]
-
-
-def _is_valid_parent(value: object) -> bool:
-    return isinstance(value, dict) and all(
-        isinstance(value.get(f), str) for f in MARKER_PARENT_FIELDS
-    )
+    completed_at: str | None
 
 
 def _is_valid_skip_list(value: object) -> bool:
@@ -57,13 +46,12 @@ def _is_valid_skip_list(value: object) -> bool:
 
 
 def _marker_of(client: Any, bucket: str, prefix: str, source_id: int) -> MarkerInfo | None:
-    """The source marker's parent pin and skipped images; ``None`` when there is no marker.
+    """The source marker's skipped images and completion time; ``None`` when there is no marker.
 
     Raises:
         RuntimeError: The marker is unreadable (an S3 error other than not-found, malformed
-            JSON, or a JSON document that is not an object), its ``parent`` is not an object
-            with string ``dataset``, ``version`` and ``manifest_sha256``, or its
-            ``skipped_image_ids`` is not a list of non-negative integers.
+            JSON, or a JSON document that is not an object), its ``skipped_image_ids`` is not a
+            list of non-negative integers, or its ``completed_at`` is present and not a string.
     """
     key = object_key_complete_marker(prefix, source_id)
     try:
@@ -74,20 +62,19 @@ def _marker_of(client: Any, bucket: str, prefix: str, source_id: int) -> MarkerI
         return None
     if not isinstance(document, dict):
         raise RuntimeError(f"source {source_id}: s3://{bucket}/{key} is not a JSON object")
-    parent = None
-    if MARKER_PARENT_KEY in document:
-        value = document[MARKER_PARENT_KEY]
-        if not _is_valid_parent(value):
-            raise RuntimeError(
-                f"source {source_id}: s3://{bucket}/{key} has a malformed parent: {value!r}"
-            )
-        parent = MarkerParent(**{f: value[f] for f in MARKER_PARENT_FIELDS})
     skipped = document.get(MARKER_SKIPPED_IDS_KEY, [])
     if not _is_valid_skip_list(skipped):
         raise RuntimeError(
             f"source {source_id}: s3://{bucket}/{key} has malformed skipped_image_ids: {skipped!r}"
         )
-    return MarkerInfo(parent=parent, skipped_image_ids=frozenset(str(i) for i in skipped))
+    completed_at = document.get(_COMPLETED_AT_KEY)
+    if _COMPLETED_AT_KEY in document and not isinstance(completed_at, str):
+        raise RuntimeError(
+            f"source {source_id}: s3://{bucket}/{key} has malformed completed_at: {completed_at!r}"
+        )
+    return MarkerInfo(
+        skipped_image_ids=frozenset(str(i) for i in skipped), completed_at=completed_at
+    )
 
 
 def read_markers(
@@ -104,11 +91,6 @@ def read_markers(
     with ThreadPoolExecutor(max_workers=workers) as pool:
         infos = list(pool.map(lambda sid: _marker_of(client, bucket, prefix, sid), ids))
     return {sid: info for sid, info in zip(ids, infos, strict=True) if info is not None}
-
-
-def pinned_of(markers: dict[int, MarkerInfo]) -> dict[int, MarkerParent]:
-    """The ``parent`` pin of each source whose marker has one."""
-    return {sid: m.parent for sid, m in markers.items() if m.parent is not None}
 
 
 def skipped_of(markers: dict[int, MarkerInfo]) -> dict[int, frozenset[str]]:

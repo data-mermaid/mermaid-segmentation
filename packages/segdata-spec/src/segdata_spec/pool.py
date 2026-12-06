@@ -126,15 +126,17 @@ def _refuse_repeated_ids(registry: pa.Table, which: str) -> None:
         )
 
 
-def check_registry_superset(prev: pa.Table, new: pa.Table) -> None:
+def check_registry_superset(prev: pa.Table, new: pa.Table, *, external_ids: bool = False) -> None:
     """Refuse a label registry ``new`` that does not extend ``prev``.
 
     Every ``prev`` id keeps its row, apart from ``name``, and every id ``new`` adds is above
-    the largest ``prev`` id.
+    the largest ``prev`` id. With ``external_ids``, for a family whose ids an outside source
+    assigns, an added id may be any id ``prev`` does not use.
 
     Raises:
         SchemaValidationError: Either registry repeats a ``label_id``, a ``prev`` id is missing
-            from ``new`` or its row changed, or an added id is not above the largest ``prev`` id.
+            from ``new`` or its row changed, or, without ``external_ids``, an added id is not
+            above the largest ``prev`` id.
     """
     _refuse_repeated_ids(prev, "earlier")
     _refuse_repeated_ids(new, "newer")
@@ -149,6 +151,8 @@ def check_registry_superset(prev: pa.Table, new: pa.Table) -> None:
         raise SchemaValidationError(
             f"label registry: label_ids {changed[:MAX_LISTED_IDS]} changed more than their name"
         )
+    if external_ids:
+        return
     top = max(old_rows, default=0)
     low = sorted(i for i in new_rows.keys() - old_rows.keys() if i <= top)
     if low:

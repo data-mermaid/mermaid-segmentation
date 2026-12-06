@@ -34,6 +34,7 @@ class FailureCode(StrEnum):
     ANNOTATIONS_NAME_NOT_IN_LIST = "annotations_name_not_in_list"
     IMAGE_OBJECTS_MISSING = "image_objects_missing"
     SKIP_NOT_LISTED = "skip_not_listed"
+    POOL_LISTING_FAILED = "pool_listing_failed"
 
     @property
     def is_outage(self) -> bool:

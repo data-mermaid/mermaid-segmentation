@@ -113,3 +113,15 @@ def test_run_report_and_source_listing_keys():
         "pfx/_runs/20261130T010203Z-ab12cd34.json"
     )
     assert s3_io.discovered_source_ids_key("pfx") == "pfx/_meta/discovered_source_ids.json"
+
+
+def test_pooled_image_ids_reads_one_source_and_drops_suffix_and_extension(fake_s3):
+    for key in (
+        "images/coralnet/s7/11.jpg",
+        "images/coralnet/s7/12~0a1b2c3d.png",
+        "images/coralnet/s70/99.jpg",
+    ):
+        fake_s3.put("mermaid-ic-datasets", key, b"x")
+    fake_s3.put("b", "images/coralnet/s7/13.jpg", b"x")
+
+    assert s3_io.pooled_image_ids(fake_s3, 7) == {11, 12}

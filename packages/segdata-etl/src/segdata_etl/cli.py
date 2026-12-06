@@ -6,8 +6,9 @@
 that ``ingest`` published. ``taxonomy`` stages the MERMAID benthic taxonomy. ``promote`` publishes
 what ``build``, ``curate`` and ``taxonomy`` staged, and with ``--pool`` a family's staged pool parts.
 ``pool seed`` splits a dataset version into per-group pool parts and a label registry, ``pool
-verify-republish`` compares an old version's tables with its republished version, and ``version
-build`` stages a version resolved from pool parts by a committed selection.
+ingest coralnet`` stages a part for each changed CoralNet source, ``pool verify-republish``
+compares an old version's tables with its republished version, and ``version build`` stages a
+version resolved from pool parts by a committed selection.
 """
 
 from __future__ import annotations
@@ -265,6 +266,21 @@ def _add_pool_subcommands(top: Any) -> None:
     )
     pool_verify.add_arguments(verify)
     verify.set_defaults(run=pool_verify.run)
+    ingest = pool_sub.add_parser("ingest", help="Stage pool parts from a scraped source")
+    ingest_sub = ingest.add_subparsers(dest="ingest_source", required=True)
+    coralnet = ingest_sub.add_parser(
+        "coralnet",
+        help="Stage a part for each CoralNet source of a build run that changed, and the labels",
+    )
+    coralnet_commands.add_ingest_arguments(coralnet)
+    coralnet.set_defaults(run=_run_coralnet_ingest)
+
+
+def _run_coralnet_ingest(args: argparse.Namespace, client: Any) -> int:
+    """Run ``ingest.run_ingest``, importing the CoralNet ingest on first call."""
+    from .datasets.coralnet import ingest
+
+    return ingest.run_ingest(args, client=client)
 
 
 def _add_version_subcommands(top: Any) -> None:

@@ -102,7 +102,7 @@ def test_built_version_drops_are_the_sum_of_its_parts_drops(repo, tmp_path):  # 
             etl_command="test",
             dropped=dropped,
             repo=REPO,
-        )
+        )[0]
         for group, image_id, dropped in (("s1", "a", {"a": 1}), ("s2", "b", {"a": 2, "b": 3}))
     ]
     registry, _ = stage_registry(

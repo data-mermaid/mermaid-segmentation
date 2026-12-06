@@ -2,7 +2,10 @@
 
 Each group's images and points go to one part, rows verbatim and in version order. The labels go
 to the family's label registry, with the version's pin, dropped counts and label mapping. A part
-or registry whose content is already staged or published is reused. No image is copied.
+equal to its group's newest part, staged or published, reuses it, so seeding versions oldest
+first adds a part only for a group that changed; a registry whose content is already staged or
+published is reused. A family that holds any part an ingest made, staged or published, is not
+seeded. No image is copied.
 """
 
 from __future__ import annotations
@@ -24,9 +27,9 @@ from segdata_etl.common.cli_flags import pin_flags
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR, ETL_PACKAGE
 from segdata_etl.pool.build import fetch_pool_objects
 from segdata_etl.pool.selection import SelectionConfig, SelectionSource, dump_selection
-from segdata_etl.pool.stage import latest_registry, stage_group_part, stage_registry
+from segdata_etl.pool.stage import _published, latest_registry, stage_group_part, stage_registry
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import ManifestNotFound, SchemaValidationError
+from segdata_spec.errors import ManifestNotFound, PublishRefused, SchemaValidationError
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import (
     INGEST_NAME,
@@ -39,7 +42,7 @@ from segdata_spec.layout import (
     pool_prefix,
 )
 from segdata_spec.manifest import IngestRef, Manifest, Pin, SourceInfo, manifest_sha256
-from segdata_spec.pool import SeedInfo, check_registry_superset, read_registry
+from segdata_spec.pool import IngestPart, SeedInfo, check_registry_superset, read_registry
 from segdata_spec.schema import IMAGES_TABLE, LABELS_TABLE, MAX_LISTED_IDS, POINTS_TABLE
 from segdata_spec.stage import read_version_tables
 from segdata_spec.sync import sync_tables
@@ -189,6 +192,31 @@ def _previous_labels(client: Any, stage_dir: Path, cache_dir: Path, family: str)
     return _read_parquet(blobs[LABELS_TABLE])
 
 
+def _refuse_ingested_family(client: Any, stage_dir: Path, family: str) -> None:
+    """Refuse to seed a family that holds a part whose source is not a seed, staged or published.
+
+    Raises:
+        PublishRefused: A staged or published part of ``family`` was not made by a seed.
+    """
+    root = cache_path(stage_dir, DATASET_BUCKET, pool_prefix(family))
+    staged = [
+        IngestPart.model_validate_json(path.read_bytes())
+        for path in sorted(root.glob(f"*/*/{INGEST_NAME}"))
+        if path.parent.parent.name != LABELS_DIR
+    ]
+    published, _ = _published(client, DATASET_BUCKET, family)
+    ingested = sorted(
+        f"{part.group}/{part.ingest_id}"
+        for part in [*staged, *(part for part, _ in published)]
+        if part.source.type != SEED_SOURCE_TYPE
+    )
+    if ingested:
+        raise PublishRefused(
+            f"pool {family} already holds ingest parts {ingested[:MAX_LISTED_IDS]}; "
+            "a seed would hide them"
+        )
+
+
 def _seed_source(pin: Pin) -> SourceInfo:
     uri = f"s3://{DATASET_BUCKET}/{dataset_prefix(pin.name, pin.version)}"
     return SourceInfo(type=SEED_SOURCE_TYPE, uri=uri, revision=pin.manifest_sha256)
@@ -255,7 +283,7 @@ def _stage_seed(
             etl_package=ETL_PACKAGE,
             etl_command=command,
             repo=repo,
-        )
+        )[0]
         for group, tables in sorted(parts.items())
     ]
     labels_ingest, _ = stage_registry(
@@ -286,7 +314,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed; nothing is staged.
+        PublishRefused: The git tree is dirty or unpushed, or the family holds a staged or
+            published part that an ingest made; nothing is staged.
         ValueError: The family or a group is not a lowercase key segment; nothing is staged.
         SchemaValidationError: A point names an image outside the version, or the labels do not
             extend the family's newest registry; nothing is staged.
@@ -321,6 +350,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     previous = _previous_labels(client, args.stage_dir, args.cache_dir, family)
     if previous is not None:
         check_registry_superset(previous, labels)
+    _refuse_ingested_family(client, args.stage_dir, family)
     refs, labels_ingest = _stage_seed(client, args, manifest, family, parts, labels, pin)
     if args.selection_out is not None:
         config = _selection_config(manifest, family, refs, labels_ingest)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -200,11 +201,14 @@ def copy_plan(
 def write_copies(stage_dir: Path, prefix: str, plan: Sequence[Mapping[str, Any]]) -> None:
     """Write ``copies.jsonl`` under the staged folder ``prefix``, one sorted-key JSON object per line.
 
-    ``prefix`` is a dataset version's prefix, or a feature set's under it.
+    ``prefix`` is a dataset version's prefix, a feature set's under it, or a pool part's. The file
+    is written through a temporary file, so a reader never sees a partial plan.
     """
     path = cache_path(stage_dir, DATASET_BUCKET, prefix + COPIES_NAME)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(entry, sort_keys=True) + "\n" for entry in plan))
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(json.dumps(entry, sort_keys=True) + "\n" for entry in plan))
+    os.replace(tmp, path)
 
 
 @dataclass(frozen=True)

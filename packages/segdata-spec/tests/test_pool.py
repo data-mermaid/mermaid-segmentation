@@ -227,6 +227,23 @@ def test_check_registry_superset_refuses_bad_ids(prev, new, match):
         check_registry_superset(prev, new)
 
 
+def test_external_ids_admit_an_added_id_between_earlier_ids():
+    prev = _registry([(5, "x", None), (9, "z", None)])
+
+    check_registry_superset(
+        prev, _registry([(5, "x", None), (7, "w", None), (9, "z", None)]), external_ids=True
+    )
+
+
+def test_external_ids_still_refuse_a_dropped_earlier_id():
+    prev = _registry([(5, "x", None), (9, "z", None)])
+
+    with pytest.raises(SchemaValidationError, match=r"label_ids \[9\] are missing"):
+        check_registry_superset(
+            prev, _registry([(5, "x", None), (7, "w", None)]), external_ids=True
+        )
+
+
 def test_resolve_tables_sorts_rows_stably_whatever_the_part_order():
     first, second = _two_parts()
 

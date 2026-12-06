@@ -18,6 +18,7 @@ from types import MappingProxyType
 import pandas as pd
 
 from coralnet_scraper.config import validate_workers
+from coralnet_scraper.s3_io import pooled_image_ids
 from segdata_spec.s3 import exists
 
 from ...common.jpeg_header import STATUSES_WITH_DIMENSIONS
@@ -32,7 +33,7 @@ from .config import (
 from .images import build_images
 from .io import compute_version_tag, upload_to_s3, write_parquet_deterministic
 from .known_exclusions import REJECTED, KnownExclusion, load_known_exclusions, split_exclusions
-from .markers import pinned_of, read_markers, skipped_mask, skipped_of
+from .markers import read_markers, skipped_mask, skipped_of
 from .schemas import (
     ANNOTATIONS_PRIMARY_KEY,
     ANNOTATIONS_SCHEMA,
@@ -190,18 +191,29 @@ def _step_build_annotations(run: _Run, source_ids: list[int] | None) -> int:
     return 1 if unlisted else 0
 
 
+def _pooled_mask(images_df: pd.DataFrame, pooled: Mapping[int, frozenset[int]]) -> pd.Series:
+    """Whether each row's ``image_id`` is among the pooled ids of its ``source_id``."""
+    return pd.Series(
+        [
+            int(iid) in pooled.get(int(sid), frozenset())
+            for sid, iid in zip(images_df["source_id"], images_df["image_id"], strict=True)
+        ],
+        index=images_df.index,
+        dtype=bool,
+    )
+
+
 def _log_header_statuses(
     images_df: pd.DataFrame,
-    pinned_sources: frozenset[int],
+    pooled: Mapping[int, frozenset[int]],
     skipped: Mapping[int, frozenset[str]] = MappingProxyType({}),
 ) -> bool:
     """Log the image count per ``header_status``; return whether every image is accounted for.
 
-    An image is accounted for when it has dimensions, is ``not_found`` in a pinned source, whose
-    images may live only in the pinned parent version, or is ``not_found`` and listed as skipped
-    in its source's marker (CoralNet could not serve it). The last two are logged as their own
-    counts; ``build coralnet raw`` checks the pinned ones against the parent pin, this step does
-    not.
+    An image is accounted for when it has dimensions, is ``not_found`` in the scrape bucket but
+    present in the dataset pool (``pooled`` maps a source id to its pooled image ids), or is
+    ``not_found`` and listed as skipped in its source's marker (CoralNet could not serve it).
+    The last two are logged as their own counts.
     """
     counts = images_df["header_status"].astype(str).value_counts().sort_index()
     for status, count in counts.items():
@@ -209,25 +221,22 @@ def _log_header_statuses(
     status = images_df["header_status"].astype(str)
     no_dimensions = ~status.isin(STATUSES_WITH_DIMENSIONS)
     not_found = status == "not_found"
-    pinned = not_found & images_df["source_id"].isin(pinned_sources)
+    in_pool = not_found & _pooled_mask(images_df, pooled)
     skip = not_found & skipped_mask(images_df, skipped)
-    if pinned.any():
-        logger.info(
-            "not_found in pinned sources: %d (checked against the parent by the raw build)",
-            int(pinned.sum()),
-        )
-    if (skip & ~pinned).any():
-        logger.info("not_found and skipped by the scraper: %d", int((skip & ~pinned).sum()))
-    return not (no_dimensions & ~pinned & ~skip).any()
+    if in_pool.any():
+        logger.info("not_found in the scrape bucket but pooled: %d", int(in_pool.sum()))
+    if (skip & ~in_pool).any():
+        logger.info("not_found and skipped by the scraper: %d", int((skip & ~in_pool).sum()))
+    return not (no_dimensions & ~in_pool & ~skip).any()
 
 
 def _step_build_images(run: _Run, annotations_path: Path) -> int:
     """Write the images parquet; return 1 when any image has no dimensions, else 0.
 
-    Those images have statuses such as ``not_found`` or ``corrupt``. A ``not_found`` image in a
-    pinned source, or one its source's marker lists as skipped (see ``read_markers``), is
-    expected and does not count; ``build coralnet raw`` checks the pinned images against the
-    parent pin, not this step.
+    Those images have statuses such as ``not_found`` or ``corrupt``. A ``not_found`` image that
+    is in the dataset pool, or that its source's marker lists as skipped (see ``read_markers``),
+    is expected and does not count. The pool is listed only for sources with a ``not_found``
+    image.
 
     Raises:
         RuntimeError: A source's completion marker is unreadable.
@@ -240,14 +249,22 @@ def _step_build_images(run: _Run, annotations_path: Path) -> int:
     write_parquet_deterministic(images_df, out_path, IMAGES_SCHEMA, IMAGES_PRIMARY_KEY)
     logger.info("Wrote images parquet: %s (%d rows)", out_path, len(images_df))
     _maybe_upload(run, out_path)
+    client = make_s3_client(workers=run.workers)
     markers = read_markers(
-        make_s3_client(workers=run.workers),
+        client,
         run.bucket,
         run.prefix,
         sorted(int(sid) for sid in images_df["source_id"].unique()),
         workers=run.workers,
     )
-    accounted = _log_header_statuses(images_df, frozenset(pinned_of(markers)), skipped_of(markers))
+    missing_sources = sorted(
+        int(sid)
+        for sid in images_df.loc[
+            images_df["header_status"].astype(str) == "not_found", "source_id"
+        ].unique()
+    )
+    pooled = {sid: pooled_image_ids(client, sid) for sid in missing_sources}
+    accounted = _log_header_statuses(images_df, pooled, skipped_of(markers))
     return 0 if accounted else 1
 
 

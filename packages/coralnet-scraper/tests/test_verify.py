@@ -50,7 +50,7 @@ def test_a_complete_source_passes_with_its_counts(fake_s3):
         "annotation_rows": 3,
         "annotated_images": 2,
         "image_objects": 3,
-        "pinned_images": 0,
+        "pooled_images": 0,
         "skipped_images": 0,
     }
 
@@ -162,43 +162,43 @@ def test_warnings_are_recorded_without_blocking(fake_s3, store_kwargs, extra_obj
     assert v.warnings == [warning]
 
 
-def _verify_pinned(fake_s3, pinned: set[int], expected_total: int = 2):
+def _verify_pooled(fake_s3, pooled: set[int], expected_total: int = 2):
     return verify_source(
-        fake_s3, "b", "p", 1, expected_total=expected_total, pinned=frozenset(pinned)
+        fake_s3, "b", "p", 1, expected_total=expected_total, pooled=frozenset(pooled)
     )
 
 
-def test_a_listed_image_with_no_object_passes_when_pinned(fake_s3):
+def test_a_listed_image_with_no_object_passes_when_pooled(fake_s3):
     _store(fake_s3, rows=_LIST_ROWS[:2], images=(11,))
 
-    v = _verify_pinned(fake_s3, {12})
+    v = _verify_pooled(fake_s3, {12})
 
     assert v.ok is True
-    assert v.stats["pinned_images"] == 1
+    assert v.stats["pooled_images"] == 1
 
 
-def test_a_zero_byte_object_fails_even_when_pinned(fake_s3):
+def test_a_zero_byte_object_fails_even_when_pooled(fake_s3):
     _store(fake_s3, rows=_LIST_ROWS[:2], images=(11,))
     fake_s3.put("b", "p/s1/images/12.jpg", b"")
 
-    v = _verify_pinned(fake_s3, {12})
+    v = _verify_pooled(fake_s3, {12})
 
     assert v.failures == [Failure(FailureCode.IMAGE_OBJECTS_MISSING, "1")]
-    assert v.stats["pinned_images"] == 0
+    assert v.stats["pooled_images"] == 0
 
 
-def test_an_unlisted_pinned_id_is_neither_an_orphan_nor_counted(fake_s3):
+def test_an_unlisted_pooled_id_is_neither_an_orphan_nor_counted(fake_s3):
     _store(fake_s3, rows=_LIST_ROWS[:2], images=(11, 12))
 
-    v = _verify_pinned(fake_s3, {99})
+    v = _verify_pooled(fake_s3, {99})
 
     assert (v.failures, v.warnings) == ([], [])
-    assert v.stats["pinned_images"] == 0
+    assert v.stats["pooled_images"] == 0
 
 
-def _verify_skipped(fake_s3, skipped: set[int], pinned: frozenset[int] = frozenset()):
+def _verify_skipped(fake_s3, skipped: set[int], pooled: frozenset[int] = frozenset()):
     return verify_source(
-        fake_s3, "b", "p", 1, expected_total=2, pinned=pinned, skipped=frozenset(skipped)
+        fake_s3, "b", "p", 1, expected_total=2, pooled=pooled, skipped=frozenset(skipped)
     )
 
 
@@ -239,10 +239,10 @@ def test_a_skipped_id_the_image_list_lacks_fails_the_source(fake_s3):
     assert v.failures == [Failure(FailureCode.SKIP_NOT_LISTED, "1")]
 
 
-def test_a_pinned_image_is_counted_as_pinned_not_skipped(fake_s3):
+def test_a_pooled_image_is_counted_as_pooled_not_skipped(fake_s3):
     _store(fake_s3, rows=_LIST_ROWS[:2], images=(11,))
 
-    v = _verify_skipped(fake_s3, {12}, pinned=frozenset({12}))
+    v = _verify_skipped(fake_s3, {12}, pooled=frozenset({12}))
 
     assert v.ok is True
-    assert (v.stats["pinned_images"], v.skipped) == (1, [])
+    assert (v.stats["pooled_images"], v.skipped) == (1, [])
