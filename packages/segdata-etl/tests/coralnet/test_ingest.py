@@ -529,6 +529,68 @@ def test_a_pool_only_image_is_reused_with_the_pool_rows_size_and_no_probe(
     assert "no_dimensions" not in {k for k, v in part.dropped.items() if v}
 
 
+@pytest.mark.parametrize("status", ["not_found", "s3_error", "worker_exception"])
+def test_an_unscanned_image_the_pool_holds_keeps_the_pool_rows_size(
+    source: RecordingS3, tmp_path: Path, status: str
+) -> None:
+    pool = _source(source, tmp_path / "first", 1).images
+    build = _fixture_build()
+    failed = build.images["image_id"] == "10"
+    build.images.loc[failed, ["header_status", "width", "height"]] = [status, None, None]
+
+    part = _source(source, tmp_path / "second", 1, build=build, pool=pool)
+
+    assert part.images.to_pylist() == pool.to_pylist()
+    assert part.dropped["no_dimensions"] == 0
+
+
+def _mark_failed(build: ingest.BuildTables, image_id: str, status: str) -> ingest.BuildTables:
+    failed = build.images["image_id"] == image_id
+    build.images.loc[failed, ["header_status", "width", "height"]] = [status, None, None]
+    return build
+
+
+def test_a_replaced_unscanned_image_the_pool_holds_takes_the_size_of_its_new_bytes(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    pool = _source(source, tmp_path / "first", 1).images
+    replaced = _make_jpeg_bytes(800, 600)
+    source.put(SRC, _key(1, "10"), replaced)
+    build = _mark_failed(_fixture_build(), "10", "s3_error")
+
+    part = _source(source, tmp_path / "second", 1, build=build, pool=pool)
+
+    row = part.images.to_pylist()[0]
+    assert (row["key"], row["width"], row["height"]) == (f"s1/10~{_crc8(replaced)}.jpg", 800, 600)
+
+
+def test_a_replaced_unscanned_image_with_an_unreadable_header_is_dropped_as_no_dimensions(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    pool = _source(source, tmp_path / "first", 1).images
+    source.put(SRC, _key(1, "10"), NO_SOF_JPEG)
+    build = _mark_failed(_fixture_build(), "10", "s3_error")
+
+    part = _source(source, tmp_path / "second", 1, build=build, pool=pool)
+
+    assert part.images.num_rows == 0
+    assert part.dropped["no_dimensions"] == 1
+
+
+def test_a_corrupt_image_the_pool_holds_is_dropped_as_no_dimensions(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    pool = _source(source, tmp_path / "first", 1).images
+    build = _fixture_build()
+    corrupt = build.images["image_id"] == "10"
+    build.images.loc[corrupt, ["header_status", "width", "height"]] = ["corrupt", None, None]
+
+    part = _source(source, tmp_path / "second", 1, build=build, pool=pool)
+
+    assert part.images.num_rows == 0
+    assert part.dropped["no_dimensions"] == 1
+
+
 def test_a_changed_etag_over_the_same_bytes_keeps_the_key_and_updates_the_fingerprint(
     source: RecordingS3, tmp_path: Path
 ) -> None:
@@ -827,6 +889,25 @@ def test_a_source_whose_images_are_all_dropped_stages_no_part_and_exits_one(
     assert _group_dirs(tmp_path, "s2") == []
     assert len(_group_dirs(tmp_path, "s1")) == 1
     assert any("s2" in r.getMessage() for r in caplog.records if r.levelname == "ERROR")
+
+
+def test_a_run_that_stops_on_its_second_source_has_staged_the_registry(
+    staging: RecordingS3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = ingest._stage_source_part
+
+    def stop_on_s2(*args: Any, source_id: int, **kwargs: Any) -> None:
+        if source_id == 2:
+            raise RuntimeError("stopped")
+        real(*args, source_id=source_id, **kwargs)
+
+    monkeypatch.setattr(ingest, "_stage_source_part", stop_on_s2)
+
+    with pytest.raises(RuntimeError, match="stopped"):
+        _ingest(tmp_path)
+
+    assert len(_group_dirs(tmp_path, "s1")) == 1
+    assert len(_group_dirs(tmp_path, "_labels")) == 1
 
 
 def test_the_recorded_command_names_the_stage_dir(staging: RecordingS3, tmp_path: Path) -> None:

@@ -23,7 +23,7 @@ import math
 import os
 import shlex
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,11 +38,13 @@ import pyarrow.parquet as pq
 from coralnet_scraper.config import get_bucket, get_prefix, validate_workers
 from coralnet_scraper.s3_io import images_prefix, object_key_image_list_csv, pooled_image_ids
 from segdata_etl.common.copy_plan import (
+    ImageHeader,
     ImageOutcome,
     ObjectFacts,
     copy_plan,
     needs_full_read,
     read_full,
+    read_image_header,
     write_copies,
 )
 from segdata_etl.common.jpeg_header import STATUSES_WITH_DIMENSIONS
@@ -98,7 +100,12 @@ _CRC_SUFFIX_LENGTH = 8
 _SOURCE_MISSING = "source_missing"
 _SKIPPED = "skipped_by_scraper"
 _NOT_FOUND = "not_found"
+# Header statuses of an image the scan could not read; a pooled one is kept. A corrupt image was
+# read and has no size, so it is not among them.
+_UNSCANNED = (_NOT_FOUND, "s3_error", "worker_exception")
 _UNSUPPORTED = "unsupported_format"
+_NO_DIMENSIONS = "no_dimensions"
+# width and height are set only for an image whose header the probe read.
 _OBJECT_COLUMNS = [
     "image_id",
     "key",
@@ -107,6 +114,8 @@ _OBJECT_COLUMNS = [
     "size",
     "crc64nvme",
     "source_fingerprint",
+    "width",
+    "height",
 ]
 
 
@@ -143,24 +152,20 @@ def labels_table(id2name: dict[str, Any]) -> pa.Table:
 
 def _select_images(
     build: BuildTables,
-    pool_sizes: Mapping[str, tuple[int, int]],
+    pool_ids: Collection[str],
     skipped: Mapping[int, frozenset[str]],
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, int]]:
     """Return the annotated images with dimensions, their annotations and the dropped counts.
 
-    An image the build reads as ``not_found`` that ``pool_sizes`` holds takes its width and height
-    from ``pool_sizes`` and is kept. One that ``pool_sizes`` lacks and its source's marker lists in
-    ``skipped`` is dropped with its points and counted as ``skipped_by_scraper``, not
-    ``no_dimensions``.
+    An image the build reads as ``not_found``, ``s3_error`` or ``worker_exception`` that
+    ``pool_ids`` holds is kept with no width and height: a reused pool row carries its own, and a
+    probe reads them from the new bytes. A ``not_found`` image that ``pool_ids`` lacks and its
+    source's marker lists in ``skipped`` is dropped with its points and counted as
+    ``skipped_by_scraper``, not ``no_dimensions``.
     """
     images, annotations = build.images, build.annotations
     status = images["header_status"].astype(str)
-    pooled = (status == _NOT_FOUND) & images["image_id"].astype(str).isin(list(pool_sizes))
-    if pooled.any():
-        sizes = [pool_sizes[str(i)] for i in images["image_id"][pooled]]
-        images = images.copy()
-        images.loc[pooled, "width"] = [width for width, _ in sizes]
-        images.loc[pooled, "height"] = [height for _, height in sizes]
+    pooled = status.isin(_UNSCANNED) & images["image_id"].astype(str).isin(list(pool_ids))
     has_dims = status.isin(STATUSES_WITH_DIMENSIONS) | pooled
     keys = ["source_id", "image_id"]
     listed = annotations.merge(images[keys], on=keys, how="left", indicator=True)
@@ -170,7 +175,7 @@ def _select_images(
     skip = ~has_dims & (status == _NOT_FOUND) & skipped_mask(images, skipped)
     points = annotations[annotations["image_id"].isin(kept["image_id"]) & with_image]
     dropped = {
-        "no_dimensions": int((~has_dims & ~skip).sum()),
+        _NO_DIMENSIONS: int((~has_dims & ~skip).sum()),
         _SKIPPED: int(skip.sum()),
         "no_annotations": len(with_dims) - len(kept),
         "annotations_without_image": int((~with_image).sum()),
@@ -362,9 +367,15 @@ def _split_known(rows: pd.DataFrame, known: pd.DataFrame) -> tuple[pd.DataFrame,
 
 
 def _object_row(
-    source_id: int, image_id: str, facts: ObjectFacts, media_type: str
+    source_id: int,
+    image_id: str,
+    facts: ObjectFacts,
+    media_type: str,
+    header: ImageHeader | None = None,
 ) -> dict[str, Any]:
     return {
+        "width": None if header is None else header.width,
+        "height": None if header is None else header.height,
         "image_id": image_id,
         "key": _image_key(source_id, image_id, media_type),
         "media_type": media_type,
@@ -393,7 +404,8 @@ def _media_type(
 def _object_facts(client: Any, bucket: str, key: str, head: Mapping[str, Any]) -> ObjectFacts:
     """The values the copy will carry: the HEAD's, or a whole read's for a multipart or CRC-less object.
 
-    The whole read needs no parseable image header; width and height come from the build run.
+    The whole read needs no parseable image header; width and height come from the build run,
+    or from the header ``_probe_one`` reads.
     """
     source_etag = norm_etag(head["ETag"])
     if needs_full_read(head):
@@ -403,18 +415,28 @@ def _object_facts(client: Any, bucket: str, key: str, head: Mapping[str, Any]) -
 
 
 def _probe_one(client: Any, bucket: str, image: Mapping[str, Any]) -> ImageOutcome:
-    """Probe one original; a drop is ``source_missing`` or ``unsupported_format``."""
+    """Probe one original; a drop is ``source_missing``, ``unsupported_format`` or ``no_dimensions``.
+
+    An image with no build width has its header read from the HEAD's object version, for its
+    media type, width and height; an unreadable header is ``no_dimensions``.
+    """
     image_id, key = str(image["image_id"]), str(image["s3_key"])
     head = head_with_checksum(client, bucket, key)
     if head is None:
         return ImageOutcome(image_id, dropped=_SOURCE_MISSING)
-    media_type = _media_type(client, bucket, key, str(image["header_status"]), head)
+    header = None
+    if pd.isna(image["width"]):
+        header = read_image_header(client, bucket, key, head["ETag"], head["ContentLength"])
+        if header is None:
+            return ImageOutcome(image_id, dropped=_NO_DIMENSIONS)
+        media_type: str | None = header.media_type
+    else:
+        media_type = _media_type(client, bucket, key, str(image["header_status"]), head)
     if media_type is None:
         return ImageOutcome(image_id, dropped=_UNSUPPORTED)
     facts = _object_facts(client, bucket, key, head)
-    return ImageOutcome(
-        image_id, row=_object_row(int(image["source_id"]), image_id, facts, media_type)
-    )
+    row = _object_row(int(image["source_id"]), image_id, facts, media_type, header)
+    return ImageOutcome(image_id, row=row)
 
 
 def _kept_frame(outcomes: Sequence[ImageOutcome]) -> pd.DataFrame:
@@ -436,7 +458,8 @@ def _probe_pending(
     The checkpoint, ``done`` plus the rows kept so far, is written after every
     ``_CHECKPOINT_EVERY``-th batch and once after the last batch, never twice for one state.
     """
-    images = pending[["image_id", "source_id", "s3_key", "header_status"]].to_dict("records")
+    columns = ["image_id", "source_id", "s3_key", "header_status", "width"]
+    images = pending[columns].to_dict("records")
     outcomes: list[ImageOutcome] = []
     starts = range(0, len(images), _CHECKPOINT_BATCH)
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -453,7 +476,7 @@ def _probe_pending(
 def _record_drops(outcomes: Sequence[ImageOutcome], dropped: dict[str, int]) -> None:
     """Add the probe's drops to ``dropped`` by reason, logging the image ids of each reason."""
     reasons = Counter(o.dropped for o in outcomes if o.dropped is not None)
-    for reason in (_SOURCE_MISSING, _UNSUPPORTED):
+    for reason in (_SOURCE_MISSING, _UNSUPPORTED, _NO_DIMENSIONS):
         ids = sorted(o.image_id for o in outcomes if o.dropped == reason)
         if ids:
             logger.warning("%d images dropped as %s: %s", len(ids), reason, ids)
@@ -467,13 +490,11 @@ class _PoolIndex:
     Attributes:
         images: The part's images rows, verbatim.
         fingerprints: Each image's source fingerprint with its quotes stripped.
-        sizes: Each image's width and height.
         objects: Each image's key, size and CRC64NVME.
     """
 
     images: pa.Table
     fingerprints: dict[str, str]
-    sizes: dict[str, tuple[int, int]]
     objects: dict[str, tuple[str, int, str | None]]
 
 
@@ -482,11 +503,10 @@ def _pool_index(pool: pa.Table | None) -> _PoolIndex:
     images = IMAGES_SCHEMA.empty_table() if pool is None else pool
     bare = bare_fingerprints(images)
     ids = [str(i) for i in images.column("image_id").to_pylist()]
-    rows = images.select(["key", "size", "crc64nvme", "width", "height"]).to_pylist()
+    rows = images.select(["key", "size", "crc64nvme"]).to_pylist()
     return _PoolIndex(
         images=images,
         fingerprints=dict(zip(ids, bare.column("source_fingerprint").to_pylist(), strict=True)),
-        sizes={i: (r["width"], r["height"]) for i, r in zip(ids, rows, strict=True)},
         objects={i: (r["key"], r["size"], r["crc64nvme"]) for i, r in zip(ids, rows, strict=True)},
     )
 
@@ -495,7 +515,7 @@ def _select_rows(
     client: Any,
     build: BuildTables,
     *,
-    pool_sizes: Mapping[str, tuple[int, int]],
+    pool_ids: Collection[str],
     source_bucket: str,
     prefix: str,
     workers: int,
@@ -507,7 +527,7 @@ def _select_rows(
     The listed rows carry their source fingerprint and name; the unlisted image ids are the kept
     images the scrape listing lacks, and the unlisted sources those with no image_list.
     """
-    kept, points, dropped = _select_images(build, pool_sizes, skipped)
+    kept, points, dropped = _select_images(build, pool_ids, skipped)
     source_ids = sorted(int(sid) for sid in kept["source_id"].unique())
     etags, names, unlisted = _gather_sources(
         client, source_bucket, prefix, source_ids, workers=workers, csv_reader=csv_reader
@@ -589,10 +609,17 @@ def _pooled_keys(
 
 
 def _with_objects(rows: pd.DataFrame, objects: pd.DataFrame) -> pd.DataFrame:
-    """Join each row to its object fields by image id; rows without them are dropped."""
+    """Join each row to its object fields by image id; rows without them are dropped.
+
+    A width and height the probe read replace the row's.
+    """
     keyed = rows.drop(columns=["source_fingerprint"]).assign(_id=rows["image_id"].astype(str))
     found = objects.drop(columns=["image_id"]).assign(_id=objects["image_id"].astype(str))
-    return keyed.merge(found, on="_id", how="inner").drop(columns=["_id"])
+    joined = keyed.merge(found, on="_id", how="inner", suffixes=("", "_read"))
+    for column in ("width", "height"):
+        read = joined.pop(f"{column}_read")
+        joined[column] = read.where(read.notna(), joined[column])
+    return joined.drop(columns=["_id"])
 
 
 def _build_key(build_run: str, kind: str, suffix: str) -> str:
@@ -726,7 +753,7 @@ def _ingest_source(
     rows, absent, points, dropped, unlisted = _select_rows(
         client,
         source_build,
-        pool_sizes=index.sizes,
+        pool_ids=index.fingerprints.keys(),
         source_bucket=source_bucket,
         prefix=prefix,
         workers=workers,
@@ -868,8 +895,9 @@ def _stage_source_part(
 def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
     """Stage a pool part for each source of the build run whose content changed, and the labels.
 
-    A source whose images are all dropped stages no part; its drop counts are logged and the
-    other sources go on.
+    The label registry is staged before any part, so a run that stops partway never leaves parts
+    without their labels. A source whose images are all dropped stages no part; its drop counts
+    are logged and the other sources go on.
 
     Returns:
         0 when every source has a part, 1 when some source's images were all dropped.
@@ -895,6 +923,17 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
     latest = {ref.group: ref for ref in latest_ingests(client, DATASET_BUCKET, FAMILY)}
     checkpoint = checkpoint_path(args.stage_dir, args.build_run, repo.git.sha)
     command, scrape = _command_line(args), f"s3://{source_bucket}/{prefix}/"
+    stage_registry(
+        client,
+        args.stage_dir,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        labels=labels,
+        source=SourceInfo(type=SOURCE_TYPE, uri=scrape, revision=args.build_run),
+        etl_package=ETL_PACKAGE,
+        etl_command=command,
+        repo=repo,
+    )
     emptied = []
     for sid in source_ids:
         part = _ingest_source(
@@ -923,15 +962,4 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
             source=SourceInfo(type=SOURCE_TYPE, uri=scrape, revision=revisions[sid]),
             command=command,
         )
-    stage_registry(
-        client,
-        args.stage_dir,
-        bucket=DATASET_BUCKET,
-        family=FAMILY,
-        labels=labels,
-        source=SourceInfo(type=SOURCE_TYPE, uri=scrape, revision=args.build_run),
-        etl_package=ETL_PACKAGE,
-        etl_command=command,
-        repo=repo,
-    )
     return 1 if emptied else 0
