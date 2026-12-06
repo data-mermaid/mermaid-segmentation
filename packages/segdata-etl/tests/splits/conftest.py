@@ -15,7 +15,7 @@ import pytest
 from s3_fake import FakeS3
 
 from segdata_spec.git import GitState, Publishable
-from segdata_spec.manifest import ImageStore, ParentRef, Pin, SourceInfo
+from segdata_spec.manifest import ImageStore, IngestRef, ParentRef, Pin, Selection, SourceInfo
 from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_dataset, stage_taxonomy
 
@@ -23,6 +23,19 @@ BUCKET = "seg-bucket"
 CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
 STORE = ImageStore(bucket="img-bucket", prefix="images/", owner="segdata")
 SOURCE = SourceInfo(type="test", uri="s3://src/", revision="r1")
+SELECTION = Selection(
+    path="configs/datasets/test.yaml", git_sha="abc", sha256="d" * 64, policy="latest"
+)
+
+
+def pool_fields(ingests: tuple[IngestRef, ...]) -> dict[str, object]:
+    """The ``stage_dataset`` keywords that make a version schema_version 2, resolved from ``ingests``."""
+    return {
+        "pool": "test-pool",
+        "ingests": ingests,
+        "labels_ingest": "20261206-fedcba9",
+        "selection": SELECTION,
+    }
 
 
 def images_table(rows: list[tuple[str, str, str | None, int]]) -> pa.Table:
@@ -104,7 +117,9 @@ class FixtureCache:
         labels: pa.Table | None = None,
         label_counts: pa.Table | None = None,
         parents: tuple[ParentRef, ...] = (),
+        ingests: tuple[IngestRef, ...] = (),
     ) -> Pin:
+        """Stage a version; a non-empty ``ingests`` makes it schema_version 2, otherwise 1."""
         _, sha = stage_dataset(
             self.cache_dir,
             parent_dirs=(self.cache_dir,),
@@ -131,6 +146,7 @@ class FixtureCache:
             etl_command="test",
             source=SOURCE,
             parents=parents,
+            **(pool_fields(ingests) if ingests else {}),
             repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
         )
         return Pin(name=name, version=version, manifest_sha256=sha)
