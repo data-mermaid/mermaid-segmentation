@@ -44,11 +44,45 @@ taxonomy/<name>/<version>/benthic_attributes.parquet
 taxonomy/<name>/<version>/growth_forms.parquet
 features/<store>/<family>/_extractor_spec.json
 features/<store>/<family>/<image_id>[~<suffix>].featurevector
+pool/<family>/<group>/<ingest_id>/{images.parquet, points.parquet, ingest.json}   points.parquet for a points family only
+pool/<family>/_labels/<ingest_id>/{labels.parquet, ingest.json}
 ```
 
 Images and masks are not under these prefixes. Their keys are `image_store.prefix` plus the `key` and `mask_key` columns of `images.parquet`. `layout.image_prefix(dataset)` returns `images/<dataset>/` and raises `ValueError` when `dataset` is not a key segment (see [Names](#feature-sets)). `layout.image_store_segment(prefix)` is its inverse: it returns the segment of an `images/<segment>/` prefix, else `ValueError`.
 
 `images.parquet` also has a nullable `source_name`: the image's name at its source. It is data only and is never part of a key. Publishers must supply the column (nulls allowed); `stage_dataset` refuses a table without it. `sync` and `open_version` accept a version published without the column; its `images` table then has no `source_name`.
+
+## Manifest versions
+
+`manifest.json` (`Manifest` in `manifest.py`) has `schema_version` 1 or 2. Both carry the same `files`, `stats`, `image_store`, `etl`, `source`, `label_mapping` and `taxonomy`. They differ in how they record where the version came from:
+
+| Field | Version 1 | Version 2 |
+|---|---|---|
+| `parents` | The versions it was built from (`ParentRef`), possibly none | Absent |
+| `diff_from_parent` | The change against the first parent, when there is one | Absent |
+| `pool` | Absent | The pool family the version resolves from (see [Pool](#pool)) |
+| `ingests` | Absent | One `IngestRef` per part: `group`, `ingest_id`, and the sha256 of the part's `ingest.json` |
+| `labels_ingest` | Absent | The ingest_id of the family's label registry |
+| `selection` | Absent | `Selection`: `path` (relative to the repo root), `git_sha`, `sha256` and `policy` (`latest` or `pinned`) |
+
+- A version 2 manifest needs all four pool fields. Validation refuses a version 1 manifest that sets a pool field, and a version 2 manifest that sets `parents` or `diff_from_parent` or lacks a pool field.
+- `dump_manifest` leaves out the other version's keys. A version 1 manifest is unchanged: it serializes to the bytes it was published with, so its pin stays valid, and every reader accepts it.
+- `stage_dataset` writes version 2 when it is given any of `pool`, `ingests`, `labels_ingest` or `selection`, and raises `ValueError` when it is also given `parents`.
+
+## Pool
+
+The pool stores a family's tables as write-once parts, one series per group, and one append-only label registry per family. A version 2 manifest resolves its tables from parts and one registry. The `ingest.json` models, the readers and the resolver are in `pool.py`. `stage.stage_part` and `stage.stage_registry` stage parts and registries under `<stage_dir>/<bucket>/`, in the cache layout.
+
+- **Part** (`IngestPart`): `pool/<family>/<group>/<ingest_id>/` holds `images.parquet`, `points.parquet` for a points family, and `ingest.json`. `ingest.json` records `family`, `group`, `ingest_id`, `kind`, `image_store`, `source`, `etl`, `files`, `stats` (`PartStats`: `n_images`, `n_points`, `image_bytes`, `dropped`), `created_at` and `content_sha256`. `stage_part` raises `SchemaValidationError` when the tables do not match `kind`, a row's `group` is not the part's group, an `image_id` repeats, or a point names an image outside the part.
+- **Label registry** (`LabelRegistry`): `pool/<family>/_labels/<ingest_id>/` holds `labels.parquet` and `ingest.json`. Besides the part's provenance fields, `ingest.json` records `label_mapping` and `seed` (`SeedInfo`: the `Pin` of the published version the registry was seeded from, and that version's `dropped` counts). `_labels` is not a valid key segment, so no group can take that name.
+- **ingest_id**: `YYYYMMDD-<content sha7>`, the UTC creation date and the first seven hex characters of `content_sha256`. `pool.ingest_id` builds the id.
+- **Content identity** (`content_sha256`): a part's content is its tables. `pool.content_sha256` hashes one `<name>:<sha256>` line per file, sorted by name. A registry's content is `labels.parquet` together with its `label_mapping` and `seed`: `pool.registry_content_sha256` hashes the same file lines, then `label_mapping:<json>` and `seed:<json>`, each as sorted, compact JSON (`null` when unset). Any difference in the seed, such as another source version pin, or in the label mapping gives a new registry, even when the labels are the same.
+- **Content dedupe:** identical content never gets a second ingest_id. segdata-etl's `pool/stage.py` reuses a staged or published ingest with the same `content_sha256` instead of staging a new one. `stage_part` and `stage_registry` do not look for one.
+- **Write order:** the tables go first and `ingest.json` last, on stage and on promote. A part or registry exists once its `ingest.json` does.
+- **Latest:** there is no mutable pointer. A group's latest part, and a family's latest registry, is the published one with the newest `created_at`. A deduped part keeps its original `created_at`. If a group's content reverts to an older part, `latest` therefore resolves to the newer, different part. To reproduce a specific version, use a `pinned` selection.
+- **Registry rule** (`check_registry_superset(prev, new)`): neither registry repeats a `label_id`. Every earlier id is in the new registry, with every column except `name` unchanged. Every added id is above the largest earlier id. A breach raises `SchemaValidationError`.
+- **Resolve** (`resolve_tables(parts, labels, kind)`): the parts are sorted by group and concatenated. Images are stable-sorted by `image_id` and points by `image_id`, `row`, `col`, so ties keep group order. `labels` comes back whole, not filtered by the parts, and points are `None` for a dense kind. It raises `SchemaValidationError` when the parts disagree on family, kind or image store, a part's kind is not `kind`, or an `image_id` is in more than one part.
+- **Read:** `read_part(dirs, bucket, family, ref)` and `read_registry(dirs, bucket, family, ingest_id, sha256)` read from the first of `dirs` (stage or cache roots) that holds the `ingest.json`. They check `ingest.json` against the given sha256, then each file against `ingest.json`.
 
 ## Feature sets
 
@@ -142,7 +176,7 @@ Stage:
 - Table files are written first and `manifest.json` last. A version folder without a manifest is an incomplete stage.
 - The stage functions take a required keyword `repo: git.Publishable`, which `git.publishable_repo(start)` returns. Before any file is written, they call `git.refuse_unpublished` on that `Publishable`'s recorded git state and raise `PublishRefused` for a dirty tree (tracked files only) or a `HEAD` that no remote branch contains. `publishable_repo` also raises it for a missing `uv.lock`. The manifest records the git SHA and the sha256 of `uv.lock` from it.
 - `stage_dataset`, `stage_taxonomy` and `stage_feature_set` raise `PublishRefused` before any file is written when the version or set directory already holds a `manifest.json` (`stage.refuse_if_staged`). A rerun after a partial stage, with tables but no manifest, still adopts the tables already there.
-- With `parents`, `stage_dataset` reads the first parent's manifest and tables from the first of `parent_dirs` that holds the manifest, checks them against the `ParentRef` and the manifest, and records the diff from that parent.
+- With `parents` (a version 1 manifest), `stage_dataset` reads the first parent's manifest and tables from the first of `parent_dirs` that holds the manifest, checks them against the `ParentRef` and the manifest, and records the diff from that parent.
 - Before any file is written, `stage_dataset` runs `schema.validate_dataset_tables`. `points.parquet` is present exactly for a points version. `image_id` and `label_id` are unique. Every `label_id` in `labels.parquet` is at least 1, because 0 is background in the trainer's global ids (`offset + label_id`). Label names are unique when case-folded. Every `label_id` in `points.parquet` and in `stats/label_counts.parquet` is a `label_id` of `labels.parquet`. `mask_key`, `mask_etag` and `mask_size` are set on every image of a dense version and `mask_key` on none of a points version. A failure raises `SchemaValidationError`. `open_version` and `open_tables` run the same check on the cached tables, so a version published before a rule existed fails on read.
 - Before any file is written, `stage_taxonomy` runs `schema.validate_taxonomy_tables`: ids are unique in both tables, every `parent_id` is a benthic attribute id, and the parent graph has no cycle (a self-parent included). A failure raises `SchemaValidationError`.
 - `stage_dataset(taxonomy=...)` records the taxonomy pin in the manifest's `taxonomy` field. Without it, `manifest.json` has no `taxonomy` key.
@@ -170,9 +204,9 @@ Data, cache and publish problems raise a subclass of `errors.SegdataError`. A mi
 | `DirtyTree` | `git.clean_git_state` finds tracked files that differ from `HEAD`, or an `inputs` path that is untracked or outside the repo. |
 | `PublishRefused` | `git.publishable_repo` finds a dirty or unpushed tree or a missing `uv.lock`. A stage function finds a dirty or unpushed `Publishable`, or a version or set whose directory already holds a `manifest.json`. |
 | `ObjectExists` | A write-once staged file exists with different bytes. |
-| `SchemaValidationError` | A table fails its schema, the cross-table rules or the taxonomy rules. `resize.scale_points`, and `open_version` with a resize spec, find a point whose `image_id` is absent from `images`. Also a `ValueError`. |
-| `PinMismatch` | A manifest's sha256 differs from its pin, or a feature-set manifest differs from its sha256 or records another dataset manifest sha256. |
-| `ManifestNotFound` | A pinned manifest is absent from the bucket (`sync`, `sync_tables`, `sync_feature_set`, `check_published_manifest`); the message is its `s3://` URI. Also a parent manifest is in none of the `parent_dirs` given to `stage_dataset`. |
+| `SchemaValidationError` | A table fails its schema, the cross-table rules or the taxonomy rules. A pool part fails the part rules, a label registry does not extend the earlier one, or `resolve_tables` finds parts that disagree or share an `image_id` (see [Pool](#pool)). `resize.scale_points`, and `open_version` with a resize spec, find a point whose `image_id` is absent from `images`. Also a `ValueError`. |
+| `PinMismatch` | A manifest's sha256 differs from its pin, or a feature-set manifest differs from its sha256 or records another dataset manifest sha256. Also a part's or registry's `ingest.json` differs from the sha256 given to `read_part` or `read_registry`. |
+| `ManifestNotFound` | A pinned manifest is absent from the bucket (`sync`, `sync_tables`, `sync_feature_set`, `check_published_manifest`); the message is its `s3://` URI. Also a parent manifest is in none of the `parent_dirs` given to `stage_dataset`, or an `ingest.json` is in none of the `dirs` given to `read_part` or `read_registry`. |
 | `ChecksumMismatch` | A table, feature index, feature file, image or mask differs from its recorded checksum or size, or a cached resized output's header pixel size differs from the expected size or cannot be read. |
 | `ImageChanged` | An image or feature file no longer matches its recorded ETag. |
 | `ImageMissing` | An image or mask is absent. |
