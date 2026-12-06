@@ -251,6 +251,7 @@ def publish_version(
     source_names: dict[str, str] | None = None,
     parents: Sequence[ParentRef] = (),
     image_store: ImageStore = STORE,
+    pool_fields: dict[str, Any] | None = None,
 ) -> tuple[Manifest, Pin]:
     """Store the images (and masks) and publish dataset ``ds``; clear the call log.
 
@@ -258,7 +259,9 @@ def publish_version(
     ``crcs`` and ``mask_crcs`` record base64 CRC64NVME values by image id; ``sizes`` records
     ``(width, height)`` by image id (default 4x4); ``media_types`` sets the media type by image id
     (default ``image/jpeg``); ``source_names`` sets ``source_name`` by image id (default null);
-    ``image_store`` is where the images live (default: ``STORE``, outside ``BUCKET``).
+    ``image_store`` is where the images live (default: ``STORE``, outside ``BUCKET``);
+    ``pool_fields`` passes ``pool``, ``ingests``, ``labels_ingest`` and ``selection`` through to
+    publish a schema version 2 manifest.
     """
     etags = etags or {}
     for image_id, (data, _) in images.items():
@@ -319,6 +322,7 @@ def publish_version(
         source=SOURCE,
         parents=parents,
         repo=_publishable(),
+        **(pool_fields or {}),
     )
     _upload_staged(client, stage_dir)
     client.calls.clear()

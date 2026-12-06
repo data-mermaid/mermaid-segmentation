@@ -10,10 +10,10 @@ from typing import Any
 
 import pandas as pd
 
-from segdata_etl.common import versions
 from segdata_etl.common.labels import label_mapping_record
 from segdata_etl.datasets import external
 from segdata_etl.label_maps.curated import curated_source
+from segdata_spec.schema import count_labels
 
 DATASET = "pacific_labeled_corals"
 ANNOTATORS = ("archived", "host", *(f"visitor{i}" for i in range(1, 6)))
@@ -137,7 +137,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         kind="points",
         points=points,
         labels=labels,
-        label_counts=versions.count_labels(points),
+        label_counts=count_labels(points),
         source=source,
         label_mapping=label_mapping_record(
             labels,

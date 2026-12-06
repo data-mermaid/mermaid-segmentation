@@ -109,6 +109,22 @@ TAXONOMY_TABLES: dict[str, pa.Schema] = {
 }
 
 
+def count_labels(points: pa.Table) -> pa.Table:
+    """Build ``stats/label_counts.parquet``: points per ``(image_id, label_id)``, sorted by both."""
+    counts = (
+        points.group_by(["image_id", "label_id"], use_threads=False)
+        .aggregate([("row", "count")])
+        .sort_by([("image_id", "ascending"), ("label_id", "ascending")])
+    )
+    return pa.table(
+        {
+            "image_id": counts.column("image_id"),
+            "label_id": counts.column("label_id"),
+            "n": counts.column("row_count"),
+        }
+    ).cast(LABEL_COUNTS_SCHEMA)
+
+
 @dataclass(frozen=True)
 class DatasetTables:
     """The tables of one dataset version; ``points`` is present exactly for a points dataset."""

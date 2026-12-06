@@ -1,5 +1,7 @@
 import hashlib
+import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pyarrow as pa
@@ -15,14 +17,31 @@ from segdata_spec.errors import (
     SchemaValidationError,
 )
 from segdata_spec.git import GitState, Publishable
-from segdata_spec.layout import cache_path
-from segdata_spec.manifest import ImageStore, ParentRef, Pin, SourceInfo
+from segdata_spec.layout import cache_path, pool_labels_prefix, pool_part_prefix
+from segdata_spec.manifest import (
+    ImageStore,
+    IngestRef,
+    ParentRef,
+    Pin,
+    Selection,
+    SourceInfo,
+)
+from segdata_spec.pool import (
+    IngestPart,
+    PartStats,
+    SeedInfo,
+    content_sha256,
+    ingest_id,
+    read_registry,
+)
 from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import (
     compute_diff,
     read_parent_tables,
     stage_dataset,
     stage_feature_set,
+    stage_part,
+    stage_registry,
     stage_taxonomy,
 )
 
@@ -428,3 +447,216 @@ def test_atomic_write_never_overwrites_and_leaves_no_temp_file(tmp_path):
 
     assert path.read_bytes() == b"old"
     assert sorted(tmp_path.iterdir()) == [path]
+
+
+POOL_FIELDS = {
+    "pool": "coralnet",
+    "ingests": (IngestRef(group="s1", ingest_id="20261206-abcdef0", sha256="b" * 64),),
+    "labels_ingest": "20261206-fedcba9",
+    "selection": Selection(
+        path="configs/datasets/coralnet-raw.yaml", git_sha="abc", sha256="d" * 64, policy="latest"
+    ),
+}
+
+
+def test_stage_dataset_with_pool_fields_writes_a_v2_manifest(stage_dir, repo):
+    manifest, _ = _stage(stage_dir, repo, **POOL_FIELDS)
+
+    stored = json.loads((_version_dir(stage_dir) / "manifest.json").read_bytes())
+    assert stored["schema_version"] == 2
+    assert stored["ingests"] == [
+        {"group": "s1", "ingest_id": "20261206-abcdef0", "sha256": "b" * 64}
+    ]
+    assert (stored["pool"], stored["labels_ingest"]) == ("coralnet", "20261206-fedcba9")
+    assert "parents" not in stored
+    assert manifest.selection == POOL_FIELDS["selection"]
+
+
+def test_stage_dataset_refuses_parents_alongside_pool_fields(stage_dir, repo):
+    parent = ParentRef(dataset="parent", version="20261101-1234567", manifest_sha256="1" * 64)
+
+    with pytest.raises(ValueError, match="parents"):
+        _stage(stage_dir, repo, parents=(parent,), **POOL_FIELDS)
+
+    assert _files(stage_dir) == []
+
+
+def _stage_part(stage_dir: Path, repo: Publishable, **overrides):
+    kwargs = {
+        "bucket": BUCKET,
+        "family": "coralnet",
+        "group": "s1",
+        "kind": "points",
+        "part_tables": {
+            "images.parquet": _images(
+                [("a", "e1", 10, "s1"), ("b", "e2", 20, "s1"), ("c", "e3", 30, "s1")]
+            ),
+            "points.parquet": _points([("a", 1, 1, 5), ("b", 2, 2, 6)]),
+        },
+        "image_store": STORE,
+        "source": SOURCE,
+        "etl_package": "segdata-etl",
+        "etl_command": "segdata pool seed",
+        "repo": repo,
+    }
+    kwargs.update(overrides)
+    return stage_part(stage_dir, **kwargs)
+
+
+def _part_dir(root: Path, ref: IngestRef) -> Path:
+    return cache_path(root, BUCKET, pool_part_prefix("coralnet", ref.group, ref.ingest_id))
+
+
+def test_stage_part_writes_the_tables_then_ingest_json(stage_dir, repo, write_log):
+    part, ref = _stage_part(stage_dir, repo, dropped={"missing_image": 2})
+
+    part_dir = _part_dir(stage_dir, ref)
+    assert write_log[-1] == part_dir / "ingest.json"
+    assert sorted(p.name for p in write_log[:-1]) == ["images.parquet", "points.parquet"]
+    ingest = (part_dir / "ingest.json").read_bytes()
+    assert ref == IngestRef(
+        group="s1", ingest_id=part.ingest_id, sha256=hashlib.sha256(ingest).hexdigest()
+    )
+    assert IngestPart.model_validate_json(ingest) == part
+    images_bytes = (part_dir / "images.parquet").read_bytes()
+    assert part.files["images.parquet"].sha256 == hashlib.sha256(images_bytes).hexdigest()
+    assert part.content_sha256 == content_sha256(part.files)
+    assert part.ingest_id == ingest_id(part.created_at, part.content_sha256)
+    assert part.stats == PartStats(
+        n_images=3, n_points=2, image_bytes=60, dropped={"missing_image": 2}
+    )
+
+
+@pytest.fixture
+def frozen_now(monkeypatch) -> datetime:
+    """Pin ``stage``'s clock, so two stagings share one created_at and ingest_id."""
+    fixed = datetime(2026, 12, 6, 23, 59, 59, tzinfo=UTC)
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[override]
+            return fixed
+
+    monkeypatch.setattr(stage, "datetime", _Frozen)
+    return fixed
+
+
+def _partial_part_stage(tmp_path: Path, repo: Publishable, data: bytes | None) -> tuple[Path, Path]:
+    """Stage a part in ``first``, then lay its points table, or ``data``, under ``second``."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    _, ref = _stage_part(first, repo)
+    target = _part_dir(second, ref)
+    target.mkdir(parents=True)
+    points = (_part_dir(first, ref) / "points.parquet").read_bytes()
+    (target / "points.parquet").write_bytes(points if data is None else data)
+    return second, target
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        (
+            {"part_tables": {"images.parquet": _images([("a", "e1", 10, "s2")])}, "kind": "dense"},
+            r"group values \['s2'\]",
+        ),
+        (
+            {
+                "part_tables": {"images.parquet": _images([("a", "e1", 10, "s1")] * 2)},
+                "kind": "dense",
+            },
+            r"image_ids \['a'\] repeat",
+        ),
+        (
+            {
+                "part_tables": {
+                    "images.parquet": _images([("a", "e1", 10, "s1")]),
+                    "points.parquet": _points([("a", 1, 1, 5), ("z", 1, 1, 5)]),
+                }
+            },
+            r"points image_ids \['z'\]",
+        ),
+        ({"kind": "dense"}, "tables"),
+        (
+            {"part_tables": {"images.parquet": _images([("a", "e1", 10, "s1")])}},
+            "tables",
+        ),
+    ],
+    ids=["other-group", "repeated-image", "orphan-point", "dense-with-points", "points-without"],
+)
+def test_stage_part_refuses_a_part_that_disagrees_with_itself(stage_dir, repo, overrides, match):
+    with pytest.raises(SchemaValidationError, match=match):
+        _stage_part(stage_dir, repo, **overrides)
+
+    assert _files(stage_dir) == []
+
+
+def test_stage_part_adopts_an_identical_staged_table(tmp_path, repo, frozen_now):
+    second, target = _partial_part_stage(tmp_path, repo, None)
+
+    _stage_part(second, repo)
+
+    assert (target / "ingest.json").is_file()
+
+
+def test_stage_part_refuses_a_staged_table_with_other_bytes(tmp_path, repo, frozen_now):
+    second, target = _partial_part_stage(tmp_path, repo, b"other")
+
+    with pytest.raises(ObjectExists):
+        _stage_part(second, repo)
+
+    assert not (target / "ingest.json").exists()
+
+
+def _stage_registry(stage_dir: Path, repo: Publishable, **overrides):
+    kwargs = {
+        "bucket": BUCKET,
+        "family": "coralnet",
+        "labels": _dataset_tables().labels,
+        "source": SOURCE,
+        "etl_package": "segdata-etl",
+        "etl_command": "segdata pool seed",
+        "repo": repo,
+    }
+    kwargs.update(overrides)
+    return stage_registry(stage_dir, **kwargs)
+
+
+def test_stage_registry_writes_labels_then_ingest_json_and_reads_back(stage_dir, repo, write_log):
+    seed = SeedInfo(
+        pin=Pin(name="coralnet-raw", version="20261124-5ab21b3", manifest_sha256="e" * 64),
+        dropped={"label_unnamed": 3},
+    )
+
+    registry, sha = _stage_registry(stage_dir, repo, seed=seed)
+
+    registry_dir = cache_path(stage_dir, BUCKET, pool_labels_prefix("coralnet", registry.ingest_id))
+    assert write_log == [registry_dir / "labels.parquet", registry_dir / "ingest.json"]
+    assert sha == hashlib.sha256((registry_dir / "ingest.json").read_bytes()).hexdigest()
+    read, blobs = read_registry((stage_dir,), BUCKET, "coralnet", registry.ingest_id, sha)
+    assert read == registry
+    assert read.seed == seed
+    assert blobs == {"labels.parquet": (registry_dir / "labels.parquet").read_bytes()}
+    assert registry.ingest_id == ingest_id(registry.created_at, content_sha256(registry.files))
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        pa.table(
+            {
+                "label_id": [5, 6, 6],
+                "name": ["x", "y", "y2"],
+                "mapping_source": ["curated"] * 3,
+                "mermaid_benthic_attribute_id": pa.nulls(3, pa.string()),
+                "mermaid_benthic_attribute": pa.nulls(3, pa.string()),
+                "mermaid_growth_form": pa.nulls(3, pa.string()),
+            }
+        )
+    ],
+    ids=["repeated-id"],
+)
+def test_stage_registry_refuses_labels_that_break_the_label_rules(stage_dir, repo, labels):
+    with pytest.raises(SchemaValidationError, match="label_id"):
+        _stage_registry(stage_dir, repo, labels=labels)
+
+    assert _files(stage_dir) == []
