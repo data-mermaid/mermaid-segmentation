@@ -1,0 +1,15 @@
+dataset: coralnet-raw
+family: coralnet
+kind: points
+policy: latest
+pinned: {}
+labels_ingest: null
+taxonomy: null
+label_mode: identity
+exclusions: packages/segdata-etl/src/segdata_etl/datasets/coralnet/data/known_exclusions.csv
+curate: null
+label_mapping: null
+source:
+  type: coralnet-scrape
+  citation: null
+  license: null

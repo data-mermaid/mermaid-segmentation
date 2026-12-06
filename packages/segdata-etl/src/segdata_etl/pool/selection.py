@@ -1,7 +1,8 @@
 """Selection configs: which pool parts and label registry a dataset version is resolved from.
 
 A selection is a committed YAML file. Policy ``latest`` takes each group's newest published part;
-policy ``pinned`` takes exactly the ingests it names.
+policy ``pinned`` takes exactly the ingests it names. Label mode ``identity`` keeps the registry's
+labels; ``mapped`` maps them by a committed label-mapping snapshot onto a pinned taxonomy.
 """
 
 from __future__ import annotations
@@ -14,13 +15,17 @@ import yaml
 from botocore.exceptions import ClientError
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from segdata_etl.datasets.coralnet.known_exclusions import REJECTED, load_known_exclusions
 from segdata_etl.pool.stage import latest_ingests, latest_registry
 from segdata_spec import DATASET_BUCKET
 from segdata_spec import git as spec_git
-from segdata_spec.errors import ManifestNotFound, PublishRefused
+from segdata_spec.errors import ManifestNotFound, PinMismatch, PublishRefused
 from segdata_spec.layout import INGEST_NAME, pool_labels_prefix, pool_part_prefix
 from segdata_spec.manifest import IngestRef, Pin, Selection, manifest_sha256
 from segdata_spec.s3 import get_bytes, is_not_found
+
+# Known-exclusion kinds whose groups a selection leaves out; the other kinds hold no new data.
+_LEFT_OUT_KINDS: frozenset[str] = frozenset({REJECTED, "content_error"})
 
 
 class _Config(BaseModel):
@@ -35,6 +40,20 @@ class SelectionSource(_Config):
     license: str | None = None
 
 
+class SelectionCurate(_Config):
+    """Repo-relative paths of the curation inputs a mapped selection applies."""
+
+    overrides: str
+    blacklist: str
+
+
+class SelectionLabelMapping(_Config):
+    """The repo-relative path of a label-mapping snapshot and the sha256 of its bytes."""
+
+    path: str
+    sha256: str
+
+
 class SelectionConfig(_Config):
     """A committed selection: the dataset it builds and the pool ingests it resolves from."""
 
@@ -45,7 +64,10 @@ class SelectionConfig(_Config):
     pinned: dict[str, str] = {}
     labels_ingest: str | None = None
     taxonomy: Pin | None = None
-    label_mode: Literal["identity"]
+    label_mode: Literal["identity", "mapped"]
+    exclusions: str | None = None
+    curate: SelectionCurate | None = None
+    label_mapping: SelectionLabelMapping | None = None
     source: SelectionSource
 
     @model_validator(mode="after")
@@ -55,6 +77,21 @@ class SelectionConfig(_Config):
             raise ValueError("a pinned selection requires labels_ingest")
         if self.policy == "latest" and self.pinned:
             raise ValueError("a latest selection cannot pin ingests")
+        return self
+
+    @model_validator(mode="after")
+    def _label_mode_inputs(self) -> Self:
+        """Require ``label_mapping`` and ``taxonomy`` when mapped; refuse mapped-only keys else."""
+        if self.label_mode == "mapped":
+            if self.label_mapping is None:
+                raise ValueError("a mapped selection requires label_mapping")
+            if self.taxonomy is None:
+                raise ValueError("a mapped selection requires taxonomy")
+            return self
+        if self.curate is not None:
+            raise ValueError("curate applies to mapped selections only")
+        if self.label_mapping is not None:
+            raise ValueError("an identity selection cannot name a label_mapping")
         return self
 
 
@@ -74,24 +111,63 @@ def dump_selection(config: SelectionConfig) -> str:
     return yaml.safe_dump(data, sort_keys=False)
 
 
+def _files_sha256(files: dict[str, bytes]) -> str:
+    """Return the sha256 of the sorted lines ``<path>:<sha256 of bytes>``, one per file."""
+    lines = sorted(f"{name}:{hashlib.sha256(blob).hexdigest()}\n" for name, blob in files.items())
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def _named_files(cfg: SelectionConfig) -> list[str]:
+    """Return the repo-relative paths of every file ``cfg`` names."""
+    paths = [cfg.exclusions]
+    if cfg.curate is not None:
+        paths += [cfg.curate.overrides, cfg.curate.blacklist]
+    if cfg.label_mapping is not None:
+        paths.append(cfg.label_mapping.path)
+    return [p for p in paths if p is not None]
+
+
+def _read_named_files(root: Path, cfg: SelectionConfig) -> dict[str, bytes]:
+    """Return the bytes of each file ``cfg`` names, by its repo-relative path.
+
+    Raises:
+        PublishRefused: A named file is not a tracked file of the repo.
+    """
+    files: dict[str, bytes] = {}
+    for name in _named_files(cfg):
+        if not spec_git.is_tracked(root, root / name):
+            raise PublishRefused(f"selection input {name} is not committed in {root}")
+        files[name] = (root / name).read_bytes()
+    return files
+
+
 def selection_record(
-    root: Path, git: spec_git.GitState, path: Path, data: bytes, policy: Literal["latest", "pinned"]
+    root: Path, git: spec_git.GitState, path: Path, data: bytes, cfg: SelectionConfig
 ) -> Selection:
     """Return the manifest record of the selection file at ``path``, whose bytes are ``data``.
 
-    ``path`` is recorded relative to the repo ``root``, with HEAD and the sha256 of ``data``.
+    ``path`` is recorded relative to the repo ``root``, with HEAD and a sha256 over the selection
+    and every file ``cfg`` names: of the sorted lines ``<path>:<sha256>``, one per file.
 
     Raises:
-        PublishRefused: The tree has uncommitted tracked changes, or ``path`` is not a tracked file
-            of the repo.
+        PublishRefused: The tree has uncommitted tracked changes, or ``path`` or a named file is
+            not a tracked file of the repo.
+        PinMismatch: The label-mapping snapshot's bytes differ from its recorded sha256.
     """
     if git.dirty:
         raise PublishRefused("working tree has uncommitted changes to tracked files")
     if not spec_git.is_tracked(root, path):
         raise PublishRefused(f"selection {path} is not committed in {root}")
     relative = path.absolute().relative_to(root.absolute()).as_posix()
+    files = _read_named_files(root, cfg)
+    mapping = cfg.label_mapping
+    if mapping is not None and hashlib.sha256(files[mapping.path]).hexdigest() != mapping.sha256:
+        raise PinMismatch(f"label mapping {mapping.path} does not match its sha256")
     return Selection(
-        path=relative, git_sha=git.sha, sha256=hashlib.sha256(data).hexdigest(), policy=policy
+        path=relative,
+        git_sha=git.sha,
+        sha256=_files_sha256({**files, relative: data}),
+        policy=cfg.policy,
     )
 
 
@@ -109,15 +185,31 @@ def _ingest_sha256(client: Any, key: str) -> str:
         raise
 
 
-def resolve_selection(cfg: SelectionConfig, client: Any) -> list[IngestRef]:
+def _excluded_groups(root: Path, cfg: SelectionConfig) -> set[str]:
+    """Return the groups ``s<source_id>`` of the sources ``cfg``'s exclusions file leaves out."""
+    if cfg.exclusions is None:
+        return set()
+    known = load_known_exclusions(root / cfg.exclusions)
+    return {f"s{sid}" for sid, row in known.items() if row.kind in _LEFT_OUT_KINDS}
+
+
+def resolve_selection(cfg: SelectionConfig, client: Any, root: Path) -> list[IngestRef]:
     """Return the refs of the published parts ``cfg`` selects, sorted by group.
+
+    With an exclusions file, read relative to the repo ``root``, the groups of its ``rejected``
+    and ``content_error`` sources are left out; its other kinds keep their latest ingest.
 
     Raises:
         ManifestNotFound: A pinned ingest is not published.
-        ValueError: The family or a pinned group is not a lowercase key segment.
+        ValueError: The family or a pinned group is not a lowercase key segment, the exclusions
+            file is malformed, or a pinned group is excluded.
     """
+    excluded = _excluded_groups(root, cfg)
     if cfg.policy == "latest":
-        return latest_ingests(client, DATASET_BUCKET, cfg.family)
+        refs = latest_ingests(client, DATASET_BUCKET, cfg.family)
+        return [ref for ref in refs if ref.group not in excluded]
+    if pinned_excluded := sorted(excluded & set(cfg.pinned)):
+        raise ValueError(f"pinned groups {pinned_excluded} are excluded by {cfg.exclusions}")
     return [
         IngestRef(
             group=group,

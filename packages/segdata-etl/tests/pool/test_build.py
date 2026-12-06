@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
+import pandas as pd
+import pyarrow as pa
 import pytest
 import yaml
 from s3_fake import FakeS3
@@ -26,10 +30,16 @@ from pool.test_seed import (  # noqa: F401
 )
 from pool.test_selection import config
 from pool.test_stage import FAMILY, REPO, SOURCE, STORE, labels_table, part_tables
+from segdata_etl.label_maps.coralnet_api import (
+    CoralNetLabelMapping,
+    CoralNetLabelMappings,
+    write_coralnet_label_mappings,
+)
 from segdata_etl.pool.stage import stage_group_part
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.manifest import LabelMapping
-from segdata_spec.stage import stage_registry
+from segdata_spec.manifest import LabelMapping, Pin
+from segdata_spec.schema import TaxonomyTables
+from segdata_spec.stage import stage_part, stage_registry, stage_taxonomy
 
 _TABLES = ("images.parquet", "points.parquet", "labels.parquet", "stats/label_counts.parquet")
 
@@ -187,3 +197,220 @@ def test_reseeding_unchanged_labels_with_new_provenance_stages_and_builds_from_a
     (built,) = [p for p in root.iterdir() if p.name not in (OLD, NEW)]
     manifest = json.loads((built / "manifest.json").read_bytes())
     assert manifest["label_mapping"] == other.model_dump(mode="json")
+
+
+FETCHED_AT = "2026-11-23T10:00:00+00:00"
+SNAPSHOT_RECORDS = {
+    1: CoralNetLabelMapping(
+        id="m1",
+        benthic_attribute_id="ba-acro",
+        benthic_attribute_name="Acropora",
+        growth_form_id="g1",
+        growth_form_name="Branching",
+        provider="CoralNet",
+        provider_id=1,
+        provider_label="x",
+    )
+}
+# The digest of SNAPSHOT_RECORDS: the sha256 of their canonical JSON, sorted by id and key.
+SNAPSHOT_DIGEST = hashlib.sha256(
+    json.dumps([SNAPSHOT_RECORDS[1]], sort_keys=True).encode()
+).hexdigest()
+
+
+def _stage_part_with_keys(stage: Path, group: str, keys: dict[str, str]) -> None:
+    """Stage a part of ``group`` whose images (by image_id) have the store keys in ``keys``."""
+    tables = part_tables(group, list(keys))
+    images = tables["images.parquet"]
+    images = images.set_column(
+        images.schema.get_field_index("key"), "key", pa.array(list(keys.values()))
+    )
+    stage_part(
+        stage,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        group=group,
+        kind="points",
+        part_tables={**tables, "images.parquet": images},
+        image_store=STORE,
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        repo=REPO,
+    )
+
+
+def _publish_taxonomy(fake: FakeS3, stage: Path) -> Pin:
+    _, sha = stage_taxonomy(
+        stage,
+        bucket=DATASET_BUCKET,
+        name="mermaid-benthic",
+        version="20261101-1111111",
+        tables=TaxonomyTables(
+            benthic_attributes=pa.table(
+                {"id": ["ba-acro"], "name": ["Acropora"], "parent_id": pa.nulls(1, pa.string())}
+            ),
+            growth_forms=pa.table({"id": ["g1"], "name": ["Branching"]}),
+        ),
+        etl_package="segdata-etl",
+        etl_command="test",
+        source=SOURCE,
+        repo=REPO,
+    )
+    root = stage / DATASET_BUCKET
+    for path in sorted((root / "taxonomy").rglob("*")):
+        if path.is_file():
+            fake.put(DATASET_BUCKET, path.relative_to(root).as_posix(), path.read_bytes())
+    return Pin(name="mermaid-benthic", version="20261101-1111111", manifest_sha256=sha)
+
+
+def _mapped_selection(
+    repo: Path,  # noqa: F811
+    tmp_path: Path,
+    keys: dict[str, dict[str, str]],
+    curate: dict[str, str] | None = None,
+) -> tuple[FakeS3, Path, Pin, str]:
+    """Publish parts with ``keys`` (group to image_id to key), a registry and a taxonomy.
+
+    Writes the snapshot and a mapped selection under ``repo``; returns the fake, the selection
+    path, the taxonomy pin and the registry's ingest_id.
+    """
+    stage = tmp_path / "stage"
+    for group, group_keys in keys.items():
+        _stage_part_with_keys(stage, group, group_keys)
+    registry, _ = stage_registry(
+        stage,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        labels=labels_table(),
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        repo=REPO,
+    )
+    fake = FakeS3()
+    publish_pool(fake, stage)
+    taxonomy = _publish_taxonomy(fake, tmp_path / "taxonomy-stage")
+    snapshot = repo / "mappings.json"
+    write_coralnet_label_mappings(
+        CoralNetLabelMappings(records=SNAPSHOT_RECORDS, source="api", fetched_at=FETCHED_AT),
+        snapshot,
+    )
+    selection = repo / "sel.yaml"
+    extra: dict[str, Any] = {} if curate is None else {"curate": curate}
+    selection.write_text(
+        yaml.safe_dump(
+            config(
+                dataset="coralnet",
+                policy="latest",
+                labels_ingest=None,
+                label_mode="mapped",
+                taxonomy=taxonomy.model_dump(),
+                label_mapping={
+                    "path": "mappings.json",
+                    "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+                },
+                **extra,
+            )
+        )
+    )
+    return fake, selection, taxonomy, registry.ingest_id
+
+
+def _built(stage: Path) -> Path:
+    (built,) = (stage / DATASET_BUCKET / "datasets" / "coralnet").iterdir()
+    return built
+
+
+def test_mapped_build_labels_carry_the_snapshot_mapping_and_record_its_provenance(
+    repo,  # noqa: F811
+    tmp_path,
+):
+    fake, selection, taxonomy, labels_ingest = _mapped_selection(
+        repo, tmp_path, {"s1": {"a": "a.jpg"}}
+    )
+
+    assert run_build(fake, tmp_path, selection) == 0
+
+    built = _built(tmp_path / "stage")
+    labels = pd.read_parquet(built / "labels.parquet")
+    assert labels.to_dict("records") == [
+        {
+            "label_id": 1,
+            "name": "x",
+            "mermaid_benthic_attribute_id": "ba-acro",
+            "mermaid_benthic_attribute": "Acropora",
+            "mermaid_growth_form": "Branching",
+            "mapping_source": "mermaid_api",
+        }
+    ]
+    manifest = json.loads((built / "manifest.json").read_bytes())
+    mapping = manifest["label_mapping"]
+    assert (mapping["source"], mapping["path"], mapping["git_ref"], mapping["sha256"]) == (
+        "mermaid_api",
+        "mappings.json",
+        REPO.git.sha,
+        SNAPSHOT_DIGEST,
+    )
+    assert mapping["fetched_at"].startswith("2026-11-23T10:00:00")
+    assert manifest["taxonomy"] == taxonomy.model_dump(mode="json")
+    assert manifest["labels_ingest"] == labels_ingest
+
+
+def _curate_files(repo: Path, overrides: pd.DataFrame) -> dict[str, str]:  # noqa: F811
+    pd.DataFrame({"image_id": ["c"], "reason": ["exact"]}).to_parquet(repo / "blacklist.parquet")
+    overrides.to_parquet(repo / "overrides.parquet")
+    return {"overrides": "overrides.parquet", "blacklist": "blacklist.parquet"}
+
+
+def test_curated_build_replaces_overridden_points_and_drops_blacklisted_images(
+    repo,  # noqa: F811
+    tmp_path,
+):
+    overrides = pd.DataFrame(
+        {
+            "image_id": ["b", "b", "z"],
+            "row": [7, 8, 3],
+            "col": [6, 6, 3],
+            "coralnet_id": [1, 1, 1],
+        }
+    )
+    keys = {"s1": {"a": "a.jpg", "b": "b.jpg"}, "s2": {"c": "c.jpg"}}
+    fake, selection, _, _ = _mapped_selection(
+        repo, tmp_path, keys, curate=_curate_files(repo, overrides)
+    )
+
+    assert run_build(fake, tmp_path, selection) == 0
+
+    built = _built(tmp_path / "stage")
+    images = pd.read_parquet(built / "images.parquet")
+    points = pd.read_parquet(built / "points.parquet")
+    label_counts = pd.read_parquet(built / "stats" / "label_counts.parquet")
+    manifest = json.loads((built / "manifest.json").read_bytes())
+    assert images["image_id"].tolist() == ["a", "b"]
+    assert points[["image_id", "row", "col"]].to_numpy().tolist() == [
+        ["a", 1, 2],
+        ["b", 7, 6],
+        ["b", 8, 6],
+    ]
+    assert label_counts.to_dict("records") == [
+        {"image_id": "a", "label_id": 1, "n": 1},
+        {"image_id": "b", "label_id": 1, "n": 2},
+    ]
+    assert manifest["stats"]["dropped"] == {
+        "blacklisted_images": 1,
+        "override_images_not_in_raw": 1,
+    }
+
+
+def test_override_on_an_image_with_a_suffixed_key_is_refused(repo, tmp_path):  # noqa: F811
+    overrides = pd.DataFrame({"image_id": ["b"], "row": [7], "col": [6], "coralnet_id": [1]})
+    keys = {"s1": {"a": "a.jpg", "b": "s1/b~0a1b2c3d.jpg"}}
+    fake, selection, _, _ = _mapped_selection(
+        repo, tmp_path, keys, curate=_curate_files(repo, overrides)
+    )
+
+    with pytest.raises(ValueError, match="b~0a1b2c3d"):
+        run_build(fake, tmp_path, selection)
+
+    assert not (tmp_path / "stage" / DATASET_BUCKET / "datasets").exists()
