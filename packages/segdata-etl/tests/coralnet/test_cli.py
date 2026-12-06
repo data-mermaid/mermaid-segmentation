@@ -398,6 +398,26 @@ def test_build_annotations_exits_1_and_prints_rows_for_an_unlisted_exclusion(
     assert "2,<kind>,labelset_missing" not in errors
 
 
+def test_build_annotations_drops_a_rejected_source_and_exits_0(
+    monkeypatch, fake_s3, sample_csv_factory, populate, tmp_path, caplog
+):
+    for sid in (1, 2):
+        files = sample_csv_factory(source_id=sid, n_images=1, n_points_per_image=1)
+        populate(fake_s3, _BUCKET, _PREFIX, sid, files)
+    known = {2: KnownExclusion(2, "rejected", "r")}
+    monkeypatch.setattr(build, "load_known_exclusions", lambda: known)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+    caplog.set_level("INFO", logger="segdata_etl.datasets.coralnet")
+
+    rc = cli.main(["build", "coralnet", "build-annotations", *_common(tmp_path)])
+
+    assert rc == 0
+    written = pd.read_parquet(tmp_path / "v1" / "coralnet_annotations_v1.parquet")
+    assert set(written["source_id"]) == {1}
+    assert "rejected: [2]" in caplog.text
+    assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+
+
 def test_build_annotations_warns_about_a_listed_source_it_included(
     monkeypatch, fake_s3, sample_csv_factory, populate, tmp_path, caplog
 ):

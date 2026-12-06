@@ -31,7 +31,7 @@ from .config import (
 )
 from .images import build_images
 from .io import compute_version_tag, upload_to_s3, write_parquet_deterministic
-from .known_exclusions import KnownExclusion, load_known_exclusions, split_exclusions
+from .known_exclusions import REJECTED, KnownExclusion, load_known_exclusions, split_exclusions
 from .markers import pinned_of, read_markers, skipped_mask, skipped_of
 from .schemas import (
     ANNOTATIONS_PRIMARY_KEY,
@@ -156,14 +156,22 @@ def _step_build_annotations(run: _Run, source_ids: list[int] | None) -> int:
 
     Returns:
         1 when a source not listed in ``known_exclusions.csv`` was excluded or no source
-        produced annotation rows, else 0.
+        produced annotation rows, else 0. Sources listed as ``rejected`` are dropped unread
+        and count as listed exclusions.
     """
     known = load_known_exclusions()
     if source_ids is None:
         source_ids = list_source_folders(
             make_s3_client(workers=run.workers), run.bucket, run.prefix
         )
-    build = build_annotations(source_ids, bucket=run.bucket, prefix=run.prefix, workers=run.workers)
+    rejected = sorted(sid for sid in source_ids if sid in known and known[sid].kind == REJECTED)
+    build = build_annotations(
+        [sid for sid in source_ids if sid not in rejected],
+        bucket=run.bucket,
+        prefix=run.prefix,
+        workers=run.workers,
+    )
+    exclusions = {**build.exclusions, REJECTED: rejected} if rejected else build.exclusions
     out_path = run.path("annotations")
     write_parquet_deterministic(
         build.annotations, out_path, ANNOTATIONS_SCHEMA, ANNOTATIONS_PRIMARY_KEY
@@ -175,7 +183,7 @@ def _step_build_annotations(run: _Run, source_ids: list[int] | None) -> int:
     _maybe_upload(run, out_path)
     _maybe_upload(run, json_path)
     included = {int(sid) for sid in build.annotations["source_id"].unique()}
-    unlisted = _log_exclusions(build.exclusions, known, included)
+    unlisted = _log_exclusions(exclusions, known, included)
     if build.annotations.empty:
         logger.error("No annotation rows built from s3://%s/%s/", run.bucket, run.prefix)
         return 1

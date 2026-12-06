@@ -39,6 +39,7 @@ source_id,kind,reason
 3271,no_confirmed,overview lists no Confirmed images (2026-12-04)
 3307,no_confirmed,overview lists no Confirmed images (2026-12-04)
 3351,no_confirmed,overview lists no Confirmed images (2026-12-04)
+3354,rejected,unverified artificial-structure and reference imagery; evaluate in #390 (2026-12-06)
 3386,deleted,overview is HTTP 404 (2026-12-04)
 3449,no_confirmed,overview lists no Confirmed images (2026-12-04)
 3456,no_confirmed,overview lists no Confirmed images (2026-12-04)
