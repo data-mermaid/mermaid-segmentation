@@ -69,6 +69,7 @@ from segdata_spec.pool import (
     SeedInfo,
     content_sha256,
     ingest_id,
+    registry_content_sha256,
 )
 from segdata_spec.schema import (
     DATASET_TABLES,
@@ -598,7 +599,8 @@ def stage_registry(
 ) -> tuple[LabelRegistry, str]:
     """Stage a family's label registry under ``<stage_dir>/<bucket>/pool/<family>/_labels/<ingest_id>/``.
 
-    The ingest_id is the creation date and the content sha7. ``labels.parquet`` is written
+    The ingest_id is the creation date and the sha7 of the content: ``labels.parquet``, the label
+    mapping and the seed. ``labels.parquet`` is written
     before ``ingest.json``, and a staged ``labels.parquet`` with identical bytes is adopted.
 
     Returns:
@@ -617,7 +619,7 @@ def stage_registry(
     blobs = {LABELS_TABLE: table_bytes(conformed[LABELS_TABLE])}
     files = _file_entries(conformed, blobs)
     created_at = datetime.now(UTC)
-    content = content_sha256(files)
+    content = registry_content_sha256(files, label_mapping, seed)
     registry = LabelRegistry(
         schema_version=1,
         family=family,

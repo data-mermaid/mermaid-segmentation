@@ -1076,6 +1076,49 @@ def test_pool_promote_refuses_a_staged_table_that_differs_from_ingest_json_with_
     assert fake.calls == []
 
 
+def test_pool_promote_refuses_a_table_key_holding_other_bytes_with_no_write(tmp_path):
+    stage = tmp_path / "stage"
+    refs, _ = stage_pool(stage)
+    fake = pool_fake()
+    fake.put(DATASET_BUCKET, part_key(refs["s2"], "points.parquet"), b"other bytes")
+
+    with pytest.raises(PublishRefused, match="points.parquet"):
+        run_promote_pool(fake, stage)
+
+    assert writes(fake) == []
+
+
+def _rename_in_ingest(path: Path, field: str, value: str) -> None:
+    ingest = json.loads(path.read_text())
+    ingest[field] = value
+    path.write_text(json.dumps(ingest))
+
+
+@pytest.mark.parametrize(
+    ("unit", "field", "value"),
+    [
+        ("s1", "family", "other"),
+        ("s1", "group", "s9"),
+        ("s1", "ingest_id", "20200101-abcdef0"),
+        ("_labels", "family", "other"),
+        ("_labels", "ingest_id", "20200101-abcdef0"),
+    ],
+)
+def test_pool_promote_refuses_an_ingest_json_that_disagrees_with_its_folder(
+    tmp_path, unit, field, value
+):
+    stage = tmp_path / "stage"
+    stage_pool(stage)
+    (folder,) = (stage / DATASET_BUCKET / "pool" / POOL / unit).iterdir()
+    _rename_in_ingest(folder / "ingest.json", field, value)
+    fake = pool_fake()
+
+    with pytest.raises(PublishRefused, match="describes"):
+        run_promote_pool(fake, stage)
+
+    assert writes(fake) == []
+
+
 def stage_pooled_version(tmp_path: Path) -> tuple[FakeS3, Path, str, dict[str, IngestRef]]:
     """Stage a v2 version of groups ``s1`` and ``s2``; publish its parts, registry and images.
 

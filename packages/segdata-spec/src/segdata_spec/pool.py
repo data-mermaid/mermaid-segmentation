@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -80,6 +81,25 @@ class LabelRegistry(_Model):
 def content_sha256(files: Mapping[str, FileEntry]) -> str:
     """Return the sha256 of a part's tables: one ``<name>:<sha256>`` line per file, sorted by name."""
     lines = "".join(f"{name}:{files[name].sha256}\n" for name in sorted(files))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def _canonical_json(model: _Model | None) -> str:
+    """Return ``model`` as JSON with sorted keys and compact separators; None is ``null``."""
+    data = None if model is None else model.model_dump(mode="json")
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def registry_content_sha256(
+    files: Mapping[str, FileEntry], label_mapping: LabelMapping | None, seed: SeedInfo | None
+) -> str:
+    """Return the sha256 of a registry's content: its tables, label mapping and seed.
+
+    The lines are those of ``content_sha256``, then ``label_mapping:<json>`` and ``seed:<json>``,
+    each value as sorted, compact JSON.
+    """
+    lines = "".join(f"{name}:{files[name].sha256}\n" for name in sorted(files))
+    lines += f"label_mapping:{_canonical_json(label_mapping)}\nseed:{_canonical_json(seed)}\n"
     return hashlib.sha256(lines.encode("utf-8")).hexdigest()
 
 

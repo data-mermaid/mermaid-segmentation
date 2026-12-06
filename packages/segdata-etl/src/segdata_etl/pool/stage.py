@@ -1,7 +1,7 @@
 """Stage pool parts and label registries once per content, and find the latest published ingests.
 
-A part or registry whose tables match an ingest already staged or published reuses that ingest:
-identical content never gets a second ingest_id.
+A part whose tables, or a registry whose labels, label mapping and seed, match an ingest already
+staged or published reuses that ingest: identical content never gets a second ingest_id.
 """
 
 from __future__ import annotations
@@ -32,15 +32,23 @@ from segdata_spec.manifest import (
     SourceInfo,
     manifest_sha256,
 )
-from segdata_spec.pool import IngestPart, LabelRegistry, SeedInfo, content_sha256
+from segdata_spec.pool import (
+    IngestPart,
+    LabelRegistry,
+    SeedInfo,
+    content_sha256,
+    registry_content_sha256,
+)
 from segdata_spec.s3 import get_bytes
 from segdata_spec.schema import DATASET_TABLES, LABELS_SCHEMA, LABELS_TABLE, conform
 
 _Ingest = TypeVar("_Ingest", IngestPart, LabelRegistry)
 
 
-def _content_sha(tables: Mapping[str, pa.Table], schemas: Mapping[str, pa.Schema]) -> str:
-    """Return the content sha256 the spec writers give ``tables`` once conformed to ``schemas``."""
+def _file_entries(
+    tables: Mapping[str, pa.Table], schemas: Mapping[str, pa.Schema]
+) -> dict[str, FileEntry]:
+    """Return the file entries the spec writers give ``tables`` once conformed to ``schemas``."""
     files: dict[str, FileEntry] = {}
     for name, table in tables.items():
         conformed = conform(table, schemas[name])
@@ -48,7 +56,7 @@ def _content_sha(tables: Mapping[str, pa.Table], schemas: Mapping[str, pa.Schema
         files[name] = FileEntry(
             sha256=hashlib.sha256(data).hexdigest(), bytes=len(data), rows=conformed.num_rows
         )
-    return content_sha256(files)
+    return files
 
 
 def _ingest_keys(client: Any, bucket: str, prefix: str) -> list[str]:
@@ -124,7 +132,12 @@ def stage_group_part(
         ObjectExists: A staged file already exists with different bytes.
     """
     existing = find_ingest(
-        client, stage_dir, bucket, family, group, _content_sha(part_tables, DATASET_TABLES)
+        client,
+        stage_dir,
+        bucket,
+        family,
+        group,
+        content_sha256(_file_entries(part_tables, DATASET_TABLES)),
     )
     if existing is not None:
         return existing
@@ -159,7 +172,10 @@ def stage_registry(
     seed: SeedInfo | None = None,
     repo: Publishable,
 ) -> tuple[str, str]:
-    """Stage a family's label registry, or reuse the one already staged or published with its content.
+    """Stage a family's label registry, or reuse the one staged or published with its content.
+
+    The content is ``labels``, ``label_mapping`` and ``seed``: a registry differing in any of them
+    is staged anew.
 
     Returns:
         The registry's ingest_id and the sha256 of its ``ingest.json``.
@@ -170,7 +186,8 @@ def stage_registry(
         PublishRefused: ``repo`` is dirty or unpushed.
         ObjectExists: A staged file already exists with different bytes.
     """
-    content = _content_sha({LABELS_TABLE: labels}, {LABELS_TABLE: LABELS_SCHEMA})
+    files = _file_entries({LABELS_TABLE: labels}, {LABELS_TABLE: LABELS_SCHEMA})
+    content = registry_content_sha256(files, label_mapping, seed)
     prefix = f"{pool_prefix(family)}{LABELS_DIR}/"
     found = _find_by_content(client, stage_dir, bucket, prefix, LabelRegistry, content)
     if found is not None:

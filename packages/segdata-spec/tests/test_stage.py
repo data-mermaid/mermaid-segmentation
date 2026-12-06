@@ -33,6 +33,7 @@ from segdata_spec.pool import (
     content_sha256,
     ingest_id,
     read_registry,
+    registry_content_sha256,
 )
 from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import (
@@ -636,7 +637,9 @@ def test_stage_registry_writes_labels_then_ingest_json_and_reads_back(stage_dir,
     assert read == registry
     assert read.seed == seed
     assert blobs == {"labels.parquet": (registry_dir / "labels.parquet").read_bytes()}
-    assert registry.ingest_id == ingest_id(registry.created_at, content_sha256(registry.files))
+    content = registry_content_sha256(registry.files, None, seed)
+    assert registry.content_sha256 == content
+    assert registry.ingest_id == ingest_id(registry.created_at, content)
 
 
 @pytest.mark.parametrize(

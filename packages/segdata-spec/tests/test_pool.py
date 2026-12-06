@@ -18,6 +18,8 @@ from segdata_spec.manifest import (
     FileEntry,
     ImageStore,
     IngestRef,
+    LabelMapping,
+    Pin,
     SourceInfo,
     dump_manifest,
 )
@@ -25,11 +27,13 @@ from segdata_spec.pool import (
     IngestPart,
     LabelRegistry,
     PartStats,
+    SeedInfo,
     check_registry_superset,
     content_sha256,
     ingest_id,
     read_part,
     read_registry,
+    registry_content_sha256,
     resolve_tables,
 )
 from segdata_spec.schema import IMAGES_SCHEMA, LABELS_SCHEMA, POINTS_SCHEMA, conform
@@ -146,6 +150,26 @@ def test_content_sha256_hashes_the_sorted_file_lines_whatever_the_insertion_orde
     )
     assert content_sha256(backward) == content_sha256(forward)
     assert content_sha256(changed) != content_sha256(forward)
+
+
+def test_registry_content_sha256_hashes_the_file_lines_then_the_mapping_and_seed_lines():
+    files = {"labels.parquet": _entry("1" * 64)}
+    mapping = LabelMapping(source="identity", sha256="9" * 64, n_labels=1, n_mapped=0)
+    seed = SeedInfo(
+        pin=Pin(name="coralnet-raw", version="20261101-1111111", manifest_sha256="e" * 64),
+        dropped={},
+    )
+
+    # sha256 of "labels.parquet:1…1\nlabel_mapping:{sorted compact JSON}\nseed:null\n".
+    assert registry_content_sha256(files, mapping, None) == (
+        "a015663fb775027dc6676b83304328c55eda68e9597e01aa61184523fc7394dc"
+    )
+    assert registry_content_sha256(files, mapping, seed) != registry_content_sha256(
+        files, mapping, None
+    )
+    assert registry_content_sha256(files, None, None) != registry_content_sha256(
+        files, mapping, None
+    )
 
 
 def test_ingest_id_is_the_creation_date_and_the_content_sha7():

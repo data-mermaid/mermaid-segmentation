@@ -15,6 +15,7 @@ from segdata_etl.pool.stage import (
     latest_ingests,
     latest_registry,
     stage_group_part,
+    stage_registry,
 )
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import GitState, Publishable
@@ -23,11 +24,14 @@ from segdata_spec.manifest import (
     FileEntry,
     ImageStore,
     IngestRef,
+    LabelMapping,
+    Pin,
     SourceInfo,
     dump_manifest,
 )
-from segdata_spec.pool import IngestPart, LabelRegistry, PartStats
+from segdata_spec.pool import IngestPart, LabelRegistry, PartStats, SeedInfo
 from segdata_spec.stage import stage_part
+from segdata_spec.stage import stage_registry as spec_stage_registry
 
 FAMILY = "coralnet"
 STORE = ImageStore(bucket=DATASET_BUCKET, prefix="images/coralnet/", owner="segdata")
@@ -177,6 +181,93 @@ def test_staging_identical_part_content_twice_returns_the_first_ref_and_writes_n
     assert [p.name for p in (stage / DATASET_BUCKET / "pool" / FAMILY / "s1").iterdir()] == [
         first.ingest_id
     ]
+
+
+def _stage_registry_once(client: FakeS3, stage: Path) -> tuple[str, str]:
+    return stage_registry(
+        client,
+        stage,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        labels=labels_table(),
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        repo=REPO,
+    )
+
+
+def _staged_files(stage: Path) -> list[Path]:
+    return sorted(p.relative_to(stage) for p in stage.rglob("*") if p.is_file())
+
+
+def test_staging_a_registry_with_the_same_mapping_and_seed_again_reuses_it(tmp_path: Path):
+    stage = tmp_path / "stage"
+    mapping = LabelMapping(source="identity", sha256="9" * 64, n_labels=1, n_mapped=0)
+    seed = SeedInfo(
+        pin=Pin(name="coralnet-raw", version="20261101-1111111", manifest_sha256="e" * 64),
+        dropped={"blank": 2},
+    )
+
+    def stage_once() -> tuple[str, str]:
+        return stage_registry(
+            FakeS3(),
+            stage,
+            bucket=DATASET_BUCKET,
+            family=FAMILY,
+            labels=labels_table(),
+            source=SOURCE,
+            etl_package="segdata-etl",
+            etl_command="test",
+            label_mapping=mapping,
+            seed=seed,
+            repo=REPO,
+        )
+
+    first = stage_once()
+    files = _staged_files(stage)
+
+    assert stage_once() == first
+    assert _staged_files(stage) == files
+
+
+def test_staging_labels_already_published_returns_the_published_registry_and_writes_nothing(
+    tmp_path: Path,
+):
+    elsewhere = tmp_path / "elsewhere"
+    registry, sha = spec_stage_registry(
+        elsewhere,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        labels=labels_table(),
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        repo=REPO,
+    )
+    ingest = (
+        elsewhere
+        / DATASET_BUCKET
+        / "pool"
+        / FAMILY
+        / "_labels"
+        / registry.ingest_id
+        / "ingest.json"
+    )
+    published = FakeS3()
+    published.put(
+        DATASET_BUCKET,
+        f"pool/{FAMILY}/_labels/{registry.ingest_id}/ingest.json",
+        ingest.read_bytes(),
+    )
+    stage = tmp_path / "stage"
+    stage.mkdir()
+
+    found = _stage_registry_once(published, stage)
+
+    assert found == (registry.ingest_id, sha)
+    assert found[1] == hashlib.sha256(ingest.read_bytes()).hexdigest()
+    assert _staged_files(stage) == []
 
 
 def _published_part(group: str, ingest: str, created: datetime) -> bytes:
