@@ -4,7 +4,7 @@
 ``coralscapes_v2`` and ``ucsd_mosaics``, and the external builders ``catlin_seaview``,
 ``moorea_labeled_corals``, ``pacific_labeled_corals`` and ``benthos_yuval``, which stage a prefix
 that ``ingest`` published. ``taxonomy`` stages the MERMAID benthic taxonomy. ``promote`` publishes
-what ``build``, ``curate`` and ``taxonomy`` staged.
+what ``build``, ``curate`` and ``taxonomy`` staged, and with ``--pool`` a family's staged pool parts.
 """
 
 from __future__ import annotations
@@ -219,13 +219,18 @@ def _add_curate_subcommand(top: Any) -> None:
 
 def _add_promote_subcommand(top: Any) -> None:
     promote = top.add_parser(
-        "promote", help="Upload a staged dataset or taxonomy version, write-once"
+        "promote",
+        help="Upload a staged dataset or taxonomy version, or a pool family's staged parts, "
+        "write-once",
     )
     promote.add_argument("--stage-dir", type=Path, required=True, help="Local stage directory")
     target = promote.add_mutually_exclusive_group(required=True)
     target.add_argument("--dataset", help="Dataset name to promote")
     target.add_argument("--taxonomy", help="Taxonomy name to promote")
-    promote.add_argument("--version", required=True)
+    target.add_argument("--pool", help="Pool family whose staged parts and registries to promote")
+    promote.add_argument(
+        "--version", help="Version to promote; required with --dataset or --taxonomy"
+    )
     promote.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     promote.add_argument("-v", "--verbose", action="store_true")
     promote.set_defaults(run=_run_promote)
@@ -241,7 +246,21 @@ def _add_features_subcommand(top: Any) -> None:
     attach.set_defaults(run=features.run)
 
 
+def _promote_usage_error(args: argparse.Namespace) -> str | None:
+    """A usage error when ``--version`` is given with ``--pool`` or missing without it, else None."""
+    if args.pool is not None and args.version is not None:
+        return "--version does not apply to --pool"
+    if args.pool is None and args.version is None:
+        return "--version is required with --dataset or --taxonomy"
+    return None
+
+
 def _run_promote(args: argparse.Namespace, client: Any) -> int:
+    if args.pool is not None:
+        promote_module.promote_pool(
+            client, stage_dir=args.stage_dir, family=args.pool, workers=args.workers
+        )
+        return 0
     if args.taxonomy is not None:
         promote_module.promote_taxonomy(
             client,
@@ -311,7 +330,10 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         The exit code of the chosen pipeline.
     """
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.action == "promote" and (error := _promote_usage_error(args)):
+        parser.error(error)
     _configure_logging(getattr(args, "verbose", False))
     if hasattr(args, "func"):
         return int(args.func(args))

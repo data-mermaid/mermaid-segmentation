@@ -19,10 +19,12 @@ from segdata_spec.git import Publishable
 from segdata_spec.layout import cache_path, dataset_prefix, taxonomy_prefix
 from segdata_spec.manifest import (
     ImageStore,
+    IngestRef,
     LabelMapping,
     Manifest,
     ParentRef,
     Pin,
+    Selection,
     SourceInfo,
     TaxonomyManifest,
 )
@@ -128,17 +130,25 @@ def stage_version(
     taxonomy: Pin | None = None,
     copies: Sequence[Mapping[str, Any]] = (),
     uploads: Sequence[StagedFile] = (),
+    pool: str | None = None,
+    ingests: Sequence[IngestRef] = (),
+    labels_ingest: str | None = None,
+    selection: Selection | None = None,
 ) -> StagedVersion:
     """Name, stage and report a dataset version; write its copy and upload plans when given.
 
     The version is the first free name against ``stage_dir`` and the bucket (``client``). Parents are read
     from ``stage_dir`` first, then ``extra_parent_dirs``. Prints ``version:`` and ``manifest_sha256:``.
+    ``pool``, ``ingests``, ``labels_ingest`` and ``selection`` go to ``stage_dataset``: given any, the
+    manifest is schema version 2 and needs all four.
 
     Raises:
         SchemaValidationError: A table fails its schema or the cross-table rules.
         PublishRefused: The tree is dirty or unpushed, or the version is already staged.
         ObjectExists: A staged table exists with other bytes.
         ObjectConflict: A staged upload plan file exists with other bytes.
+        ValueError: ``parents`` is given with a pool field.
+        pydantic.ValidationError: Some pool fields are given but not all four.
     """
     version = next_version(stage_dir, DATASET_BUCKET, dataset, git_sha=repo.git.sha, client=client)
     manifest, sha = stage_dataset(
@@ -157,6 +167,10 @@ def stage_version(
         label_mapping=label_mapping,
         dropped=dropped,
         taxonomy=taxonomy,
+        pool=pool,
+        ingests=ingests,
+        labels_ingest=labels_ingest,
+        selection=selection,
         repo=repo,
     )
     if copies:
