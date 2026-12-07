@@ -146,6 +146,9 @@ class SourceWalker:
                 except SessionExpired:
                     expired = True
                     raise
+                except _TotalChanged as e:
+                    logger.warning("source %s: %s", source_id, e)
+                    raise
         return refs
 
     def _walk_once(

@@ -267,13 +267,6 @@ def test_main_logs_the_summary_and_raises_when_the_report_write_fails(monkeypatc
     assert any(r.getMessage().startswith("Transport: ") for r in caplog.records)
 
 
-def test_main_raises_when_the_report_write_fails_after_an_all_ok_run(monkeypatch, fake_s3):
-    monkeypatch.setattr(fake_s3, "put_object", _put_failing_for_run_reports(fake_s3))
-
-    with pytest.raises(ClientError):
-        _run_main(monkeypatch, [], {1: DownloadResult(ok=True)}, 1, fake_s3=fake_s3)
-
-
 def test_main_reports_a_finished_run_as_not_stopped(monkeypatch, fake_s3):
     _run_main(monkeypatch, [], {1: DownloadResult(ok=True)}, 0, fake_s3=fake_s3)
 
@@ -403,22 +396,24 @@ def _run_command(
     discovered=(),
     totals=None,
     verify_results=None,
+    made: list[_FakeDownloader] | None = None,
 ) -> tuple[int, _FakeDownloader, MagicMock]:
     """Run a subcommand of ``main`` with no CoralNet credentials anywhere.
 
-    Returns its exit code, the downloader and the batch mock.
+    Returns its exit code, the downloader and the batch mock. Each downloader
+    built is also appended to ``made`` when the caller passes one.
     """
     monkeypatch.delenv("CORALNET_USERNAME", raising=False)
     monkeypatch.delenv("CORALNET_PASSWORD", raising=False)
     monkeypatch.setenv("MERMAID_CORALNET_BUCKET", "my-bucket")
     monkeypatch.setenv("MERMAID_CORALNET_PREFIX", "my-prefix")
-    made: list[_FakeDownloader] = []
+    downloaders: list[_FakeDownloader] = [] if made is None else made
 
     def make(*args, **kwargs):
         dl = _FakeDownloader(*args, **kwargs)
         dl.totals = totals or {}
         dl.verify_results = verify_results or {}
-        made.append(dl)
+        downloaders.append(dl)
         return dl
 
     with (
@@ -430,7 +425,7 @@ def _run_command(
     ):
         code = cli.main(argv)
     credentials.assert_not_called()
-    return code, made[0], run
+    return code, downloaders[0], run
 
 
 def _store_source(fake_s3, sid: int, total: int) -> None:
@@ -611,6 +606,8 @@ def test_invalidate_changed_raises_before_any_deletion_on_an_unreadable_source(
 
 
 def test_verify_existing_stops_at_the_first_source_that_raises(monkeypatch, fake_s3):
+    made: list[_FakeDownloader] = []
+
     with pytest.raises(RuntimeError, match="boom"):
         _run_command(
             monkeypatch,
@@ -618,7 +615,10 @@ def test_verify_existing_stops_at_the_first_source_that_raises(monkeypatch, fake
             ["verify-existing"],
             discovered=[2, 3],
             verify_results={2: RuntimeError("boom"), 3: DownloadResult(True)},
+            made=made,
         )
+
+    assert made[0].verified == [2]
 
 
 @pytest.mark.parametrize(

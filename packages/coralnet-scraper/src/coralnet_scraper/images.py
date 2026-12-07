@@ -56,7 +56,8 @@ def validate_image_bytes(data: io.BytesIO) -> str:
     try:
         data.seek(0)
         with Image.open(data, formats=_IMAGE_FORMATS) as im:
-            assert (fmt := im.format)
+            fmt = im.format
+            assert fmt
             im.verify()
         data.seek(0)
         with Image.open(data, formats=_IMAGE_FORMATS) as im:
