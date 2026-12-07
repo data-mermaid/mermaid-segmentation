@@ -335,6 +335,13 @@ def test_curated_name_disagreeing_with_the_vocabulary_fails_the_ingest(monkeypat
     assert not (tmp_path / "stage" / DATASET_BUCKET / "pool").exists()
 
 
+def test_vocabulary_id_missing_from_the_curated_map_fails_the_ingest(monkeypatch, tmp_path):
+    csv = "label_id,name,mermaid_benthic_attribute\n1,alpha,hard coral\n2,beta,\n7,gamma,x\n"
+
+    with pytest.raises(ValueError, match=r"no row for vocabulary label ids \[9\]"):
+        ingest(monkeypatch, tmp_path, csv=csv)
+
+
 def test_gif_image_is_dropped_with_its_mask_counted_in_its_own_part(monkeypatch, tmp_path, caplog):
     shards = with_train(["a1", "gifimg"], [IMG_A, GIF], [MASK, MASK])
 

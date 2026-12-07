@@ -128,7 +128,7 @@ def test_ca2_truncated_jpg_is_dropped_recorded_and_not_uploaded(tmp_path, fake_s
         (",2,2,Sand", ValueError),
         ("1,,3,Sand", ValueError),
         ("1,4,,Sand", ValueError),
-        ("1,5,5,", AttributeError),
+        ("1,5,5,", ValueError),
         ("2.5,6,6,Sand", (TypeError, ValueError)),
     ],
     ids=["quadratid", "x", "y", "label_name", "fractional-quadratid"],

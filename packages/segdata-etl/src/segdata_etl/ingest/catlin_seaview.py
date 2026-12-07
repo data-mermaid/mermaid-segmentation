@@ -138,6 +138,8 @@ def _clean_region_csv(df: pd.DataFrame, region: str) -> pd.DataFrame:
     missing = [c for c in _REQUIRED_CSV_COLUMNS if c not in df.columns]
     if missing:
         raise ValueError(f"annotations_{region}.csv is missing required columns: {missing}")
+    if df["label_name"].isna().any():
+        raise ValueError(f"annotations_{region}.csv has an empty label_name")
     df["region"] = region
     df["image_id"] = df["quadratid"].astype("Int64").astype(int).astype(str)
     df["row"] = pd.to_numeric(df["y"]).round().astype(int)

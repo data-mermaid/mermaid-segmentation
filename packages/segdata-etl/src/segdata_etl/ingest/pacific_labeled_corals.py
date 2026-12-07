@@ -186,6 +186,11 @@ def _build_record(
     }
     for col in OTHER_ANNOTATOR_COLS:
         raw_val = raw.get(col)
+        if raw_val and int(raw_val) not in labelid_to_name:
+            raise ValueError(
+                f"{subset.subset_dir / 'annotations.txt'}: imageid {imageid} row {raw['row']} "
+                f"col {raw['col']}: {col} label id {raw_val} is not in the label map"
+            )
         record[col] = labelid_to_name[int(raw_val)] if raw_val else pd.NA
     return record, None
 

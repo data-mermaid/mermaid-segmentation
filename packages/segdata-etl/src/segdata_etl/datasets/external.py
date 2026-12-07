@@ -148,6 +148,8 @@ def build_labels(classes: Mapping[str, int], curated: pa.Table, attributes: pa.T
     for name, label_id in sorted(classes.items(), key=lambda item: item[1]):
         if label_id == 0:
             continue
+        if name.lower() not in targets:
+            raise ValueError(f"the curated map has no row for class {name!r} (label {label_id})")
         target = targets[name.lower()]
         match = resolve_taxonomy_name(target, index) if target is not None else None
         rows.append(

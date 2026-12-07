@@ -57,7 +57,7 @@ def test_build_labels_resolves_targets_case_insensitively_and_drops_unlabeled() 
 
 
 def test_build_labels_refuses_a_class_absent_from_the_curated_map() -> None:
-    with pytest.raises(KeyError, match="ghost"):
+    with pytest.raises(ValueError, match="curated map has no row for class .Ghost."):
         external.build_labels({**CLASSES, "Ghost": 11}, CURATED, ATTRIBUTES)
 
 

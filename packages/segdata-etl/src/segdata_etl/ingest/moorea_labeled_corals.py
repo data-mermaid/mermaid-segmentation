@@ -79,11 +79,15 @@ def collect_pairs(raw_root: Path) -> list[_Pair]:
 def parse_annotations(txt_path: Path) -> list[tuple[int, int, str]]:
     """Parse a ``row;col;label`` file, skipping ``#`` comments."""
     rows: list[tuple[int, int, str]] = []
-    for line in txt_path.read_text(encoding="utf-8").splitlines():
+    for number, line in enumerate(txt_path.read_text(encoding="utf-8").splitlines(), start=1):
         if line.strip().startswith("#"):
             continue
-        row, col, label = (p.strip() for p in line.split(";"))
-        rows.append((int(row), int(col), label))
+        fields = [p.strip() for p in line.split(";")]
+        try:
+            row, col, label = fields
+            rows.append((int(row), int(col), label))
+        except ValueError as e:
+            raise ValueError(f"{txt_path}:{number}: expected 'row;col;label', got {line!r}") from e
     return rows
 
 

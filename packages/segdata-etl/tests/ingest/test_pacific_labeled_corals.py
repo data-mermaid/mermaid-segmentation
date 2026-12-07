@@ -147,7 +147,7 @@ def test_pa4_unknown_visitor_id_raises(tmp_path, fake_s3):
     ann = PACIFIC_EVAL_ANN + "1,2,2,1,,99,,,,\n"
     write_pacific_subset(root, "heron_reef", "evaluation", annotations=ann)
 
-    with pytest.raises(KeyError, match="99"):
+    with pytest.raises(ValueError, match="label id 99 is not in the label map"):
         plc.run(_args(root), fake_s3)
 
 

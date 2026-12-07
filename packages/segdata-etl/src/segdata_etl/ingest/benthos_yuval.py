@@ -109,7 +109,8 @@ def _decompression_limit_lifted() -> Iterator[None]:
 def _load_mask_u8(path: Path) -> np.ndarray:
     with _decompression_limit_lifted():
         arr = np.asarray(Image.open(path))
-    assert arr.ndim == 2, f"mask {path} is not single-channel"
+    if arr.ndim != 2:
+        raise ValueError(f"mask {path} is not single-channel")
     return arr.astype(np.uint8, copy=False)
 
 
@@ -156,9 +157,8 @@ def _tile_site(
 
     ``files`` holds ``(local_path, key suffix)`` pairs.
     """
-    assert image.shape[:2] == mask.shape, (
-        f"{site}: image {image.shape} and mask {mask.shape} differ"
-    )
+    if image.shape[:2] != mask.shape:
+        raise ValueError(f"{site}: image {image.shape} and mask {mask.shape} differ")
     h, w = mask.shape
 
     image_dir = tiles_root / "images" / site

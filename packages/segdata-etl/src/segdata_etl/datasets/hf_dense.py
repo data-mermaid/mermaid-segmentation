@@ -262,6 +262,9 @@ def labels_table(vocab: Mapping[int, str], curated: pa.Table, attributes: pa.Tab
             )
     index = taxonomy_name_index(attributes)
     ids = sorted(vocab)
+    absent = [i for i in ids if i not in curated_rows]
+    if absent:
+        raise ValueError(f"the curated map has no row for vocabulary label ids {absent}")
     targets = [curated_rows[i]["mermaid_benthic_attribute"] for i in ids]
     resolved = [
         (resolve_taxonomy_name(t, index) if t is not None else None) or (None, t) for t in targets

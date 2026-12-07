@@ -188,7 +188,7 @@ def test_mo6_malformed_line_raises(tmp_path, fake_s3, line):
     root = tmp_path / "raw"
     add_moorea_image(root, "2008", "a.jpg", ["1;2;Sand", line])
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"a\.jpg\.txt:2"):
         moorea_labeled_corals.run(_args(root), fake_s3)
 
 
