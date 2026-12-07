@@ -544,7 +544,7 @@ def test_stage_part_writes_the_tables_then_ingest_json(stage_dir, repo, write_lo
     assert IngestPart.model_validate_json(ingest) == part
     images_bytes = (part_dir / "images.parquet").read_bytes()
     assert part.files["images.parquet"].sha256 == hashlib.sha256(images_bytes).hexdigest()
-    assert part.content_sha256 == content_sha256(part.files)
+    assert part.content_sha256 == content_sha256(part.files, {"missing_image": 2})
     assert part.ingest_id == ingest_id(part.created_at, part.content_sha256)
     assert part.stats == PartStats(
         n_images=3, n_points=2, image_bytes=60, dropped={"missing_image": 2}

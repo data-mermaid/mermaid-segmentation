@@ -338,7 +338,7 @@ def stage_ingest(
             DATASET_BUCKET,
             family,
             kind,
-            ((g.group, g.tables) for g in groups if not _is_emptied(g, kind)),
+            ((g.group, g.tables, g.dropped) for g in groups if not _is_emptied(g, kind)),
             image_store,
         )
     stage_registry(

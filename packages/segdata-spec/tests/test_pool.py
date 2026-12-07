@@ -153,11 +153,20 @@ def test_content_sha256_hashes_the_sorted_file_lines_whatever_the_insertion_orde
     backward = {"points.parquet": _entry("2" * 64), "images.parquet": _entry("1" * 64)}
     changed = {"images.parquet": _entry("1" * 64), "points.parquet": _entry("3" * 64)}
 
-    assert content_sha256(forward) == (
+    assert content_sha256(forward, {}) == (
         "f0983dd7cae389386030cf2f62fb844d8f14c776b981ed8d2211466a82dd6314"
     )
-    assert content_sha256(backward) == content_sha256(forward)
-    assert content_sha256(changed) != content_sha256(forward)
+    assert content_sha256(backward, {}) == content_sha256(forward, {})
+    assert content_sha256(changed, {}) != content_sha256(forward, {})
+
+
+def test_content_sha256_adds_a_sorted_dropped_line_of_the_nonzero_counts():
+    files = {"images.parquet": _entry("1" * 64), "points.parquet": _entry("2" * 64)}
+
+    assert content_sha256(files, {"corrupt": 2, "none": 0, "blank": 1}) == (
+        "3989939e090d1faf7fadc9a7659b4e052d4cd3105fcd4b9844add142fc265ce5"
+    )
+    assert content_sha256(files, {"none": 0}) == content_sha256(files, {})
 
 
 def test_registry_content_sha256_hashes_the_file_lines_then_the_mapping_and_seed_lines():

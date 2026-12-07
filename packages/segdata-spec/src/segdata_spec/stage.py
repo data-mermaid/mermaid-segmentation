@@ -594,7 +594,7 @@ def stage_part(
     _check_part_tables(kind, group, conformed)
     blobs = {name: table_bytes(table) for name, table in conformed.items()}
     files = _file_entries(conformed, blobs)
-    content = content_sha256(files)
+    content = content_sha256(files, dropped or {})
     part = IngestPart(
         schema_version=1,
         family=family,

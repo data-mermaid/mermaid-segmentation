@@ -91,12 +91,17 @@ class LabelRegistry(_Model):
         return data
 
 
-def content_sha256(files: Mapping[str, FileEntry]) -> str:
-    """Return the sha256 of a part's tables.
+def content_sha256(files: Mapping[str, FileEntry], dropped: Mapping[str, int]) -> str:
+    """Return the sha256 of a part's content: its tables and its drop counts.
 
-    The hashed text is one ``<name>:<sha256>`` line per file, sorted by name.
+    The hashed text is one ``<name>:<sha256>`` line per file, sorted by name, then a
+    ``dropped:<json>`` line of the non-zero counts as sorted, compact JSON when there are any, so
+    a part with no drop, or only zero counts, keeps the hash of its tables alone.
     """
     lines = "".join(f"{name}:{files[name].sha256}\n" for name in sorted(files))
+    nonzero = {reason: n for reason, n in dropped.items() if n}
+    if nonzero:
+        lines += f"dropped:{_compact_json(nonzero)}\n"
     return hashlib.sha256(lines.encode("utf-8")).hexdigest()
 
 

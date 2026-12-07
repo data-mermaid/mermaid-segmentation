@@ -242,7 +242,7 @@ def _stage_seed(
         DATASET_BUCKET,
         family,
         manifest.kind,
-        sorted(parts.items()),
+        [(group, tables, {}) for group, tables in sorted(parts.items())],
         manifest.image_store,
     )
     labels_ingest, _ = stage_registry(

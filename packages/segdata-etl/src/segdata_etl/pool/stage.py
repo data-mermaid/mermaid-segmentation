@@ -148,15 +148,17 @@ def plan_group_part(
     kind: Literal["points", "dense"],
     part_tables: Mapping[str, pa.Table],
     image_store: ImageStore,
+    dropped: Mapping[str, int],
     created_at: datetime | None = None,
 ) -> PartPlan:
     """Decide, without writing, whether a group's part is reused and what its ingest_id is.
 
     The newest part is the one with the latest ``created_at`` among the staged and the published
-    parts. Only it is compared, on its tables, ``kind`` and ``image_store``: an older part with the
-    same content does not stop a new part, so the group's newest part is always ``part_tables``
-    under ``image_store``. A new part is created at ``created_at``,
-    which defaults to now.
+    parts. Only it is compared, on its content (tables and ``dropped``), ``kind`` and
+    ``image_store``: an older part with the same content does not stop a new part, so the group's
+    newest part is always ``part_tables`` under ``image_store``. A reused part keeps the ``source``
+    and ``etl`` of the ingest that staged it. A new part is created at ``created_at``, which
+    defaults to now.
 
     Raises:
         ValueError: ``family`` is not a lowercase key segment, or ``group`` not a group segment.
@@ -164,7 +166,7 @@ def plan_group_part(
         ObjectExists: The new part's ingest_id is already held by an older part of ``group``
             created the same day.
     """
-    content = content_sha256(_file_entries(part_tables, DATASET_TABLES))
+    content = content_sha256(_file_entries(part_tables, DATASET_TABLES), dropped)
     prefix = pool_group_prefix(family, group)
     newest = _newest_ingest(client, stage_dir, bucket, prefix, IngestPart)
     if newest is not None and (
@@ -221,6 +223,7 @@ def stage_group_part(
         kind=kind,
         part_tables=part_tables,
         image_store=image_store,
+        dropped=dropped or {},
         created_at=created_at,
     )
     if plan.reused is not None:
@@ -323,9 +326,6 @@ def published_ingests(
     return parts, registries
 
 
-def newest_registry_with_sha(
-    client: Any, stage_dir: Path, bucket: str, family: str
-) -> tuple[LabelRegistry, str] | None:
 def held_groups(client: Any, stage_dir: Path, bucket: str, family: str) -> dict[str, str]:
     """Return the family's groups with a staged or published part, keyed by casefolded name."""
     prefix = pool_prefix(family)
@@ -356,6 +356,9 @@ def refuse_case_variants(held: Mapping[str, str], family: str, groups: Iterable[
         )
 
 
+def newest_registry_with_sha(
+    client: Any, stage_dir: Path, bucket: str, family: str
+) -> tuple[LabelRegistry, str] | None:
     """Return the family's newest staged or published label registry and its ``ingest.json`` sha256.
 
     Returns None when the family has no registry.
@@ -383,10 +386,10 @@ def plan_parts(
     bucket: str,
     family: str,
     kind: Literal["points", "dense"],
-    tables: Iterable[tuple[str, Mapping[str, pa.Table]]],
+    tables: Iterable[tuple[str, Mapping[str, pa.Table], Mapping[str, int]]],
     image_store: ImageStore,
 ) -> dict[str, PartPlan]:
-    """Plan the part of each ``(group, part tables)`` pair, new parts all created at one time."""
+    """Plan the part of each ``(group, part tables, dropped)``, new parts all created at one time."""
     created_at = datetime.now(UTC)
     return {
         group: plan_group_part(
@@ -398,9 +401,10 @@ def plan_parts(
             kind=kind,
             part_tables=part_tables,
             image_store=image_store,
+            dropped=dropped,
             created_at=created_at,
         )
-        for group, part_tables in tables
+        for group, part_tables, dropped in tables
     }
 
 

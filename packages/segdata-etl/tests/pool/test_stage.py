@@ -177,7 +177,11 @@ def _at(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
 
 
 def _stage_group(
-    client: FakeS3, stage: Path, image_ids: list[str], image_store: ImageStore = STORE
+    client: FakeS3,
+    stage: Path,
+    image_ids: list[str],
+    image_store: ImageStore = STORE,
+    dropped: dict[str, int] | None = None,
 ) -> tuple[IngestRef, bool]:
     return stage_group_part(
         client,
@@ -191,8 +195,24 @@ def _stage_group(
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        dropped=dropped,
         repo=REPO,
     )
+
+
+def test_a_part_with_the_newest_parts_tables_and_other_drops_is_staged_anew_the_same_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stage = tmp_path / "stage"
+    _at(monkeypatch, datetime(2026, 12, 1, tzinfo=UTC))
+    old, _ = _stage_group(FakeS3(), stage, ["a"], dropped={"corrupt": 1})
+
+    ref, created = _stage_group(FakeS3(), stage, ["a"], dropped={"corrupt": 4})
+
+    assert created
+    assert ref.ingest_id != old.ingest_id
+    part = IngestPart.model_validate_json(staged_ingest(stage, "s1", ref.ingest_id).read_bytes())
+    assert part.stats.dropped == {"corrupt": 4}
 
 
 def test_a_part_equal_to_an_older_staged_part_under_a_newer_published_part_is_staged_anew(
