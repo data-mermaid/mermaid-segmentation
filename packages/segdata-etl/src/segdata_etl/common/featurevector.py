@@ -101,7 +101,7 @@ def _array_problem(
     return None
 
 
-def _vector_verdict(
+def vector_verdict(
     data: bytes, points: Collection[Point], feature_dim: int
 ) -> tuple[int, int, str | None]:
     """Return the number of distinct ``points``, how many the vector lacks and why it is refused.
@@ -124,19 +124,6 @@ def _vector_verdict(
     return len(wanted), 0, None
 
 
-def vector_problem(
-    data: bytes, points: Collection[Point], feature_dim: int
-) -> tuple[int, str | None]:
-    """Return the number of distinct ``points`` and why the vector is refused, or None.
-
-    A vector is refused when it is not a readable npz with ``rows``, ``cols`` and ``feat``; when
-    ``rows`` and ``cols`` are not integer or ``feat`` is not float; when ``feat`` is not
-    ``[len(rows), feature_dim]``; or when it lacks any of ``points``.
-    """
-    n_points, _, problem = _vector_verdict(data, points, feature_dim)
-    return n_points, problem
-
-
 def read_vector(
     client: Any, bucket: str, key: str, etag: str, points: Collection[Point], feature_dim: int
 ) -> VectorFacts:
@@ -146,7 +133,7 @@ def read_vector(
         SourceChanged: The object no longer matches ``etag``.
     """
     data = read_full(client, bucket, key, etag)
-    n_points, lacking, problem = _vector_verdict(data, points, feature_dim)
+    n_points, lacking, problem = vector_verdict(data, points, feature_dim)
     return VectorFacts(md5_hex(data), len(data), crc64nvme_b64(data), n_points, problem, lacking)
 
 
@@ -449,7 +436,7 @@ def _point_destinations(
     for row in rows:
         image_id = row["image_id"]
         _, tilde, crc = PurePosixPath(row["key"]).stem.partition("~")
-        suffix = f"p{_point_digest(points.get(image_id, ()))}"
+        suffix = f"p{_point_digest(points[image_id])}"
         destinations[image_id] = feature_file_key(
             image_store, DATASET_BUCKET, family, image_id, f"{crc}~{suffix}" if tilde else suffix
         )

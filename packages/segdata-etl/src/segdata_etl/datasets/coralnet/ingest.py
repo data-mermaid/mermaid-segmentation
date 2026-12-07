@@ -242,7 +242,7 @@ def _attach_sources(
 def _image_key(source_id: int, image_id: str, media_type: str, suffix: str | None = None) -> str:
     """Return ``s<source_id>/<image_id>.<ext>``, or ``s<source_id>/<image_id>~<suffix>.<ext>``."""
     stem = image_id if suffix is None else f"{image_id}~{suffix}"
-    return f"s{source_id}/{stem}.{EXTENSIONS[media_type]}"
+    return f"{group_of(source_id)}/{stem}.{EXTENSIONS[media_type]}"
 
 
 def _images_table(rows: pd.DataFrame) -> pa.Table:
@@ -256,7 +256,7 @@ def _images_table(rows: pd.DataFrame) -> pa.Table:
             "media_type": rows["media_type"],
             "width": rows["width"].astype("int32"),
             "height": rows["height"].astype("int32"),
-            "group": "s" + rows["source_id"].astype(str),
+            "group": rows["source_id"].map(group_of),
             "mask_key": None,
             "mask_etag": None,
             "mask_size": None,

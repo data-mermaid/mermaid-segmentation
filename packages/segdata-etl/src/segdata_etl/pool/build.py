@@ -110,7 +110,9 @@ def _registry_drops(registry: LabelRegistry, refs: Sequence[IngestRef]) -> dict[
         return {}
     if registry.seed is not None:
         return registry.seed.dropped
-    return registry.dropped or {}
+    # `stage_ingest` records `dropped` with `parts`, and a registry without a seed has no other source.
+    assert registry.dropped is not None
+    return registry.dropped
 
 
 def _sum_dropped(parts: Sequence[IngestPart], seed_dropped: dict[str, int]) -> dict[str, int]:

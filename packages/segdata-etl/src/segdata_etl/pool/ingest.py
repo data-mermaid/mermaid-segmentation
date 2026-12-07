@@ -13,7 +13,6 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,7 +23,7 @@ from segdata_etl.common.copy_plan import StagedFile, write_copies, write_plan_up
 from segdata_etl.common.stage import ETL_PACKAGE
 from segdata_etl.pool.families import family_rules
 from segdata_etl.pool.index import previous_labels
-from segdata_etl.pool.stage import PartPlan, plan_group_part, stage_group_part, stage_registry
+from segdata_etl.pool.stage import PartPlan, plan_parts, stage_group_part, stage_registry
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import SchemaValidationError
 from segdata_spec.git import Publishable
@@ -198,30 +197,6 @@ def _write_part_plans(
         write_plan_uploads(stage_dir, part_prefix, own_uploads)
 
 
-def _plan_parts(
-    client: Any,
-    stage_dir: Path,
-    family: str,
-    groups: Sequence[GroupTables],
-    kind: Literal["points", "dense"],
-) -> dict[str, PartPlan]:
-    """Plan the part of every group that stages one, new parts all created at one time."""
-    created_at = datetime.now(UTC)
-    return {
-        group.group: plan_group_part(
-            client,
-            stage_dir,
-            bucket=DATASET_BUCKET,
-            family=family,
-            group=group.group,
-            part_tables=group.tables,
-            created_at=created_at,
-        )
-        for group in groups
-        if not _is_emptied(group, kind)
-    }
-
-
 def _refuse_seen_case(seen: dict[str, str], group: str) -> None:
     """Refuse ``group`` when an earlier group equals it ignoring case, or exactly; record it otherwise.
 
@@ -345,7 +320,13 @@ def stage_ingest(
     if release_dropped:
         groups = list(groups)
         _refuse_case_collisions(group.group for group in groups)
-        plans = _plan_parts(client, stage_dir, family, groups, kind)
+        plans = plan_parts(
+            client,
+            stage_dir,
+            DATASET_BUCKET,
+            family,
+            ((g.group, g.tables) for g in groups if not _is_emptied(g, kind)),
+        )
     stage_registry(
         client,
         stage_dir,

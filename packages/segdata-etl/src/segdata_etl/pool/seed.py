@@ -19,7 +19,6 @@ import logging
 import shlex
 import sys
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -32,14 +31,13 @@ from segdata_etl.pool.families import family_rules
 from segdata_etl.pool.index import previous_labels
 from segdata_etl.pool.ingest import split_by_group
 from segdata_etl.pool.selection import (
-    SEED_SOURCE_TYPE,
     SelectionConfig,
     SelectionSource,
     dump_selection,
 )
 from segdata_etl.pool.stage import (
     newest_registry,
-    plan_group_part,
+    plan_parts,
     published_ingests,
     stage_group_part,
     stage_registry,
@@ -70,6 +68,9 @@ from segdata_spec.stage import read_version_tables
 from segdata_spec.sync import sync_tables
 
 logger = logging.getLogger(__name__)
+
+# The source type of a part or registry that `pool seed` stages.
+SEED_SOURCE_TYPE = "segdata-seed"
 
 # The exit code argparse gives a usage error.
 USAGE_ERROR = 2
@@ -228,19 +229,7 @@ def _stage_seed(
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
     source, command = _seed_source(pin), _command_line(args)
-    created_at = datetime.now(UTC)
-    planned = {
-        group: plan_group_part(
-            client,
-            args.stage_dir,
-            bucket=DATASET_BUCKET,
-            family=family,
-            group=group,
-            part_tables=tables,
-            created_at=created_at,
-        )
-        for group, tables in sorted(parts.items())
-    }
+    planned = plan_parts(client, args.stage_dir, DATASET_BUCKET, family, sorted(parts.items()))
     labels_ingest, _ = stage_registry(
         client,
         args.stage_dir,

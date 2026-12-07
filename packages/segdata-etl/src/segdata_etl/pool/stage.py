@@ -10,7 +10,7 @@ decide whether it is reused.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -313,15 +313,51 @@ def published_ingests(
     return parts, registries
 
 
+def newest_registry_with_sha(
+    client: Any, stage_dir: Path, bucket: str, family: str
+) -> tuple[LabelRegistry, str] | None:
+    """Return the family's newest staged or published label registry and its ``ingest.json`` sha256.
+
+    Returns None when the family has no registry.
+
+    Raises:
+        ValueError: ``family`` is not a lowercase key segment.
+    """
+    prefix = f"{pool_prefix(family)}{LABELS_DIR}/"
+    return _newest_ingest(client, stage_dir, bucket, prefix, LabelRegistry)
+
+
 def newest_registry(client: Any, stage_dir: Path, bucket: str, family: str) -> LabelRegistry | None:
     """Return the family's newest staged or published label registry, or None when it has none.
 
     Raises:
         ValueError: ``family`` is not a lowercase key segment.
     """
-    prefix = f"{pool_prefix(family)}{LABELS_DIR}/"
-    newest = _newest_ingest(client, stage_dir, bucket, prefix, LabelRegistry)
+    newest = newest_registry_with_sha(client, stage_dir, bucket, family)
     return None if newest is None else newest[0]
+
+
+def plan_parts(
+    client: Any,
+    stage_dir: Path,
+    bucket: str,
+    family: str,
+    tables: Iterable[tuple[str, Mapping[str, pa.Table]]],
+) -> dict[str, PartPlan]:
+    """Plan the part of each ``(group, part tables)`` pair, new parts all created at one time."""
+    created_at = datetime.now(UTC)
+    return {
+        group: plan_group_part(
+            client,
+            stage_dir,
+            bucket=bucket,
+            family=family,
+            group=group,
+            part_tables=part_tables,
+            created_at=created_at,
+        )
+        for group, part_tables in tables
+    }
 
 
 def latest_ingests(client: Any, bucket: str, family: str) -> list[IngestRef]:

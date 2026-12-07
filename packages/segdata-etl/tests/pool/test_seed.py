@@ -351,7 +351,6 @@ def _on_day(monkeypatch: pytest.MonkeyPatch, day: int) -> None:
         def now(cls, tz=None):
             return moment
 
-    monkeypatch.setattr("segdata_etl.pool.seed.datetime", _Now)
     monkeypatch.setattr("segdata_etl.pool.stage.datetime", _Now)
 
 

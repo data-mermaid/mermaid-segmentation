@@ -29,6 +29,7 @@ from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState
 from segdata_spec.pool import IngestPart, LabelRegistry
+from segdata_spec.schema import IMAGES_SCHEMA
 from segdata_spec.stage import stage_registry as spec_stage_registry
 
 from .conftest import _make_jpeg_bytes
@@ -184,7 +185,7 @@ def _source(
         source,
         build or _fixture_build(),
         source_id,
-        pool=pool_index(pool, keys),
+        pool=pool_index(IMAGES_SCHEMA.empty_table() if pool is None else pool, keys),
         source_bucket=SRC,
         prefix=PREFIX,
         workers=1,

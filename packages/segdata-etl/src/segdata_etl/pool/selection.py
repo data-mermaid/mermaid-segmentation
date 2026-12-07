@@ -24,9 +24,6 @@ from segdata_spec.layout import INGEST_NAME, pool_labels_prefix, pool_part_prefi
 from segdata_spec.manifest import IngestRef, Pin, Selection, manifest_sha256
 from segdata_spec.s3 import get_bytes, is_not_found
 
-# The source type of a part or registry that `pool seed` stages.
-SEED_SOURCE_TYPE = "segdata-seed"
-
 
 class _Config(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
