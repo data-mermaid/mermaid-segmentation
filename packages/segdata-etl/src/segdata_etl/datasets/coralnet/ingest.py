@@ -1,21 +1,20 @@
 """``segdata pool ingest coralnet``: stage one pool part per changed CoralNet source, and the labels.
 
 Each source of a frozen build run is group ``s<id>`` of the ``coralnet`` pool family. Its kept images
-are compared with the group's latest published part, the pool index: an image whose scrape ETag
-matches its pool row's source fingerprint, or that only the pool holds, reuses the pool row with no
-request. Any other image is probed (HEAD, plus a full read for a multipart or CRC-less object) for
+are compared with the group's pool index, built from its staged and published parts: an image
+whose scrape ETag matches its pool row's source fingerprint, or that only the pool holds, reuses
+the pool row with no request. Any other image is probed (HEAD, plus a full read for a multipart or CRC-less object) for
 the values its server-side copy will carry. Bytes equal to the pool row's keep its key; other bytes
 of a pooled image get a key suffixed with their CRC64NVME, so a published object is never replaced.
 A part whose tables differ from every staged or published part of its group is staged with a
-``copies.jsonl`` for its new keys; nothing is written to S3. Probed rows are checkpointed under the
-stage dir so a rerun probes only the rest. The label registry extends the newest one with the
-build's id2name and is staged when it changes.
+``copies.jsonl`` for its new keys; nothing is written to S3. Probed rows are checkpointed per
+source under the stage dir so a rerun probes only the rest. The label registry extends the newest
+one with the build's id2name and is staged when it changes.
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import io
 import json
 import logging
@@ -23,7 +22,7 @@ import math
 import os
 import shlex
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,25 +44,29 @@ from segdata_etl.common.copy_plan import (
     needs_full_read,
     read_full,
     read_image_header,
-    write_copies,
 )
 from segdata_etl.common.jpeg_header import STATUSES_WITH_DIMENSIONS
+from segdata_etl.common.points import drop_points_outside
 from segdata_etl.common.s3_objects import (
     EXTENSIONS,
     head_with_checksum,
     md5_hex,
     sniff_media_type,
 )
-from segdata_etl.common.stage import ETL_PACKAGE
-from segdata_etl.common.versions import bare_fingerprints, image_store
-from segdata_etl.pool.build import fetch_pool_objects
-from segdata_etl.pool.seed import _previous_labels
-from segdata_etl.pool.stage import latest_ingests, stage_group_part, stage_registry
+from segdata_etl.common.versions import image_store
+from segdata_etl.datasets.coralnet.known_exclusions import group_of
+from segdata_etl.pool.index import (
+    PoolIndex,
+    assign_pool_keys,
+    group_index,
+    previous_labels,
+    stored_matches,
+)
+from segdata_etl.pool.ingest import GroupTables, stage_ingest
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.git import Publishable, publishable_repo
-from segdata_spec.layout import cache_path, image_prefix, pool_part_prefix
-from segdata_spec.manifest import IngestRef, SourceInfo
-from segdata_spec.pool import check_registry_superset, read_part
+from segdata_spec.git import publishable_repo
+from segdata_spec.layout import image_prefix
+from segdata_spec.manifest import SourceInfo
 from segdata_spec.s3 import crc64nvme_b64, get_bytes, norm_etag
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
@@ -95,8 +98,6 @@ _CHECKPOINT_BATCH = 1000
 _CHECKPOINT_EVERY = 20
 # Bytes read to recognise a PNG signature, the longer of the two supported magic numbers.
 _SNIFF_BYTES = 8
-# Hex digits of the CRC64NVME that suffix the key of a pooled image whose bytes changed.
-_CRC_SUFFIX_LENGTH = 8
 _SOURCE_MISSING = "source_missing"
 _SKIPPED = "skipped_by_scraper"
 _NOT_FOUND = "not_found"
@@ -105,6 +106,12 @@ _NOT_FOUND = "not_found"
 _UNSCANNED = (_NOT_FOUND, "s3_error", "worker_exception")
 _UNSUPPORTED = "unsupported_format"
 _NO_DIMENSIONS = "no_dimensions"
+_POOLED_UNINDEXED = "pooled_unindexed"
+_SIZE_CHANGED = "size_changed"
+# The reason the external ingests count a point outside its image under.
+_OUT_OF_BOUNDS = "points_out_of_bounds"
+# Images, every point of which was out of bounds.
+_ALL_OUT_OF_BOUNDS = "all_points_out_of_bounds"
 # width and height are set only for an image whose header the probe read.
 _OBJECT_COLUMNS = [
     "image_id",
@@ -150,33 +157,54 @@ def labels_table(id2name: dict[str, Any]) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=LABELS_SCHEMA)
 
 
+def _warn_unindexed(image_ids: Sequence[str]) -> None:
+    """Log the images dropped as ``pooled_unindexed``, and how to recover them."""
+    if image_ids:
+        logger.warning(
+            "%d images dropped as %s: the image store holds them but no pool part describes "
+            "them, as a promote that stopped after copying images leaves them; rerun promote, "
+            "then this ingest: %s",
+            len(image_ids),
+            _POOLED_UNINDEXED,
+            sorted(image_ids),
+        )
+
+
 def _select_images(
     build: BuildTables,
     pool_ids: Collection[str],
     skipped: Mapping[int, frozenset[str]],
+    unindexed: Collection[str],
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, int]]:
     """Return the annotated images with dimensions, their annotations and the dropped counts.
 
     An image the build reads as ``not_found``, ``s3_error`` or ``worker_exception`` that
-    ``pool_ids`` holds is kept with no width and height: a reused pool row carries its own, and a
-    probe reads them from the new bytes. A ``not_found`` image that ``pool_ids`` lacks and its
-    source's marker lists in ``skipped`` is dropped with its points and counted as
-    ``skipped_by_scraper``, not ``no_dimensions``.
+    ``pool_ids``, the group index, holds is kept with no width and height: a reused pool row
+    carries its own, and a probe reads them from the new bytes. A ``not_found`` image that
+    ``pool_ids`` lacks is dropped with its points: counted as ``pooled_unindexed`` when
+    ``unindexed``, the ids the image store holds and no part describes, holds it; else as
+    ``skipped_by_scraper`` when its source's marker lists it in ``skipped``; else as
+    ``no_dimensions``.
     """
     images, annotations = build.images, build.annotations
     status = images["header_status"].astype(str)
-    pooled = status.isin(_UNSCANNED) & images["image_id"].astype(str).isin(list(pool_ids))
+    ids = images["image_id"].astype(str)
+    pooled = status.isin(_UNSCANNED) & ids.isin(list(pool_ids))
     has_dims = status.isin(STATUSES_WITH_DIMENSIONS) | pooled
     keys = ["source_id", "image_id"]
     listed = annotations.merge(images[keys], on=keys, how="left", indicator=True)
     with_image = (listed["_merge"] == "both").to_numpy()
     with_dims = images[has_dims]
     kept = with_dims[with_dims["image_id"].isin(annotations["image_id"][with_image])]
-    skip = ~has_dims & (status == _NOT_FOUND) & skipped_mask(images, skipped)
+    not_found = ~has_dims & (status == _NOT_FOUND)
+    stored = not_found & ids.isin(list(unindexed))
+    skip = not_found & ~stored & skipped_mask(images, skipped)
     points = annotations[annotations["image_id"].isin(kept["image_id"]) & with_image]
+    _warn_unindexed(ids[stored].tolist())
     dropped = {
-        _NO_DIMENSIONS: int((~has_dims & ~skip).sum()),
+        _NO_DIMENSIONS: int((~has_dims & ~skip & ~stored).sum()),
         _SKIPPED: int(skip.sum()),
+        _POOLED_UNINDEXED: int(stored.sum()),
         "no_annotations": len(with_dims) - len(kept),
         "annotations_without_image": int((~with_image).sum()),
     }
@@ -216,7 +244,7 @@ def _attach_sources(
 def _image_key(source_id: int, image_id: str, media_type: str, suffix: str | None = None) -> str:
     """Return ``s<source_id>/<image_id>.<ext>``, or ``s<source_id>/<image_id>~<suffix>.<ext>``."""
     stem = image_id if suffix is None else f"{image_id}~{suffix}"
-    return f"s{source_id}/{stem}.{EXTENSIONS[media_type]}"
+    return f"{group_of(source_id)}/{stem}.{EXTENSIONS[media_type]}"
 
 
 def _images_table(rows: pd.DataFrame) -> pa.Table:
@@ -230,7 +258,7 @@ def _images_table(rows: pd.DataFrame) -> pa.Table:
             "media_type": rows["media_type"],
             "width": rows["width"].astype("int32"),
             "height": rows["height"].astype("int32"),
-            "group": "s" + rows["source_id"].astype(str),
+            "group": rows["source_id"].map(group_of),
             "mask_key": None,
             "mask_etag": None,
             "mask_size": None,
@@ -483,34 +511,6 @@ def _record_drops(outcomes: Sequence[ImageOutcome], dropped: dict[str, int]) -> 
         dropped[reason] = dropped.get(reason, 0) + reasons[reason]
 
 
-@dataclass(frozen=True)
-class _PoolIndex:
-    """One group's latest part, keyed by image id.
-
-    Attributes:
-        images: The part's images rows, verbatim.
-        fingerprints: Each image's source fingerprint with its quotes stripped.
-        objects: Each image's key, size and CRC64NVME.
-    """
-
-    images: pa.Table
-    fingerprints: dict[str, str]
-    objects: dict[str, tuple[str, int, str | None]]
-
-
-def _pool_index(pool: pa.Table | None) -> _PoolIndex:
-    """Index ``pool``, a group's latest images table; None indexes no image."""
-    images = IMAGES_SCHEMA.empty_table() if pool is None else pool
-    bare = bare_fingerprints(images)
-    ids = [str(i) for i in images.column("image_id").to_pylist()]
-    rows = images.select(["key", "size", "crc64nvme"]).to_pylist()
-    return _PoolIndex(
-        images=images,
-        fingerprints=dict(zip(ids, bare.column("source_fingerprint").to_pylist(), strict=True)),
-        objects={i: (r["key"], r["size"], r["crc64nvme"]) for i, r in zip(ids, rows, strict=True)},
-    )
-
-
 def _select_rows(
     client: Any,
     build: BuildTables,
@@ -521,13 +521,14 @@ def _select_rows(
     workers: int,
     csv_reader: CsvReader | None,
     skipped: Mapping[int, frozenset[str]],
+    unindexed: Collection[str],
 ) -> tuple[pd.DataFrame, list[str], pd.DataFrame, dict[str, int], list[int]]:
     """Return the listed rows, the unlisted image ids, the points, the drops and the unlisted sources.
 
     The listed rows carry their source fingerprint and name; the unlisted image ids are the kept
     images the scrape listing lacks, and the unlisted sources those with no image_list.
     """
-    kept, points, dropped = _select_images(build, pool_ids, skipped)
+    kept, points, dropped = _select_images(build, pool_ids, skipped, unindexed)
     source_ids = sorted(int(sid) for sid in kept["source_id"].unique())
     etags, names, unlisted = _gather_sources(
         client, source_bucket, prefix, source_ids, workers=workers, csv_reader=csv_reader
@@ -556,31 +557,6 @@ def _classify(
     return reused, rows[~matched], missing
 
 
-def _stored_matches(
-    client: Any,
-    objects: pd.DataFrame,
-    pooled: Mapping[str, tuple[str, int, str | None]],
-    stored: frozenset[str],
-) -> frozenset[str]:
-    """Return the ids whose unsuffixed key in the image store holds the probed bytes.
-
-    Only an id ``stored`` holds and ``pooled``, the latest part, lacks is checked, by a HEAD of its
-    unsuffixed key; equal bytes are an equal size and CRC64NVME.
-    """
-    matches = set()
-    for row in objects.to_dict("records"):
-        image_id = str(row["image_id"])
-        if image_id in pooled or image_id not in stored:
-            continue
-        head = head_with_checksum(client, DATASET_BUCKET, IMAGE_PREFIX + row["key"])
-        if head is not None and (head["ContentLength"], head.get("ChecksumCRC64NVME")) == (
-            row["size"],
-            row["crc64nvme"],
-        ):
-            matches.add(image_id)
-    return frozenset(matches)
-
-
 def _pooled_keys(
     objects: pd.DataFrame,
     source_id: int,
@@ -588,23 +564,14 @@ def _pooled_keys(
     stored: frozenset[str],
     matches: frozenset[str],
 ) -> pd.DataFrame:
-    """Key each probed object so that a published object is never replaced.
-
-    Bytes equal to the row of ``pooled``, the latest part, keep its key. An image ``pooled`` lacks
-    keeps its unsuffixed key when ``stored``, the image store's ids, lacks it or ``matches`` holds
-    it. Any other image gets the first hex digits of its CRC64NVME as a key suffix.
-    """
-    keys = []
-    for row in objects.to_dict("records"):
-        image_id = str(row["image_id"])
-        held = pooled.get(image_id)
-        if held is not None and (held[1], held[2]) == (row["size"], row["crc64nvme"]):
-            keys.append(held[0])
-        elif held is None and (image_id not in stored or image_id in matches):
-            keys.append(row["key"])
-        else:
-            suffix = base64.b64decode(row["crc64nvme"]).hex()[:_CRC_SUFFIX_LENGTH]
-            keys.append(_image_key(source_id, image_id, row["media_type"], suffix))
+    """Key each probed object of source ``source_id`` by ``assign_pool_keys``."""
+    keys = assign_pool_keys(
+        objects.to_dict("records"),
+        pooled,
+        stored,
+        matches,
+        lambda row, suffix: _image_key(source_id, row["image_id"], row["media_type"], suffix),
+    )
     return objects.assign(key=pd.Series(keys, index=objects.index, dtype=object))
 
 
@@ -645,9 +612,9 @@ def read_build(
     return BuildTables(annotations=frames["annotations"], images=frames["images"], id2name=id2name)
 
 
-def checkpoint_path(stage_dir: Path, build_run: str, git_sha: str) -> Path:
-    """The probe checkpoint of one build run at one commit, beside the staged bucket tree."""
-    return stage_dir / "checkpoints" / f"{FAMILY}-{build_run}-{git_sha[:_SHA_LENGTH]}.parquet"
+def checkpoint_dir(stage_dir: Path, build_run: str, git_sha: str) -> Path:
+    """The probe checkpoints of one build run at one commit, one per source, beside the staged tree."""
+    return stage_dir / "checkpoints" / f"{FAMILY}-{build_run}-{git_sha[:_SHA_LENGTH]}"
 
 
 def _source_key(row: Mapping[str, Any]) -> str:
@@ -710,7 +677,7 @@ def _probe_rows(
 
 
 def _part_images(
-    pool: _PoolIndex, reused: Sequence[str], pending: pd.DataFrame, objects: pd.DataFrame
+    pool: PoolIndex, reused: Sequence[str], pending: pd.DataFrame, objects: pd.DataFrame
 ) -> pa.Table:
     """Return the reused pool rows verbatim and the probed rows, in image_id order."""
     kept_pool = pool.images.filter(pc.is_in(pool.images["image_id"], pa.array(reused, pa.string())))
@@ -721,12 +688,87 @@ def _part_images(
     return pa.concat_tables(tables).sort_by("image_id")
 
 
+def _record_missing(
+    missing: Sequence[str], unindexed: Collection[str], dropped: dict[str, int]
+) -> None:
+    """Count the images in neither the listing nor the index as ``pooled_unindexed`` or missing.
+
+    An image the image store holds counts as ``pooled_unindexed``; the rest as
+    ``source_missing``.
+    """
+    held = [image_id for image_id in missing if image_id in unindexed]
+    lost = [image_id for image_id in missing if image_id not in unindexed]
+    if lost:
+        logger.warning("%d source originals are missing; dropped image ids: %s", len(lost), lost)
+    _warn_unindexed(held)
+    dropped[_SOURCE_MISSING] = len(lost)
+    dropped[_POOLED_UNINDEXED] = dropped.get(_POOLED_UNINDEXED, 0) + len(held)
+
+
+def _size_changed(build_images: pd.DataFrame, pool: PoolIndex, reused: Sequence[str]) -> list[str]:
+    """Return the reused ids whose build width and height differ from their pool row's.
+
+    An image the build has no width for is not compared.
+    """
+    held = {
+        row["image_id"]: (row["width"], row["height"])
+        for row in pool.images.select(["image_id", "width", "height"]).to_pylist()
+    }
+    wanted = set(reused)
+    changed = {
+        image_id
+        for image_id, width, height in zip(
+            build_images["image_id"].astype(str),
+            build_images["width"],
+            build_images["height"],
+            strict=True,
+        )
+        if image_id in wanted and pd.notna(width) and (int(width), int(height)) != held[image_id]
+    }
+    return sorted(changed)
+
+
+def _drop_size_changed(
+    build_images: pd.DataFrame, pool: PoolIndex, reused: Sequence[str], dropped: dict[str, int]
+) -> list[str]:
+    """Return ``reused`` less the ids dropped as ``size_changed``; count and log those."""
+    changed = _size_changed(build_images, pool, reused)
+    if changed:
+        logger.warning(
+            "%d images dropped as %s: the build's size differs from the pool row's: %s",
+            len(changed),
+            _SIZE_CHANGED,
+            changed,
+        )
+    dropped[_SIZE_CHANGED] = len(changed)
+    gone = set(changed)
+    return [image_id for image_id in reused if image_id not in gone]
+
+
+def _drop_points_outside_images(
+    points: pa.Table, images: pa.Table, dropped: dict[str, int]
+) -> tuple[pa.Table, pa.Table]:
+    """Drop the points outside their image's final size, then the images left with no point.
+
+    ``images`` holds every row of the part, probed and reused, at its final width and height.
+    Returns the kept points, in order, and the kept images. The points are counted in
+    ``dropped`` as ``points_out_of_bounds``, the images as ``all_points_out_of_bounds``.
+    """
+    kept, by_group, emptied = drop_points_outside(points, images)
+    dropped[_OUT_OF_BOUNDS] = sum(by_group.values())
+    dropped[_ALL_OUT_OF_BOUNDS] = len(emptied)
+    in_bounds = pc.invert(
+        pc.is_in(images.column("image_id"), pa.array(sorted(emptied), pa.string()))
+    )
+    return kept, images.filter(in_bounds)
+
+
 def _ingest_source(
     client: Any,
     build: BuildTables,
     source_id: int,
     *,
-    pool: pa.Table | None,
+    pool: PoolIndex,
     source_bucket: str,
     prefix: str,
     workers: int,
@@ -734,11 +776,15 @@ def _ingest_source(
     skipped: frozenset[str],
     csv_reader: CsvReader | None = None,
 ) -> _SourcePart:
-    """Return the part of one source of ``build`` against ``pool``, its group's latest images.
+    """Return the part of one source of ``build`` against ``pool``, its group index.
 
     A pool row whose bare source fingerprint matches the listed ETag, or whose image the listing
-    lacks, is reused with no request; an image in neither the listing nor ``pool`` is dropped as
-    ``source_missing``. Every other image is probed, or read from the checkpoint.
+    lacks, is reused with no request, unless its build width and height differ from the row's
+    (``size_changed``); points outside their image's final size, probed or reused, are dropped as
+    ``points_out_of_bounds``, and an image left with no point as ``all_points_out_of_bounds``. An
+    image in neither the listing nor ``pool`` is dropped as ``pooled_unindexed`` when the image
+    store holds it, else as ``source_missing``. Every other image is probed, or read from the
+    checkpoint.
 
     Raises:
         ValueError: An image_list names an image twice.
@@ -749,38 +795,39 @@ def _ingest_source(
         images=build.images[build.images["source_id"] == source_id],
         id2name=build.id2name,
     )
-    index = _pool_index(pool)
+    stored = frozenset(str(i) for i in pooled_image_ids(client, source_id))
+    unindexed = stored - pool.fingerprints.keys()
     rows, absent, points, dropped, unlisted = _select_rows(
         client,
         source_build,
-        pool_ids=index.fingerprints.keys(),
+        pool_ids=pool.fingerprints.keys(),
         source_bucket=source_bucket,
         prefix=prefix,
         workers=workers,
         csv_reader=csv_reader,
         skipped={source_id: skipped},
+        unindexed=unindexed,
     )
-    reused, pending, missing = _classify(rows, absent, index.fingerprints)
-    if missing:
-        logger.warning(
-            "%d source originals are missing; dropped image ids: %s", len(missing), missing
-        )
-    dropped[_SOURCE_MISSING] = len(missing)
+    reused, pending, missing = _classify(rows, absent, pool.fingerprints)
+    _record_missing(missing, unindexed, dropped)
+    reused = _drop_size_changed(source_build.images, pool, reused, dropped)
     objects = _probe_rows(
         client, source_bucket, pending, workers=workers, checkpoint=checkpoint, dropped=dropped
     )
-    stored = frozenset(str(i) for i in pooled_image_ids(client, source_id))
-    matches = _stored_matches(client, objects, index.objects, stored)
-    objects = _pooled_keys(objects, source_id, index.objects, stored, matches)
-    images = _part_images(index, reused, pending, objects)
+    matches = stored_matches(client, objects.to_dict("records"), pool.objects, stored, IMAGE_PREFIX)
+    objects = _pooled_keys(objects, source_id, pool.objects, stored, matches)
+    images = _part_images(pool, reused, pending, objects)
+    kept_points = points[points["image_id"].astype(str).isin(images["image_id"].to_pylist())]
+    part_points, images = _drop_points_outside_images(
+        _points_and_counts(kept_points)[0], images, dropped
+    )
     names = images.select(["image_id", "source_name"]).to_pandas().assign(source_id=source_id)
     dropped["source_name_missing"] = _count_unnamed(names, unlisted)
-    kept_points = points[points["image_id"].astype(str).isin(images["image_id"].to_pylist())]
     stored_keys = objects["key"][objects["image_id"].astype(str).isin(matches)]
-    pooled_keys = frozenset([*(key for key, _, _ in index.objects.values()), *stored_keys])
+    pooled_keys = frozenset([*pool.published_keys, *stored_keys])
     return _SourcePart(
         images=images,
-        points=_points_and_counts(kept_points)[0],
+        points=part_points,
         dropped=dropped,
         copies=_copies(images, source_bucket, pooled_keys),
     )
@@ -806,18 +853,11 @@ def _merge_registry(prev: pa.Table | None, id2name: dict[str, Any]) -> pa.Table:
 def _registry_labels(
     client: Any, stage_dir: Path, cache_dir: Path, id2name: dict[str, Any]
 ) -> pa.Table:
-    """Return the registry labels the build gives, checked to extend the newest registry.
+    """Return the registry labels the build gives: the newest registry's, merged with id2name.
 
-    CoralNet assigns the label ids, so an added id may fall between earlier ones.
-
-    Raises:
-        SchemaValidationError: The labels do not extend the family's newest registry.
+    ``stage_ingest`` checks them to extend the newest registry.
     """
-    prev = _previous_labels(client, stage_dir, cache_dir, FAMILY)
-    labels = _merge_registry(prev, id2name)
-    earlier = LABELS_SCHEMA.empty_table() if prev is None else prev
-    check_registry_superset(earlier, labels, external_ids=True)
-    return labels
+    return _merge_registry(previous_labels(client, stage_dir, cache_dir, FAMILY), id2name)
 
 
 def _revisions(markers: Mapping[int, MarkerInfo], source_ids: Sequence[int]) -> dict[int, str]:
@@ -833,74 +873,69 @@ def _revisions(markers: Mapping[int, MarkerInfo], source_ids: Sequence[int]) -> 
     }
     lacking = [sid for sid in source_ids if sid not in revisions]
     if lacking:
-        named = ", ".join(f"s{sid}" for sid in lacking)
+        named = ", ".join(group_of(sid) for sid in lacking)
         raise RuntimeError(f"sources {named} have no completion marker with a completed_at")
     return revisions
 
 
-def _pool_images(
-    client: Any, stage_dir: Path, cache_dir: Path, ref: IngestRef | None
-) -> pa.Table | None:
-    """Return the images of part ``ref``, fetched into the cache unless staged; None for no ref.
+@dataclass(frozen=True)
+class _Scrape:
+    """Where the build run's originals are read from, and how."""
 
-    Raises:
-        PinMismatch: The part's ``ingest.json`` differs from ``ref``.
-        ChecksumMismatch: A part file differs from its ``ingest.json`` entry.
-    """
-    if ref is None:
-        return None
-    prefix = pool_part_prefix(FAMILY, ref.group, ref.ingest_id)
-    fetch_pool_objects(client, stage_dir, cache_dir, prefix, ref.sha256)
-    _, blobs = read_part((stage_dir, cache_dir), DATASET_BUCKET, FAMILY, ref)
-    return pq.read_table(io.BytesIO(blobs[IMAGES_TABLE]))
+    bucket: str
+    prefix: str
+    workers: int
+    checkpoints: Path
+
+    @property
+    def uri(self) -> str:
+        return f"s3://{self.bucket}/{self.prefix}/"
 
 
-def _stage_source_part(
+def _source_groups(
     client: Any,
-    stage_dir: Path,
-    *,
-    repo: Publishable,
-    source_id: int,
-    part: _SourcePart,
-    source: SourceInfo,
-    command: str,
-) -> None:
-    """Stage the source's part, and its ``copies.jsonl`` when the part is in the stage dir.
+    args: argparse.Namespace,
+    build: BuildTables,
+    scrape: _Scrape,
+    revisions: Mapping[int, str],
+    skipped: Mapping[int, frozenset[str]],
+) -> Iterator[GroupTables]:
+    """Yield each source's part tables as soon as its images are classified and probed.
 
-    A part reused from the stage dir gets its plan rewritten, so a rerun restores a lost one.
+    Each source is indexed when it is reached, so a part staged for an earlier source is in view.
     """
-    group = f"s{source_id}"
-    ref, created = stage_group_part(
-        client,
-        stage_dir,
-        bucket=DATASET_BUCKET,
-        family=FAMILY,
-        group=group,
-        kind="points",
-        part_tables={IMAGES_TABLE: part.images, POINTS_TABLE: part.points},
-        image_store=image_store(DATASET_BUCKET, FAMILY),
-        source=source,
-        etl_package=ETL_PACKAGE,
-        etl_command=command,
-        dropped=part.dropped,
-        repo=repo,
-    )
-    part_prefix = pool_part_prefix(FAMILY, group, ref.ingest_id)
-    if part.copies and cache_path(stage_dir, DATASET_BUCKET, part_prefix).is_dir():
-        write_copies(stage_dir, part_prefix, part.copies)
-    state = "staged" if created else "unchanged"
-    logger.info("source s%d: part %s %s", source_id, ref.ingest_id, state)
+    for sid in sorted(revisions):
+        group = group_of(sid)
+        part = _ingest_source(
+            client,
+            build,
+            sid,
+            pool=group_index(client, args.stage_dir, args.cache_dir, FAMILY, group),
+            source_bucket=scrape.bucket,
+            prefix=scrape.prefix,
+            workers=scrape.workers,
+            checkpoint=scrape.checkpoints / f"{group}.parquet",
+            skipped=skipped.get(sid, frozenset()),
+        )
+        yield GroupTables(
+            group=group,
+            tables={IMAGES_TABLE: part.images, POINTS_TABLE: part.points},
+            dropped=part.dropped,
+            copies=part.copies,
+            source=SourceInfo(type=SOURCE_TYPE, uri=scrape.uri, revision=revisions[sid]),
+        )
 
 
 def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
     """Stage a pool part for each source of the build run whose content changed, and the labels.
 
     The label registry is staged before any part, so a run that stops partway never leaves parts
-    without their labels. A source whose images are all dropped stages no part; its drop counts
-    are logged and the other sources go on.
+    without their labels; each source's part is staged as soon as the source is probed. A source
+    left with no image or no point stages no part; its drop counts are logged and the other
+    sources go on.
 
     Returns:
-        0 when every source has a part, 1 when some source's images were all dropped.
+        0 when every source has a part, 1 when some source has no image or no point left.
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
@@ -918,48 +953,23 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
     source_ids = sorted(int(sid) for sid in build.images["source_id"].unique())
     markers = read_markers(client, source_bucket, prefix, source_ids, workers=workers)
     revisions = _revisions(markers, source_ids)
-    skipped = skipped_of(markers)
-    labels = _registry_labels(client, args.stage_dir, args.cache_dir, build.id2name)
-    latest = {ref.group: ref for ref in latest_ingests(client, DATASET_BUCKET, FAMILY)}
-    checkpoint = checkpoint_path(args.stage_dir, args.build_run, repo.git.sha)
-    command, scrape = _command_line(args), f"s3://{source_bucket}/{prefix}/"
-    stage_registry(
+    checkpoints = checkpoint_dir(args.stage_dir, args.build_run, repo.git.sha)
+    scrape = _Scrape(source_bucket, prefix, workers, checkpoints)
+    staged = stage_ingest(
         client,
         args.stage_dir,
-        bucket=DATASET_BUCKET,
+        args.cache_dir,
         family=FAMILY,
-        labels=labels,
-        source=SourceInfo(type=SOURCE_TYPE, uri=scrape, revision=args.build_run),
-        etl_package=ETL_PACKAGE,
-        etl_command=command,
+        kind="points",
+        groups=_source_groups(client, args, build, scrape, revisions, skipped_of(markers)),
+        labels=_registry_labels(client, args.stage_dir, args.cache_dir, build.id2name),
+        label_mapping=None,
+        taxonomy=None,
+        image_store=image_store(DATASET_BUCKET, FAMILY),
+        source=SourceInfo(type=SOURCE_TYPE, uri=scrape.uri, revision=args.build_run),
+        command=_command_line(args),
         repo=repo,
     )
-    emptied = []
-    for sid in source_ids:
-        part = _ingest_source(
-            client,
-            build,
-            sid,
-            pool=_pool_images(client, args.stage_dir, args.cache_dir, latest.get(f"s{sid}")),
-            source_bucket=source_bucket,
-            prefix=prefix,
-            workers=workers,
-            checkpoint=checkpoint,
-            skipped=skipped.get(sid, frozenset()),
-        )
-        if part.images.num_rows == 0:
-            logger.error(
-                "source s%d: every image was dropped, no part staged: %s", sid, part.dropped
-            )
-            emptied.append(sid)
-            continue
-        _stage_source_part(
-            client,
-            args.stage_dir,
-            repo=repo,
-            source_id=sid,
-            part=part,
-            source=SourceInfo(type=SOURCE_TYPE, uri=scrape, revision=revisions[sid]),
-            command=command,
-        )
-    return 1 if emptied else 0
+    for group, counts in staged.emptied.items():
+        logger.error("source %s: no image or no point left, no part staged: %s", group, counts)
+    return 1 if staged.emptied else 0

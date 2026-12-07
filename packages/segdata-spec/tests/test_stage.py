@@ -23,6 +23,7 @@ from segdata_spec.manifest import (
     IngestRef,
     ParentRef,
     Pin,
+    RegistryRef,
     Selection,
     SourceInfo,
 )
@@ -57,6 +58,7 @@ TABLES = (
 )
 CLEAN = GitState(sha="abcdef1234567", dirty=False, pushed=True)
 LOCK = b"lock-bytes"
+CREATED_AT = datetime(2026, 12, 6, 23, 59, 59, tzinfo=UTC)
 STORE = ImageStore(bucket="img-bucket", prefix="images/ds/", owner="segdata")
 SOURCE = SourceInfo(type="test", uri="s3://src/", revision="r1")
 
@@ -453,22 +455,25 @@ def test_atomic_write_never_overwrites_and_leaves_no_temp_file(tmp_path):
 POOL_FIELDS = {
     "pool": "coralnet",
     "ingests": (IngestRef(group="s1", ingest_id="20261206-abcdef0", sha256="b" * 64),),
-    "labels_ingest": "20261206-fedcba9",
+    "labels_ingest": RegistryRef(ingest_id="20261206-fedcba9", sha256="e" * 64),
     "selection": Selection(
         path="configs/datasets/coralnet-raw.yaml", git_sha="abc", sha256="d" * 64, policy="latest"
     ),
 }
 
 
-def test_stage_dataset_with_pool_fields_writes_a_v2_manifest(stage_dir, repo):
+def test_stage_dataset_with_pool_fields_writes_a_v3_manifest(stage_dir, repo):
     manifest, _ = _stage(stage_dir, repo, **POOL_FIELDS)
 
     stored = json.loads((_version_dir(stage_dir) / "manifest.json").read_bytes())
-    assert stored["schema_version"] == 2
+    assert stored["schema_version"] == 3
     assert stored["ingests"] == [
         {"group": "s1", "ingest_id": "20261206-abcdef0", "sha256": "b" * 64}
     ]
-    assert (stored["pool"], stored["labels_ingest"]) == ("coralnet", "20261206-fedcba9")
+    assert (stored["pool"], stored["labels_ingest"]) == (
+        "coralnet",
+        {"ingest_id": "20261206-fedcba9", "sha256": "e" * 64},
+    )
     assert "parents" not in stored
     assert manifest.selection == POOL_FIELDS["selection"]
 
@@ -498,10 +503,22 @@ def _stage_part(stage_dir: Path, repo: Publishable, **overrides):
         "source": SOURCE,
         "etl_package": "segdata-etl",
         "etl_command": "segdata pool seed",
+        "created_at": CREATED_AT,
         "repo": repo,
     }
     kwargs.update(overrides)
     return stage_part(stage_dir, **kwargs)
+
+
+def _counts(rows: list[tuple[str, int, int]]) -> pa.Table:
+    """Rows are (image_id, label_id, n)."""
+    return pa.table(
+        {
+            "image_id": [r[0] for r in rows],
+            "label_id": pa.array([r[1] for r in rows], pa.int32()),
+            "n": pa.array([r[2] for r in rows], pa.int64()),
+        }
+    )
 
 
 def _part_dir(root: Path, ref: IngestRef) -> Path:
@@ -512,8 +529,14 @@ def test_stage_part_writes_the_tables_then_ingest_json(stage_dir, repo, write_lo
     part, ref = _stage_part(stage_dir, repo, dropped={"missing_image": 2})
 
     part_dir = _part_dir(stage_dir, ref)
-    assert write_log[-1] == part_dir / "ingest.json"
+    assert write_log[-1].name == "ingest.json"
     assert sorted(p.name for p in write_log[:-1]) == ["images.parquet", "points.parquet"]
+    assert all(p.is_relative_to(stage_dir / ".staging") for p in write_log)
+    assert sorted(p.name for p in part_dir.iterdir()) == [
+        "images.parquet",
+        "ingest.json",
+        "points.parquet",
+    ]
     ingest = (part_dir / "ingest.json").read_bytes()
     assert ref == IngestRef(
         group="s1", ingest_id=part.ingest_id, sha256=hashlib.sha256(ingest).hexdigest()
@@ -521,25 +544,28 @@ def test_stage_part_writes_the_tables_then_ingest_json(stage_dir, repo, write_lo
     assert IngestPart.model_validate_json(ingest) == part
     images_bytes = (part_dir / "images.parquet").read_bytes()
     assert part.files["images.parquet"].sha256 == hashlib.sha256(images_bytes).hexdigest()
-    assert part.content_sha256 == content_sha256(part.files)
+    assert part.content_sha256 == content_sha256(part.files, {"missing_image": 2})
     assert part.ingest_id == ingest_id(part.created_at, part.content_sha256)
     assert part.stats == PartStats(
         n_images=3, n_points=2, image_bytes=60, dropped={"missing_image": 2}
     )
 
 
-@pytest.fixture
-def frozen_now(monkeypatch) -> datetime:
-    """Pin ``stage``'s clock, so two stagings share one created_at and ingest_id."""
-    fixed = datetime(2026, 12, 6, 23, 59, 59, tzinfo=UTC)
+def test_stage_part_stages_a_dense_part_with_its_label_counts(stage_dir, repo):
+    part, ref = _stage_part(
+        stage_dir,
+        repo,
+        kind="dense",
+        part_tables={
+            "images.parquet": _images([("a", "e1", 10, "s1")]),
+            "stats/label_counts.parquet": _counts([("a", 5, 3)]),
+        },
+    )
 
-    class _Frozen(datetime):
-        @classmethod
-        def now(cls, tz=None):  # type: ignore[override]
-            return fixed
-
-    monkeypatch.setattr(stage, "datetime", _Frozen)
-    return fixed
+    assert sorted(part.files) == ["images.parquet", "stats/label_counts.parquet"]
+    part_dir = _part_dir(stage_dir, ref)
+    assert (part_dir / "stats" / "label_counts.parquet").is_file()
+    assert not (part_dir / "points.parquet").exists()
 
 
 def _partial_part_stage(tmp_path: Path, repo: Publishable, data: bytes | None) -> tuple[Path, Path]:
@@ -557,12 +583,21 @@ def _partial_part_stage(tmp_path: Path, repo: Publishable, data: bytes | None) -
     ("overrides", "match"),
     [
         (
-            {"part_tables": {"images.parquet": _images([("a", "e1", 10, "s2")])}, "kind": "dense"},
+            {
+                "part_tables": {
+                    "images.parquet": _images([("a", "e1", 10, "s2")]),
+                    "stats/label_counts.parquet": _counts([("a", 5, 1)]),
+                },
+                "kind": "dense",
+            },
             r"group values \['s2'\]",
         ),
         (
             {
-                "part_tables": {"images.parquet": _images([("a", "e1", 10, "s1")] * 2)},
+                "part_tables": {
+                    "images.parquet": _images([("a", "e1", 10, "s1")] * 2),
+                    "stats/label_counts.parquet": _counts([("a", 5, 1)]),
+                },
                 "kind": "dense",
             },
             r"image_ids \['a'\] repeat",
@@ -576,13 +611,49 @@ def _partial_part_stage(tmp_path: Path, repo: Publishable, data: bytes | None) -
             },
             r"points image_ids \['z'\]",
         ),
+        (
+            {
+                "part_tables": {
+                    "images.parquet": _images([("a", "e1", 10, "s1")]),
+                    "stats/label_counts.parquet": _counts([("a", 5, 1), ("z", 5, 1)]),
+                },
+                "kind": "dense",
+            },
+            r"label_counts image_ids \['z'\] are not images of the part",
+        ),
         ({"kind": "dense"}, "tables"),
+        (
+            {
+                "part_tables": {"images.parquet": _images([("a", "e1", 10, "s1")])},
+                "kind": "dense",
+            },
+            "tables",
+        ),
+        (
+            {
+                "part_tables": {
+                    "images.parquet": _images([("a", "e1", 10, "s1")]),
+                    "points.parquet": _points([("a", 1, 1, 5)]),
+                    "stats/label_counts.parquet": _counts([("a", 5, 1)]),
+                }
+            },
+            "tables",
+        ),
         (
             {"part_tables": {"images.parquet": _images([("a", "e1", 10, "s1")])}},
             "tables",
         ),
     ],
-    ids=["other-group", "repeated-image", "orphan-point", "dense-with-points", "points-without"],
+    ids=[
+        "other-group",
+        "repeated-image",
+        "orphan-point",
+        "orphan-label-count",
+        "dense-with-points",
+        "dense-without-counts",
+        "points-with-counts",
+        "points-without",
+    ],
 )
 def test_stage_part_refuses_a_part_that_disagrees_with_itself(stage_dir, repo, overrides, match):
     with pytest.raises(SchemaValidationError, match=match):
@@ -591,7 +662,29 @@ def test_stage_part_refuses_a_part_that_disagrees_with_itself(stage_dir, repo, o
     assert _files(stage_dir) == []
 
 
-def test_stage_part_adopts_an_identical_staged_table(tmp_path, repo, frozen_now):
+@pytest.mark.parametrize("which", ["part", "registry"])
+def test_a_stage_that_fails_before_ingest_json_leaves_no_ingest_folder(
+    which, stage_dir, repo, monkeypatch
+):
+    real = stage._atomic_write
+
+    def fail_on_ingest(path: Path, data: bytes) -> None:
+        if path.name == "ingest.json":
+            raise OSError("disk full")
+        real(path, data)
+
+    monkeypatch.setattr(stage, "_atomic_write", fail_on_ingest)
+
+    with pytest.raises(OSError, match="disk full"):
+        if which == "part":
+            _stage_part(stage_dir, repo)
+        else:
+            _stage_registry(stage_dir, repo)
+
+    assert not cache_path(stage_dir, BUCKET, "pool/").exists()
+
+
+def test_stage_part_adopts_an_identical_staged_table(tmp_path, repo):
     second, target = _partial_part_stage(tmp_path, repo, None)
 
     _stage_part(second, repo)
@@ -599,7 +692,7 @@ def test_stage_part_adopts_an_identical_staged_table(tmp_path, repo, frozen_now)
     assert (target / "ingest.json").is_file()
 
 
-def test_stage_part_refuses_a_staged_table_with_other_bytes(tmp_path, repo, frozen_now):
+def test_stage_part_refuses_a_staged_table_with_other_bytes(tmp_path, repo):
     second, target = _partial_part_stage(tmp_path, repo, b"other")
 
     with pytest.raises(ObjectExists):
@@ -616,6 +709,7 @@ def _stage_registry(stage_dir: Path, repo: Publishable, **overrides):
         "source": SOURCE,
         "etl_package": "segdata-etl",
         "etl_command": "segdata pool seed",
+        "created_at": CREATED_AT,
         "repo": repo,
     }
     kwargs.update(overrides)
@@ -631,7 +725,8 @@ def test_stage_registry_writes_labels_then_ingest_json_and_reads_back(stage_dir,
     registry, sha = _stage_registry(stage_dir, repo, seed=seed)
 
     registry_dir = cache_path(stage_dir, BUCKET, pool_labels_prefix("coralnet", registry.ingest_id))
-    assert write_log == [registry_dir / "labels.parquet", registry_dir / "ingest.json"]
+    assert [p.name for p in write_log] == ["labels.parquet", "ingest.json"]
+    assert all(p.is_relative_to(stage_dir / ".staging") for p in write_log)
     assert sha == hashlib.sha256((registry_dir / "ingest.json").read_bytes()).hexdigest()
     read, blobs = read_registry((stage_dir,), BUCKET, "coralnet", registry.ingest_id, sha)
     assert read == registry
@@ -640,6 +735,52 @@ def test_stage_registry_writes_labels_then_ingest_json_and_reads_back(stage_dir,
     content = registry_content_sha256(registry.files, None, seed)
     assert registry.content_sha256 == content
     assert registry.ingest_id == ingest_id(registry.created_at, content)
+
+
+def test_stage_part_and_registry_take_their_id_and_timestamp_from_created_at(stage_dir, repo):
+    late = datetime(2026, 12, 7, 23, 59, 59, tzinfo=UTC)
+
+    part, ref = _stage_part(stage_dir, repo, created_at=late)
+    registry, _ = _stage_registry(stage_dir, repo, created_at=late)
+
+    part_json = json.loads((_part_dir(stage_dir, ref) / "ingest.json").read_bytes())
+    registry_dir = cache_path(stage_dir, BUCKET, pool_labels_prefix("coralnet", registry.ingest_id))
+    registry_json = json.loads((registry_dir / "ingest.json").read_bytes())
+    assert part.ingest_id.startswith("20261207-")
+    assert registry.ingest_id.startswith("20261207-")
+    assert part_json["created_at"] == registry_json["created_at"] == "2026-12-07T23:59:59Z"
+
+
+def test_stage_registry_records_parts_and_dropped_in_the_registry_and_the_content_hash(
+    stage_dir, repo
+):
+    registry, sha = _stage_registry(
+        stage_dir, repo, parts={"s1": "20261206-abcdef0"}, dropped={"corrupt": 2}
+    )
+
+    read, _ = read_registry((stage_dir,), BUCKET, "coralnet", registry.ingest_id, sha)
+    assert read.parts == {"s1": "20261206-abcdef0"}
+    assert read.dropped == {"corrupt": 2}
+    assert registry.content_sha256 == registry_content_sha256(
+        registry.files, None, None, None, {"s1": "20261206-abcdef0"}, {"corrupt": 2}
+    )
+
+
+def test_stage_registry_records_its_taxonomy_in_the_registry_and_the_content_hash(stage_dir, repo):
+    taxonomy = Pin(name="taxonomy", version="20261101-2222222", manifest_sha256="d" * 64)
+
+    registry, sha = _stage_registry(stage_dir, repo, taxonomy=taxonomy)
+
+    read, _ = read_registry((stage_dir,), BUCKET, "coralnet", registry.ingest_id, sha)
+    assert read.taxonomy == taxonomy
+    assert registry.content_sha256 == registry_content_sha256(registry.files, None, None, taxonomy)
+
+
+def test_stage_registry_without_a_taxonomy_writes_no_taxonomy_key(stage_dir, repo):
+    registry, _ = _stage_registry(stage_dir, repo)
+
+    path = cache_path(stage_dir, BUCKET, pool_labels_prefix("coralnet", registry.ingest_id))
+    assert b'"taxonomy"' not in (path / "ingest.json").read_bytes()
 
 
 @pytest.mark.parametrize(

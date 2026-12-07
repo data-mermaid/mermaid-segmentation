@@ -20,6 +20,8 @@ from pathlib import Path
 
 REJECTED = "rejected"
 KINDS: tuple[str, ...] = ("private", "deleted", "no_confirmed", "content_error", REJECTED)
+# Kinds whose groups a pool selection leaves out; the other kinds hold no new data.
+LEFT_OUT_KINDS: frozenset[str] = frozenset({REJECTED, "content_error"})
 COLUMNS: tuple[str, ...] = ("source_id", "kind", "reason")
 PACKAGED_KNOWN_EXCLUSIONS: Traversable = (
     resources.files(__package__) / "data" / "known_exclusions.csv"
@@ -94,3 +96,18 @@ def split_exclusions(
             side = expected if sid in known else unexpected
             side.setdefault(kind, []).append(sid)
     return expected, unexpected
+
+
+def group_of(source_id: int) -> str:
+    """Return the pool group of CoralNet source ``source_id``."""
+    return f"s{source_id}"
+
+
+def excluded_groups(path: Path) -> set[str]:
+    """Return the pool groups of the sources the exclusions file at ``path`` leaves out.
+
+    Raises:
+        ValueError: The file is malformed; see :func:`parse_known_exclusions`.
+    """
+    known = load_known_exclusions(path)
+    return {group_of(sid) for sid, row in known.items() if row.kind in LEFT_OUT_KINDS}

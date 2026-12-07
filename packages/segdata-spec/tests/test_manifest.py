@@ -162,6 +162,7 @@ _INGESTS = [
     {"group": "s1", "ingest_id": "20261206-abcdef0", "sha256": "b" * 64},
     {"group": "s2", "ingest_id": "20261205-1234567", "sha256": "c" * 64},
 ]
+_REGISTRY = {"ingest_id": "20261206-fedcba9", "sha256": "e" * 64}
 _SELECTION = {
     "path": "configs/datasets/coralnet-raw.yaml",
     "git_sha": "ab12cd3",
@@ -170,20 +171,24 @@ _SELECTION = {
 }
 
 
-def _v2_dict() -> dict:
-    raw = {**_manifest_dict(), "schema_version": 2}
+def _v3_dict() -> dict:
+    raw = {**_manifest_dict(), "schema_version": 3}
     del raw["parents"], raw["diff_from_parent"]
     return {
         **raw,
         "pool": "coralnet",
         "ingests": _INGESTS,
-        "labels_ingest": "20261206-fedcba9",
+        "labels_ingest": _REGISTRY,
         "selection": _SELECTION,
     }
 
 
-def test_a_v2_manifest_round_trips_without_the_v1_parent_keys():
-    manifest = Manifest.model_validate(_v2_dict())
+def _v2_dict() -> dict:
+    return {**_v3_dict(), "schema_version": 2, "labels_ingest": _REGISTRY["ingest_id"]}
+
+
+def test_a_v3_manifest_round_trips_without_the_v1_parent_keys():
+    manifest = Manifest.model_validate(_v3_dict())
 
     data = dump_manifest(manifest)
 
@@ -192,7 +197,7 @@ def test_a_v2_manifest_round_trips_without_the_v1_parent_keys():
     assert "diff_from_parent" not in dumped
     assert dumped["ingests"] == _INGESTS
     assert dumped["selection"] == _SELECTION
-    assert (dumped["pool"], dumped["labels_ingest"]) == ("coralnet", "20261206-fedcba9")
+    assert (dumped["pool"], dumped["labels_ingest"]) == ("coralnet", _REGISTRY)
     assert Manifest.model_validate_json(data) == manifest
     assert manifest.ingests[1] == IngestRef(
         group="s2", ingest_id="20261205-1234567", sha256="c" * 64
@@ -209,12 +214,22 @@ def test_a_v1_manifest_dumps_to_the_committed_bytes():
     assert not _V2_KEYS & json.loads(data).keys()
 
 
+def test_a_published_v2_manifest_dumps_to_its_published_bytes():
+    # datasets/catlin_seaview/20261207-3a2c5c5/manifest.json, as published.
+    published = (Path(__file__).parent / "fixtures" / "manifest_v2.json").read_bytes()
+
+    manifest = Manifest.model_validate_json(published)
+
+    assert manifest.labels_ingest == "20261207-ce96fdc"
+    assert dump_manifest(manifest) == published
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
         ("pool", "coralnet"),
         ("ingests", _INGESTS),
-        ("labels_ingest", "20261206-fedcba9"),
+        ("labels_ingest", _REGISTRY),
         ("selection", _SELECTION),
     ],
 )
@@ -230,15 +245,27 @@ def test_a_v1_manifest_refuses_a_v2_field(field, value):
         ("diff_from_parent", _manifest_dict()["diff_from_parent"]),
     ],
 )
-def test_a_v2_manifest_refuses_a_v1_parent_field(field, value):
-    with pytest.raises(ValidationError, match="schema_version 2"):
-        Manifest.model_validate({**_v2_dict(), field: value})
+def test_a_v3_manifest_refuses_a_v1_parent_field(field, value):
+    with pytest.raises(ValidationError, match="schema_version 3"):
+        Manifest.model_validate({**_v3_dict(), field: value})
 
 
 @pytest.mark.parametrize(
     ("field", "value"),
     [("pool", None), ("labels_ingest", None), ("selection", None), ("ingests", [])],
 )
-def test_a_v2_manifest_requires_every_pool_field(field, value):
-    with pytest.raises(ValidationError, match="schema_version 2"):
-        Manifest.model_validate({**_v2_dict(), field: value})
+def test_a_v3_manifest_requires_every_pool_field(field, value):
+    with pytest.raises(ValidationError, match="schema_version 3"):
+        Manifest.model_validate({**_v3_dict(), field: value})
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        ({**_v3_dict(), "labels_ingest": "20261206-fedcba9"}, "schema_version 3"),
+        ({**_v2_dict(), "labels_ingest": _REGISTRY}, "schema_version 2"),
+    ],
+)
+def test_a_pooled_manifest_refuses_the_other_versions_registry_form(raw, match):
+    with pytest.raises(ValidationError, match=match):
+        Manifest.model_validate(raw)

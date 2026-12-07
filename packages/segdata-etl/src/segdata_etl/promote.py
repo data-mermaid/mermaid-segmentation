@@ -6,15 +6,15 @@ The bucket denies deletes, so everything is checked before the first write. Imag
 the tables, and ``manifest.json`` last: a version is visible only once its manifest exists, and a
 rerun after a crash finds the written objects already present and carries on.
 
-A staged version carries ``copies.jsonl``, ``uploads.jsonl``, or both (a dense dataset copies its
-images from S3 and uploads its masks). Together the two files name each image and mask key in
-``images.parquet`` at most once, and no other key. Every image and mask is written in the
-Intelligent-Tiering storage class; the tables and the manifest keep the bucket default.
+A staged version may carry ``copies.jsonl``, which names each image key in ``images.parquet`` at
+most once, and no other key; a version that stages ``uploads.jsonl`` is refused, because only pool
+parts upload. Every image and mask is written in the Intelligent-Tiering storage class; the tables
+and the manifest keep the bucket default.
 
 A key in ``images.parquet`` that no plan names is carried: the image is already published. A
 version with carried keys needs a published parent on the same image store, and each carried key
-must already exist there with the row's ETag, size and CRC64NVME. A version with neither file is
-tables-only: every key is carried.
+must already exist there with the row's ETag, size and CRC64NVME. A version without
+``copies.jsonl`` is tables-only: every key is carried.
 
 A version folder may also stage feature sets, one per ``features/<family>/`` with ``index.parquet``,
 ``manifest.json`` and ``copies.jsonl``. Each is a unit of its own, written after the dataset
@@ -27,7 +27,7 @@ A unit whose manifest is already published with the staged bytes is done and ski
 writes only what remains; one published with other bytes is refused. The dataset manifest need not
 be staged when the version is published: the stage then holds only feature sets.
 
-A schema version 2 version resolves from the pool instead of a parent: each part it names must be
+A schema version 3 version resolves from the pool instead of a parent: each part it names must be
 published with the ``ingest.json`` bytes its ref pins, its label registry must be published with
 the version's ``labels.parquet``, and each carried key must be in its image store with the row's fingerprint.
 
@@ -83,13 +83,14 @@ from segdata_spec.manifest import (
     ImageStore,
     Manifest,
     Pin,
+    RegistryRef,
     TaxonomyManifest,
     check_file_entry,
     manifest_sha256,
 )
 from segdata_spec.pool import IngestPart, LabelRegistry
 from segdata_spec.s3 import crc64nvme_b64, exists, get_bytes, is_not_found, norm_etag
-from segdata_spec.schema import IMAGES_TABLE, LABELS_TABLE
+from segdata_spec.schema import IMAGES_TABLE
 from segdata_spec.sync import check_published_manifest, require_published_taxonomy
 
 logger = logging.getLogger(__name__)
@@ -340,7 +341,7 @@ def _check_shared_store(manifest: Manifest, parent_bodies: Iterable[bytes]) -> N
     """Refuse a version with carried keys unless one parent publishes the same image store."""
     if not manifest.parents:
         raise PublishRefused(
-            f"a version with images no plan names, or neither {COPIES_NAME} nor {UPLOADS_NAME}, "
+            f"a version with images no plan names, or without {COPIES_NAME}, "
             "needs a published parent"
         )
     stores = [Manifest.model_validate_json(body).image_store for body in parent_bodies]
@@ -419,7 +420,9 @@ def _published_status(client: Any, key: str, staged: bytes, what: str) -> bool:
 
 
 def _staged_dataset(stage_dir: Path, version_dir: Path, dataset: str, version: str) -> _DatasetUnit:
-    """Read and check the staged dataset version and its plans, with no S3 call."""
+    """Read and check the staged dataset version and its plan, with no S3 call."""
+    if (version_dir / UPLOADS_NAME).is_file():
+        raise PublishRefused(f"{version_dir / UPLOADS_NAME}: a dataset version stages copies only")
     manifest_bytes, manifest = _read_manifest(version_dir, dataset, version)
     tables = _verify_tables(version_dir, manifest)
     expected = _image_expectations(tables[IMAGES_TABLE], manifest.image_store.prefix)
@@ -496,39 +499,34 @@ def _published_ingest(client: Any, key: str) -> bytes:
         raise
 
 
-def _check_registry(client: Any, key: str, manifest: Manifest) -> None:
-    """Refuse unless the registry at ``key`` is published, and lists an identity version's labels.
-
-    A version whose label mapping has source ``mermaid_api`` is a mapped version: its labels are
-    the registry's mapped onto MERMAID, so only the registry's publication is checked. Any other
-    version must share the registry's ``labels.parquet``.
-    """
-    registry = LabelRegistry.model_validate_json(_published_ingest(client, key))
-    mapping = manifest.label_mapping
-    if mapping is not None and mapping.source == "mermaid_api":
-        return
-    published, staged = registry.files.get(LABELS_TABLE), manifest.files.get(LABELS_TABLE)
-    if published is None or staged is None or published.sha256 != staged.sha256:
-        raise PublishRefused(
-            f"s3://{DATASET_BUCKET}/{key} lists another {LABELS_TABLE} than the version"
-        )
+def _check_registry(client: Any, key: str, ref: RegistryRef) -> None:
+    """Refuse unless the registry at ``key`` is published with the bytes ``ref`` pins."""
+    if manifest_sha256(_published_ingest(client, key)) != ref.sha256:
+        raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} does not match its ref")
 
 
 def _check_ingests(client: Any, manifest: Manifest) -> None:
     """Refuse unless every part the manifest resolves from, and its label registry, is published.
 
-    Each part's ``ingest.json`` must hold the bytes its ``IngestRef`` pins. The manifest records
-    no sha256 for the registry, so for an identity version its ``labels.parquet`` must match the
-    version's instead; a mapped version requires only that the registry is published.
+    Each part's and the registry's ``ingest.json`` must hold the bytes its ref pins, and each
+    part must have the manifest's kind and image store.
     """
-    pool, labels_ingest = manifest.pool, manifest.labels_ingest
-    if pool is None or labels_ingest is None:
-        raise PublishRefused("a schema_version 2 manifest names no pool or label registry")
+    pool, registry = manifest.pool, manifest.labels_ingest
+    # `Manifest` requires both, and a RegistryRef, on schema_version 3.
+    assert pool is not None and isinstance(registry, RegistryRef)
     for ref in manifest.ingests:
         key = pool_part_prefix(pool, ref.group, ref.ingest_id) + INGEST_NAME
-        if manifest_sha256(_published_ingest(client, key)) != ref.sha256:
+        data = _published_ingest(client, key)
+        if manifest_sha256(data) != ref.sha256:
             raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} does not match its ref")
-    _check_registry(client, pool_labels_prefix(pool, labels_ingest) + INGEST_NAME, manifest)
+        part = IngestPart.model_validate_json(data)
+        if (part.kind, part.image_store) != (manifest.kind, manifest.image_store):
+            raise PublishRefused(
+                f"s3://{DATASET_BUCKET}/{key} is a {part.kind} part on "
+                f"{part.image_store.model_dump_json()}; the manifest is {manifest.kind} on "
+                f"{manifest.image_store.model_dump_json()}"
+            )
+    _check_registry(client, pool_labels_prefix(pool, registry.ingest_id) + INGEST_NAME, registry)
 
 
 def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:
@@ -540,6 +538,11 @@ def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:
     planned = {s.dst_key for s in unit.steps}
     carried = {k: v for k, v in unit.expected.items() if k not in planned}
     if manifest.schema_version == 2:
+        raise PublishRefused(
+            f"{manifest.dataset} {manifest.version} is schema_version 2, whose labels_ingest "
+            "pins no registry bytes; rebuild it with `segdata version build`"
+        )
+    if manifest.schema_version == 3:
         _check_ingests(client, manifest)
     else:
         parent_bodies = _check_parents(client, manifest)
@@ -927,11 +930,14 @@ def _staged_registry(registry_dir: Path, family: str) -> _PoolUnit:
 def _staged_pool_units(stage_dir: Path, family: str) -> list[_PoolUnit]:
     """Read and check every part and registry staged under ``pool/<family>/``, with no S3 call.
 
+    The label registries come first, then the groups' parts in group order.
+
     Raises:
         PublishRefused: Nothing is staged for ``family``, or a staged unit is inconsistent.
     """
     root = cache_path(stage_dir, DATASET_BUCKET, pool_prefix(family))
-    groups = sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+    dirs = [p for p in root.iterdir() if p.is_dir()] if root.is_dir() else []
+    groups = sorted(dirs, key=lambda p: (p.name != LABELS_DIR, p.name))
     ingest_dirs = [d for g in groups for d in sorted(g.iterdir()) if d.is_dir()]
     if not ingest_dirs:
         raise PublishRefused(f"{root} holds no staged part or label registry")

@@ -1,4 +1,4 @@
-"""``segdata build catlin_seaview`` from a fake ingest prefix into a local stage."""
+"""``segdata pool ingest catlin_seaview`` from a fake ingest prefix into a local stage."""
 
 from __future__ import annotations
 
@@ -11,18 +11,14 @@ import pytest
 from s3_fake import FakeS3
 
 from segdata_etl.datasets import catlin_seaview
-from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState
 
 from .conftest import (
     CLEAN_GIT,
     INGEST_BUCKET,
-    TAXONOMY_VERSION,
     Staged,
-    assert_copies_match_sources,
-    assert_curated_label_mapping,
-    build_args,
+    ingest_args,
     ingest_manifest_bytes,
     ingested_etag,
     jpeg,
@@ -30,7 +26,7 @@ from .conftest import (
     no_mask,
     probed_columns,
     publish_fixture_taxonomy,
-    stage_version,
+    stage_pool,
 )
 
 PREFIX = "external_validation_datasets/catlin_seaview/"
@@ -79,13 +75,13 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def staged(repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Staged:
+def staged(repo: Path, tmp_path: Path) -> Staged:
     s3 = FakeS3()
     _ingested(s3)
-    return stage_version(catlin_seaview, s3, repo, tmp_path, capsys)
+    return stage_pool(catlin_seaview.DATASET, s3, repo, tmp_path)
 
 
-def test_build_writes_image_rows_from_the_ingested_objects(staged: Staged) -> None:
+def test_ingest_writes_image_rows_from_the_ingested_objects(staged: Staged) -> None:
     def row(region: str, image_id: str) -> dict[str, object]:
         width, height = IMAGE_SIZES[(region, image_id)]
         data = jpeg(width, height)
@@ -103,69 +99,25 @@ def test_build_writes_image_rows_from_the_ingested_objects(staged: Staged) -> No
             "attrs": None,
         }
 
-    assert sorted(staged.version.images.to_pylist(), key=lambda r: r["image_id"]) == [
+    assert sorted(staged.rows("images"), key=lambda r: r["image_id"]) == [
         row("ATL", "1001"),
         row("ATL", "1002"),
         row("PAC_USA", "2001"),
     ]
-    assert staged.version.manifest.image_store.prefix == "images/catlin_seaview/"
 
 
-def test_build_plans_a_copy_of_each_ingested_image_and_stages_no_image(staged: Staged) -> None:
-    assert_copies_match_sources(
-        staged,
-        {
-            image_id: (f"{PREFIX}images/{region}/{image_id}.jpg", data)
-            for (region, image_id), data in _images().items()
-        },
-    )
-    assert not (staged.stage / DATASET_BUCKET / "images").exists()
-
-
-def test_build_writes_points_labels_and_counts(staged: Staged) -> None:
-    version = staged.version
-    assert version.points is not None
-    assert version.points.to_pylist() == [
-        {"image_id": "1001", "row": 1, "col": 2, "label_id": 5, "annotator": "default"},
-        {"image_id": "1001", "row": 3, "col": 4, "label_id": 9, "annotator": "default"},
-        {"image_id": "1002", "row": 0, "col": 0, "label_id": 5, "annotator": "default"},
-        {"image_id": "2001", "row": 2, "col": 1, "label_id": 12, "annotator": "default"},
-    ]
-    assert [
-        (r["label_id"], r["name"], r["mermaid_benthic_attribute_id"])
-        for r in version.labels.to_pylist()
-    ] == [
-        (5, "Acropora digitate", "ba-acro"),
-        (9, "Loose Substrate: Sand", "ba-sand"),
-        (12, "Water", None),
-    ]
-    assert version.label_counts.to_pylist() == [
-        {"image_id": "1001", "label_id": 5, "n": 1},
-        {"image_id": "1001", "label_id": 9, "n": 1},
-        {"image_id": "1002", "label_id": 5, "n": 1},
-        {"image_id": "2001", "label_id": 12, "n": 1},
-    ]
-    assert_curated_label_mapping(version.manifest, catlin_seaview.DATASET, version.labels)
-
-
-def test_build_records_source_and_command_in_the_manifest(staged: Staged) -> None:
-    manifest = staged.version.manifest
-    assert manifest.version.endswith("-abcdef1")
-    assert manifest.source.uri == f"s3://{INGEST_BUCKET}/{PREFIX}"
-    assert manifest.etl.command == (
-        f"segdata build catlin_seaview --stage-dir {staged.stage}"
-        f" --taxonomy-version {TAXONOMY_VERSION} --taxonomy-manifest-sha256 {staged.taxonomy_sha}"
-    )
-
-
-def test_build_records_the_taxonomy_pin_in_the_manifest(staged: Staged) -> None:
-    taxonomy = staged.version.manifest.taxonomy
-    assert taxonomy is not None
-    assert (taxonomy.name, taxonomy.version, taxonomy.manifest_sha256) == (
-        "mermaid-benthic",
-        TAXONOMY_VERSION,
-        staged.taxonomy_sha,
-    )
+def test_ingest_writes_the_points_of_each_region_in_its_part(staged: Staged) -> None:
+    points = {group: part.points for group, part in staged.parts.items()}
+    assert {group: t.to_pylist() for group, t in points.items() if t is not None} == {
+        "ATL": [
+            {"image_id": "1001", "row": 1, "col": 2, "label_id": 5, "annotator": "default"},
+            {"image_id": "1001", "row": 3, "col": 4, "label_id": 9, "annotator": "default"},
+            {"image_id": "1002", "row": 0, "col": 0, "label_id": 5, "annotator": "default"},
+        ],
+        "PAC_USA": [
+            {"image_id": "2001", "row": 2, "col": 1, "label_id": 12, "annotator": "default"},
+        ],
+    }
 
 
 @pytest.mark.parametrize(
@@ -175,7 +127,7 @@ def test_build_records_the_taxonomy_pin_in_the_manifest(staged: Staged) -> None:
     ],
     ids=["dirty"],
 )
-def test_build_refuses_an_unpublishable_tree_before_reading_s3(
+def test_ingest_refuses_an_unpublishable_tree_before_reading_s3(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git: GitState
 ) -> None:
     s3 = FakeS3()
@@ -184,34 +136,10 @@ def test_build_refuses_an_unpublishable_tree_before_reading_s3(
     stage = tmp_path / "stage"
 
     with pytest.raises(PublishRefused):
-        catlin_seaview.run(build_args(catlin_seaview, stage, "0" * 64), s3)
+        catlin_seaview.run(ingest_args(catlin_seaview.DATASET, stage, "0" * 64), s3)
 
     assert s3.calls == []
     assert not stage.exists()
-
-
-def test_build_drops_an_image_with_an_unreadable_header_and_its_points(
-    repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    s3 = FakeS3()
-    images = _images()
-    _ingested(s3, images={**images, ("ATL", "1002"): b"not an image"})
-
-    staged = stage_version(catlin_seaview, s3, repo, tmp_path, capsys)
-
-    assert staged.version.manifest.stats.dropped == {
-        "damaged_images": 2,
-        "image_unreadable_header": 1,
-    }
-    assert staged.version.points is not None
-    assert [r["image_id"] for r in staged.version.points.to_pylist()] == ["1001", "1001", "2001"]
-    assert_copies_match_sources(
-        staged,
-        {
-            "1001": (f"{PREFIX}images/ATL/1001.jpg", images[("ATL", "1001")]),
-            "2001": (f"{PREFIX}images/PAC_USA/2001.jpg", images[("PAC_USA", "2001")]),
-        },
-    )
 
 
 @pytest.mark.parametrize(
@@ -222,7 +150,7 @@ def test_build_drops_an_image_with_an_unreadable_header_and_its_points(
     ],
     ids=["label-not-in-classes", "image-object-missing"],
 )
-def test_build_refuses_inconsistent_annotations_before_staging(
+def test_ingest_refuses_inconsistent_annotations_before_staging(
     repo: Path,
     tmp_path: Path,
     annotations: list[tuple[str, str, int, int, str]],
@@ -234,6 +162,6 @@ def test_build_refuses_inconsistent_annotations_before_staging(
     taxonomy_sha = publish_fixture_taxonomy(s3, repo)
 
     with pytest.raises(ValueError, match=message):
-        catlin_seaview.run(build_args(catlin_seaview, stage, taxonomy_sha), s3)
+        catlin_seaview.run(ingest_args(catlin_seaview.DATASET, stage, taxonomy_sha), s3)
 
     assert not stage.exists()

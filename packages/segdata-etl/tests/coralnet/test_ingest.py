@@ -24,10 +24,12 @@ from s3_fake import FakeS3, crc64nvme, md5_hex, quoted_etag
 from segdata_etl import cli
 from segdata_etl.datasets.coralnet import ingest
 from segdata_etl.datasets.coralnet.io import make_csv_reader_s3
+from segdata_etl.pool.index import pool_index
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState
 from segdata_spec.pool import IngestPart, LabelRegistry
+from segdata_spec.schema import IMAGES_SCHEMA
 from segdata_spec.stage import stage_registry as spec_stage_registry
 
 from .conftest import _make_jpeg_bytes
@@ -178,11 +180,12 @@ def _source(
     build: ingest.BuildTables | None = None,
     pool: pa.Table | None = None,
 ) -> ingest._SourcePart:
+    keys = frozenset() if pool is None else frozenset(pool.column("key").to_pylist())
     return ingest._ingest_source(
         source,
         build or _fixture_build(),
         source_id,
-        pool=pool,
+        pool=pool_index(IMAGES_SCHEMA.empty_table() if pool is None else pool, keys),
         source_bucket=SRC,
         prefix=PREFIX,
         workers=1,
@@ -651,6 +654,97 @@ def test_an_image_back_with_new_bytes_after_a_drop_gets_a_crc_suffixed_key_and_a
     assert [entry["dst_key"] for entry in part.copies] == [f"images/coralnet/{key}"]
 
 
+def test_an_image_the_store_holds_but_no_part_describes_is_dropped_as_pooled_unindexed(
+    source: RecordingS3, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    source.put(DATASET_BUCKET, "images/coralnet/s1/12.jpg", JPEG_12)
+    del source.objects[(SRC, _key(1, "12"))]
+    build = _mark_failed(_fixture_build(annotate_12=True), "12", "not_found")
+
+    with caplog.at_level("WARNING", logger=ingest.__name__):
+        part = _source(source, tmp_path, 1, build=build)
+
+    assert part.images.column("image_id").to_pylist() == ["10"]
+    assert (part.dropped["pooled_unindexed"], part.dropped["no_dimensions"]) == (1, 0)
+    assert any("rerun promote" in r.getMessage() for r in caplog.records)
+
+
+def test_points_outside_a_reused_pool_row_are_dropped_and_counted_and_the_image_kept(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    pool = _source(source, tmp_path / "first", 1).images
+    build = _fixture_build()
+    build = ingest.BuildTables(
+        annotations=pd.concat([build.annotations, _annotations([(1, "10", 2000, 7, 100)])]),
+        images=build.images,
+        id2name=ID2NAME,
+    )
+
+    part = _source(source, tmp_path / "second", 1, build=build, pool=pool)
+
+    assert part.images.column("image_id").to_pylist() == ["10"]
+    assert part.points.select(["row", "col"]).to_pylist() == [
+        {"row": 5, "col": 7},
+        {"row": 8, "col": 9},
+        {"row": 1500, "col": 2900},
+    ]
+    assert part.dropped["points_out_of_bounds"] == 1
+
+
+def test_points_outside_a_probed_images_header_size_are_dropped_and_counted_and_the_image_kept(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    source.put(SRC, _key(1, "12"), _make_jpeg_bytes(100, 50))
+    build = _fixture_build(annotate_12=True)
+    build = ingest.BuildTables(
+        annotations=pd.concat([build.annotations, _annotations([(1, "12", 60, 4, 100)])]),
+        images=build.images,
+        id2name=ID2NAME,
+    )
+
+    part = _source(source, tmp_path, 1, build=build)
+
+    assert part.images.column("image_id").to_pylist() == ["10", "12"]
+    assert [(p["row"], p["col"]) for p in part.points.to_pylist() if p["image_id"] == "12"] == [
+        (4, 4)
+    ]
+    assert part.dropped["points_out_of_bounds"] == 1
+
+
+def test_an_image_whose_every_point_is_outside_its_size_is_dropped_and_not_copied(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    build = _fixture_build()
+    build = ingest.BuildTables(
+        annotations=pd.concat([build.annotations, _annotations([(1, "12", 60, 4, 100)])]),
+        images=build.images,
+        id2name=ID2NAME,
+    )
+
+    part = _source(source, tmp_path, 1, build=build)
+
+    assert part.images.column("image_id").to_pylist() == ["10"]
+    assert "12" not in part.points.column("image_id").to_pylist()
+    assert not [c for c in part.copies if c["dst_key"].endswith("/12.jpg")]
+    assert (part.dropped["points_out_of_bounds"], part.dropped["all_points_out_of_bounds"]) == (
+        1,
+        1,
+    )
+
+
+def test_a_reused_pool_row_whose_build_size_differs_is_dropped_as_size_changed(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    pool = _source(source, tmp_path / "first", 1).images
+    build = _fixture_build()
+    build.images.loc[build.images["image_id"] == "10", "width"] = 3001
+
+    part = _source(source, tmp_path / "second", 1, build=build, pool=pool)
+
+    assert (part.images.num_rows, part.points.num_rows) == (0, 0)
+    assert part.dropped["size_changed"] == 1
+
+
 @pytest.mark.parametrize(
     ("previous", "id2name", "expected"),
     [
@@ -682,6 +776,7 @@ def test_a_new_id_between_earlier_ids_joins_the_registry_in_id_order(tmp_path: P
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        created_at=datetime.now(UTC),
         repo=REPO,
     )
 
@@ -865,6 +960,44 @@ def test_an_original_deleted_after_publish_stages_no_new_part_and_no_head(
     assert staging.image_heads() == []
 
 
+def test_an_image_only_an_older_part_holds_is_reused_from_that_part(
+    staging: RecordingS3, tmp_path: Path, clock: _Clock
+) -> None:
+    _ingest_and_publish(staging, tmp_path, _fixture_build(annotate_12=True))
+    clock.day = datetime(2026, 12, 2, 9, tzinfo=UTC)
+    _ingest_and_publish(staging, tmp_path, _fixture_build())
+    del staging.objects[(SRC, _key(1, "12"))]
+    clock.day = datetime(2026, 12, 3, 9, tzinfo=UTC)
+
+    _put_build(staging, "run1", _mark_failed(_fixture_build(annotate_12=True), "12", "not_found"))
+
+    assert _ingest(tmp_path) == 0
+
+    newest = max(_group_dirs(tmp_path, "s1"), key=lambda d: _part_json(d).created_at)
+    rows = pq.read_table(newest / "images.parquet").to_pylist()
+    assert [(row["image_id"], row["key"], row["width"]) for row in rows] == [
+        ("10", "s1/10.jpg", 3000),
+        ("12", "s1/12.jpg", 10),
+    ]
+    assert _part_json(newest).stats.dropped["no_dimensions"] == 0
+
+
+def test_a_source_left_with_no_point_stages_no_part_and_exits_one(
+    staging: RecordingS3, tmp_path: Path, clock: _Clock
+) -> None:
+    _ingest_and_publish(staging, tmp_path, _fixture_build())
+    clock.day = datetime(2026, 12, 2, 9, tzinfo=UTC)
+    build = _fixture_build()
+    build.annotations.loc[build.annotations["image_id"] == "20", "row"] = 480
+
+    _put_build(staging, "run1", build)
+
+    assert _ingest(tmp_path) == 1
+
+    assert len(_group_dirs(tmp_path, "s2")) == 1
+    assert len(_group_dirs(tmp_path, "s1")) == 1
+
+
 def test_an_image_in_neither_the_scrape_nor_the_pool_is_dropped_as_source_missing(
     staging: RecordingS3, tmp_path: Path
 ) -> None:
@@ -894,14 +1027,14 @@ def test_a_source_whose_images_are_all_dropped_stages_no_part_and_exits_one(
 def test_a_run_that_stops_on_its_second_source_has_staged_the_registry(
     staging: RecordingS3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = ingest._stage_source_part
+    real = ingest._ingest_source
 
-    def stop_on_s2(*args: Any, source_id: int, **kwargs: Any) -> None:
+    def stop_on_s2(client: Any, build: ingest.BuildTables, source_id: int, **kwargs: Any) -> Any:
         if source_id == 2:
             raise RuntimeError("stopped")
-        real(*args, source_id=source_id, **kwargs)
+        return real(client, build, source_id, **kwargs)
 
-    monkeypatch.setattr(ingest, "_stage_source_part", stop_on_s2)
+    monkeypatch.setattr(ingest, "_ingest_source", stop_on_s2)
 
     with pytest.raises(RuntimeError, match="stopped"):
         _ingest(tmp_path)
@@ -935,7 +1068,8 @@ def test_a_rerun_reads_its_checkpoint_under_the_stage_dir(
 
     assert _ingest(tmp_path) == 0
 
-    assert (tmp_path / "stage" / "checkpoints" / "coralnet-run1-abcdef1.parquet").is_file()
+    run = tmp_path / "stage" / "checkpoints" / "coralnet-run1-abcdef1"
+    assert sorted(path.name for path in run.iterdir()) == ["s1.parquet", "s2.parquet"]
     assert staging.image_heads() == []
 
 

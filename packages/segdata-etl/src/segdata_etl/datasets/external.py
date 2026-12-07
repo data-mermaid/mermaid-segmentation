@@ -1,8 +1,10 @@
-"""Shared steps of the external dataset version builders (Catlin, Moorea, Pacific, Benthos).
+"""Shared steps of the external dataset pool ingests (Catlin, Moorea, Pacific, Benthos).
 
-Each builder module reads its ingest ``external_validation_datasets/<name>/`` prefix and calls
-these helpers to build the uniform tables and stage a dataset version under ``--stage-dir``, with
-``copies.jsonl`` (and, for masks, ``uploads.jsonl``) for ``segdata promote`` to run.
+Each ingest module reads its ingest ``external_validation_datasets/<name>/`` prefix and calls
+these helpers to build the uniform tables and stage, under ``--stage-dir``, one pool part per
+group of the ``<name>`` family and the family's label registry. Each staged part carries the
+``copies.jsonl`` (and, for masks, ``uploads.jsonl``) of its own images for ``segdata promote`` to
+run.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ import logging
 import shlex
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -45,6 +47,7 @@ from segdata_etl.common.labels import (
     taxonomy_name_index,
     taxonomy_pin_from_args,
 )
+from segdata_etl.common.points import drop_points_outside
 from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import (
     EXTENSIONS,
@@ -52,11 +55,16 @@ from segdata_etl.common.s3_objects import (
     head_with_checksum,
     md5_hex,
 )
-from segdata_etl.common.stage import (
-    DEFAULT_CACHE_DIR,
-    stage_version,
-)
+from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_etl.label_maps.curated import curated_source, load_curated
+from segdata_etl.pool.index import (
+    IMAGE_COLUMNS,
+    MASK_COLUMNS,
+    group_index,
+    pool_keys,
+    stored_ids,
+)
+from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable, publishable_repo
 from segdata_spec.layout import image_prefix
@@ -67,8 +75,6 @@ from segdata_spec.schema import (
     IMAGES_SCHEMA,
     LABELS_SCHEMA,
     POINTS_SCHEMA,
-    DatasetTables,
-    count_labels,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,13 +118,14 @@ class IngestedProbe:
 
 
 def add_build_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add the taxonomy pin, ``--cache-dir`` and ``--ingest-bucket`` every external builder shares."""
+    """Add the taxonomy pin, ``--cache-dir`` and ``--ingest-bucket`` every external ingest shares."""
     pin_flags(parser, "taxonomy-", "the mermaid-benthic taxonomy")
     parser.add_argument(
         "--cache-dir",
         type=Path,
         default=DEFAULT_CACHE_DIR,
-        help="Where the taxonomy is synced (default: %(default)s)",
+        help="Where the taxonomy and the family's label registry are synced; the stage dir is "
+        "read first (default: %(default)s)",
     )
     parser.add_argument(
         "--ingest-bucket", default=INGEST_BUCKET, help="Bucket holding the ingest prefix"
@@ -229,56 +236,57 @@ def require_known_labels(points: pa.Table, labels: pa.Table) -> None:
         raise ValueError(f"{len(unknown)} points carry label ids not in labels.parquet: {ids}")
 
 
-def _sizes_table(images: Iterable[IngestedImage], sniffed: Mapping[str, ImageHeader]) -> pa.Table:
+def probe_sizes(probe: IngestedProbe) -> pa.Table:
+    """Return the ``image_id``, ``group``, ``width`` and ``height`` of each readable probed image."""
     rows = [
-        (image.image_id, sniffed[image.key].width, sniffed[image.key].height) for image in images
+        (
+            image.image_id,
+            image.group,
+            probe.sniffed[image.key].width,
+            probe.sniffed[image.key].height,
+        )
+        for image in probe.images
     ]
     return pa.table(
         {
             "image_id": pa.array([r[0] for r in rows], pa.string()),
-            "width": pa.array([r[1] for r in rows], pa.int64()),
-            "height": pa.array([r[2] for r in rows], pa.int64()),
+            "group": pa.array([r[1] for r in rows], pa.string()),
+            "width": pa.array([r[2] for r in rows], pa.int64()),
+            "height": pa.array([r[3] for r in rows], pa.int64()),
         }
     )
 
 
-def drop_points_outside(
-    points: pa.Table,
+def drops_by_group(
     images: Iterable[IngestedImage],
-    sniffed: Mapping[str, ImageHeader],
-    dropped: dict[str, int],
-) -> tuple[pa.Table, dict[str, int]]:
-    """Drop points outside their image's sniffed size; return the kept points and ``dropped``.
+    unreadable: Iterable[str],
+    out_of_bounds: Mapping[str, int],
+    emptied: Iterable[str],
+) -> dict[str, dict[str, int]]:
+    """Return each group's drop counts: ``image_unreadable_header`` for every group of ``images``.
 
-    A point is inside when ``0 <= row < height`` and ``0 <= col < width``. Kept points stay in
-    order. ``points_out_of_bounds`` joins ``dropped`` only when some point is dropped, and the
-    count is logged. It counts point rows, so a long-form position with several annotator rows
-    counts once per row.
-
-    Raises:
-        ValueError: A point's image has no sniffed size.
+    ``points_out_of_bounds`` joins the groups ``out_of_bounds`` names, and
+    ``all_points_out_of_bounds`` the groups of the ``emptied`` image ids.
     """
-    positioned = points.select(["image_id", "row", "col"]).append_column(
-        "_position", pa.array(range(points.num_rows), pa.int64())
+    group_of = {image.image_id: image.group for image in images}
+    dropped = {group: {"image_unreadable_header": 0} for group in sorted(set(group_of.values()))}
+    for image_id in unreadable:
+        dropped[group_of[image_id]]["image_unreadable_header"] += 1
+    for group, n in out_of_bounds.items():
+        dropped[group]["points_out_of_bounds"] = n
+    for image_id in emptied:
+        counts = dropped[group_of[image_id]]
+        counts["all_points_out_of_bounds"] = counts.get("all_points_out_of_bounds", 0) + 1
+    return dropped
+
+
+def drop_emptied_images(probe: IngestedProbe, emptied: Collection[str]) -> IngestedProbe:
+    """Return ``probe`` without the readable images whose ids are in ``emptied``."""
+    return replace(
+        probe,
+        images=[image for image in probe.images if image.image_id not in emptied],
+        rows={image_id: row for image_id, row in probe.rows.items() if image_id not in emptied},
     )
-    joined = positioned.join(
-        _sizes_table(images, sniffed), "image_id", join_type="left outer"
-    ).sort_by("_position")
-    row, col = joined.column("row"), joined.column("col")
-    inside = pc.and_kleene(
-        pc.and_kleene(pc.greater_equal(row, 0), pc.less(row, joined.column("height"))),
-        pc.and_kleene(pc.greater_equal(col, 0), pc.less(col, joined.column("width"))),
-    )
-    unsized = joined.filter(pc.is_null(inside))
-    if unsized.num_rows:
-        ids = sorted(set(unsized.column("image_id").to_pylist()))[:5]
-        raise ValueError(f"{unsized.num_rows} points whose image has no sniffed size: {ids}")
-    kept = points.filter(inside)
-    n_out_of_bounds = points.num_rows - kept.num_rows
-    if not n_out_of_bounds:
-        return kept, dropped
-    logger.info("dropped %d points outside their image", n_out_of_bounds)
-    return kept, {**dropped, "points_out_of_bounds": n_out_of_bounds}
 
 
 def require_same_ids(found: Collection[Any], expected: Collection[Any], *, what: str) -> None:
@@ -389,11 +397,6 @@ def drop_unreadable_points(points: pa.Table, probe: IngestedProbe) -> pa.Table:
     return points.filter(pc.is_in(points.column("image_id"), value_set=kept))
 
 
-def _with_unreadable(dropped: Mapping[str, int], probe: IngestedProbe) -> dict[str, int]:
-    """Merge ``image_unreadable_header`` into ``dropped``, recording 0 when no image was dropped."""
-    return {**dropped, "image_unreadable_header": len(probe.unreadable)}
-
-
 def _mask_columns(image: IngestedImage, mask: bytes) -> dict[str, Any]:
     """Return the ``mask_*`` columns of ``image``'s row for the mask bytes staged for it."""
     return {
@@ -405,20 +408,82 @@ def _mask_columns(image: IngestedImage, mask: bytes) -> dict[str, Any]:
 
 
 def _stage_masks(
-    stage_dir: Path, dataset: str, images: Sequence[IngestedImage], masks: Mapping[str, bytes]
+    stage_dir: Path,
+    dataset: str,
+    rows: Sequence[Mapping[str, Any]],
+    masks: Mapping[str, bytes],
+    pooled: frozenset[str],
 ) -> list[StagedFile]:
-    """Write each image's mask bytes into the stage; return the uploads that publish them.
+    """Write each row's mask bytes at its mask key unless ``pooled``; return their uploads.
 
     Raises:
         ObjectConflict: A staged mask file exists with other bytes.
     """
     files = []
-    for image in images:
-        mask = masks[image.image_id]
-        key = image_prefix(dataset) + _mask_dest_key(image)
+    for row in rows:
+        if row["mask_key"] in pooled:
+            continue
+        mask = masks[row["image_id"]]
+        key = image_prefix(dataset) + row["mask_key"]
         stage_bytes(stage_dir, key, mask)
         files.append(StagedFile(key, len(mask), crc64nvme_b64(mask), _PNG))
     return files
+
+
+def _suffixed_image_key(row: Mapping[str, Any], suffix: str) -> str:
+    return f"{row['group']}/{row['image_id']}~{suffix}.{EXTENSIONS[row['media_type']]}"
+
+
+def _suffixed_mask_key(row: Mapping[str, Any], suffix: str) -> str:
+    return f"{row['group']}/{row['image_id']}~{suffix}_mask.png"
+
+
+def _pool_keyed_rows(
+    client: Any, args: argparse.Namespace, dataset: str, rows: Sequence[Mapping[str, Any]]
+) -> tuple[list[dict[str, Any]], frozenset[str]]:
+    """Key each row's image, and mask when it has one, through its group's pool index.
+
+    Returns the keyed rows in input order and the keys the image store holds or will hold
+    without this ingest's copy or upload.
+    """
+    prefix = image_prefix(dataset)
+    stems = stored_ids(client, prefix)
+    by_group: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        by_group.setdefault(row["group"], []).append(row)
+    keyed: dict[str, dict[str, Any]] = {}
+    pooled: set[str] = set()
+    for group, group_rows in sorted(by_group.items()):
+        index = group_index(client, args.stage_dir, args.cache_dir, dataset, group)
+        keys, held = pool_keys(
+            client,
+            group_rows,
+            index.objects,
+            index.published_keys,
+            stems,
+            prefix,
+            _suffixed_image_key,
+            IMAGE_COLUMNS,
+        )
+        new_rows = [{**row, "key": key} for row, key in zip(group_rows, keys, strict=True)]
+        pooled |= held
+        masked = [row for row in new_rows if row["mask_key"] is not None]
+        if masked:
+            mask_keys, held = pool_keys(
+                client,
+                masked,
+                index.masks,
+                index.published_keys,
+                stems,
+                prefix,
+                _suffixed_mask_key,
+                MASK_COLUMNS,
+            )
+            for row, key in zip(masked, mask_keys, strict=True):
+                row["mask_key"] = key
+            pooled |= held
+        keyed.update((row["image_id"], row) for row in new_rows)
+    return [keyed[row["image_id"]] for row in rows], frozenset(pooled)
 
 
 def _image_rows(probe: IngestedProbe, masks: Mapping[str, bytes] | None) -> list[dict[str, Any]]:
@@ -450,24 +515,24 @@ def _ingested_copy_plan(
 
 
 def build_command(dataset: str, args: argparse.Namespace) -> str:
-    """Reconstruct ``segdata build <dataset>`` from the options that shape the version."""
-    parts = ["segdata", "build", dataset, "--stage-dir", str(args.stage_dir)]
+    """Reconstruct ``segdata pool ingest <dataset>`` from the options that shape the parts."""
+    parts = ["segdata", "pool", "ingest", dataset, "--stage-dir", str(args.stage_dir)]
     parts += pin_command_parts(args, "taxonomy-")
     if args.ingest_bucket != INGEST_BUCKET:
         parts += ["--ingest-bucket", args.ingest_bucket]
     return shlex.join(parts)
 
 
-def publish_version(
+def stage_external_ingest(
     *,
     dataset: str,
     kind: Literal["points", "dense"],
     labels: pa.Table,
-    label_counts: pa.Table,
+    label_counts: pa.Table | None = None,
     points: pa.Table | None = None,
     source: SourceInfo,
     label_mapping: LabelMapping,
-    dropped: Mapping[str, int],
+    dropped_by_group: Mapping[str, Mapping[str, int]],
     repo: Publishable,
     client: Any,
     probe: IngestedProbe,
@@ -475,58 +540,75 @@ def publish_version(
     args: argparse.Namespace,
     masks: Mapping[str, bytes] | None = None,
 ) -> int:
-    """Stage a new version and its plans under ``args.stage_dir``; print its version and sha256.
+    """Stage the ``dataset`` family's label registry and one part per group under ``args.stage_dir``.
 
-    ``labels``, ``label_counts`` and ``points`` (a points dataset only) are the dataset-specific
-    tables; ``images.parquet`` is built from the probe, and
-    ``image_unreadable_header`` always joins ``dropped``. Each image is
-    planned as a copy from the ingest prefix in ``copies.jsonl``. ``masks`` holds each kept
-    image's mask bytes by image id; they are staged and listed in ``uploads.jsonl``.
+    ``labels``, and ``points`` for a points dataset or ``label_counts`` for a dense one, are the
+    dataset-specific tables; ``images.parquet`` is built from the probe. Each image and mask is
+    keyed through its group's pool index, so changed bytes get a ``~<crc8>`` key. Each image whose
+    key is not pooled is planned as a copy from the ingest prefix. ``masks`` holds each kept
+    image's mask bytes by image id; those whose key is not pooled are staged and planned as
+    uploads. The ingest's release-level drops are recorded on the label registry.
+
+    The masks are staged before the registry and the parts, so a refusal below can leave mask
+    files in the stage that no plan names; ``segdata promote`` uploads only planned files.
+
+    Returns:
+        0 when every group's part is staged or reused, 1 when some group lost every image.
 
     Raises:
         PublishRefused: The tree is dirty or unpushed, or ``uv.lock`` is missing.
         ObjectConflict: A staged mask file exists with other bytes.
+        SchemaValidationError: ``labels`` do not extend the family's newest label registry.
+        ValueError: A group is not a group key segment, or two groups differ only by case.
     """
-    rows = _image_rows(probe, masks)
+    rows, pooled = _pool_keyed_rows(client, args, dataset, _image_rows(probe, masks))
     uploads: list[StagedFile] = []
     if masks is not None:
-        uploads = _stage_masks(args.stage_dir, dataset, probe.images, masks)
-    stage_version(
+        uploads = _stage_masks(args.stage_dir, dataset, rows, masks, pooled)
+    staged = stage_ingest(
+        client,
         args.stage_dir,
-        repo=repo,
-        client=client,
-        dataset=dataset,
+        args.cache_dir,
+        family=dataset,
         kind=kind,
-        tables=DatasetTables(
-            images=pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA),
-            labels=labels,
-            label_counts=label_counts,
-            points=points,
+        groups=split_by_group(
+            pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA),
+            points,
+            label_counts,
+            dropped_by_group=dropped_by_group,
+            copies=_ingested_copy_plan(
+                [row for row in rows if row["key"] not in pooled],
+                probe,
+                ingested=ingested,
+                dataset=dataset,
+            ),
+            uploads=uploads,
         ),
-        image_store=versions.image_store(DATASET_BUCKET, dataset),
-        etl_command=build_command(dataset, args),
-        source=source,
+        labels=labels,
         label_mapping=label_mapping,
-        dropped=_with_unreadable(dropped, probe),
         taxonomy=taxonomy_pin_from_args(args),
-        copies=_ingested_copy_plan(rows, probe, ingested=ingested, dataset=dataset),
-        uploads=uploads,
+        image_store=versions.image_store(DATASET_BUCKET, dataset),
+        source=source,
+        release_dropped=ingested.manifest.ingestion.dropped,
+        command=build_command(dataset, args),
+        repo=repo,
     )
-    return 0
+    for group, counts in staged.emptied.items():
+        logger.error("group %s: every image was dropped, no part staged: %s", group, counts)
+    return 1 if staged.emptied else 0
 
 
 @dataclass(frozen=True)
 class ExternalInputs:
-    """What every external builder reads before it touches the images.
+    """What every external ingest reads before it touches the images.
 
-    ``dropped`` is the ingest's own drop counts; ``curated`` the dataset's curated label map.
+    ``curated`` is the dataset's curated label map.
     """
 
     repo: Publishable
     taxonomy: Taxonomy
     ingested: IngestedDataset
     source: SourceInfo
-    dropped: dict[str, int]
     curated: pa.Table
     labels: pa.Table
 
@@ -549,7 +631,6 @@ def read_external_inputs(args: argparse.Namespace, client: Any, dataset: str) ->
         taxonomy=taxonomy,
         ingested=ingested,
         source=source_info(ingested),
-        dropped=ingested.manifest.ingestion.dropped,
         curated=curated,
         labels=build_labels(ingested.classes, curated, taxonomy.benthic_attributes),
     )
@@ -563,10 +644,13 @@ def build_point_dataset(
     annotated_ids: Callable[[pd.DataFrame], Iterable[tuple[str, str]]],
     what: str,
 ) -> int:
-    """Stage a points dataset whose images sit at ``images/<group>/<image_id>.<ext>``.
+    """Stage the pool parts of a points dataset whose images sit at ``images/<group>/<image_id>.<ext>``.
 
     ``annotated_ids`` maps the ingested annotations to the ``(group, image_id)`` pairs they
     name; ``what`` labels them in the error when they differ from the images ingested.
+
+    Returns:
+        0 when every group's part is staged or reused, 1 when some group lost every image.
 
     Raises:
         PublishRefused: The git tree is dirty or unpushed.
@@ -584,13 +668,12 @@ def build_point_dataset(
     require_known_labels(points, labels)
     probe = probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
     points = drop_unreadable_points(points, probe)
-    points, dropped = drop_points_outside(points, probe.images, probe.sniffed, inputs.dropped)
-    return publish_version(
+    points, out_of_bounds, emptied = drop_points_outside(points, probe_sizes(probe))
+    return stage_external_ingest(
         dataset=dataset,
         kind="points",
         points=points,
         labels=labels,
-        label_counts=count_labels(points),
         source=inputs.source,
         label_mapping=label_mapping_record(
             labels,
@@ -598,10 +681,10 @@ def build_point_dataset(
             path=mapping_file.path,
             git_sha=inputs.repo.git.sha,
         ),
-        dropped=dropped,
+        dropped_by_group=drops_by_group(images, probe.unreadable, out_of_bounds, emptied),
         repo=inputs.repo,
         client=client,
-        probe=probe,
+        probe=drop_emptied_images(probe, emptied),
         ingested=ingested,
         args=args,
     )

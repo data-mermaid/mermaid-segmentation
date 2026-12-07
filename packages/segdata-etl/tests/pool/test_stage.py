@@ -91,21 +91,26 @@ def part_tables(group: str, image_ids: list[str]) -> dict[str, pa.Table]:
     return {"images.parquet": images, "points.parquet": points}
 
 
-def labels_table() -> pa.Table:
+def labels_table(names: dict[int, str] | None = None) -> pa.Table:
+    """A label table of ``names`` by label id; one label ``x`` by default."""
+    names = names or {1: "x"}
+    n = len(names)
     return pa.table(
         {
-            "label_id": [1],
-            "name": ["x"],
-            "mermaid_benthic_attribute_id": pa.nulls(1, pa.string()),
-            "mermaid_benthic_attribute": pa.nulls(1, pa.string()),
-            "mermaid_growth_form": pa.nulls(1, pa.string()),
-            "mapping_source": ["identity"],
+            "label_id": pa.array(list(names), pa.int32()),
+            "name": list(names.values()),
+            "mermaid_benthic_attribute_id": pa.nulls(n, pa.string()),
+            "mermaid_benthic_attribute": pa.nulls(n, pa.string()),
+            "mermaid_growth_form": pa.nulls(n, pa.string()),
+            "mapping_source": ["identity"] * n,
         }
     )
 
 
-def stage_spec_part(stage: Path, group: str, image_ids: list[str]) -> IngestRef:
-    """Stage a part with the spec writer, bypassing the ETL dedupe."""
+def stage_spec_part(
+    stage: Path, group: str, image_ids: list[str], created_at: datetime | None = None
+) -> IngestRef:
+    """Stage a part with the spec writer, bypassing the ETL dedupe; ``created_at`` defaults to now."""
     _, ref = stage_part(
         stage,
         bucket=DATASET_BUCKET,
@@ -117,6 +122,7 @@ def stage_spec_part(stage: Path, group: str, image_ids: list[str]) -> IngestRef:
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        created_at=created_at or datetime.now(UTC),
         repo=REPO,
     )
     return ref
@@ -160,18 +166,23 @@ def test_a_part_equal_to_the_latest_published_part_reuses_it_and_writes_nothing(
 
 
 def _at(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
-    """Make the stage writers read ``moment`` as now."""
+    """Make the ETL stage writers read ``moment`` as now."""
 
     class _Now(datetime):
         @classmethod
         def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
             return moment
 
-    monkeypatch.setattr("segdata_spec.stage.datetime", _Now)
     monkeypatch.setattr("segdata_etl.pool.stage.datetime", _Now)
 
 
-def _stage_group(client: FakeS3, stage: Path, image_ids: list[str]) -> tuple[IngestRef, bool]:
+def _stage_group(
+    client: FakeS3,
+    stage: Path,
+    image_ids: list[str],
+    image_store: ImageStore = STORE,
+    dropped: dict[str, int] | None = None,
+) -> tuple[IngestRef, bool]:
     return stage_group_part(
         client,
         stage,
@@ -180,12 +191,28 @@ def _stage_group(client: FakeS3, stage: Path, image_ids: list[str]) -> tuple[Ing
         group="s1",
         kind="points",
         part_tables=part_tables("s1", image_ids),
-        image_store=STORE,
+        image_store=image_store,
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        dropped=dropped,
         repo=REPO,
     )
+
+
+def test_a_part_with_the_newest_parts_tables_and_other_drops_is_staged_anew_the_same_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stage = tmp_path / "stage"
+    _at(monkeypatch, datetime(2026, 12, 1, tzinfo=UTC))
+    old, _ = _stage_group(FakeS3(), stage, ["a"], dropped={"corrupt": 1})
+
+    ref, created = _stage_group(FakeS3(), stage, ["a"], dropped={"corrupt": 4})
+
+    assert created
+    assert ref.ingest_id != old.ingest_id
+    part = IngestPart.model_validate_json(staged_ingest(stage, "s1", ref.ingest_id).read_bytes())
+    assert part.stats.dropped == {"corrupt": 4}
 
 
 def test_a_part_equal_to_an_older_staged_part_under_a_newer_published_part_is_staged_anew(
@@ -195,7 +222,7 @@ def test_a_part_equal_to_an_older_staged_part_under_a_newer_published_part_is_st
     _at(monkeypatch, datetime(2026, 12, 1, tzinfo=UTC))
     old, _ = _stage_group(published, stage, ["a"])
     _at(monkeypatch, datetime(2026, 12, 2, tzinfo=UTC))
-    newer = stage_spec_part(elsewhere, "s1", ["a", "b"])
+    newer = stage_spec_part(elsewhere, "s1", ["a", "b"], datetime(2026, 12, 2, tzinfo=UTC))
     published.put(
         DATASET_BUCKET,
         f"pool/{FAMILY}/s1/{newer.ingest_id}/ingest.json",
@@ -207,6 +234,27 @@ def test_a_part_equal_to_an_older_staged_part_under_a_newer_published_part_is_st
 
     assert created
     assert ref.ingest_id not in (old.ingest_id, newer.ingest_id)
+
+
+def test_a_part_with_the_newest_parts_tables_on_another_image_store_is_staged_anew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stage = tmp_path / "stage"
+    moved = ImageStore(bucket=DATASET_BUCKET, prefix="images/coralnet-moved/", owner="segdata")
+    _at(monkeypatch, datetime(2026, 12, 1, tzinfo=UTC))
+    old, _ = _stage_group(FakeS3(), stage, ["a"])
+    _at(monkeypatch, datetime(2026, 12, 2, tzinfo=UTC))
+
+    ref, created = _stage_group(FakeS3(), stage, ["a"], moved)
+
+    assert created
+    assert ref.ingest_id != old.ingest_id
+    assert (
+        IngestPart.model_validate_json(
+            staged_ingest(stage, "s1", ref.ingest_id).read_bytes()
+        ).image_store
+        == moved
+    )
 
 
 def test_a_same_day_revert_onto_a_held_ingest_id_is_refused(
@@ -221,6 +269,68 @@ def test_a_same_day_revert_onto_a_held_ingest_id_is_refused(
 
     with pytest.raises(ObjectExists, match=f"s1.*{first.ingest_id}"):
         _stage_group(FakeS3(), stage, ["a"])
+
+
+def test_a_part_staged_across_midnight_takes_its_id_from_one_clock_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    reads = iter([datetime(2026, 12, 1, 23, 59, 59, tzinfo=UTC), datetime(2026, 12, 2, tzinfo=UTC)])
+
+    class _Ticking(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            return next(reads)
+
+    monkeypatch.setattr("segdata_etl.pool.stage.datetime", _Ticking)
+
+    ref, created = _stage_group(FakeS3(), tmp_path / "stage", ["a"])
+
+    assert created
+    assert ref.ingest_id.startswith("20261201-")
+
+
+def _stage_labels(client: FakeS3, stage: Path, names: dict[int, str]) -> tuple[str, str]:
+    return stage_registry(
+        client,
+        stage,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        labels=labels_table(names),
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        repo=REPO,
+    )
+
+
+def test_a_registry_reverting_to_an_older_registrys_content_is_staged_as_the_newest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stage, client = tmp_path / "stage", FakeS3()
+    ids = []
+    for day, names in ((1, {1: "x"}), (2, {1: "x", 2: "y"}), (3, {1: "x"})):
+        _at(monkeypatch, datetime(2026, 12, day, tzinfo=UTC))
+        ids.append(_stage_labels(client, stage, names)[0])
+    root = stage / DATASET_BUCKET
+    for path in root.rglob("ingest.json"):
+        client.put(DATASET_BUCKET, path.relative_to(root).as_posix(), path.read_bytes())
+
+    assert len(set(ids)) == 3
+    assert ids[2].startswith("20261203-")
+    assert latest_registry(client, DATASET_BUCKET, FAMILY)[0] == ids[2]
+
+
+def test_a_registry_matching_an_older_registry_created_the_same_day_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stage = tmp_path / "stage"
+    for hour, names in ((8, {1: "x"}), (9, {1: "x", 2: "y"})):
+        _at(monkeypatch, datetime(2026, 12, 1, hour, tzinfo=UTC))
+        _stage_labels(FakeS3(), stage, names)
+    _at(monkeypatch, datetime(2026, 12, 1, 10, tzinfo=UTC))
+
+    with pytest.raises(ObjectExists, match="_labels/.*already held"):
+        _stage_labels(FakeS3(), stage, {1: "x"})
 
 
 def test_staging_identical_part_content_twice_returns_the_first_ref_and_writes_nothing(
@@ -316,6 +426,7 @@ def test_staging_labels_already_published_returns_the_published_registry_and_wri
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        created_at=datetime.now(UTC),
         repo=REPO,
     )
     ingest = (

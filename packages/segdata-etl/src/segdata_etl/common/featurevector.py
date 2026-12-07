@@ -15,6 +15,7 @@ promote`` runs.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import io
 import json
 import string
@@ -22,7 +23,7 @@ import zipfile
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TypeVar
 
 import numpy as np
@@ -45,6 +46,8 @@ Point = tuple[int, int]
 NAMED_IDS = 10
 # Feature vectors are small, so they keep the S3 default class.
 FEATURE_STORAGE_CLASS = "STANDARD"
+# Hex digits of the point digest in a ``~p<h>`` key suffix.
+_POINT_DIGEST_HEX = 8
 
 _Item = TypeVar("_Item")
 _Result = TypeVar("_Result")
@@ -64,7 +67,8 @@ class VectorFacts:
     """A source vector's bytes as a single-part copy will carry them, and why it is refused.
 
     ``n_points`` is the number of distinct points of the image; ``problem`` is None for a vector
-    that is readable, of the expected width and covers all of them.
+    that is readable, of the expected width and covers all of them. ``lacking`` is the number of
+    those points the vector does not cover, and is set only when the vector is otherwise sound.
     """
 
     etag: str
@@ -72,6 +76,7 @@ class VectorFacts:
     crc64nvme: str
     n_points: int
     problem: str | None
+    lacking: int = 0
 
 
 def vector_points(data: bytes) -> set[Point]:
@@ -96,29 +101,27 @@ def _array_problem(
     return None
 
 
-def vector_problem(
+def vector_verdict(
     data: bytes, points: Collection[Point], feature_dim: int
-) -> tuple[int, str | None]:
-    """Return the number of distinct ``points`` and why the vector is refused, or None.
+) -> tuple[int, int, str | None]:
+    """Return the number of distinct ``points``, how many the vector lacks and why it is refused.
 
-    A vector is refused when it is not a readable npz with ``rows``, ``cols`` and ``feat``; when
-    ``rows`` and ``cols`` are not integer or ``feat`` is not float; when ``feat`` is not
-    ``[len(rows), feature_dim]``; or when it lacks any of ``points``.
+    ``lacking`` is non-zero only when coverage is the sole problem.
     """
     wanted = set(points)
     try:
         with np.load(io.BytesIO(data), allow_pickle=False) as npz:
             rows, cols, feat = npz["rows"], npz["cols"], npz["feat"]
     except (ValueError, zipfile.BadZipFile, KeyError, OSError) as exc:
-        return len(wanted), f"unreadable: {exc}"
+        return len(wanted), 0, f"unreadable: {exc}"
     problem = _array_problem(rows, cols, feat, feature_dim)
     if problem is not None:
-        return len(wanted), problem
+        return len(wanted), 0, problem
     held = set(zip(rows.tolist(), cols.tolist(), strict=True))
     lacking = len(wanted - held)
     if lacking:
-        return len(wanted), f"lacks {lacking} of {len(wanted)} point(s)"
-    return len(wanted), None
+        return len(wanted), lacking, f"lacks {lacking} of {len(wanted)} point(s)"
+    return len(wanted), 0, None
 
 
 def read_vector(
@@ -130,8 +133,8 @@ def read_vector(
         SourceChanged: The object no longer matches ``etag``.
     """
     data = read_full(client, bucket, key, etag)
-    n_points, problem = vector_problem(data, points, feature_dim)
-    return VectorFacts(md5_hex(data), len(data), crc64nvme_b64(data), n_points, problem)
+    n_points, lacking, problem = vector_verdict(data, points, feature_dim)
+    return VectorFacts(md5_hex(data), len(data), crc64nvme_b64(data), n_points, problem, lacking)
 
 
 def refuse_invalid(facts: Mapping[str, VectorFacts], keys: Mapping[str, str]) -> None:
@@ -284,6 +287,11 @@ def _metadata_problem(facts: VectorFacts, head: Head) -> str | None:
     )
 
 
+def _join_problems(*problems: str | None) -> str | None:
+    """Join the problems that are set with ``"; "``, or return None when none is."""
+    return "; ".join(p for p in problems if p is not None) or None
+
+
 def points_by_group(points: pa.Table, images: pa.Table) -> dict[str, pa.Table]:
     """Split ``points.parquet`` by the ``group`` of each point's image, as slices of one sorted table."""
     position = pc.index_in(points.column("image_id"), value_set=images.column("image_id"))
@@ -336,6 +344,38 @@ def verify_sources(
         FeatureVectorsInvalid: A vector is refused; raised once, after every group.
         SourceChanged: A source no longer matches its HEAD ETag.
     """
+    by_id = _read_facts(client, sources, etags, images, points, feature_dim, workers)
+    return _check_facts(by_id, sources, adopted)
+
+
+def _check_facts(
+    by_id: dict[str, VectorFacts], sources: Mapping[str, Source], adopted: Mapping[str, Head]
+) -> dict[str, VectorFacts]:
+    """Return ``by_id`` once each ``adopted`` file matches its HEAD and no vector has a problem.
+
+    Raises:
+        FeatureVectorsInvalid: A vector is refused.
+    """
+    for image_id, head in adopted.items():
+        facts = by_id[image_id]
+        if facts.problem is None or facts.lacking:
+            by_id[image_id] = dataclasses.replace(
+                facts, problem=_join_problems(facts.problem, _metadata_problem(facts, head))
+            )
+    refuse_invalid(by_id, {i: f"s3://{sources[i][0]}/{sources[i][1]}" for i in by_id})
+    return by_id
+
+
+def _read_facts(
+    client: Any,
+    sources: Mapping[str, Source],
+    etags: Mapping[str, str],
+    images: pa.Table,
+    points: pa.Table,
+    feature_dim: int,
+    workers: int,
+) -> dict[str, VectorFacts]:
+    """Read the source of every image id in ``etags``, group by group; refuse nothing."""
     grouped = points_by_group(points, images)
     ids_by_group: dict[str, list[str]] = {}
     for image_id, group in zip(
@@ -349,19 +389,58 @@ def verify_sources(
         by_id.update(
             _read_sources(client, sources, etags, sorted(ids), lookup, feature_dim, workers)
         )
-    for image_id, head in adopted.items():
-        facts = by_id[image_id]
-        if facts.problem is None:
-            by_id[image_id] = dataclasses.replace(facts, problem=_metadata_problem(facts, head))
-    refuse_invalid(by_id, {i: f"s3://{sources[i][0]}/{sources[i][1]}" for i in by_id})
     return by_id
 
 
 def family_destinations(
-    image_store: ImageStore, family: str, image_ids: Iterable[str]
+    image_store: ImageStore, family: str, rows: Iterable[Mapping[str, Any]]
 ) -> dict[str, str]:
-    """Map each image id to its family file key in the dataset bucket."""
-    return {i: feature_file_key(image_store, DATASET_BUCKET, family, i) for i in image_ids}
+    """Map each row's image id to its base family file key in the dataset bucket.
+
+    An image key whose stem carries a ``~<crc8>`` gives its vector the same suffix, so a vector
+    of replaced image bytes never shares a key with the vector of the earlier bytes. The key is
+    ``features/<store>/<family>/<image_id>[~<crc8>].featurevector``; ``gather_features`` moves an
+    image whose vector there no longer covers its points to ``_point_destinations``.
+    """
+    destinations = {}
+    for row in rows:
+        _, tilde, suffix = PurePosixPath(row["key"]).stem.partition("~")
+        destinations[row["image_id"]] = feature_file_key(
+            image_store, DATASET_BUCKET, family, row["image_id"], suffix if tilde else None
+        )
+    return destinations
+
+
+def _point_digest(points: Iterable[Point]) -> str:
+    r"""Return the first 8 hex digits of the sha256 of the distinct ``points``, sorted.
+
+    The hashed bytes are the UTF-8 of one ``"<row>,<col>\n"`` line per distinct point, in
+    ascending ``(row, col)`` order: the points (1, 3) and (2, 4) hash ``b"1,3\n2,4\n"``.
+    """
+    lines = "".join(f"{row},{col}\n" for row, col in sorted(set(points)))
+    return hashlib.sha256(lines.encode()).hexdigest()[:_POINT_DIGEST_HEX]
+
+
+def _point_destinations(
+    image_store: ImageStore,
+    family: str,
+    rows: Iterable[Mapping[str, Any]],
+    points: Mapping[str, Collection[Point]],
+) -> dict[str, str]:
+    """Map each row's image id to its base family key with ``~p<digest>`` of its ``points`` added.
+
+    The key is ``<image_id>[~<crc8>]~p<digest>.featurevector``, ``digest`` being ``_point_digest``
+    of the image's points; the key moves with the points and with nothing else.
+    """
+    destinations = {}
+    for row in rows:
+        image_id = row["image_id"]
+        _, tilde, crc = PurePosixPath(row["key"]).stem.partition("~")
+        suffix = f"p{_point_digest(points[image_id])}"
+        destinations[image_id] = feature_file_key(
+            image_store, DATASET_BUCKET, family, image_id, f"{crc}~{suffix}" if tilde else suffix
+        )
+    return destinations
 
 
 def _copy_line(source: Source, src_etag: str, dst_key: str, facts: VectorFacts) -> dict[str, Any]:
@@ -398,6 +477,51 @@ class GatheredFeatures:
     missing: int
 
 
+def _settle_base_files(
+    client: Any,
+    destinations: Mapping[str, str],
+    heads: Mapping[str, Head],
+    images: pa.Table,
+    points: pa.Table,
+    feature_dim: int,
+    workers: int,
+) -> tuple[dict[str, VectorFacts], list[str]]:
+    """Check the existing base files; return the facts of those that stand and the ids to move.
+
+    A file moves when it is sound and matches its HEAD but lacks points of its image; any other
+    problem, including a HEAD mismatch of a file that also lacks points, is refused.
+
+    Raises:
+        FeatureVectorsInvalid: A base file is refused for a reason other than missing points.
+    """
+    sources = {i: (DATASET_BUCKET, destinations[i]) for i in heads}
+    read = _read_facts(
+        client, sources, {i: h.etag for i, h in heads.items()}, images, points, feature_dim, workers
+    )
+    moved = sorted(
+        i for i, f in read.items() if f.lacking and _metadata_problem(f, heads[i]) is None
+    )
+    standing = {i: f for i, f in read.items() if i not in moved}
+    return _check_facts(standing, sources, {i: heads[i] for i in standing}), moved
+
+
+def _moved_destinations(
+    image_store: ImageStore,
+    family: str,
+    rows: Iterable[Mapping[str, Any]],
+    points: pa.Table,
+    moved: Sequence[str],
+) -> dict[str, str]:
+    """Return the ``_point_destinations`` of the ``moved`` images."""
+    ids = set(moved)
+    wanted = points.filter(
+        pc.is_in(points.column("image_id"), value_set=pa.array(moved, pa.string()))
+    )
+    return _point_destinations(
+        image_store, family, [r for r in rows if r["image_id"] in ids], points_by_image(wanted)
+    )
+
+
 def gather_features(
     client: Any,
     images: pa.Table,
@@ -418,6 +542,11 @@ def gather_features(
     readable, ``feature_dim`` wide and cover its image's points; an adopted file must also carry the
     ETag, size and CRC64NVME of its bytes.
 
+    An image whose file at its base key (``family_destinations``) fails only the coverage check,
+    its points having grown since the file was written, moves to ``_point_destinations``. The file
+    there is adopted under the same checks, or else the template source is copied into it. The old
+    file stays; an image whose base file covers its points keeps the base key.
+
     Raises:
         ValueError: The image store or ``family`` is not a valid feature store, or the template
             does not resolve for a row that adopts no file.
@@ -426,20 +555,28 @@ def gather_features(
         SourceChanged: A source no longer matches its HEAD ETag.
     """
     rows = images.to_pylist()
-    destinations = family_destinations(image_store, family, (r["image_id"] for r in rows))
-    adopted = probe_destinations(client, destinations, workers)
+    destinations = family_destinations(image_store, family, rows)
+    base_heads = probe_destinations(client, destinations, workers)
+    kept, moved = _settle_base_files(
+        client, destinations, base_heads, images, points, feature_dim, workers
+    )
+    destinations.update(_moved_destinations(image_store, family, rows, points, moved))
+    adopted = {i: h for i, h in base_heads.items() if i in kept}
+    adopted_moved = probe_destinations(client, {i: destinations[i] for i in moved}, workers)
+    adopted.update(adopted_moved)
     template_sources = resolve_sources([r for r in rows if r["image_id"] not in adopted], template)
     etags, missing = probe_sources(client, template_sources, workers)
     if missing and not allow_missing:
         raise FeatureVectorsMissing(refusal("have no source feature vector", missing))
     sources = {
         **{i: template_sources[i] for i in etags},
-        **{i: (DATASET_BUCKET, destinations[i]) for i in adopted},
+        **{i: (DATASET_BUCKET, destinations[i]) for i in adopted_moved},
     }
-    all_etags = {**etags, **{i: head.etag for i, head in adopted.items()}}
+    all_etags = {**etags, **{i: head.etag for i, head in adopted_moved.items()}}
     facts = verify_sources(
-        client, sources, all_etags, images, points, feature_dim, workers, adopted
+        client, sources, all_etags, images, points, feature_dim, workers, adopted_moved
     )
+    facts.update(kept)
     return GatheredFeatures(
         copies=[
             _copy_line(template_sources[i], etags[i], destinations[i], facts[i])

@@ -1,4 +1,4 @@
-"""``segdata version build``: stage a schema_version 2 dataset version resolved from pool parts.
+"""``segdata version build``: stage a schema_version 3 dataset version resolved from pool parts.
 
 The committed selection names the parts and the label registry. They are read from the stage dir,
 else fetched into the cache, and resolved into the version's tables. A selection with ``curate``
@@ -10,12 +10,8 @@ pooled, so the version stages no copy or upload plan.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
-import json
-import os
 import shlex
-import uuid
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -33,6 +29,7 @@ from segdata_etl.label_maps.coralnet_api import (
     api_labels,
     load_coralnet_label_mappings,
 )
+from segdata_etl.pool.fetch import fetch_pool_objects
 from segdata_etl.pool.selection import (
     SelectionConfig,
     SelectionCurate,
@@ -43,27 +40,30 @@ from segdata_etl.pool.selection import (
 )
 from segdata_spec import DATASET_BUCKET
 from segdata_spec import git as spec_git
-from segdata_spec.errors import PinMismatch, SchemaValidationError
+from segdata_spec.errors import SchemaValidationError
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import (
-    INGEST_NAME,
-    cache_path,
     pool_labels_prefix,
     pool_part_prefix,
     pool_prefix,
 )
 from segdata_spec.manifest import (
-    FileEntry,
     ImageStore,
     IngestRef,
     LabelMapping,
     Pin,
+    RegistryRef,
     SourceInfo,
-    check_file_entry,
 )
-from segdata_spec.pool import IngestPart, read_part, read_registry, resolve_tables
+from segdata_spec.pool import (
+    IngestPart,
+    LabelRegistry,
+    read_part,
+    read_registry,
+    resolve_label_counts,
+    resolve_tables,
+)
 from segdata_spec.read import open_taxonomy
-from segdata_spec.s3 import get_bytes
 from segdata_spec.schema import LABELS_TABLE, DatasetTables, count_labels
 from segdata_spec.sync import require_published_taxonomy, sync_tables
 
@@ -86,56 +86,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-v", "--verbose", action="store_true")
 
 
-def _write_atomic(path: Path, data: bytes) -> None:
-    """Write via a temp file in the same directory so a reader never sees a partial file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    try:
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
-def _cached(cache_dir: Path, key: str) -> tuple[Path, bytes | None]:
-    """Return the cache path of ``key`` and its cached bytes, None when not cached."""
-    path = cache_path(cache_dir, DATASET_BUCKET, key)
-    return path, path.read_bytes() if path.is_file() else None
-
-
-def fetch_pool_objects(
-    client: Any, stage_dir: Path, cache_dir: Path, prefix: str, sha256: str
-) -> None:
-    """Fetch the ``ingest.json`` under ``prefix`` and the files it lists into ``cache_dir``.
-
-    Nothing is fetched when ``stage_dir`` holds the ``ingest.json``, or for a file already cached.
-    Each download is checked before it is cached, and ``ingest.json`` is cached last.
-
-    Raises:
-        PinMismatch: The ``ingest.json`` sha256 differs from ``sha256``.
-        ChecksumMismatch: A downloaded file differs from its ``ingest.json`` entry.
-        botocore.exceptions.ClientError: A GET failed, including a missing object.
-    """
-    if cache_path(stage_dir, DATASET_BUCKET, prefix + INGEST_NAME).is_file():
-        return
-    ingest_path, data = _cached(cache_dir, prefix + INGEST_NAME)
-    if data is None:
-        data = get_bytes(client, DATASET_BUCKET, prefix + INGEST_NAME)
-    if hashlib.sha256(data).hexdigest() != sha256:
-        raise PinMismatch(f"s3://{DATASET_BUCKET}/{prefix}{INGEST_NAME} does not match its ref")
-    for name, raw in json.loads(data)["files"].items():
-        path, cached = _cached(cache_dir, prefix + name)
-        if cached is None:
-            blob = get_bytes(client, DATASET_BUCKET, prefix + name)
-            check_file_entry(
-                FileEntry.model_validate(raw), blob, f"s3://{DATASET_BUCKET}/{prefix}{name}"
-            )
-            _write_atomic(path, blob)
-    if not ingest_path.is_file():
-        _write_atomic(ingest_path, data)
-
-
 def _read_parquet(data: bytes) -> pa.Table:
     return pq.read_table(io.BytesIO(data))
 
@@ -150,11 +100,47 @@ class _Resolved:
     label_mapping: LabelMapping | None
 
 
-def _sum_dropped(parts: Sequence[IngestPart]) -> dict[str, int]:
-    total: Counter[str] = Counter()
+def _registry_drops(registry: LabelRegistry, refs: Sequence[IngestRef]) -> dict[str, int]:
+    """Return the drops ``registry`` records when ``refs`` are exactly the parts it was staged with.
+
+    A registry that records no parts, or whose parts differ from ``refs`` by group or ingest_id,
+    gives {}. Otherwise the seed's dropped counts when it has a seed, else its own ``dropped``.
+    """
+    if registry.parts is None or registry.parts != {ref.group: ref.ingest_id for ref in refs}:
+        return {}
+    if registry.seed is not None:
+        return registry.seed.dropped
+    # `stage_ingest` records `dropped` with `parts`, and a registry without a seed has no other source.
+    assert registry.dropped is not None
+    return registry.dropped
+
+
+def _sum_dropped(parts: Sequence[IngestPart], seed_dropped: dict[str, int]) -> dict[str, int]:
+    """Sum the parts' dropped counts and ``seed_dropped``, sorted by key."""
+    total: Counter[str] = Counter(seed_dropped)
     for part in parts:
         total.update(part.stats.dropped)
     return dict(sorted(total.items()))
+
+
+def _check_registry_taxonomy(cfg: SelectionConfig, registry: LabelRegistry) -> None:
+    """Refuse an identity selection whose taxonomy differs from its registry's.
+
+    A registry that records no taxonomy is not checked.
+
+    Raises:
+        ValueError: Both name a taxonomy and the pins differ.
+    """
+    if (
+        cfg.label_mode == "identity"
+        and registry.taxonomy is not None
+        and registry.taxonomy != cfg.taxonomy
+    ):
+        selected = "none" if cfg.taxonomy is None else cfg.taxonomy.model_dump_json()
+        raise ValueError(
+            f"label registry {registry.ingest_id} pins taxonomy "
+            f"{registry.taxonomy.model_dump_json()}; the identity selection pins {selected}"
+        )
 
 
 def _resolve(
@@ -165,9 +151,12 @@ def _resolve(
     refs: Sequence[IngestRef],
     labels_ref: tuple[str, str],
 ) -> _Resolved:
-    """Fetch and read the parts and the registry, and resolve the version's tables."""
-    if cfg.kind != "points":
-        raise ValueError("version build resolves points selections only")
+    """Fetch and read the parts and the registry, and resolve the version's tables.
+
+    A points version counts its labels from its points; a dense version takes its parts' counts.
+    The version's dropped counts sum its parts', plus the registry's when the selected parts are
+    exactly the parts the registry was staged with.
+    """
     if not refs:
         raise SchemaValidationError(f"selection for {cfg.dataset} resolves no pool part")
     dirs = (stage_dir, cache_dir)
@@ -180,20 +169,26 @@ def _resolve(
     )
     read = [read_part(dirs, DATASET_BUCKET, cfg.family, ref) for ref in refs]
     parts = [(part, {n: _read_parquet(b) for n, b in blobs.items()}) for part, blobs in read]
+    selected = [part for part, _ in parts]
     registry, registry_blobs = read_registry(
         dirs, DATASET_BUCKET, cfg.family, labels_id, labels_sha
     )
+    _check_registry_taxonomy(cfg, registry)
     images, points, labels = resolve_tables(
         parts, _read_parquet(registry_blobs[LABELS_TABLE]), cfg.kind
     )
-    if points is None:
+    if cfg.kind == "dense":
+        label_counts = resolve_label_counts(parts)
+    elif points is None:
         raise SchemaValidationError("a points selection resolved no points table")
+    else:
+        label_counts = count_labels(points)
     return _Resolved(
         tables=DatasetTables(
-            images=images, points=points, labels=labels, label_counts=count_labels(points)
+            images=images, points=points, labels=labels, label_counts=label_counts
         ),
         image_store=parts[0][0].image_store,
-        dropped=_sum_dropped([part for part, _ in parts]),
+        dropped=_sum_dropped(selected, _registry_drops(registry, refs)),
         label_mapping=registry.label_mapping,
     )
 
@@ -214,7 +209,7 @@ def _check_override_keys(images: pd.DataFrame, overrides: pd.DataFrame) -> None:
 
 
 def _curated(resolved: _Resolved, overrides: pd.DataFrame, blacklist_ids: set[str]) -> _Resolved:
-    """Apply ``overrides`` and drop the ``blacklist_ids`` images, adding the curation drops.
+    """Apply ``overrides`` and drop the ``blacklist_ids`` images; the version's drops are the curation's.
 
     Raises:
         ValueError: An overridden image has a suffixed key.
@@ -226,8 +221,6 @@ def _curated(resolved: _Resolved, overrides: pd.DataFrame, blacklist_ids: set[st
     images = resolved.tables.images.to_pandas()
     _check_override_keys(images, overrides)
     curated = curate_frames(images, points.to_pandas(), overrides, blacklist_ids)
-    dropped = Counter(resolved.dropped)
-    dropped.update(curated.dropped)
     return replace(
         resolved,
         tables=replace(
@@ -236,7 +229,7 @@ def _curated(resolved: _Resolved, overrides: pd.DataFrame, blacklist_ids: set[st
             points=curated.points,
             label_counts=curated.label_counts,
         ),
-        dropped=dict(sorted(dropped.items())),
+        dropped=dict(sorted(curated.dropped.items())),
     )
 
 
@@ -323,9 +316,10 @@ def run(args: argparse.Namespace, client: Any) -> int:
         ChecksumMismatch: A part or registry file differs from its ``ingest.json`` entry.
         SchemaValidationError: The selection resolves no part, the parts disagree, or the tables
             fail their schema.
-        ValueError: The selection is not of kind points, a pinned group is excluded, an
-            overridden image has a suffixed key, the label-mapping snapshot's records differ from
-            its sha256, or a mapped label is absent from the pinned taxonomy; nothing is staged.
+        ValueError: A pinned group is excluded, an identity selection's taxonomy differs from
+            its registry's, an overridden image has a suffixed key, the label-mapping snapshot's
+            records differ from its sha256, or a mapped label is absent from the pinned taxonomy;
+            nothing is staged.
     """
     here = Path(__file__).resolve().parent
     repo = publishable_repo(here)
@@ -338,7 +332,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
     resolved = _resolve(client, args.stage_dir, args.cache_dir, cfg, refs, labels_ref)
     if cfg.curate is not None:
         resolved = _curated(resolved, *_read_curate(root, cfg.curate))
-    if cfg.label_mapping is not None and cfg.taxonomy is not None:
+    if cfg.label_mode == "mapped":
+        assert cfg.label_mapping is not None and cfg.taxonomy is not None
         resolved = _mapped(
             resolved,
             load_coralnet_label_mappings(root / cfg.label_mapping.path),
@@ -367,7 +362,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         taxonomy=cfg.taxonomy,
         pool=cfg.family,
         ingests=refs,
-        labels_ingest=labels_ref[0],
+        labels_ingest=RegistryRef(ingest_id=labels_ref[0], sha256=labels_ref[1]),
         selection=selection,
     )
     return 0

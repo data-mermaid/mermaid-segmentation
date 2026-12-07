@@ -1,0 +1,33 @@
+dataset: ucsd_mosaics
+family: ucsd_mosaics
+kind: dense
+policy: pinned
+pinned:
+  fr3: 20261207-97202bc
+  fr5: 20261207-eeda374
+  fr7: 20261207-b5fc2df
+  fr9: 20261207-26207cd
+  pal132: 20261207-6ce4975
+  pal239: 20261207-8fcab9d
+  pal36: 20261207-d6504b3
+  pal69: 20261207-d614fbd
+  palstrawn: 20261207-32c19a5
+  palwave13: 20261207-eaea130
+  palwave14: 20261207-0780b3a
+  palwave37: 20261207-d5981a5
+  palwave38: 20261207-537d7b4
+  palwave39: 20261207-1209da5
+  palwave4: 20261207-16da5be
+  palwave40: 20261207-809c62f
+labels_ingest: 20261207-cabeea2
+taxonomy: null
+label_mode: identity
+exclusions: null
+curate: null
+label_mapping: null
+source:
+  type: huggingface
+  citation: Edwards et al. 2017, Coral Reefs 36; Alonso et al. 2019, J. Field Robotics
+    36; Raine et al. 2024, CVPR
+  license: Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC
+    4.0)

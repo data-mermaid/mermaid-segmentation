@@ -86,7 +86,8 @@ def attach(
 
     Raises:
         PinMismatch: The published manifest differs from ``pin``.
-        PublishRefused: The feature set is already published, or already staged.
+        PublishRefused: The feature set is already published, or already staged; raised before
+            anything is staged.
         ExtractorMismatch: The family's stored extractor spec has another identity.
         ValueError: The version has no points, the image store or ``family`` is not a valid
             feature store, or the template does not resolve for a row that adopts no file;
