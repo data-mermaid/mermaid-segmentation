@@ -40,7 +40,7 @@ from segdata_spec.layout import (
 )
 from segdata_spec.manifest import IngestRef, Manifest, Pin, SourceInfo, manifest_sha256
 from segdata_spec.pool import SeedInfo, check_registry_superset, read_registry
-from segdata_spec.schema import IMAGES_TABLE, LABELS_TABLE, POINTS_TABLE
+from segdata_spec.schema import IMAGES_TABLE, LABELS_TABLE, MAX_LISTED_IDS, POINTS_TABLE
 from segdata_spec.stage import read_version_tables
 from segdata_spec.sync import sync_tables
 
@@ -49,7 +49,6 @@ logger = logging.getLogger(__name__)
 SEED_SOURCE_TYPE = "segdata-seed"
 # The exit code argparse gives a usage error.
 USAGE_ERROR = 2
-_MAX_LISTED_IDS = 10
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -151,7 +150,7 @@ def _split_by_group(images: pa.Table, points: pa.Table | None) -> dict[str, dict
     if position.null_count:
         orphans = points.column("image_id").filter(pc.is_null(position)).unique().to_pylist()
         raise SchemaValidationError(
-            f"points name image_ids {sorted(orphans)[:_MAX_LISTED_IDS]} that are not in "
+            f"points name image_ids {sorted(orphans)[:MAX_LISTED_IDS]} that are not in "
             f"{IMAGES_TABLE}"
         )
     point_groups = images.column("group").take(position)

@@ -597,11 +597,12 @@ def stage_registry(
     seed: SeedInfo | None = None,
     repo: Publishable,
 ) -> tuple[LabelRegistry, str]:
-    """Stage a family's label registry under ``<stage_dir>/<bucket>/pool/<family>/_labels/<ingest_id>/``.
+    """Stage a family's label registry.
 
-    The ingest_id is the creation date and the sha7 of the content: ``labels.parquet``, the label
-    mapping and the seed. ``labels.parquet`` is written
-    before ``ingest.json``, and a staged ``labels.parquet`` with identical bytes is adopted.
+    The registry goes under ``<stage_dir>/<bucket>/pool/<family>/_labels/<ingest_id>/``. The
+    ingest_id is the creation date and the sha7 of the content: ``labels.parquet``, the label
+    mapping and the seed. ``labels.parquet`` is written before ``ingest.json``, and a staged
+    ``labels.parquet`` with identical bytes is adopted.
 
     Returns:
         The registry's ``ingest.json`` model and the sha256 of its bytes.

@@ -25,9 +25,7 @@ from segdata_spec.manifest import (
     _Model,
     check_file_entry,
 )
-from segdata_spec.schema import IMAGES_TABLE, POINTS_TABLE
-
-_MAX_LISTED_IDS = 10
+from segdata_spec.schema import IMAGES_TABLE, MAX_LISTED_IDS, POINTS_TABLE
 
 
 class PartStats(_Model):
@@ -79,7 +77,10 @@ class LabelRegistry(_Model):
 
 
 def content_sha256(files: Mapping[str, FileEntry]) -> str:
-    """Return the sha256 of a part's tables: one ``<name>:<sha256>`` line per file, sorted by name."""
+    """Return the sha256 of a part's tables.
+
+    The hashed text is one ``<name>:<sha256>`` line per file, sorted by name.
+    """
     lines = "".join(f"{name}:{files[name].sha256}\n" for name in sorted(files))
     return hashlib.sha256(lines.encode("utf-8")).hexdigest()
 
@@ -109,7 +110,10 @@ def ingest_id(created: datetime, content_sha: str) -> str:
 
 
 def _rows_by_id(registry: pa.Table) -> dict[int, dict[str, object]]:
-    """Map each ``label_id`` to its row without ``name``, the one column a newer registry may change."""
+    """Map each ``label_id`` to its row without ``name``.
+
+    ``name`` is the one column a newer registry may change.
+    """
     return {row.pop("label_id"): row for row in registry.drop_columns(["name"]).to_pylist()}
 
 
@@ -118,7 +122,7 @@ def _refuse_repeated_ids(registry: pa.Table, which: str) -> None:
     repeated = sorted(row["values"] for row in counts if row["counts"] > 1)
     if repeated:
         raise SchemaValidationError(
-            f"label registry: the {which} registry repeats label_ids {repeated[:_MAX_LISTED_IDS]}"
+            f"label registry: the {which} registry repeats label_ids {repeated[:MAX_LISTED_IDS]}"
         )
 
 
@@ -138,18 +142,18 @@ def check_registry_superset(prev: pa.Table, new: pa.Table) -> None:
     missing = sorted(old_rows.keys() - new_rows.keys())
     if missing:
         raise SchemaValidationError(
-            f"label registry: label_ids {missing[:_MAX_LISTED_IDS]} are missing from the newer registry"
+            f"label registry: label_ids {missing[:MAX_LISTED_IDS]} are missing from the newer registry"
         )
     changed = sorted(i for i, row in old_rows.items() if new_rows[i] != row)
     if changed:
         raise SchemaValidationError(
-            f"label registry: label_ids {changed[:_MAX_LISTED_IDS]} changed more than their name"
+            f"label registry: label_ids {changed[:MAX_LISTED_IDS]} changed more than their name"
         )
     top = max(old_rows, default=0)
     low = sorted(i for i in new_rows.keys() - old_rows.keys() if i <= top)
     if low:
         raise SchemaValidationError(
-            f"label registry: added label_ids {low[:_MAX_LISTED_IDS]} are not above "
+            f"label registry: added label_ids {low[:MAX_LISTED_IDS]} are not above "
             f"the largest earlier id {top}"
         )
 
@@ -198,7 +202,7 @@ def resolve_tables(
             row["values"] for row in pc.value_counts(ids).to_pylist() if row["counts"] > 1
         )
         raise SchemaValidationError(
-            f"image_ids {repeated[:_MAX_LISTED_IDS]} are in more than one part"
+            f"image_ids {repeated[:MAX_LISTED_IDS]} are in more than one part"
         )
     points = None
     if kind == "points":
@@ -241,7 +245,7 @@ def _read_pinned_ingest(
 def read_part(
     dirs: Sequence[Path], bucket: str, family: str, ref: IngestRef
 ) -> tuple[IngestPart, dict[str, bytes]]:
-    """Read a part's ``ingest.json`` and files from the first of ``dirs`` holding its ``ingest.json``.
+    """Read a part's ``ingest.json`` and files from the first of ``dirs`` that holds them.
 
     ``dirs`` are stage or cache roots laid out as ``<dir>/<bucket>/<key>``. ``ingest.json`` is
     checked against ``ref.sha256`` and each file against ``ingest.json``.
