@@ -4,7 +4,7 @@ kind: points
 policy: pinned
 pinned:
   mermaid: 20261207-750a74f
-labels_ingest: 20261207-f9c7d8d
+labels_ingest: 20261207-47d1978
 taxonomy: null
 label_mode: identity
 exclusions: null

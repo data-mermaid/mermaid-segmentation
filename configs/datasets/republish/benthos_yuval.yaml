@@ -5,7 +5,7 @@ policy: pinned
 pinned:
   CR_DoubleWreck: 20261207-0066507
   RS24: 20261207-3f0bfaa
-labels_ingest: 20261207-fc4283c
+labels_ingest: 20261207-6f5b2ac
 taxonomy: null
 label_mode: identity
 exclusions: null

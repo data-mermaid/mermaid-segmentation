@@ -6,7 +6,7 @@ pinned:
   test: 20261207-8f73b12
   train: 20261207-5b8d098
   validation: 20261207-0a122a6
-labels_ingest: 20261207-e039d03
+labels_ingest: 20261207-cfc6b4e
 taxonomy: null
 label_mode: identity
 exclusions: null
