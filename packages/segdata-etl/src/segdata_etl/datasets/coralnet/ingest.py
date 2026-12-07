@@ -857,7 +857,7 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed, or ``uv.lock`` is missing.
+        PublishRefused: The git tree is dirty or unpushed.
         ValueError: ``MERMAID_CORALNET_BUCKET`` is unset.
         RuntimeError: A source's completion marker is missing, unreadable or has no
             ``completed_at``.

@@ -1,8 +1,6 @@
 """Low-level I/O helpers for the CoralNet dataset build.
 
-Centralises boto3 client construction (with adaptive retries), S3 CSV reads via
-ibis-on-duckdb-httpfs, deterministic parquet writes and version-tag generation, so the
-annotations / images / resize / manifest modules stay pure data-flow code.
+S3 CSV reads via ibis-on-duckdb-httpfs, deterministic parquet writes and version-tag generation.
 """
 
 from __future__ import annotations

@@ -250,7 +250,8 @@ def labels_table(vocab: Mapping[int, str], curated: pa.Table, attributes: pa.Tab
     keeps the curated value with a null id.
 
     Raises:
-        ValueError: A curated row names a label the vocabulary does not, or spells it differently.
+        ValueError: A curated row names a label the vocabulary does not, or spells it differently,
+            or a vocabulary label has no curated row.
         AmbiguousTaxonomyName: A curated target matches more than one taxonomy name, ignoring case.
     """
     curated_rows = {r["label_id"]: r for r in curated.to_pylist()}

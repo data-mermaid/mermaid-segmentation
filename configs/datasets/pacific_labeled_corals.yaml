@@ -13,7 +13,7 @@ exclusions: null
 curate: null
 label_mapping: null
 source:
-  type: legacy-prefix
+  type: ingest-prefix
   citation: 'Beijbom, O., Edmunds, P. J., Roelfsema, C., Smith, J., Kline, D. I.,
     Neal, B. P., Dunlap, M. J., Moriarty, V., Fan, T.-Y., Tan, C.-J., Chan, S., Treibitz,
     T., Gamst, A., Mitchell, B. G., Kriegman, D. (2015). Towards Automated Annotation

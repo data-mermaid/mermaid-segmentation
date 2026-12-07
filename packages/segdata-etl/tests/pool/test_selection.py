@@ -276,7 +276,7 @@ def test_exclusions_leave_out_rejected_and_content_error_groups_only(tmp_path, k
     assert [ref.group for ref in resolve_selection(cfg, fake, root)] == groups
 
 
-def test_exclusions_on_a_family_without_an_exclusions_hook_are_refused(tmp_path):
+def test_exclusions_on_a_non_coralnet_family_are_refused(tmp_path):
     root = tmp_path / "root"
     cfg = SelectionConfig.model_validate(
         config(

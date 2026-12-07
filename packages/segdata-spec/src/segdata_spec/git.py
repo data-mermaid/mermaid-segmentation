@@ -167,7 +167,7 @@ def publishable_repo(start: Path) -> Publishable:
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed, or ``uv.lock`` is missing.
+        PublishRefused: The git tree is dirty or unpushed.
     """
     root = find_repo_root(start)
     git = probe_git(root)

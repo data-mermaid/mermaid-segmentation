@@ -1,7 +1,8 @@
 """``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``promote``, ``features``, ``pool`` and ``version``.
 
-``build coralnet`` stages a CoralNet dataset version. ``taxonomy`` stages the MERMAID benthic taxonomy.
-``promote`` publishes what ``build``, ``version build`` and ``taxonomy`` staged, and with
+``build coralnet`` builds the CoralNet annotations and images parquets that ``pool ingest coralnet`` reads.
+``taxonomy`` stages the MERMAID benthic taxonomy.
+``promote`` publishes what ``version build`` and ``taxonomy`` staged, and with
 ``--pool`` a family's staged pool parts. ``pool seed`` splits a dataset version into per-group
 pool parts and a label registry, ``pool ingest coralnet`` stages a part for each changed CoralNet
 source, ``pool ingest mermaid`` stages the part of MERMAID's confirmed annotations,
@@ -325,12 +326,11 @@ def build_parser() -> argparse.ArgumentParser:
     top = parser.add_subparsers(dest="action", required=True)
     build = top.add_parser(
         "build",
-        help="Stage a dataset version ('segdata promote' publishes it); the raw loaders are "
-        "'segdata ingest'",
+        help="Build dataset tables for the pool ingests; the raw loaders are 'segdata ingest'",
     )
     build_sub = build.add_subparsers(dest="dataset", required=True)
     coralnet_commands.add_subcommands(build_sub)
-    ingest = top.add_parser("ingest", help="Validate and publish an external dataset")
+    ingest = top.add_parser("ingest", help="Validate and load an external dataset's raw release")
     ingest_sub = ingest.add_subparsers(dest="dataset", required=True)
     for module in DATASET_MODULES:
         name = module.__name__.rsplit(".", 1)[-1]

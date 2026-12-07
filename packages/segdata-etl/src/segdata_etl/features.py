@@ -45,7 +45,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--extractor-spec",
         type=Path,
         required=True,
-        help="JSON file: class_path, crop_size, feature_dim, weights_uri, weights_sha256",
+        help="JSON file: class_path, crop_size, feature_dim, weights_sha256",
     )
     parser.add_argument(
         "--allow-missing",
@@ -176,8 +176,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed, or has no ``uv.lock``; raised before
-            any S3 call.
+        PublishRefused: The git tree is dirty or unpushed; raised before any S3 call.
     """
     extractor = read_extractor_spec(args.extractor_spec)
     repo = publishable_repo(Path(__file__).resolve().parent)

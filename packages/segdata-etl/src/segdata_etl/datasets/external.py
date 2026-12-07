@@ -140,6 +140,7 @@ def build_labels(classes: Mapping[str, int], curated: pa.Table, attributes: pa.T
     found keeps the curated value with a null id.
 
     Raises:
+        ValueError: A class has no row in the curated map.
         AmbiguousTaxonomyName: A curated target matches more than one taxonomy name, ignoring case.
     """
     index = taxonomy_name_index(attributes)
@@ -526,7 +527,7 @@ def stage_external_ingest(
         0 when every group's part is staged or reused, 1 when some group lost every image.
 
     Raises:
-        PublishRefused: The tree is dirty or unpushed, or ``uv.lock`` is missing.
+        PublishRefused: The tree is dirty or unpushed.
         ObjectConflict: A staged mask file exists with other bytes.
         SchemaValidationError: ``labels`` do not extend the family's newest label registry.
         ValueError: A group is not a group key segment, or two groups differ only by case.
