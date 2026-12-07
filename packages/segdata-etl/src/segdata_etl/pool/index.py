@@ -188,7 +188,7 @@ def stored_matches(
         if image_id in pooled or image_id not in stored:
             continue
         head = head_with_checksum(client, DATASET_BUCKET, image_prefix + row[key_column])
-        if head is not None and (head["ContentLength"], head.get("ChecksumCRC64NVME")) == (
+        if head is not None and (head["ContentLength"], head["ChecksumCRC64NVME"]) == (
             row[size_column],
             row[crc_column],
         ):

@@ -242,7 +242,7 @@ Publish the parts and the registry with `segdata promote --stage-dir <stage> --p
 
 #### Resume an ingest
 
-The probe results are checkpointed in `<stage>/checkpoints/coralnet-<build-run>-<sha7>.parquet`, where `<sha7>` is the first 7 characters of the HEAD commit. A rerun of the same command with the same `--stage-dir` and commit probes only the images that the checkpoint lacks.
+The probe results are checkpointed per source in `<stage>/checkpoints/coralnet-<build-run>-<sha7>/s<source-id>.parquet`, where `<sha7>` is the first 7 characters of the HEAD commit. A rerun of the same command with the same `--stage-dir` and commit probes only the images that the checkpoint lacks.
 
 The checkpoint is written after every 20th batch of 1000 probes, and once after the last batch. A crash loses the probes since the last write. A new commit starts a new checkpoint.
 

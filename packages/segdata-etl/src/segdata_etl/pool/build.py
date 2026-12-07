@@ -332,7 +332,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
     resolved = _resolve(client, args.stage_dir, args.cache_dir, cfg, refs, labels_ref)
     if cfg.curate is not None:
         resolved = _curated(resolved, *_read_curate(root, cfg.curate))
-    if cfg.label_mapping is not None and cfg.taxonomy is not None:
+    if cfg.label_mode == "mapped":
+        assert cfg.label_mapping is not None and cfg.taxonomy is not None
         resolved = _mapped(
             resolved,
             load_coralnet_label_mappings(root / cfg.label_mapping.path),

@@ -7,9 +7,9 @@ the pool row with no request. Any other image is probed (HEAD, plus a full read 
 the values its server-side copy will carry. Bytes equal to the pool row's keep its key; other bytes
 of a pooled image get a key suffixed with their CRC64NVME, so a published object is never replaced.
 A part whose tables differ from every staged or published part of its group is staged with a
-``copies.jsonl`` for its new keys; nothing is written to S3. Probed rows are checkpointed under the
-stage dir so a rerun probes only the rest. The label registry extends the newest one with the
-build's id2name and is staged when it changes.
+``copies.jsonl`` for its new keys; nothing is written to S3. Probed rows are checkpointed per
+source under the stage dir so a rerun probes only the rest. The label registry extends the newest
+one with the build's id2name and is staged when it changes.
 """
 
 from __future__ import annotations
@@ -612,9 +612,9 @@ def read_build(
     return BuildTables(annotations=frames["annotations"], images=frames["images"], id2name=id2name)
 
 
-def checkpoint_path(stage_dir: Path, build_run: str, git_sha: str) -> Path:
-    """The probe checkpoint of one build run at one commit, beside the staged bucket tree."""
-    return stage_dir / "checkpoints" / f"{FAMILY}-{build_run}-{git_sha[:_SHA_LENGTH]}.parquet"
+def checkpoint_dir(stage_dir: Path, build_run: str, git_sha: str) -> Path:
+    """The probe checkpoints of one build run at one commit, one per source, beside the staged tree."""
+    return stage_dir / "checkpoints" / f"{FAMILY}-{build_run}-{git_sha[:_SHA_LENGTH]}"
 
 
 def _source_key(row: Mapping[str, Any]) -> str:
@@ -885,7 +885,7 @@ class _Scrape:
     bucket: str
     prefix: str
     workers: int
-    checkpoint: Path
+    checkpoints: Path
 
     @property
     def uri(self) -> str:
@@ -914,7 +914,7 @@ def _source_groups(
             source_bucket=scrape.bucket,
             prefix=scrape.prefix,
             workers=scrape.workers,
-            checkpoint=scrape.checkpoint,
+            checkpoint=scrape.checkpoints / f"{group}.parquet",
             skipped=skipped.get(sid, frozenset()),
         )
         yield GroupTables(
@@ -953,8 +953,8 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
     source_ids = sorted(int(sid) for sid in build.images["source_id"].unique())
     markers = read_markers(client, source_bucket, prefix, source_ids, workers=workers)
     revisions = _revisions(markers, source_ids)
-    checkpoint = checkpoint_path(args.stage_dir, args.build_run, repo.git.sha)
-    scrape = _Scrape(source_bucket, prefix, workers, checkpoint)
+    checkpoints = checkpoint_dir(args.stage_dir, args.build_run, repo.git.sha)
+    scrape = _Scrape(source_bucket, prefix, workers, checkpoints)
     staged = stage_ingest(
         client,
         args.stage_dir,

@@ -1068,7 +1068,8 @@ def test_a_rerun_reads_its_checkpoint_under_the_stage_dir(
 
     assert _ingest(tmp_path) == 0
 
-    assert (tmp_path / "stage" / "checkpoints" / "coralnet-run1-abcdef1.parquet").is_file()
+    run = tmp_path / "stage" / "checkpoints" / "coralnet-run1-abcdef1"
+    assert sorted(path.name for path in run.iterdir()) == ["s1.parquet", "s2.parquet"]
     assert staging.image_heads() == []
 
 
