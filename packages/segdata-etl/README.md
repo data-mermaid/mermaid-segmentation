@@ -116,24 +116,15 @@ Duplicate images (the same photo in several sources) are removed only for the so
 
 CoralNet reaches training in two steps: `segdata pool ingest coralnet` stages a build run as parts of the `coralnet` [dataset pool](#dataset-pool) family, and `segdata version build` stages the `coralnet-raw` and `coralnet` dataset versions from those parts. `segdata promote` publishes each. For the order to run them in, see [Publish CoralNet dataset versions](../../docs/runbooks/coralnet-data.md#publish-coralnet-dataset-versions).
 
-| Command | Stages | Built from |
-|---|---|---|
-| `segdata pool ingest coralnet` | One pool part per changed source, with `copies.jsonl`, and the label registry | A build run under `etl-outputs/coralnet/<run>/`, the original images of the scrape, and each group's pool index. |
-| `segdata version build --selection configs/datasets/coralnet-raw.yaml` | `coralnet-raw`, tables only | The published parts and registry, with the registry's labels. |
-| `segdata version build --selection configs/datasets/coralnet.yaml` | `coralnet`, tables only | The same parts and registry, curated, with labels mapped by a committed label-mapping snapshot. See [Write the curated selection](#write-the-curated-selection). |
-
 ### Stage directory, version name and publish guard
 
 These rules apply to every `pool ingest`, `version build` and `segdata taxonomy --stage-dir`.
 
-**Stage.** `--stage-dir` is a local directory. A command writes each object at `<stage>/mermaid-ic-datasets/<key>`, which is the segdata cache layout. No stage command writes to S3.
-**Version name.** A dataset or taxonomy version is named `YYYYMMDD-<sha7>`: the UTC date and the first 7 characters of the HEAD commit. If the stage or the bucket already holds that version of the dataset, the command takes the lowest free suffix: `-2`, then `-3`, and so on. The bucket is read to check the name. A pool part is named by its ingest_id; see [Pool](../segdata-spec/README.md#pool).
-**Publish guard.** `segdata_spec.git.publishable_repo` raises `PublishRefused` when tracked files have uncommitted changes, when no remote branch contains HEAD, or when the repository root has no `uv.lock`. The repository root is the nearest directory at or above the package that holds `.git` and `uv.lock`, so run the commands from a git checkout. Each entrypoint calls `publishable_repo(Path(__file__).resolve().parent)` once at CLI entry and passes the `Publishable` on to staging, so an unpublishable tree is refused before any S3 call.
+**Stage.** `--stage-dir` is a local directory. No stage command writes to S3.
+**Publish guard.** `segdata_spec.git.publishable_repo` raises `PublishRefused` when tracked files have uncommitted changes, when no remote branch contains HEAD, or when the repository root has no `uv.lock`. The repository root is the nearest directory at or above the package that holds `.git` and `uv.lock`, so run the commands from a git checkout.
 **Pin.** On success `version build` and `taxonomy` print `version: <version>` and `manifest_sha256: <sha256>`. These two values are the pin that the next command takes. `segdata promote` publishes the staged version under the same name, so the pin of a staged version is the pin of the published one.
 
 ### Ingest CoralNet into the pool
-
-`segdata pool ingest coralnet` (`segdata_etl/datasets/coralnet/ingest.py`) stages one pool part for each source of a build run whose content changed, and the family's label registry.
 
 ```bash
 uv run --package segdata-etl segdata pool ingest coralnet --stage-dir <stage> --build-run <run>
@@ -141,67 +132,23 @@ uv run --package segdata-etl segdata pool ingest coralnet --stage-dir <stage> --
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--stage-dir` | required | Local directory the parts are staged in. Pass the same directory to `promote --pool coralnet`. |
 | `--build-run` | `20260623_nogit` | Build run under `etl-outputs/coralnet/` to ingest. |
-| `--cache-dir` | `outputs/segdata-cache` | Local cache for the fetched pool parts and registry. The stage directory is read first. |
-| `--source-ids 1,2,3` | every source in the build run | Ingest only these sources. |
-| `--workers` | `MERMAID_CORALNET_ETL_WORKERS`, else 16 | Concurrent S3 workers. |
-| `-v`, `--verbose` | off | Debug logging. |
 
 The command reads `coralnet_annotations_<run>.parquet`, `coralnet_images_<run>.parquet` and `coralnet_id2name_<run>.json` from `etl-outputs/coralnet/<run>/` in `MERMAID_CORALNET_BUCKET`, which is required: the command raises `ValueError` when it is unset. It reads each source's `image_list.csv` and lists its `images/` folder under `MERMAID_CORALNET_PREFIX`. See [Environment variables](#environment-variables).
 
-Before it probes any image, the command reads the `_complete.json` marker of each source in the build run. A source with no marker, or a marker with no `completed_at`, raises `RuntimeError` naming the sources, and nothing is staged. The marker's `completed_at` is the revision recorded on the source's part.
-
-Each source is group `s<source_id>`. Its images are compared with the group's pool index: every staged and published part of the group, each image taking its row from the newest part (by `created_at`) that holds it. A part staged earlier in the stage directory is in the index.
-
-| Image | Outcome |
-|---|---|
-| Listed in the scrape, and its ETag equals the index row's source fingerprint | The row is reused. No request. |
-| Absent from the scrape listing, and in the index | The row is reused. No request. |
-| `not_found`, `s3_error` or `worker_exception` in the build, and in the index | Kept with the index row's width and height, then sorted by the other rows of this table. A `corrupt` image is dropped as `no_dimensions` even when the index holds it. |
-| Listed in the scrape and not matched above | Probed: a HEAD, plus a full read when the original is multipart or has no CRC64NVME checksum, to compute the ETag, size and CRC64NVME its copy will carry. Bytes equal to the index row keep its key. Other bytes get the key `s<source_id>/<image_id>~<first 8 hex digits of the CRC64NVME>.<ext>`, so a published object is never replaced. |
-| Probed, not in the index, and an object of its id is in `images/coralnet/s<source_id>/` | A returning image. A HEAD of its unsuffixed key compares the size and CRC64NVME: equal bytes keep the unsuffixed key, other bytes get the suffixed key. |
-| In neither the scrape listing nor the index | Dropped as `pooled_unindexed` when `images/coralnet/s<source_id>/` holds an object of its id, else as `source_missing`. |
-
-A reused row whose width and height differ from the build's is dropped as `size_changed`: its bytes changed without a new probe. After the rows are settled, a point outside its image's final width and height is dropped as `points_out_of_bounds`, and an image left with no point as `all_points_out_of_bounds`; it is neither in the part nor copied.
-
-`copies.jsonl`, staged beside the part's tables, plans one server-side copy from the scrape bucket for each image whose key is new: not a key of a published part, and not a returning image's matching unsuffixed key. No image is copied during the ingest.
-
-An image is kept when it has dimensions (or is `not_found`, `s3_error` or `worker_exception` and in the part), has at least one annotation, has its original or its part row, and is a JPEG or PNG. The media type is JPEG when `header_status` is `ok`; otherwise the command reads the first 8 bytes of the original.
-
-A part is staged only when its tables or image store differ from the group's newest part, staged or published. A source whose tables equal it logs `part <ingest_id> unchanged`. A source left with no image or no point stages no new part: the command logs its drop counts, goes on with the other sources, and exits 1. A group with an earlier published part keeps that part as its latest. If a source's content reverts on the same UTC day to an older part that is not the newest, the new part would take that part's ingest_id, and the command raises `ObjectExists` and stops. A new registry whose ingest_id another registry of the family holds is refused the same way. The label registry is staged before the first source, so it and the parts of the sources before that one stay staged.
-
-The part's `stats.dropped`:
-
-| Key | Unit | Counts |
-|---|---|---|
-| `no_dimensions` | images | Images whose `header_status` carries no dimensions, except `not_found`, `s3_error` and `worker_exception` images the index holds, and skipped and unindexed images. `corrupt` images count here even when the index holds them. |
-| `skipped_by_scraper` | images | Annotated `not_found` images that the index lacks, that no object of `images/coralnet/s<source_id>/` matches, and that the source's marker lists in `skipped_image_ids`. Their points are dropped too. |
-| `pooled_unindexed` | images | Images, `not_found` in the build or in neither the scrape listing nor the index, whose id the image store holds in `images/coralnet/s<source_id>/` while no part describes them. A `promote` that stopped after it copied images leaves such images. The ingest logs a warning with their ids: run `promote --pool` again, then this ingest. |
-| `size_changed` | images | Reused index rows whose width and height differ from the build's. |
-| `points_out_of_bounds` | points | Point rows outside their image's final width and height, whether the image was probed or reused. |
-| `all_points_out_of_bounds` | images | Images whose every point is counted in `points_out_of_bounds`. |
-| `no_annotations` | images | Images with dimensions and no annotation. |
-| `annotations_without_image` | annotation rows | Annotations whose image is not in the images parquet. |
-| `source_missing` | images | Kept images in neither the scrape nor the index, and not in the image store, or whose original is gone at the probe. |
-| `unsupported_format` | images | Originals that are neither JPEG nor PNG. |
-| `source_name_missing` | images | Images with a null `source_name`. These images stay in the part. |
-
-**Label registry.** The command merges the build's id2name into the family's newest label registry, staged or published, at `pool/coralnet/_labels/<ingest_id>/`. The registry records no taxonomy pin. Every earlier id keeps its row. A renamed label keeps its id and takes the new name. New CoralNet ids are added and the rows are kept in id order, so a new id may fall between earlier ones. The registry is staged before any source part, and only when its content changes.
+A part is staged only when its tables or image store differ from the group's newest part, staged or published. A source whose tables equal it logs `part <ingest_id> unchanged`. A source left with no image or no point stages no new part: the command logs its drop counts, goes on with the other sources, and exits 1.
 
 Run a full corpus on an EC2 host in `us-east-1`. The full reads dominate the run time and the transfer.
 
-Publish the parts and the registry with `segdata promote --stage-dir <stage> --pool coralnet`; see [Promote pool parts](#promote-pool-parts). `promote` copies the planned originals from the scrape bucket, so keep the originals until the parts are published.
+Publish the parts and the registry with `segdata promote --stage-dir <stage> --pool coralnet`; see [Promote pool parts](#promote-pool-parts).
 
 #### Resume an ingest
 
 The probe results are checkpointed per source in `<stage>/checkpoints/coralnet-<build-run>-<sha7>/s<source-id>.parquet`, where `<sha7>` is the first 7 characters of the HEAD commit. A rerun of the same command with the same `--stage-dir` and commit probes only the images that the checkpoint lacks.
 
-The checkpoint is written after every 20th batch of 1000 probes, and once after the last batch. A crash loses the probes since the last write. A new commit starts a new checkpoint.
-
 #### Delete scrape originals
 
-A pooled image needs no scrape original: the scraper counts it as present (see [Pool images](../coralnet-scraper/README.md#pool-images)), `build-images` accounts for it, and the ingest reuses its part row. To delete originals safely:
+To delete originals safely:
 
 1. Ingest the build run and publish the parts with `promote --pool coralnet`.
 2. Delete only the originals whose `image_id` the group's latest published part holds.
@@ -210,12 +157,7 @@ A part staged before the deletion still plans copies from the scrape. Promote it
 
 ### Build CoralNet versions
 
-`segdata version build` stages a CoralNet version from a committed selection in `configs/datasets/`. The command, its flags, the selection keys and the exclusion rules are in [Build a version from a selection](#build-a-version-from-a-selection).
-
-| Selection | Dataset | `label_mode` | Labels |
-|---|---|---|---|
-| `configs/datasets/coralnet-raw.yaml` | `coralnet-raw` | `identity` | The registry's native names; the MERMAID columns are null. |
-| `configs/datasets/coralnet.yaml` | `coralnet` | `mapped` | The registry's labels mapped by a committed snapshot of the MERMAID LabelMapping API, checked against a pinned `mermaid-benthic` taxonomy. |
+The command, its flags, the selection keys and the exclusion rules are in [Build a version from a selection](#build-a-version-from-a-selection).
 
 `coralnet-raw.yaml` takes the `latest` policy and the `exclusions` file `packages/segdata-etl/src/segdata_etl/datasets/coralnet/data/known_exclusions.csv`. Give the curated selection the same policy and exclusions, and build both from the same published pool state: `segdata split build` requires the curated and raw versions to list the same ingests.
 
@@ -265,25 +207,6 @@ The curated selection names its curation inputs and a label-mapping snapshot, bo
    ```
 
 5. Commit the snapshot and the selection, and push.
-
-#### What a curated build does
-
-1. Overrides. For each image in the `curate.overrides` parquet, the override points replace all of that image's points. Override points are in the pixel space of the image scaled to a longest edge of 2048. For an original whose longest edge is more than 2048, each point is mapped back to original coordinates: a point with the same label that scales to the same position gives its exact coordinates; otherwise the command takes the smallest original coordinate that scales to the override position. Overrides of smaller images are used as they are. An override of an image whose key has a `~` suffix raises `ValueError`: its bytes changed after the overrides were written, and the overrides record no dimensions to check them against.
-2. Blacklist. The command drops the images listed by `image_id` in the `curate.blacklist` parquet, and their points.
-3. Labels. One row per label of the registry. The command reads the snapshot and joins its records to the labels by CoralNet label id. A label with no record, or a record with no target, stays unmapped: its MERMAID columns are null. `mermaid_growth_form` holds the record's growth form name, or null when the record has none. Each mapped record must have a benthic attribute id, and its benthic attribute id and growth form id must exist in the pinned taxonomy. Otherwise the command raises `ValueError` listing the labels or ids, and stages nothing. Write a newer snapshot or publish a newer taxonomy, then update the selection.
-
-The manifest records the mapping under `label_mapping`: `source` is `mermaid_api`, `sha256` is the snapshot's records digest, `fetched_at` is the snapshot's fetch time, `n_labels` and `n_mapped` give the label count and the mapped count, `path` is the snapshot's repo-relative path and `git_ref` is the `HEAD` SHA it was read at. It records the selection's taxonomy pin under `taxonomy`.
-
-`stats.dropped` of a curated version holds only these curation counts. The parts' and the registry's drops are not added:
-
-| Key | Unit | Counts |
-|---|---|---|
-| `blacklisted_images` | images | Images dropped by the blacklist. |
-| `override_images_not_in_raw` | images | Distinct override images that the resolved tables do not hold. Their overrides are dropped. |
-
-The published `coralnet@20261124-cfc389d` holds the labels the `cleaned_up_rerun` model trained on. Its manifest records `label_mapping.source = cleaned_up_rerun_json`. `configs/data_config.yaml` holds its pins. To reproduce that training set, pin that version.
-
-`promote --dataset` publishes a version once every part and its label registry are published with the `ingest.json` bytes the manifest pins. See [Build a version from a selection](#build-a-version-from-a-selection).
 
 ## CoralNet split
 
