@@ -1,0 +1,19 @@
+dataset: coralscapes_v2
+family: coralscapes_v2
+kind: dense
+policy: pinned
+pinned:
+  test: 20261207-8f73b12
+  train: 20261207-5b8d098
+  validation: 20261207-0a122a6
+labels_ingest: 20261207-e039d03
+taxonomy: null
+label_mode: identity
+exclusions: null
+curate: null
+label_mapping: null
+source:
+  type: huggingface
+  citation: 'Sauder et al., CoralscapesV2: Panoptic and Fine-Grained Visual Scene
+    Understanding in Coral Reefs, ECCV Workshop on Marine Vision, 2026'
+  license: apache-2.0

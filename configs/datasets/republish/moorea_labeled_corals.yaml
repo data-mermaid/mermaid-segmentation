@@ -1,0 +1,19 @@
+dataset: moorea_labeled_corals
+family: moorea_labeled_corals
+kind: points
+policy: pinned
+pinned:
+  '2008': 20261207-63838a6
+  '2009': 20261207-eb78989
+  '2010': 20261207-fd5e01b
+labels_ingest: 20261207-b04f261
+taxonomy: null
+label_mode: identity
+exclusions: null
+curate: null
+label_mapping: null
+source:
+  type: legacy-prefix
+  citation: Beijbom et al., 'Automated Annotation of Coral Reef Survey Images', IEEE
+    CVPR, 2012.
+  license: CC BY 4.0

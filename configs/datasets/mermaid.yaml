@@ -1,0 +1,18 @@
+dataset: mermaid
+family: mermaid
+kind: points
+policy: latest
+pinned: {}
+labels_ingest: null
+taxonomy:
+  name: mermaid-benthic
+  version: 20261124-e6abfad
+  manifest_sha256: fc12b99c119b0151e6fb02ea7bb9870f423bd220764d5f47b57d2305fc3f6b43
+label_mode: identity
+exclusions: null
+curate: null
+label_mapping: null
+source:
+  type: mermaid-confirmed-annotations
+  citation: null
+  license: null

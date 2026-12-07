@@ -1,0 +1,19 @@
+dataset: moorea_labeled_corals
+family: moorea_labeled_corals
+kind: points
+policy: latest
+pinned: {}
+labels_ingest: null
+taxonomy:
+  name: mermaid-benthic
+  version: 20261124-e6abfad
+  manifest_sha256: fc12b99c119b0151e6fb02ea7bb9870f423bd220764d5f47b57d2305fc3f6b43
+label_mode: identity
+exclusions: null
+curate: null
+label_mapping: null
+source:
+  type: legacy-prefix
+  citation: Beijbom et al., 'Automated Annotation of Coral Reef Survey Images', IEEE
+    CVPR, 2012.
+  license: CC BY 4.0
