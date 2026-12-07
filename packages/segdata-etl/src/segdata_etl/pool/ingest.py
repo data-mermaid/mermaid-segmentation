@@ -23,7 +23,14 @@ from segdata_etl.common.copy_plan import StagedFile, write_copies, write_plan_up
 from segdata_etl.common.stage import ETL_PACKAGE
 from segdata_etl.pool.families import family_rules
 from segdata_etl.pool.index import previous_labels
-from segdata_etl.pool.stage import PartPlan, plan_parts, stage_group_part, stage_registry
+from segdata_etl.pool.stage import (
+    PartPlan,
+    held_groups,
+    plan_parts,
+    refuse_case_variants,
+    stage_group_part,
+    stage_registry,
+)
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import SchemaValidationError
 from segdata_spec.git import Publishable
@@ -219,12 +226,13 @@ def _stage_groups(
     image_store: ImageStore,
     source: SourceInfo,
     plans: Mapping[str, PartPlan],
+    held: Mapping[str, str],
     command: str,
     repo: Publishable,
 ) -> StagedIngest:
     """Stage each group's part as it comes, at its planned time when ``plans`` holds it.
 
-    Every staged file of the groups' uploads that no staged part plans is deleted afterwards.
+    A group that differs only by case from a group of ``held`` is refused. Every staged file of the groups' uploads that no staged part plans is deleted afterwards.
     """
     refs: list[IngestRef] = []
     emptied: dict[str, dict[str, int]] = {}
@@ -233,6 +241,7 @@ def _stage_groups(
     uploads: dict[str, StagedFile] = {}
     for group in groups:
         _refuse_seen_case(seen, group.group)
+        refuse_case_variants(held, family, [group.group])
         uploads.update((file.key, file) for file in group.uploads)
         if _is_emptied(group, kind):
             emptied[group.group] = dict(group.dropped)
@@ -304,8 +313,9 @@ def stage_ingest(
     Raises:
         SchemaValidationError: ``labels`` do not extend the newest registry, nothing being
             staged; or a table fails its schema.
-        ValueError: ``family`` is not a known pool family or a group not a group segment; or two
-            groups differ only by case, the groups before the second being staged.
+        ValueError: ``family`` is not a known pool family or a group not a group segment; or a
+            group differs only by case from another group of ``groups`` or from a staged or
+            published group of the family, the groups before it being staged.
         PublishRefused: ``repo`` is dirty or unpushed.
         ObjectExists: A staged file already exists with different bytes, or a new part's
             ingest_id is already held by an older part of its group created the same day.
@@ -316,10 +326,12 @@ def stage_ingest(
     check_registry_superset(
         earlier, labels, external_ids=rules.external_ids, renamable=rules.renamable
     )
+    held = held_groups(client, stage_dir, DATASET_BUCKET, family)
     plans: dict[str, PartPlan] = {}
     if release_dropped:
         groups = list(groups)
         _refuse_case_collisions(group.group for group in groups)
+        refuse_case_variants(held, family, (group.group for group in groups))
         plans = plan_parts(
             client,
             stage_dir,
@@ -353,6 +365,7 @@ def stage_ingest(
         image_store=image_store,
         source=source,
         plans=plans,
+        held=held,
         command=command,
         repo=repo,
     )

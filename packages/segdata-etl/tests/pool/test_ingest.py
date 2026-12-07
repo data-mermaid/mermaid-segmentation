@@ -235,6 +235,32 @@ def test_stage_ingest_refuses_groups_that_differ_only_by_case_before_anything_is
     assert not (tmp_path / "stage").exists()
 
 
+@pytest.mark.parametrize("held", ["staged", "published"])
+@pytest.mark.parametrize("release_dropped", [None, {"corrupt": 1}])
+def test_stage_ingest_refuses_a_group_that_differs_only_by_case_from_the_pools(
+    tmp_path, held, release_dropped
+):
+    client = FakeS3()
+    first = tmp_path / "first"
+    _run(first, dense_images_table([("a", "ATL")]))
+    second = first if held == "staged" else tmp_path / "second"
+    if held == "published":
+        for path in (first / "stage" / DATASET_BUCKET / "pool").rglob("*.*"):
+            key = path.relative_to(first / "stage" / DATASET_BUCKET).as_posix()
+            client.put(DATASET_BUCKET, key, path.read_bytes())
+
+    with pytest.raises(ValueError, match=r"\('ATL', 'atl'\)"):
+        _run(
+            second,
+            dense_images_table([("b", "atl")]),
+            client=client,
+            release_dropped=release_dropped,
+        )
+
+    pool = second / "stage" / DATASET_BUCKET / "pool" / FAMILY
+    assert not [p for p in pool.glob("*") if p.name == "atl"]
+
+
 def test_stage_ingest_writes_each_parts_plans_with_only_its_own_keys(tmp_path):
     images = dense_images_table([("b", "s2"), ("a", "s1")])
     copies = [_copy("b.jpg"), _copy("a.jpg"), _copy("b_mask.png")]

@@ -36,9 +36,11 @@ from segdata_etl.pool.selection import (
     dump_selection,
 )
 from segdata_etl.pool.stage import (
+    held_groups,
     newest_registry,
     plan_parts,
     published_ingests,
+    refuse_case_variants,
     stage_group_part,
     stage_registry,
 )
@@ -226,7 +228,12 @@ def _stage_seed(
     """Stage the registry, then every group's part; return the part refs and the registry id.
 
     Each group's ingest_id is planned first, so the registry records the ids the parts get.
+
+    Raises:
+        ValueError: A group differs only by case from a staged or published group of ``family``.
     """
+    held = held_groups(client, args.stage_dir, DATASET_BUCKET, family)
+    refuse_case_variants(held, family, parts)
     repo = publishable_repo(Path(__file__).resolve().parent)
     source, command = _seed_source(pin), _command_line(args)
     planned = plan_parts(

@@ -47,7 +47,7 @@ from segdata_spec.pool import (
     registry_content_sha256,
 )
 from segdata_spec.s3 import exists, get_bytes
-from segdata_spec.schema import DATASET_TABLES, LABELS_SCHEMA, LABELS_TABLE, conform
+from segdata_spec.schema import DATASET_TABLES, LABELS_SCHEMA, LABELS_TABLE, MAX_LISTED_IDS, conform
 
 _Ingest = TypeVar("_Ingest", IngestPart, LabelRegistry)
 
@@ -326,6 +326,36 @@ def published_ingests(
 def newest_registry_with_sha(
     client: Any, stage_dir: Path, bucket: str, family: str
 ) -> tuple[LabelRegistry, str] | None:
+def held_groups(client: Any, stage_dir: Path, bucket: str, family: str) -> dict[str, str]:
+    """Return the family's groups with a staged or published part, keyed by casefolded name."""
+    prefix = pool_prefix(family)
+    staged = cache_path(stage_dir, bucket, prefix).glob(f"*/*/{INGEST_NAME}")
+    held = {path.parent.parent.name for path in staged} | {
+        key[len(prefix) :].split("/")[0]
+        for key in list_keys(client, bucket, prefix)
+        if key.endswith("/" + INGEST_NAME) and key[len(prefix) :].count("/") == 2
+    }
+    return {group.casefold(): group for group in held - {LABELS_DIR}}
+
+
+def refuse_case_variants(held: Mapping[str, str], family: str, groups: Iterable[str]) -> None:
+    """Refuse a group of ``groups`` that differs only by case from a group of ``held_groups``.
+
+    Raises:
+        ValueError: A group equals a held group ignoring case, but not exactly; both are named.
+    """
+    variants = sorted(
+        (held[group.casefold()], group)
+        for group in groups
+        if held.get(group.casefold(), group) != group
+    )
+    if variants:
+        raise ValueError(
+            f"pool {family}: groups differ only by case from the pool's (pool, new): "
+            f"{variants[:MAX_LISTED_IDS]}"
+        )
+
+
     """Return the family's newest staged or published label registry and its ``ingest.json`` sha256.
 
     Returns None when the family has no registry.

@@ -436,6 +436,24 @@ def test_groups_that_differ_only_by_case_raise_and_stage_nothing(repo, tmp_path)
     assert staged_files(stage) == files
 
 
+def test_a_reseed_group_that_differs_only_by_case_from_a_seeded_group_stages_nothing(
+    repo, tmp_path, monkeypatch
+):
+    stage = tmp_path / "stage"
+    points = points_table([("a", 1, 1, 1)])
+    old = stage_source(stage, OLD, images_table([("a", "ATL")]), points)
+    new = stage_source(stage, NEW, images_table([("a", "atl")]), points)
+    _on_day(monkeypatch, 1)
+    assert run_seed(FakeS3(), tmp_path, old) == 0
+    _on_day(monkeypatch, 2)
+    files = staged_files(stage)
+
+    with pytest.raises(ValueError, match=r"\('ATL', 'atl'\)"):
+        run_seed(FakeS3(), tmp_path, new)
+
+    assert staged_files(stage) == files
+
+
 def test_uppercase_groups_are_seeded_and_pinned_with_their_case(repo, tmp_path):
     stage = tmp_path / "stage"
     images = images_table([("c", "ATL"), ("b", "PAC_USA")])
