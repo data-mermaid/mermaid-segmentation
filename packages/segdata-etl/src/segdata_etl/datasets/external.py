@@ -15,7 +15,7 @@ import logging
 import shlex
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -258,11 +258,15 @@ def probe_sizes(probe: IngestedProbe) -> pa.Table:
 
 
 def drops_by_group(
-    images: Iterable[IngestedImage], unreadable: Iterable[str], out_of_bounds: Mapping[str, int]
+    images: Iterable[IngestedImage],
+    unreadable: Iterable[str],
+    out_of_bounds: Mapping[str, int],
+    emptied: Iterable[str],
 ) -> dict[str, dict[str, int]]:
     """Return each group's drop counts: ``image_unreadable_header`` for every group of ``images``.
 
-    ``points_out_of_bounds`` joins the groups ``out_of_bounds`` names.
+    ``points_out_of_bounds`` joins the groups ``out_of_bounds`` names, and
+    ``all_points_out_of_bounds`` the groups of the ``emptied`` image ids.
     """
     group_of = {image.image_id: image.group for image in images}
     dropped = {group: {"image_unreadable_header": 0} for group in sorted(set(group_of.values()))}
@@ -270,7 +274,19 @@ def drops_by_group(
         dropped[group_of[image_id]]["image_unreadable_header"] += 1
     for group, n in out_of_bounds.items():
         dropped[group]["points_out_of_bounds"] = n
+    for image_id in emptied:
+        counts = dropped[group_of[image_id]]
+        counts["all_points_out_of_bounds"] = counts.get("all_points_out_of_bounds", 0) + 1
     return dropped
+
+
+def drop_emptied_images(probe: IngestedProbe, emptied: Collection[str]) -> IngestedProbe:
+    """Return ``probe`` without the readable images whose ids are in ``emptied``."""
+    return replace(
+        probe,
+        images=[image for image in probe.images if image.image_id not in emptied],
+        rows={image_id: row for image_id, row in probe.rows.items() if image_id not in emptied},
+    )
 
 
 def require_same_ids(found: Collection[Any], expected: Collection[Any], *, what: str) -> None:
@@ -652,7 +668,7 @@ def build_point_dataset(
     require_known_labels(points, labels)
     probe = probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
     points = drop_unreadable_points(points, probe)
-    points, out_of_bounds = drop_points_outside(points, probe_sizes(probe))
+    points, out_of_bounds, emptied = drop_points_outside(points, probe_sizes(probe))
     return stage_external_ingest(
         dataset=dataset,
         kind="points",
@@ -665,10 +681,10 @@ def build_point_dataset(
             path=mapping_file.path,
             git_sha=inputs.repo.git.sha,
         ),
-        dropped_by_group=drops_by_group(images, probe.unreadable, out_of_bounds),
+        dropped_by_group=drops_by_group(images, probe.unreadable, out_of_bounds, emptied),
         repo=inputs.repo,
         client=client,
-        probe=probe,
+        probe=drop_emptied_images(probe, emptied),
         ingested=ingested,
         args=args,
     )

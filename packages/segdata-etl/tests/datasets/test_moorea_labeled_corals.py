@@ -277,6 +277,30 @@ def test_ingest_counts_a_point_outside_its_image_in_its_own_group_only(
     }
 
 
+def test_ingest_drops_an_image_whose_every_point_is_outside_it_and_plans_no_copy(
+    repo: Path, tmp_path: Path
+) -> None:
+    s3 = FakeS3()
+    # mcr_b is 6 wide and 4 high, so (4, 0) and (0, 6) are outside it.
+    outside = [
+        ("2008", "mcr_b", ".png", 4, 0, "Sand", "sand"),
+        ("2008", "mcr_b", ".png", 0, 6, "Sand", "sand"),
+    ]
+    _ingested(s3, [a for a in ANNOTATIONS if a[1] != "mcr_b"] + outside)
+
+    staged = stage_pool(DATASET, s3, repo, tmp_path)
+
+    part = staged.parts["2008"]
+    assert pq.read_table(part.path / "images.parquet").column("image_id").to_pylist() == ["mcr_a"]
+    copies = (part.path / "copies.jsonl").read_text()
+    assert "mcr_b" not in copies
+    assert part.ingest.stats.dropped == {
+        "image_unreadable_header": 0,
+        "points_out_of_bounds": 2,
+        "all_points_out_of_bounds": 1,
+    }
+
+
 def test_ingest_stages_no_part_for_a_group_whose_images_are_all_unreadable_and_exits_one(
     repo: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

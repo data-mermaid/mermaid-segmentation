@@ -39,10 +39,21 @@ def test_drop_points_outside_drops_each_edge_past_the_last_pixel_and_counts_them
         ("7", -1, 0, 4),
         ("7", 0, -1, 5),
     )
-    kept, dropped = drop_points_outside(points, IMAGES)
+    kept, dropped, emptied = drop_points_outside(points, IMAGES)
     assert kept.column("label_id").to_pylist() == [1, 6]
     assert kept.schema == points.schema
     assert dropped == {"g": 4}
+    assert emptied == frozenset()
+
+
+def test_drop_points_outside_names_an_image_that_keeps_no_point() -> None:
+    points = _points(("7", 0, 0, 1), ("9", 2, 0, 2), ("9", 0, 2, 3))
+
+    kept, dropped, emptied = drop_points_outside(points, IMAGES)
+
+    assert kept.column("image_id").to_pylist() == ["7"]
+    assert dropped == {"h": 2}
+    assert emptied == frozenset({"9"})
 
 
 def test_drop_points_outside_refuses_a_point_whose_image_has_no_size() -> None:

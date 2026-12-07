@@ -134,7 +134,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     points = external.drop_unreadable_points(points, probe)
     # Bounds depend only on (image_id, row, col), so a position leaves with all its annotator
     # rows; points_out_of_bounds counts point rows, as in the other external ingests.
-    points, out_of_bounds = drop_points_outside(points, external.probe_sizes(probe))
+    points, out_of_bounds, emptied = drop_points_outside(points, external.probe_sizes(probe))
     return external.stage_external_ingest(
         dataset=DATASET,
         kind="points",
@@ -147,10 +147,10 @@ def run(args: argparse.Namespace, client: Any) -> int:
             path=mapping_file.path,
             git_sha=repo.git.sha,
         ),
-        dropped_by_group=external.drops_by_group(images, probe.unreadable, out_of_bounds),
+        dropped_by_group=external.drops_by_group(images, probe.unreadable, out_of_bounds, emptied),
         repo=repo,
         client=client,
-        probe=probe,
+        probe=external.drop_emptied_images(probe, emptied),
         ingested=ingested,
         args=args,
     )

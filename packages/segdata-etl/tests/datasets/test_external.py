@@ -135,11 +135,15 @@ def test_drops_by_group_counts_unreadable_images_in_every_group_and_out_of_bound
         for image_id, group in (("a1", "a"), ("a2", "a"), ("b1", "b"), ("c1", "c"))
     ]
 
-    dropped = external.drops_by_group(images, ["a2", "a1", "c1"], {"b": 3})
+    dropped = external.drops_by_group(images, ["a2", "a1", "c1"], {"b": 3}, ["b1"])
 
     assert dropped == {
         "a": {"image_unreadable_header": 2},
-        "b": {"image_unreadable_header": 0, "points_out_of_bounds": 3},
+        "b": {
+            "image_unreadable_header": 0,
+            "points_out_of_bounds": 3,
+            "all_points_out_of_bounds": 1,
+        },
         "c": {"image_unreadable_header": 1},
     }
 

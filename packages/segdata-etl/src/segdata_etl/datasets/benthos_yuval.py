@@ -205,7 +205,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
             path=mapping_file.path,
             git_sha=repo.git.sha,
         ),
-        dropped_by_group=external.drops_by_group(images, probe.unreadable, {}),
+        dropped_by_group=external.drops_by_group(images, probe.unreadable, {}, ()),
         repo=repo,
         client=client,
         probe=probe,

@@ -10,13 +10,16 @@ import pyarrow.compute as pc
 logger = logging.getLogger(__name__)
 
 
-def drop_points_outside(points: pa.Table, images: pa.Table) -> tuple[pa.Table, dict[str, int]]:
-    """Drop points outside their image's size; return the kept points and drops by group.
+def drop_points_outside(
+    points: pa.Table, images: pa.Table
+) -> tuple[pa.Table, dict[str, int], frozenset[str]]:
+    """Drop points outside their image's size; return the kept points, drops by group, emptied ids.
 
     ``images`` holds ``image_id``, ``width``, ``height`` and ``group``. A point is inside when
     ``0 <= row < height`` and ``0 <= col < width``. Kept points stay in order. Only a group with a
     dropped point is counted, and the total is logged. Point rows are counted, so a long-form
-    position with several annotator rows counts once per row.
+    position with several annotator rows counts once per row. The emptied ids are the images
+    that had a point and keep none; the caller drops them.
 
     Raises:
         ValueError: A point's image is not in ``images``, or has no size.
@@ -40,4 +43,6 @@ def drop_points_outside(points: pa.Table, images: pa.Table) -> tuple[pa.Table, d
     by_group = {row["values"]: row["counts"] for row in pc.value_counts(outside).to_pylist()}
     if by_group:
         logger.info("dropped %d points outside their image", len(outside))
-    return kept, dict(sorted(by_group.items()))
+    had = set(points.column("image_id").to_pylist())
+    emptied = frozenset(had - set(kept.column("image_id").to_pylist()))
+    return kept, dict(sorted(by_group.items())), emptied

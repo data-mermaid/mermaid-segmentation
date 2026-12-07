@@ -711,6 +711,27 @@ def test_points_outside_a_probed_images_header_size_are_dropped_and_counted_and_
     assert part.dropped["points_out_of_bounds"] == 1
 
 
+def test_an_image_whose_every_point_is_outside_its_size_is_dropped_and_not_copied(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    build = _fixture_build()
+    build = ingest.BuildTables(
+        annotations=pd.concat([build.annotations, _annotations([(1, "12", 60, 4, 100)])]),
+        images=build.images,
+        id2name=ID2NAME,
+    )
+
+    part = _source(source, tmp_path, 1, build=build)
+
+    assert part.images.column("image_id").to_pylist() == ["10"]
+    assert "12" not in part.points.column("image_id").to_pylist()
+    assert not [c for c in part.copies if c["dst_key"].endswith("/12.jpg")]
+    assert (part.dropped["points_out_of_bounds"], part.dropped["all_points_out_of_bounds"]) == (
+        1,
+        1,
+    )
+
+
 def test_a_reused_pool_row_whose_build_size_differs_is_dropped_as_size_changed(
     source: RecordingS3, tmp_path: Path
 ) -> None:

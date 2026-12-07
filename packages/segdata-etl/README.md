@@ -210,7 +210,7 @@ Each source is group `s<source_id>`. Its images are compared with the group's po
 | Probed, not in the index, and an object of its id is in `images/coralnet/s<source_id>/` | A returning image. A HEAD of its unsuffixed key compares the size and CRC64NVME: equal bytes keep the unsuffixed key, other bytes get the suffixed key. |
 | In neither the scrape listing nor the index | Dropped as `pooled_unindexed` when `images/coralnet/s<source_id>/` holds an object of its id, else as `source_missing`. |
 
-A reused row whose width and height differ from the build's is dropped as `size_changed`: its bytes changed without a new probe. After the rows are settled, a point outside its image's final width and height is dropped as `points_out_of_bounds`.
+A reused row whose width and height differ from the build's is dropped as `size_changed`: its bytes changed without a new probe. After the rows are settled, a point outside its image's final width and height is dropped as `points_out_of_bounds`, and an image left with no point as `all_points_out_of_bounds`; it is neither in the part nor copied.
 
 `copies.jsonl`, staged beside the part's tables, plans one server-side copy from the scrape bucket for each image whose key is new: not a key of a published part, and not a returning image's matching unsuffixed key. No image is copied during the ingest.
 
@@ -227,6 +227,7 @@ The part's `stats.dropped`:
 | `pooled_unindexed` | images | Images, `not_found` in the build or in neither the scrape listing nor the index, whose id the image store holds in `images/coralnet/s<source_id>/` while no part describes them. A `promote` that stopped after it copied images leaves such images. The ingest logs a warning with their ids: run `promote --pool` again, then this ingest. |
 | `size_changed` | images | Reused index rows whose width and height differ from the build's. |
 | `points_out_of_bounds` | points | Point rows outside their image's final width and height, whether the image was probed or reused. |
+| `all_points_out_of_bounds` | images | Images whose every point is counted in `points_out_of_bounds`. |
 | `no_annotations` | images | Images with dimensions and no annotation. |
 | `annotations_without_image` | annotation rows | Annotations whose image is not in the images parquet. |
 | `source_missing` | images | Kept images in neither the scrape nor the index, and not in the image store, or whose original is gone at the probe. |
@@ -482,6 +483,7 @@ The `stats.dropped` of each part counts what the ingest left out of that group. 
 | `mermaid` | `image_unreadable_header` | Images whose size cannot be read from the header. |
 | `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals`, `benthos_yuval` | `image_unreadable_header` | Images whose header cannot be read. Their points are dropped too. |
 | `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` | `points_out_of_bounds` | Point rows outside their image. Recorded only for a group that lost a point. |
+| `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` | `all_points_out_of_bounds` | Images whose every point is outside them; the image is neither in the part nor copied. Recorded only for a group that lost such an image. |
 | `coralscapes_v2`, `ucsd_mosaics` | `image_unreadable_header` | Rows whose image is not a JPEG or PNG with a readable size, or whose mask is not a PNG. |
 | `coralscapes_v2`, `ucsd_mosaics` | `mask_invalid` | Rows whose mask cannot be decoded, differs in size from the image, is not single-channel, or holds an id outside the vocabulary. |
 

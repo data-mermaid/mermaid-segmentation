@@ -110,6 +110,8 @@ _POOLED_UNINDEXED = "pooled_unindexed"
 _SIZE_CHANGED = "size_changed"
 # The reason the external ingests count a point outside its image under.
 _OUT_OF_BOUNDS = "points_out_of_bounds"
+# Images, every point of which was out of bounds.
+_ALL_OUT_OF_BOUNDS = "all_points_out_of_bounds"
 # width and height are set only for an image whose header the probe read.
 _OBJECT_COLUMNS = [
     "image_id",
@@ -743,14 +745,22 @@ def _drop_size_changed(
     return [image_id for image_id in reused if image_id not in gone]
 
 
-def _drop_points_outside_images(points: pa.Table, images: pa.Table) -> tuple[pa.Table, int]:
-    """Drop the points outside their image's final size; return the rest and the count.
+def _drop_points_outside_images(
+    points: pa.Table, images: pa.Table, dropped: dict[str, int]
+) -> tuple[pa.Table, pa.Table]:
+    """Drop the points outside their image's final size, then the images left with no point.
 
     ``images`` holds every row of the part, probed and reused, at its final width and height.
-    Point order is kept.
+    Returns the kept points, in order, and the kept images. The points are counted in
+    ``dropped`` as ``points_out_of_bounds``, the images as ``all_points_out_of_bounds``.
     """
-    kept, by_group = drop_points_outside(points, images)
-    return kept, sum(by_group.values())
+    kept, by_group, emptied = drop_points_outside(points, images)
+    dropped[_OUT_OF_BOUNDS] = sum(by_group.values())
+    dropped[_ALL_OUT_OF_BOUNDS] = len(emptied)
+    in_bounds = pc.invert(
+        pc.is_in(images.column("image_id"), pa.array(sorted(emptied), pa.string()))
+    )
+    return kept, images.filter(in_bounds)
 
 
 def _ingest_source(
@@ -771,7 +781,7 @@ def _ingest_source(
     A pool row whose bare source fingerprint matches the listed ETag, or whose image the listing
     lacks, is reused with no request, unless its build width and height differ from the row's
     (``size_changed``); points outside their image's final size, probed or reused, are dropped as
-    ``points_out_of_bounds``. An
+    ``points_out_of_bounds``, and an image left with no point as ``all_points_out_of_bounds``. An
     image in neither the listing nor ``pool`` is dropped as ``pooled_unindexed`` when the image
     store holds it, else as ``source_missing``. Every other image is probed, or read from the
     checkpoint.
@@ -807,12 +817,12 @@ def _ingest_source(
     matches = stored_matches(client, objects.to_dict("records"), pool.objects, stored, IMAGE_PREFIX)
     objects = _pooled_keys(objects, source_id, pool.objects, stored, matches)
     images = _part_images(pool, reused, pending, objects)
+    kept_points = points[points["image_id"].astype(str).isin(images["image_id"].to_pylist())]
+    part_points, images = _drop_points_outside_images(
+        _points_and_counts(kept_points)[0], images, dropped
+    )
     names = images.select(["image_id", "source_name"]).to_pandas().assign(source_id=source_id)
     dropped["source_name_missing"] = _count_unnamed(names, unlisted)
-    kept_points = points[points["image_id"].astype(str).isin(images["image_id"].to_pylist())]
-    part_points, dropped[_OUT_OF_BOUNDS] = _drop_points_outside_images(
-        _points_and_counts(kept_points)[0], images
-    )
     stored_keys = objects["key"][objects["image_id"].astype(str).isin(matches)]
     pooled_keys = frozenset([*pool.published_keys, *stored_keys])
     return _SourcePart(
