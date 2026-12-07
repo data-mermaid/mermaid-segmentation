@@ -9,17 +9,23 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 from botocore.exceptions import ClientError
+from pool.test_stage import REPO as POOL_REPO
+from pool.test_stage import SOURCE as POOL_SOURCE
+from pool.test_stage import image_bytes, labels_table, part_tables, stage_spec_part
 from s3_fake import FakeS3, client_error, crc64nvme, quoted_etag
 
 from segdata_etl import cli, promote
-from segdata_etl.common.stage import next_version
+from segdata_etl.common.stage import next_version, stage_version
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ChecksumMismatch, ExtractorMismatch, PublishRefused
-from segdata_spec.manifest import Manifest, Pin, dump_manifest
+from segdata_spec.manifest import ImageStore, IngestRef, Manifest, Pin, Selection, dump_manifest
+from segdata_spec.schema import DatasetTables, count_labels
+from segdata_spec.stage import stage_registry as spec_stage_registry
 
 from .conftest import jpeg_bytes, png_bytes
 from .test_coralscapes_v2 import IMG_A, IMG_B, MASK, MASK_B
@@ -909,3 +915,326 @@ def test_an_index_key_no_copy_names_is_carried_when_the_family_holds_it(repo, tm
     assert first["dst_key"] not in {c["Key"] for c in fake.copy_calls}
     set_key = f"datasets/mermaid/{version}/{FAMILY_DIR}/manifest.json"
     assert (DATASET_BUCKET, set_key) in fake.objects
+
+
+POOL = "coralnet"
+POOL_STORE_PREFIX = "images/coralnet/"
+POOL_IMAGES = {"s1": ["a", "b"], "s2": ["c"]}
+
+
+def pool_fake() -> FakeS3:
+    """A bucket holding every pooled image at its store key with the bytes its rows record."""
+    fake = FakeS3()
+    for ids in POOL_IMAGES.values():
+        for image_id in ids:
+            fake.put(DATASET_BUCKET, f"{POOL_STORE_PREFIX}{image_id}.jpg", image_bytes(image_id))
+    return fake
+
+
+def stage_pool(stage: Path) -> tuple[dict[str, IngestRef], str]:
+    """Stage one part per group of ``POOL_IMAGES`` and a label registry.
+
+    Returns the part refs by group and the registry's ingest_id.
+    """
+    refs = {group: stage_spec_part(stage, group, ids) for group, ids in POOL_IMAGES.items()}
+    registry, _ = spec_stage_registry(
+        stage,
+        bucket=DATASET_BUCKET,
+        family=POOL,
+        labels=labels_table(),
+        source=POOL_SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        repo=POOL_REPO,
+    )
+    return refs, registry.ingest_id
+
+
+def part_key(ref: IngestRef, name: str) -> str:
+    return f"pool/{POOL}/{ref.group}/{ref.ingest_id}/{name}"
+
+
+def registry_key(ingest_id: str, name: str) -> str:
+    return f"pool/{POOL}/_labels/{ingest_id}/{name}"
+
+
+def run_promote_pool(client: Any, stage: Path) -> None:
+    promote.promote_pool(client, stage_dir=stage, family=POOL, workers=2)
+
+
+def test_pool_promote_puts_each_units_tables_before_its_ingest_json(tmp_path):
+    stage = tmp_path / "stage"
+    refs, labels_id = stage_pool(stage)
+    fake = pool_fake()
+
+    run_promote_pool(fake, stage)
+
+    puts = [(op, key) for op, _, key, _ in writes(fake)]
+    units = {
+        **{
+            part_key(ref, ""): [
+                part_key(ref, "images.parquet"),
+                part_key(ref, "points.parquet"),
+                part_key(ref, "ingest.json"),
+            ]
+            for ref in refs.values()
+        },
+        registry_key(labels_id, ""): [
+            registry_key(labels_id, "labels.parquet"),
+            registry_key(labels_id, "ingest.json"),
+        ],
+    }
+    assert {op for op, _ in puts} == {"put"}
+    assert len(puts) == 8
+    for prefix, keys in units.items():
+        assert [key for _, key in puts if key.startswith(prefix)] == keys
+        for key in keys:
+            staged = (stage / DATASET_BUCKET / key).read_bytes()
+            assert fake.objects[(DATASET_BUCKET, key)] == staged
+
+
+def test_pool_promote_rerun_skips_the_published_units_with_no_puts(tmp_path):
+    stage = tmp_path / "stage"
+    stage_pool(stage)
+    fake = pool_fake()
+    run_promote_pool(fake, stage)
+    fake.calls.clear()
+
+    run_promote_pool(fake, stage)
+
+    assert writes(fake) == []
+
+
+def test_pool_promote_refuses_an_ingest_json_published_with_other_bytes(tmp_path):
+    stage = tmp_path / "stage"
+    refs, _ = stage_pool(stage)
+    fake = pool_fake()
+    fake.put(DATASET_BUCKET, part_key(refs["s2"], "ingest.json"), b"{}")
+
+    with pytest.raises(PublishRefused, match="other bytes"):
+        run_promote_pool(fake, stage)
+
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("fault", ["missing", "crc"])
+def test_pool_promote_refuses_a_carried_image_absent_or_changed_before_any_write(tmp_path, fault):
+    stage = tmp_path / "stage"
+    stage_pool(stage)
+    fake = pool_fake()
+    location = (DATASET_BUCKET, f"{POOL_STORE_PREFIX}b.jpg")
+    if fault == "missing":
+        del fake.objects[location]
+    else:
+        fake.crcs[location] = crc64nvme(b"other")
+
+    with pytest.raises(PublishRefused, match="images/coralnet/b.jpg"):
+        run_promote_pool(fake, stage)
+
+    assert writes(fake) == []
+
+
+def test_pool_promote_runs_a_parts_copies_before_its_tables(tmp_path):
+    stage = tmp_path / "stage"
+    ref = stage_spec_part(stage, "s1", ["a", "b"])
+    fake = pool_fake()
+    data = fake.objects.pop((DATASET_BUCKET, f"{POOL_STORE_PREFIX}a.jpg"))
+    fake.put("src", "raw/a.jpg", data)
+    line = {
+        "src_bucket": "src",
+        "src_key": "raw/a.jpg",
+        "src_etag": quoted_etag(data),
+        "dst_bucket": DATASET_BUCKET,
+        "dst_key": f"{POOL_STORE_PREFIX}a.jpg",
+        "etag": quoted_etag(data),
+        "size": len(data),
+        "crc64nvme": crc64nvme(data),
+    }
+    (stage / DATASET_BUCKET / part_key(ref, "copies.jsonl")).write_text(json.dumps(line) + "\n")
+
+    run_promote_pool(fake, stage)
+
+    assert [(op, key) for op, _, key, _ in writes(fake)] == [
+        ("copy", f"{POOL_STORE_PREFIX}a.jpg"),
+        ("put", part_key(ref, "images.parquet")),
+        ("put", part_key(ref, "points.parquet")),
+        ("put", part_key(ref, "ingest.json")),
+    ]
+
+
+def test_pool_promote_refuses_a_staged_table_that_differs_from_ingest_json_with_no_s3_call(
+    tmp_path,
+):
+    stage = tmp_path / "stage"
+    refs, _ = stage_pool(stage)
+    (stage / DATASET_BUCKET / part_key(refs["s1"], "points.parquet")).write_bytes(b"changed")
+    fake = pool_fake()
+
+    with pytest.raises(ChecksumMismatch):
+        run_promote_pool(fake, stage)
+
+    assert fake.calls == []
+
+
+def test_pool_promote_refuses_a_table_key_holding_other_bytes_with_no_write(tmp_path):
+    stage = tmp_path / "stage"
+    refs, _ = stage_pool(stage)
+    fake = pool_fake()
+    fake.put(DATASET_BUCKET, part_key(refs["s2"], "points.parquet"), b"other bytes")
+
+    with pytest.raises(PublishRefused, match="points.parquet"):
+        run_promote_pool(fake, stage)
+
+    assert writes(fake) == []
+
+
+def _rename_in_ingest(path: Path, field: str, value: str) -> None:
+    ingest = json.loads(path.read_text())
+    ingest[field] = value
+    path.write_text(json.dumps(ingest))
+
+
+@pytest.mark.parametrize(
+    ("unit", "field", "value"),
+    [
+        ("s1", "family", "other"),
+        ("s1", "group", "s9"),
+        ("s1", "ingest_id", "20200101-abcdef0"),
+        ("_labels", "family", "other"),
+        ("_labels", "ingest_id", "20200101-abcdef0"),
+    ],
+)
+def test_pool_promote_refuses_an_ingest_json_that_disagrees_with_its_folder(
+    tmp_path, unit, field, value
+):
+    stage = tmp_path / "stage"
+    stage_pool(stage)
+    (folder,) = (stage / DATASET_BUCKET / "pool" / POOL / unit).iterdir()
+    _rename_in_ingest(folder / "ingest.json", field, value)
+    fake = pool_fake()
+
+    with pytest.raises(PublishRefused, match="describes"):
+        run_promote_pool(fake, stage)
+
+    assert writes(fake) == []
+
+
+def stage_pooled_version(tmp_path: Path) -> tuple[FakeS3, Path, str, dict[str, IngestRef]]:
+    """Stage a v2 version of groups ``s1`` and ``s2``; publish its parts, registry and images.
+
+    Returns the fake, the version's stage dir, the version and the part refs by group.
+    """
+    pool_stage = tmp_path / "pool-stage"
+    refs, labels_id = stage_pool(pool_stage)
+    fake = pool_fake()
+    for path in (pool_stage / DATASET_BUCKET).rglob("ingest.json"):
+        key = path.relative_to(pool_stage / DATASET_BUCKET).as_posix()
+        fake.put(DATASET_BUCKET, key, path.read_bytes())
+    s1, s2 = part_tables("s1", POOL_IMAGES["s1"]), part_tables("s2", POOL_IMAGES["s2"])
+    images = pa.concat_tables([s1["images.parquet"], s2["images.parquet"]])
+    points = pa.concat_tables([s1["points.parquet"], s2["points.parquet"]])
+    stage = tmp_path / "stage"
+    staged = stage_version(
+        stage,
+        repo=POOL_REPO,
+        client=fake,
+        dataset="pooled",
+        kind="points",
+        tables=DatasetTables(
+            images=images, points=points, labels=labels_table(), label_counts=count_labels(points)
+        ),
+        image_store=ImageStore(bucket=DATASET_BUCKET, prefix=POOL_STORE_PREFIX, owner="segdata"),
+        etl_command="segdata version build",
+        source=POOL_SOURCE,
+        pool=POOL,
+        ingests=tuple(refs.values()),
+        labels_ingest=labels_id,
+        selection=Selection(
+            path="configs/datasets/pooled.yaml", git_sha="a" * 40, sha256="b" * 64, policy="pinned"
+        ),
+    )
+    fake.calls.clear()
+    return fake, stage, staged.version, refs
+
+
+def test_v2_version_with_published_refs_and_present_images_promotes_manifest_last(tmp_path):
+    fake, stage, version, _ = stage_pooled_version(tmp_path)
+
+    run_promote(fake, stage, version, dataset="pooled")
+
+    prefix = f"datasets/pooled/{version}/"
+    log = writes(fake)
+    assert [op for op, *_ in log] == ["put"] * 5
+    assert {key for _, _, key, _ in log[:-1]} == {prefix + t for t in _TABLES}
+    assert log[-1][2] == prefix + "manifest.json"
+
+
+@pytest.mark.parametrize(
+    "fault", ["unpublished", "other_bytes", "registry_unpublished", "registry_other_labels"]
+)
+def test_v2_version_refuses_an_ingest_not_published_with_its_sha(tmp_path, fault):
+    fake, stage, version, refs = stage_pooled_version(tmp_path)
+    (registry,) = [k for _, k in fake.objects if k.startswith(f"pool/{POOL}/_labels/")]
+    if fault == "unpublished":
+        del fake.objects[(DATASET_BUCKET, part_key(refs["s2"], "ingest.json"))]
+    elif fault == "other_bytes":
+        fake.put(DATASET_BUCKET, part_key(refs["s2"], "ingest.json"), b"{}")
+    elif fault == "registry_unpublished":
+        del fake.objects[(DATASET_BUCKET, registry)]
+    else:
+        published = json.loads(fake.objects[(DATASET_BUCKET, registry)])
+        published["files"]["labels.parquet"]["sha256"] = "0" * 64
+        fake.put(DATASET_BUCKET, registry, json.dumps(published).encode())
+
+    with pytest.raises(PublishRefused, match=f"pool/{POOL}/"):
+        run_promote(fake, stage, version, dataset="pooled")
+
+    assert writes(fake) == []
+
+
+def test_v2_version_refuses_a_carried_key_missing_from_the_image_store(tmp_path):
+    fake, stage, version, _ = stage_pooled_version(tmp_path)
+    del fake.objects[(DATASET_BUCKET, f"{POOL_STORE_PREFIX}c.jpg")]
+
+    with pytest.raises(PublishRefused, match="images/coralnet/c.jpg"):
+        run_promote(fake, stage, version, dataset="pooled")
+
+    assert writes(fake) == []
+
+
+def test_cli_promote_pool_dispatches_to_promote_pool_and_excludes_dataset(
+    monkeypatch, tmp_path, capsys
+):
+    seen: dict[str, Any] = {}
+    client = object()
+    monkeypatch.setattr(promote, "promote_pool", lambda c, **kw: seen.update(kw, client=c))
+    monkeypatch.setattr(cli, "make_s3_client", lambda **_kw: client)
+
+    code = cli.main(["promote", "--pool", "coralnet", "--stage-dir", str(tmp_path)])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["promote", "--pool", "coralnet", "--dataset", "d", "--stage-dir", str(tmp_path)])
+
+    assert code == 0
+    assert seen == {"client": client, "stage_dir": tmp_path, "family": "coralnet", "workers": 16}
+    assert excinfo.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("target", "message"),
+    [
+        (["--pool", "coralnet", "--version", "v"], "--version does not apply to --pool"),
+        (["--dataset", "d"], "--version is required with --dataset or --taxonomy"),
+        (["--taxonomy", "t"], "--version is required with --dataset or --taxonomy"),
+    ],
+)
+def test_cli_promote_version_misuse_is_a_usage_error(
+    monkeypatch, tmp_path, capsys, target, message
+):
+    monkeypatch.setattr(cli, "make_s3_client", lambda **_kw: pytest.fail("no client is built"))
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["promote", *target, "--stage-dir", str(tmp_path)])
+
+    assert excinfo.value.code == 2
+    assert message in capsys.readouterr().err

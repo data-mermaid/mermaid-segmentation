@@ -10,6 +10,10 @@ if TYPE_CHECKING:
     from segdata_spec.resize import ResizeSpec
 
 MANIFEST_NAME = "manifest.json"
+# The provenance file of a pool part or label registry, written last.
+INGEST_NAME = "ingest.json"
+# The folder of a pool family that holds its label registries; never a valid group segment.
+LABELS_DIR = "_labels"
 EXTRACTOR_SPEC_NAME = "_extractor_spec.json"
 FEATURE_INDEX_NAME = "index.parquet"
 # The marker namespace of a tables-only sync, beside the resize ids.
@@ -32,6 +36,42 @@ def dataset_prefix(name: str, version: str) -> str:
 def taxonomy_prefix(name: str, version: str) -> str:
     """Return the key prefix of a taxonomy version, ending in ``/``."""
     return f"taxonomy/{name}/{version}/"
+
+
+def pool_prefix(family: str) -> str:
+    """Return ``pool/<family>/``, the key prefix of a family's parts and label registries.
+
+    Raises:
+        ValueError: ``family`` is not a lowercase key segment.
+    """
+    return f"pool/{check_segment(family, 'family')}/"
+
+
+def pool_group_prefix(family: str, group: str) -> str:
+    """Return ``pool/<family>/<group>/``, the key prefix of one group's parts.
+
+    Raises:
+        ValueError: ``family`` or ``group`` is not a lowercase key segment.
+    """
+    return f"{pool_prefix(family)}{check_segment(group, 'group')}/"
+
+
+def pool_part_prefix(family: str, group: str, ingest_id: str) -> str:
+    """Return ``pool/<family>/<group>/<ingest_id>/``, the key prefix of one part.
+
+    Raises:
+        ValueError: ``family`` or ``group`` is not a lowercase key segment.
+    """
+    return f"{pool_group_prefix(family, group)}{ingest_id}/"
+
+
+def pool_labels_prefix(family: str, ingest_id: str) -> str:
+    """Return ``pool/<family>/_labels/<ingest_id>/``, the key prefix of one label registry.
+
+    Raises:
+        ValueError: ``family`` is not a lowercase key segment.
+    """
+    return f"{pool_prefix(family)}{LABELS_DIR}/{ingest_id}/"
 
 
 def image_prefix(dataset: str) -> str:

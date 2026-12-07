@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "dataset": "coralnet",
+  "version": "20261120-ab12cd3",
+  "kind": "points",
+  "created_at": "2026-11-20T10:00:00Z",
+  "image_store": {
+    "bucket": "seg-bucket",
+    "prefix": "images/coralnet/",
+    "owner": "segdata"
+  },
+  "etl": {
+    "package": "segdata-etl",
+    "command": "segdata build coralnet",
+    "git_sha": "ab12cd3",
+    "git_dirty": false,
+    "uv_lock_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "source": {
+    "type": "coralnet-scrape",
+    "uri": "s3://src/",
+    "revision": "run-1",
+    "citation": null,
+    "license": null
+  },
+  "parents": [
+    {
+      "dataset": "coralnet-raw",
+      "version": "20261101-1234567",
+      "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "label_mapping": {
+    "source": "cleaned_up_rerun_json",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "n_labels": 10,
+    "n_mapped": 4,
+    "fetched_at": null,
+    "git_ref": "e0d3876",
+    "path": "configs/mapping.json",
+    "blob": "ffffffffffffffffffffffffffffffffffffffff",
+    "n_unresolved": null
+  },
+  "files": {
+    "images.parquet": {
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bytes": 123,
+      "rows": 2
+    }
+  },
+  "stats": {
+    "n_images": 2,
+    "n_points": 5,
+    "n_groups": 1,
+    "image_bytes": 999,
+    "dropped": {
+      "label_unnamed": 3
+    }
+  },
+  "diff_from_parent": {
+    "images_added": 1,
+    "images_removed": 0,
+    "images_changed": 0,
+    "points_added": 5,
+    "points_removed": 0
+  }
+}

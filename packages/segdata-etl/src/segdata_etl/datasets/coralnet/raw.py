@@ -51,7 +51,7 @@ from segdata_etl.common.s3_objects import (
     sniff_media_type,
 )
 from segdata_etl.common.stage import stage_version
-from segdata_etl.common.versions import bare_fingerprints, count_labels, image_store
+from segdata_etl.common.versions import bare_fingerprints, image_store
 from segdata_spec import CORALNET_RAW_DATASET, DATASET_BUCKET
 from segdata_spec.errors import ManifestNotFound
 from segdata_spec.git import publishable_repo
@@ -64,6 +64,7 @@ from segdata_spec.schema import (
     LABELS_SCHEMA,
     POINTS_SCHEMA,
     DatasetTables,
+    count_labels,
 )
 from segdata_spec.stage import read_parent_tables
 from segdata_spec.sync import sync_tables

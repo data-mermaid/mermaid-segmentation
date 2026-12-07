@@ -1,11 +1,20 @@
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from segdata_spec.errors import ChecksumMismatch
-from segdata_spec.manifest import FileEntry, Manifest, Pin, check_file_entry, dump_manifest
+from segdata_spec.manifest import (
+    FileEntry,
+    IngestRef,
+    Manifest,
+    Pin,
+    Selection,
+    check_file_entry,
+    dump_manifest,
+)
 
 SHA = "a" * 64
 
@@ -146,3 +155,90 @@ def test_check_file_entry_refuses_a_bad_file(
 ) -> None:
     with pytest.raises(ChecksumMismatch, match=message):
         check_file_entry(entry, data, "table x")
+
+
+_V2_KEYS = {"pool", "ingests", "labels_ingest", "selection"}
+_INGESTS = [
+    {"group": "s1", "ingest_id": "20261206-abcdef0", "sha256": "b" * 64},
+    {"group": "s2", "ingest_id": "20261205-1234567", "sha256": "c" * 64},
+]
+_SELECTION = {
+    "path": "configs/datasets/coralnet-raw.yaml",
+    "git_sha": "ab12cd3",
+    "sha256": "d" * 64,
+    "policy": "pinned",
+}
+
+
+def _v2_dict() -> dict:
+    raw = {**_manifest_dict(), "schema_version": 2}
+    del raw["parents"], raw["diff_from_parent"]
+    return {
+        **raw,
+        "pool": "coralnet",
+        "ingests": _INGESTS,
+        "labels_ingest": "20261206-fedcba9",
+        "selection": _SELECTION,
+    }
+
+
+def test_a_v2_manifest_round_trips_without_the_v1_parent_keys():
+    manifest = Manifest.model_validate(_v2_dict())
+
+    data = dump_manifest(manifest)
+
+    dumped = json.loads(data)
+    assert "parents" not in dumped
+    assert "diff_from_parent" not in dumped
+    assert dumped["ingests"] == _INGESTS
+    assert dumped["selection"] == _SELECTION
+    assert (dumped["pool"], dumped["labels_ingest"]) == ("coralnet", "20261206-fedcba9")
+    assert Manifest.model_validate_json(data) == manifest
+    assert manifest.ingests[1] == IngestRef(
+        group="s2", ingest_id="20261205-1234567", sha256="c" * 64
+    )
+    assert manifest.selection == Selection.model_validate(_SELECTION)
+
+
+def test_a_v1_manifest_dumps_to_the_committed_bytes():
+    committed = (Path(__file__).parent / "fixtures" / "manifest_v1.json").read_bytes()
+
+    data = dump_manifest(Manifest.model_validate(_manifest_dict()))
+
+    assert data == committed
+    assert not _V2_KEYS & json.loads(data).keys()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("pool", "coralnet"),
+        ("ingests", _INGESTS),
+        ("labels_ingest", "20261206-fedcba9"),
+        ("selection", _SELECTION),
+    ],
+)
+def test_a_v1_manifest_refuses_a_v2_field(field, value):
+    with pytest.raises(ValidationError, match="schema_version 1"):
+        Manifest.model_validate({**_manifest_dict(), field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("parents", _manifest_dict()["parents"]),
+        ("diff_from_parent", _manifest_dict()["diff_from_parent"]),
+    ],
+)
+def test_a_v2_manifest_refuses_a_v1_parent_field(field, value):
+    with pytest.raises(ValidationError, match="schema_version 2"):
+        Manifest.model_validate({**_v2_dict(), field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("pool", None), ("labels_ingest", None), ("selection", None), ("ingests", [])],
+)
+def test_a_v2_manifest_requires_every_pool_field(field, value):
+    with pytest.raises(ValidationError, match="schema_version 2"):
+        Manifest.model_validate({**_v2_dict(), field: value})

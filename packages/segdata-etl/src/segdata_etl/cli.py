@@ -1,10 +1,13 @@
-"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``curate``, ``promote`` and ``features``.
+"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``curate``, ``promote``, ``features``, ``pool`` and ``version``.
 
 ``build`` stages a dataset version: ``build coralnet`` for CoralNet, ``build <name>`` for ``mermaid``,
 ``coralscapes_v2`` and ``ucsd_mosaics``, and the external builders ``catlin_seaview``,
 ``moorea_labeled_corals``, ``pacific_labeled_corals`` and ``benthos_yuval``, which stage a prefix
 that ``ingest`` published. ``taxonomy`` stages the MERMAID benthic taxonomy. ``promote`` publishes
-what ``build``, ``curate`` and ``taxonomy`` staged.
+what ``build``, ``curate`` and ``taxonomy`` staged, and with ``--pool`` a family's staged pool parts.
+``pool seed`` splits a dataset version into per-group pool parts and a label registry, ``pool
+verify-republish`` compares an old version's tables with its republished version, and ``version
+build`` stages a version resolved from pool parts by a committed selection.
 """
 
 from __future__ import annotations
@@ -38,6 +41,9 @@ from .ingest import (
     moorea_labeled_corals,
     pacific_labeled_corals,
 )
+from .pool import build as pool_build
+from .pool import seed as pool_seed
+from .pool import verify as pool_verify
 from .splits import builder as split_builder
 from .splits import leakage as split_leakage
 from .splits.builder import SplitParams
@@ -219,13 +225,18 @@ def _add_curate_subcommand(top: Any) -> None:
 
 def _add_promote_subcommand(top: Any) -> None:
     promote = top.add_parser(
-        "promote", help="Upload a staged dataset or taxonomy version, write-once"
+        "promote",
+        help="Upload a staged dataset or taxonomy version, or a pool family's staged parts, "
+        "write-once",
     )
     promote.add_argument("--stage-dir", type=Path, required=True, help="Local stage directory")
     target = promote.add_mutually_exclusive_group(required=True)
     target.add_argument("--dataset", help="Dataset name to promote")
     target.add_argument("--taxonomy", help="Taxonomy name to promote")
-    promote.add_argument("--version", required=True)
+    target.add_argument("--pool", help="Pool family whose staged parts and registries to promote")
+    promote.add_argument(
+        "--version", help="Version to promote; required with --dataset or --taxonomy"
+    )
     promote.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     promote.add_argument("-v", "--verbose", action="store_true")
     promote.set_defaults(run=_run_promote)
@@ -241,7 +252,46 @@ def _add_features_subcommand(top: Any) -> None:
     attach.set_defaults(run=features.run)
 
 
+def _add_pool_subcommands(top: Any) -> None:
+    pool = top.add_parser("pool", help="Seed the dataset pool and verify republished versions")
+    pool_sub = pool.add_subparsers(dest="command", required=True)
+    seed = pool_sub.add_parser(
+        "seed", help="Split a dataset version into per-group pool parts and a label registry"
+    )
+    pool_seed.add_arguments(seed)
+    seed.set_defaults(run=pool_seed.run)
+    verify = pool_sub.add_parser(
+        "verify-republish", help="Compare an old version's tables with its republished version"
+    )
+    pool_verify.add_arguments(verify)
+    verify.set_defaults(run=pool_verify.run)
+
+
+def _add_version_subcommands(top: Any) -> None:
+    version = top.add_parser("version", help="Stage a dataset version resolved from the pool")
+    version_sub = version.add_subparsers(dest="command", required=True)
+    build = version_sub.add_parser(
+        "build", help="Stage the version a committed selection resolves from pool parts"
+    )
+    pool_build.add_arguments(build)
+    build.set_defaults(run=pool_build.run)
+
+
+def _promote_usage_error(args: argparse.Namespace) -> str | None:
+    """A usage error when ``--version`` is given with ``--pool`` or missing without it, else None."""
+    if args.pool is not None and args.version is not None:
+        return "--version does not apply to --pool"
+    if args.pool is None and args.version is None:
+        return "--version is required with --dataset or --taxonomy"
+    return None
+
+
 def _run_promote(args: argparse.Namespace, client: Any) -> int:
+    if args.pool is not None:
+        promote_module.promote_pool(
+            client, stage_dir=args.stage_dir, family=args.pool, workers=args.workers
+        )
+        return 0
     if args.taxonomy is not None:
         promote_module.promote_taxonomy(
             client,
@@ -265,7 +315,7 @@ def build_parser(
     modules: Sequence[ModuleType] = DATASET_MODULES,
     uniform_modules: Sequence[ModuleType] = UNIFORM_MODULES,
 ) -> argparse.ArgumentParser:
-    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``curate``, ``promote`` and ``features``."""
+    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``curate``, ``promote``, ``features``, ``pool`` and ``version``."""
     parser = argparse.ArgumentParser(prog="segdata", description=__doc__)
     top = parser.add_subparsers(dest="action", required=True)
     build = top.add_parser(
@@ -293,6 +343,8 @@ def build_parser(
     _add_curate_subcommand(top)
     _add_promote_subcommand(top)
     _add_features_subcommand(top)
+    _add_pool_subcommands(top)
+    _add_version_subcommands(top)
     return parser
 
 
@@ -311,7 +363,10 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         The exit code of the chosen pipeline.
     """
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.action == "promote" and (error := _promote_usage_error(args)):
+        parser.error(error)
     _configure_logging(getattr(args, "verbose", False))
     if hasattr(args, "func"):
         return int(args.func(args))

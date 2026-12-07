@@ -13,6 +13,10 @@ A new data source is an ETL module in `segdata_etl/datasets/` that publishes a v
 | `segdata build <name>` | Builds an immutable versioned dataset from that prefix (see [Build a versioned external dataset](#build-a-versioned-external-dataset)). |
 | `segdata build <uniform>` | Stages a uniform-format version of `mermaid`, `coralscapes_v2` or `ucsd_mosaics` on disk (see [Uniform datasets](#uniform-datasets)). |
 | `segdata promote` | Uploads a staged dataset or taxonomy version to `mermaid-ic-datasets` (see [Promote a version](#promote-a-version)). |
+| `segdata promote --pool <family>` | Uploads a family's staged pool parts and label registries (see [Promote pool parts](#promote-pool-parts)). |
+| `segdata pool seed` | Splits a dataset version into per-group pool parts and a label registry (see [Seed the pool from a version](#seed-the-pool-from-a-version)). |
+| `segdata version build` | Stages a schema version 2 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
+| `segdata pool verify-republish` | Compares an old version's tables with its republished version (see [Compare a republished version](#compare-a-republished-version)). |
 | `segdata features attach` | Stages existing feature vectors as a feature set of a published version, for `segdata promote` (see [Attach a feature set](#attach-a-feature-set)). |
 | `segdata taxonomy` | Stages the MERMAID benthic taxonomy as a version (see [Taxonomy snapshot](#taxonomy-snapshot)). |
 | `segdata split build`, `segdata split leakage` | Builds and checks the CoralNet split (see [CoralNet split](#coralnet-split)). |
@@ -450,6 +454,8 @@ A staged version has one of three shapes:
 - A version whose plans leave some keys unnamed. An unnamed key is carried: its image is already published. `promote` accepts carried keys only when the version has a parent on the same image store.
 - A tables-only version, with neither file. Every key is carried.
 
+A schema version 2 version resolves from the pool and has no parent; see [Build a version from a selection](#build-a-version-from-a-selection) for what `promote` checks.
+
 The version folder can also hold feature sets, one folder for each family under `features/`. Each one is a unit of its own; see [Feature sets in promote](#feature-sets-in-promote).
 
 `promote` writes in this order:
@@ -534,6 +540,111 @@ With `--allow-missing`, the images with neither a family file nor a source vecto
 ### Resume
 
 `promote` resumes the set as it resumes a dataset: after a stop, run it again, and the copies already in place count as done. A staged set is never staged again; to restage it, delete its folder from the stage directory first. A rerun of `attach` with a new stage adopts the family files that an earlier promote copied.
+
+## Dataset pool
+
+The pool holds a family's tables as write-once per-group parts and an append-only label registry. A schema version 2 dataset version resolves its tables from them. The layout, the `ingest.json` models and the rules are in the [segdata-spec README](../segdata-spec/README.md#pool). The code is in `segdata_etl/pool/`.
+
+The flow:
+
+1. `segdata pool seed` stages the parts and the registry of a published or staged version.
+2. `segdata promote --pool <family>` publishes them.
+3. `segdata version build` stages a version from the parts that a committed selection names.
+4. `segdata promote --dataset` publishes that version.
+5. `segdata pool verify-republish` compares its tables with the old version's.
+
+No command in this section writes to S3 except `promote`.
+
+### Seed the pool from a version
+
+```bash
+uv run --package segdata-etl segdata pool seed --dataset <dataset> \
+  --version <v> --manifest-sha256 <sha> --stage-dir <stage> --selection-out <selection.yaml>
+```
+
+`pool seed` reads the version's tables from `--stage-dir`, else syncs them (not the images) into `--cache-dir`. It stages one part per `images.parquet` group, with that group's image and point rows verbatim and in version order. The labels go to the family's label registry, with the version's pin, its `stats.dropped` and its label mapping. Each part keeps the version's image store, so no image is copied. The source recorded on each part and on the registry has type `segdata-seed`, the version's S3 prefix as its URI and the manifest sha256 as its revision.
+
+Before it stages anything, the command checks that every group is a lowercase key segment (else `ValueError`) and that the labels extend the family's newest staged or published registry (else `SchemaValidationError`). It refuses a dirty or unpushed git tree. A part or registry whose content is already staged or published is reused, not staged again. A registry's content includes its label mapping and seed, so the same labels with another label mapping give a new registry.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--dataset` | required | Dataset of the version to seed. |
+| `--version`, `--manifest-sha256` | required | Pin of the version, staged or published. |
+| `--stage-dir` | required | Local directory the parts are staged in. Pass the same directory to `promote --pool`. |
+| `--cache-dir` | `outputs/segdata-cache` | Local cache for the synced version and fetched pool objects. The stage directory is read first. |
+| `--family` | the version's image store | Pool family. Without it, the family is the segment of the version's `images/<segment>/` image store. When the store has another form, the flag is required and the command exits 2 without it. |
+| `--selection-out` | off | Write the pinned selection YAML that names every part and the registry, for `version build`. |
+| `--dry-run` | off | Print each group, marking an invalid one `(invalid key segment)`, and stage nothing. Exits 1 when a group is invalid. |
+| `-v`, `--verbose` | off | Debug logging. |
+
+### Promote pool parts
+
+Publishing is irreversible, as for a version. Get explicit approval before you run `promote`.
+
+```bash
+uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <family>
+```
+
+`--version` does not apply with `--pool`. `promote --pool` publishes every part and registry staged under `pool/<family>/`. Each is a unit of its own: its images when its folder holds copy or upload plans, then its tables, then `ingest.json` last. Seeded parts hold no plans, so every image key is carried and must already be in the image store with the row's ETag, size and CRC64NVME.
+
+Preflight refuses, before any write, when nothing is staged for the family, a folder has no `ingest.json`, an `ingest.json` names another family, group or ingest_id than its folder, a table differs from `ingest.json`, a unit is published with other `ingest.json` bytes, a carried image is absent or differs, a planned image key holds other content, or a part's table key already holds other bytes. A unit published with its staged `ingest.json` bytes is skipped, so a rerun writes only what is left. `promote --pool` does not check the registry rule; `pool seed` does.
+
+### Build a version from a selection
+
+```bash
+uv run --package segdata-etl segdata version build --selection <selection.yaml> --stage-dir <stage>
+uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <v>
+```
+
+`version build` stages a schema version 2 version of a points dataset; a selection of kind `dense` raises `ValueError`. It refuses a dirty or unpushed git tree, and a selection file that git does not track. With a clean tree, the tracked file matches `HEAD`, so the selection must be committed at `HEAD`.
+
+The selection resolves against the bucket, so promote its parts and registry first. The build fetches each selected part and the registry into `--cache-dir`, unless `--stage-dir` holds them, and verifies them. It resolves the tables (see [Pool](../segdata-spec/README.md#pool)), computes `stats/label_counts.parquet` from the points, and stages the version as a uniform build does: same version naming and the same `version:` and `manifest_sha256:` lines. Every image key is carried, so the version has no copy or upload plan.
+
+The manifest records `pool`, `ingests`, `labels_ingest` and `selection`: the file's path relative to the repo root, the `HEAD` SHA, the sha256 of its bytes and its policy. Its `source` takes `type`, `citation` and `license` from the selection, `s3://mermaid-ic-datasets/pool/<family>/` as its URI and the selection sha256 as its revision. `stats.dropped` sums the parts' dropped counts, and `label_mapping` comes from the registry.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--selection` | required | Committed selection YAML. |
+| `--stage-dir` | required | Local directory the version is staged in. |
+| `--cache-dir` | `outputs/segdata-cache` | Local cache for the fetched pool objects. The stage directory is read first. |
+| `-v`, `--verbose` | off | Debug logging. |
+
+The selection file is a `SelectionConfig` (`segdata_etl/pool/selection.py`). Unknown keys are refused.
+
+| Key | Required | Value |
+|---|---|---|
+| `dataset` | yes | Dataset the version is staged as. |
+| `family` | yes | Pool family to resolve from. |
+| `kind` | yes | `points` or `dense`; `version build` accepts `points` only. |
+| `policy` | yes | `latest` or `pinned`. |
+| `pinned` | no | Map of group to ingest_id; empty by default. Under `pinned`, an empty map resolves no part and `version build` refuses it. Under `latest`, it must be empty. |
+| `labels_ingest` | under `pinned` | ingest_id of the label registry. Under `latest`, the newest published registry when absent. |
+| `taxonomy` | no | Taxonomy pin: `name`, `version`, `manifest_sha256`. |
+| `label_mode` | yes | `identity`. |
+| `source` | yes | `type`, and optional `citation` and `license`. |
+
+- **`latest`** takes each group's published part with the newest `created_at`.
+- **`pinned`** takes exactly the groups and ingest_ids in `pinned`. Each must be published, else `ManifestNotFound`.
+
+`promote --dataset` accepts a version 2 version once every part it names is published with the `ingest.json` bytes its ref pins, its label registry is published with the version's `labels.parquet`, and each image key is in the image store with the row's ETag, size and CRC64NVME. It does not look for a parent.
+
+### Compare a republished version
+
+```bash
+uv run --package segdata-etl segdata pool verify-republish --dataset <dataset> \
+  --old-version <v> --old-manifest-sha256 <sha> \
+  --new-version <v2> --new-manifest-sha256 <sha2> --stage-dir <stage>
+```
+
+The command reads each version from `--stage-dir`, else syncs its tables into `--cache-dir` (default `outputs/segdata-cache`). It prints one line per table that either version holds, out of `images.parquet`, `points.parquet`, `labels.parquet` and `stats/label_counts.parquet`:
+
+| Verdict | Meaning |
+|---|---|
+| `identical` | Same bytes. |
+| `logically equal` | Same schema, and the same rows once both sides are sorted by the table's keys. |
+| `differs (only_old=N only_new=M)` | `N` distinct rows are only in the old table and `M` only in the new one. Nulls compare equal. Tables of different schemas share no row. |
+
+It exits 1 when a table differs, else 0. It does not compare the manifests, so `stats.dropped` is not checked.
 
 ## Ingest an external dataset
 

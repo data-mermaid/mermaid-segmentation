@@ -26,6 +26,15 @@ exist in the dataset bucket with the row's fingerprint.
 A unit whose manifest is already published with the staged bytes is done and skipped, so a rerun
 writes only what remains; one published with other bytes is refused. The dataset manifest need not
 be staged when the version is published: the stage then holds only feature sets.
+
+A schema version 2 version resolves from the pool instead of a parent: each part it names must be
+published with the ``ingest.json`` bytes its ref pins, its label registry must be published with
+the version's ``labels.parquet``, and each carried key must be in its image store with the row's fingerprint.
+
+``promote_pool`` publishes the parts and label registries staged under ``pool/<family>/``. Each is a
+unit of its own: images (when its folder holds plans), then tables, then ``ingest.json`` last. A
+unit published with its staged ``ingest.json`` bytes is skipped; one published with other bytes is
+refused before any write.
 """
 
 from __future__ import annotations
@@ -58,10 +67,15 @@ from segdata_spec.features import check_claimed_extractor, claim_extractor
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
     FEATURE_SETS_DIR,
+    INGEST_NAME,
+    LABELS_DIR,
     MANIFEST_NAME,
     cache_path,
     dataset_prefix,
     feature_set_prefix,
+    pool_labels_prefix,
+    pool_part_prefix,
+    pool_prefix,
     taxonomy_prefix,
 )
 from segdata_spec.manifest import (
@@ -73,8 +87,9 @@ from segdata_spec.manifest import (
     check_file_entry,
     manifest_sha256,
 )
+from segdata_spec.pool import IngestPart, LabelRegistry
 from segdata_spec.s3 import crc64nvme_b64, exists, get_bytes, is_not_found, norm_etag
-from segdata_spec.schema import IMAGES_TABLE
+from segdata_spec.schema import IMAGES_TABLE, LABELS_TABLE
 from segdata_spec.sync import check_published_manifest, require_published_taxonomy
 
 logger = logging.getLogger(__name__)
@@ -178,7 +193,9 @@ def _table_expectations(tables: Mapping[str, bytes], prefix: str) -> dict[str, _
 
 
 def _read_table(
-    version_dir: Path, name: str, manifest: Manifest | TaxonomyManifest | FeatureSetManifest
+    version_dir: Path,
+    name: str,
+    manifest: Manifest | TaxonomyManifest | FeatureSetManifest | IngestPart | LabelRegistry,
 ) -> bytes:
     """Return the staged bytes of table ``name`` after checking them against the manifest."""
     entry = manifest.files[name]
@@ -465,17 +482,61 @@ def _published_dataset(client: Any, version_dir: Path, dataset: str, version: st
         raise
 
 
+def _published_ingest(client: Any, key: str) -> bytes:
+    """Return the published bytes of ``key``.
+
+    Raises:
+        PublishRefused: ``key`` is not published.
+    """
+    try:
+        return get_bytes(client, DATASET_BUCKET, key)
+    except ClientError as exc:
+        if is_not_found(exc):
+            raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} is not published") from exc
+        raise
+
+
+def _check_registry(client: Any, key: str, manifest: Manifest) -> None:
+    """Refuse unless the registry at ``key`` is published with the version's ``labels.parquet``."""
+    registry = LabelRegistry.model_validate_json(_published_ingest(client, key))
+    published, staged = registry.files.get(LABELS_TABLE), manifest.files.get(LABELS_TABLE)
+    if published is None or staged is None or published.sha256 != staged.sha256:
+        raise PublishRefused(
+            f"s3://{DATASET_BUCKET}/{key} lists another {LABELS_TABLE} than the version"
+        )
+
+
+def _check_ingests(client: Any, manifest: Manifest) -> None:
+    """Refuse unless every part the manifest resolves from, and its label registry, is published.
+
+    Each part's ``ingest.json`` must hold the bytes its ``IngestRef`` pins. The manifest records
+    no sha256 for the registry, so its ``labels.parquet`` must match the version's instead.
+    """
+    pool, labels_ingest = manifest.pool, manifest.labels_ingest
+    if pool is None or labels_ingest is None:
+        raise PublishRefused("a schema_version 2 manifest names no pool or label registry")
+    for ref in manifest.ingests:
+        key = pool_part_prefix(pool, ref.group, ref.ingest_id) + INGEST_NAME
+        if manifest_sha256(_published_ingest(client, key)) != ref.sha256:
+            raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} does not match its ref")
+    _check_registry(client, pool_labels_prefix(pool, labels_ingest) + INGEST_NAME, manifest)
+
+
 def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:
-    """Check the dataset unit's taxonomy, parents, carried images and destinations."""
+    """Check the dataset unit's taxonomy, parents or pool ingests, carried images and destinations."""
     manifest = unit.manifest
     prefix = dataset_prefix(manifest.dataset, manifest.version)
     if manifest.taxonomy is not None:
         require_published_taxonomy(client, DATASET_BUCKET, manifest.taxonomy)
-    parent_bodies = _check_parents(client, manifest)
     planned = {s.dst_key for s in unit.steps}
     carried = {k: v for k, v in unit.expected.items() if k not in planned}
+    if manifest.schema_version == 2:
+        _check_ingests(client, manifest)
+    else:
+        parent_bodies = _check_parents(client, manifest)
+        if carried:
+            _check_shared_store(manifest, parent_bodies)
     if carried:
-        _check_shared_store(manifest, parent_bodies)
         _check_present(client, manifest.image_store.bucket, carried, workers)
     destinations = {s.dst_key: s.expect for s in unit.steps}
     _check_destinations(
@@ -801,4 +862,159 @@ def promote_taxonomy(
         name,
         version,
         manifest_sha256(plan.manifest_bytes),
+    )
+
+
+@dataclass(frozen=True)
+class _PoolUnit:
+    """A staged part or label registry: its key prefix, ``ingest.json``, steps and checked tables."""
+
+    prefix: str
+    ingest_bytes: bytes
+    image_bucket: str
+    steps: tuple[_Copy | _Upload, ...]
+    tables: dict[str, bytes]
+    expected: dict[str, _Expected]
+
+
+def _read_ingest(ingest_dir: Path) -> bytes:
+    path = ingest_dir / INGEST_NAME
+    if not path.is_file():
+        raise PublishRefused(f"{ingest_dir} holds no {INGEST_NAME}: it was not fully staged")
+    return path.read_bytes()
+
+
+def _staged_part(stage_dir: Path, part_dir: Path, family: str) -> _PoolUnit:
+    """Read and check one staged part and its plans, with no S3 call."""
+    data = _read_ingest(part_dir)
+    part = IngestPart.model_validate_json(data)
+    group, ingest = part_dir.parent.name, part_dir.name
+    if (part.family, part.group, part.ingest_id) != (family, group, ingest):
+        raise PublishRefused(
+            f"{part_dir / INGEST_NAME} describes {part.family} {part.group} {part.ingest_id}"
+        )
+    tables = {name: _read_table(part_dir, name, part) for name in part.files}
+    if IMAGES_TABLE not in tables:
+        raise PublishRefused(f"{part_dir / INGEST_NAME} lists no {IMAGES_TABLE}")
+    expected = _image_expectations(tables[IMAGES_TABLE], part.image_store.prefix)
+    steps = _plan_steps(stage_dir, part_dir, expected, IMAGES_TABLE, IMAGE_STORAGE_CLASS)
+    prefix = pool_part_prefix(family, group, ingest)
+    return _PoolUnit(prefix, data, part.image_store.bucket, steps, tables, expected)
+
+
+def _staged_registry(registry_dir: Path, family: str) -> _PoolUnit:
+    """Read and check one staged label registry, with no S3 call."""
+    data = _read_ingest(registry_dir)
+    registry = LabelRegistry.model_validate_json(data)
+    if (registry.family, registry.ingest_id) != (family, registry_dir.name):
+        raise PublishRefused(
+            f"{registry_dir / INGEST_NAME} describes {registry.family} {registry.ingest_id}"
+        )
+    tables = {name: _read_table(registry_dir, name, registry) for name in registry.files}
+    prefix = pool_labels_prefix(family, registry.ingest_id)
+    return _PoolUnit(prefix, data, DATASET_BUCKET, (), tables, {})
+
+
+def _staged_pool_units(stage_dir: Path, family: str) -> list[_PoolUnit]:
+    """Read and check every part and registry staged under ``pool/<family>/``, with no S3 call.
+
+    Raises:
+        PublishRefused: Nothing is staged for ``family``, or a staged unit is inconsistent.
+    """
+    root = cache_path(stage_dir, DATASET_BUCKET, pool_prefix(family))
+    groups = sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+    ingest_dirs = [d for g in groups for d in sorted(g.iterdir()) if d.is_dir()]
+    if not ingest_dirs:
+        raise PublishRefused(f"{root} holds no staged part or label registry")
+    return [
+        _staged_registry(d, family)
+        if d.parent.name == LABELS_DIR
+        else _staged_part(stage_dir, d, family)
+        for d in ingest_dirs
+    ]
+
+
+def _check_pool_unit(client: Any, unit: _PoolUnit, workers: int) -> None:
+    """Check the unit's carried images and its destinations."""
+    planned = {s.dst_key for s in unit.steps}
+    carried = {k: v for k, v in unit.expected.items() if k not in planned}
+    if carried:
+        _check_present(client, unit.image_bucket, carried, workers)
+    destinations = {s.dst_key: s.expect for s in unit.steps}
+    tables = _table_expectations(unit.tables, unit.prefix)
+    _check_destinations(client, {**destinations, **tables}, workers)
+
+
+def _pool_preflight(
+    client: Any, stage_dir: Path, family: str, workers: int
+) -> tuple[list[_PoolUnit], int]:
+    """Check every staged unit before the first write; return the units to publish and the skipped count.
+
+    A unit published with its staged ``ingest.json`` bytes is skipped.
+
+    Raises:
+        PublishRefused: Nothing is staged, a unit is inconsistent or published with other bytes, a
+            planned key holds other content, or a carried image is absent or differs.
+        ChecksumMismatch: A staged table differs from its ``ingest.json``.
+    """
+    units = _staged_pool_units(stage_dir, family)
+    pending = [
+        unit
+        for unit in units
+        if not _published_status(
+            client, unit.prefix + INGEST_NAME, unit.ingest_bytes, unit.prefix + INGEST_NAME
+        )
+    ]
+    for unit in pending:
+        _check_pool_unit(client, unit, workers)
+    return pending, len(units) - len(pending)
+
+
+def _write_pool_unit(client: Any, unit: _PoolUnit, workers: int, tally: Counter[str]) -> None:
+    _write_images(client, unit.steps, workers, tally)
+    _write_tables(client, unit.tables, unit.prefix, tally)
+    _put_manifest(client, unit.prefix + INGEST_NAME, unit.ingest_bytes)
+    tally["ingests"] += 1
+
+
+def promote_pool(client: Any, *, stage_dir: Path, family: str, workers: int) -> None:
+    """Upload the parts and label registries staged under ``pool/<family>/``, write-once.
+
+    Each unit goes up as images, then tables, then ``ingest.json``. A unit already published with
+    its staged ``ingest.json`` bytes is skipped.
+
+    Raises:
+        PublishRefused: Nothing is staged, a unit is inconsistent or published with other bytes, a
+            planned key holds other content, or a carried image is absent or differs; nothing was
+            written.
+        ChecksumMismatch: A staged table differs from its ``ingest.json``; raised from preflight,
+            before any write.
+        ObjectConflict: An object landed with, or already holds, other content than planned.
+        SourceChanged: A copy source no longer has the planned ETag.
+    """
+    pending, skipped = _pool_preflight(client, stage_dir, family, workers)
+    tally: Counter[str] = Counter()
+    try:
+        for unit in pending:
+            _write_pool_unit(client, unit, workers, tally)
+    except BaseException:
+        logger.error(
+            "promote of pool %s failed: %d objects and %d tables written, %d of %d ingests "
+            "published; rerun to continue",
+            family,
+            tally["copied"] + tally["uploaded"] + tally["present"],
+            tally["tables"],
+            tally["ingests"],
+            len(pending),
+        )
+        raise
+    logger.info(
+        "promoted pool %s: %d ingests published, %d already published; %d copied, %d uploaded, "
+        "%d already present",
+        family,
+        len(pending),
+        skipped,
+        tally["copied"],
+        tally["uploaded"],
+        tally["present"],
     )

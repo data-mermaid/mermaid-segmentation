@@ -10,6 +10,7 @@ from segdata_spec.schema import (
     POINTS_SCHEMA,
     DatasetTables,
     conform,
+    count_labels,
     validate_dataset_tables,
     validate_taxonomy_tables,
 )
@@ -332,3 +333,21 @@ def test_dataset_tables_by_file_name_keys(with_points, expected):
     )
 
     assert list(dataset.by_file_name()) == expected
+
+
+def test_count_labels_counts_points_per_image_and_label_sorted_by_image_then_label() -> None:
+    rows = [("b", 0, 0, 5), ("a", 0, 0, 7), ("a", 1, 1, 5), ("a", 2, 2, 5)]
+    points = pa.table(
+        {
+            "image_id": [r[0] for r in rows],
+            "row": [r[1] for r in rows],
+            "col": [r[2] for r in rows],
+            "label_id": [r[3] for r in rows],
+            "annotator": ["default"] * len(rows),
+        }
+    )
+    assert count_labels(points).to_pylist() == [
+        {"image_id": "a", "label_id": 5, "n": 2},
+        {"image_id": "a", "label_id": 7, "n": 1},
+        {"image_id": "b", "label_id": 5, "n": 1},
+    ]

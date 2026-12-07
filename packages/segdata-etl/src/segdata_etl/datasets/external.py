@@ -68,6 +68,7 @@ from segdata_spec.schema import (
     LABELS_SCHEMA,
     POINTS_SCHEMA,
     DatasetTables,
+    count_labels,
 )
 
 logger = logging.getLogger(__name__)
@@ -589,7 +590,7 @@ def build_point_dataset(
         kind="points",
         points=points,
         labels=labels,
-        label_counts=versions.count_labels(points),
+        label_counts=count_labels(points),
         source=inputs.source,
         label_mapping=label_mapping_record(
             labels,
