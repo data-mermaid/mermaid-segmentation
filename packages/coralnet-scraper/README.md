@@ -71,7 +71,7 @@ Every run flag is safe to repeat: running the same command again after a failure
 
 There is no `--force` flag.
 
-The run logs in to CoralNet, discovers the public source ids from `https://coralnet.ucsd.edu/source/about/`, and downloads each source. A failed login ends the run with exit code 1. CoralNet overview pages are public, so `verify-existing` and `invalidate` do not log in.
+The run logs in to CoralNet, discovers the public source ids from `https://coralnet.ucsd.edu/source/about/`, and downloads each source. A failed login raises `RuntimeError`: the run exits with code 1 and a traceback. CoralNet overview pages are public, so `verify-existing` and `invalidate` do not log in.
 
 An exception inside one source, in the skip check or the download, is logged and recorded as `source_raised:<exception class>`. The run continues with the next source.
 
@@ -87,7 +87,6 @@ A failure is written as `code` or `code:detail`, in the run report (`sources[*].
 - verification of the source failed (`verification_failed`, with the [codes](#verification));
 - the overview page shows no "Total images" count (`overview_total_missing`; `verify-existing` reports it too). This failure counts toward the circuit breaker;
 - the [dataset pool](#pool-images) listing of the source raised a `ClientError` (`pool_listing_failed`; `verify-existing` reports it too). The source is not attempted further. This failure does not count toward the circuit breaker;
-- CoralNet login failed for the source (`login_failed`). This failure counts toward the circuit breaker;
 - the source overview page could not be fetched (`overview_fetch_failed:<exception class>: <message>`, for 5xx responses, timeouts and connection errors). This failure counts toward the circuit breaker;
 - an exception was raised for it (`source_raised:<exception class>`, as above). This failure counts toward the circuit breaker.
 
@@ -98,17 +97,17 @@ Exit code:
 | Code | When |
 |---|---|
 | 0 | Every source downloads or is skipped. A source with a marker, with zero Confirmed images, or with zero images counts as skipped. |
-| 1 | The CoralNet login fails, the source listing is empty, any source fails, the [circuit breaker](#retries-and-circuit-breaker) stops the run, the [run report](#run-report) cannot be written to S3, even when every source succeeded (after the transport figures and failure summary are logged, the run logs `Could not write run report s3://<bucket>/<key>`), the [discovery guard](#discovery-guard) stops the run (no run report is written), or the run stops on an uncaught error (invalid configuration, source discovery failure). |
+| 1 | The CoralNet login fails (traceback), the source listing is empty, any source fails, the [circuit breaker](#retries-and-circuit-breaker) stops the run, the [run report](#run-report) cannot be written to S3, even when every source succeeded (the write raises, with a traceback), the [discovery guard](#discovery-guard) stops the run (no run report is written), or the run stops on an uncaught error (invalid configuration, source discovery failure). |
 
 Exit code of the subcommands:
 
 | Command | Code | When |
 |---|---|---|
 | `verify-existing` | 0 | Every checked source verifies, or is skipped because it has a marker, zero Confirmed images or zero images. |
-| `verify-existing` | 1 | Any source fails verification, or verification raises for it. Each failure is logged as an error. Skipped sources do not set this code. |
+| `verify-existing` | 1 | Any source fails verification. Each failure is logged as an error. Skipped sources do not set this code. When verification raises for a source, the command exits 1 with a traceback and does not verify the remaining sources. |
 | `invalidate` | 0 | The selected sources are invalidated, or with `--dry-run`, listed. |
 | `invalidate` | 2 | `--all` without `--yes` or `--dry-run`. Nothing is deleted. |
-| `invalidate` | 1 | `--changed` could not read the live image count of some source. The sources that could be checked are still invalidated. |
+| `invalidate` | 1 | `--changed` could not read the live image count of some source. The command stops with a traceback at the first such source, before it deletes anything. |
 
 ### Response checks
 
@@ -133,7 +132,7 @@ The scraper accepts a response only when its content is valid. A status of 200 i
 
   The image unit repeats the resolve step, so an expired pre-signed URL is resolved again. Waits are 5 to 120 s with jitter. There is no cap on total retry time. A page-level walk failure resumes from the last walk checkpoint. A count mismatch redoes the walk. These retries sit on top of the transport retries above, so one image can make up to about 4 × 6 requests. The first bulk `export_prep` read timeout is sized from the estimated annotation rows: the overview's image count times its points per image (100 when the overview gives none), at 250 rows/s plus 120 s, within 300 to 7200 s. After an `export_prep` read timeout, the next attempt waits an extra 60 s, because CoralNet may still be building the export. Once one page export fails, the other pages make no further attempts.
 - **Image-stage stop.** After 20 images in a row fail, the scraper skips the remaining queued images and the source gets `images_outage`.
-- **Circuit breaker.** After 5 consecutive outage-type failures the breaker trips. Outage-type failures are a raised exception (`source_raised`), `login_failed`, `overview_fetch_failed`, `overview_forbidden`, `overview_total_missing`, `annotations_failed`, `image_list_failed` and `images_outage`. Other failed sources, for example `source_inaccessible`, `metadata_download_failed`, `labelset_failed`, `export_empty`, `verification_failed` or image failures, neither count toward the streak nor reset it. A source that is ok resets it. A source skipped because it is complete neither counts toward the streak nor resets it.
+- **Circuit breaker.** After 5 consecutive outage-type failures the breaker trips. Outage-type failures are a raised exception (`source_raised`), `overview_fetch_failed`, `overview_forbidden`, `overview_total_missing`, `annotations_failed`, `image_list_failed` and `images_outage`. Other failed sources, for example `source_inaccessible`, `metadata_download_failed`, `labelset_failed`, `export_empty`, `verification_failed` or image failures, neither count toward the streak nor reset it. A source that is ok resets it. A source skipped because it is complete neither counts toward the streak nor resets it.
 
   After a trip the run logs `Circuit breaker tripped: …` and waits `--breaker-cooldown` seconds (default 600) before the next source it does not skip as complete. That source is the probe:
 

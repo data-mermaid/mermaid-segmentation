@@ -49,7 +49,6 @@ class CoralNetSession:
         )
         self.session = self.sessions.coralnet()
         self.media = self.sessions.media()
-        self.logged_in = False
         self._login_lock = threading.Lock()
         self._thread_local = threading.local()
         self._export_thread_local = threading.local()
@@ -113,21 +112,15 @@ class CoralNetSession:
             session.cookies.clear()
             self._perform_login(session)
 
-    def login(self) -> bool:
+    def login(self) -> None:
         """Log the main session in to CoralNet.
 
-        Returns:
-            True on success; False when the login fails, after logging the error.
+        Raises:
+            RuntimeError: If the login page has no CSRF token or the login fails.
         """
-        try:
-            with self._login_lock:
-                self._perform_login(self.session)
-            self.logged_in = True
-            logger.info("CoralNet login successful for %s", self.username)
-            return True
-        except Exception:
-            logger.exception("CoralNet login failed for %s", self.username)
-            return False
+        with self._login_lock:
+            self._perform_login(self.session)
+        logger.info("CoralNet login successful for %s", self.username)
 
     def thread_session(self) -> requests.Session:
         """Return this thread's own session, with cookies copied from the main session.

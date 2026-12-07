@@ -95,15 +95,15 @@ def _mock_paginated_session(
     get: list | Callable,
     post: list | Callable,
 ) -> Iterator[MagicMock]:
-    """Patch ``dl.session.get``/``post`` and ``time.sleep`` for a paginated-export test.
+    """Patch ``dl.auth.session.get``/``post`` and ``time.sleep`` for a paginated-export test.
 
     Yields the ``post`` mock so tests can introspect ``call_args_list`` to assert the
     export_prep POST body. ``get`` and ``post`` accept either a list (consumed in order
     as ``side_effect``) or a callable (for URL-based dispatch in the parallel test).
     """
     with (
-        patch.object(dl.session, "get", side_effect=get),
-        patch.object(dl.session, "post", side_effect=post) as post_mock,
+        patch.object(dl.auth.session, "get", side_effect=get),
+        patch.object(dl.auth.session, "post", side_effect=post) as post_mock,
         patch("coralnet_scraper.exporter.time.sleep"),
     ):
         yield post_mock
@@ -112,7 +112,6 @@ def _mock_paginated_session(
 def test_download_annotations_dispatches_to_paginated_for_large_source(fake_s3):
     """Sources above _PAGINATED_EXPORT_THRESHOLD must use the paginated path."""
     dl = CoralNetDownloader("u", "p", s3=fake_s3)
-    dl.auth.logged_in = True
     refs = _refs({1: [1]})
 
     with patch.object(dl.exporter, "download_annotations_paginated") as mock_pag:
@@ -164,7 +163,6 @@ def _run_bulk_download(
     ``export_prep`` lists the export_prep POST outcomes in order (responses or exceptions).
     """
     dl = CoralNetDownloader("u", "p", s3=fake_s3)
-    dl.auth.logged_in = True
 
     def get(url: str, timeout: int | None = None, **_: object) -> requests.Response:
         if "/export/serve/" in url:
@@ -174,8 +172,8 @@ def _run_bulk_download(
     if export_prep is None:
         export_prep = [_mock_response(json_data={"session_data_timestamp": "t1"})]
     with (
-        patch.object(dl.session, "get", side_effect=get) as get_mock,
-        patch.object(dl.session, "post", side_effect=export_prep) as post_mock,
+        patch.object(dl.auth.session, "get", side_effect=get) as get_mock,
+        patch.object(dl.auth.session, "post", side_effect=export_prep) as post_mock,
         patch("coralnet_scraper.exporter.time.sleep") as sleep_mock,
     ):
         try:
@@ -416,8 +414,7 @@ def test_paginated_export_with_parallel_workers_keeps_page_order_when_pages_fini
 
 def test_paginated_export_runs_export_workers_page_round_trips_at_once(fake_s3):
     dl = CoralNetDownloader("u", "p", export_workers=2, s3=fake_s3)
-    dl.auth.logged_in = True
-    dl.auth._new_logged_in_session = lambda: dl.session  # type: ignore[method-assign]
+    dl.auth._new_logged_in_session = lambda: dl.auth.session  # type: ignore[method-assign]
     lock = threading.Lock()
     in_flight = [0]
     peak = [0]

@@ -60,7 +60,6 @@ def test_download_source_skips_a_source_without_confirmed_images_or_images(
     fake_s3, overview, no_confirmed, no_images
 ):
     dl = CoralNetDownloader("u", "p", s3=fake_s3)
-    dl.auth.logged_in = True
     with (
         patch.object(dl.auth, "source_overview_html", return_value=overview),
         patch.object(dl, "download_metadata") as mock_meta,
@@ -84,7 +83,6 @@ def _failing_step_downloader(
     An override is the exception its step raises.
     """
     dl = CoralNetDownloader("u", "p", max_workers=2, s3=fake_s3)
-    dl.auth.logged_in = True
     mocks = {
         name: MagicMock(return_value=None, side_effect=overrides.get(name))
         for name in ("download_metadata", "download_labelset", "download_annotations")
@@ -107,17 +105,6 @@ def _failing_step_downloader(
     dl.images._resolve_one_image_url = MagicMock(return_value="http://x/1")  # type: ignore[method-assign]
     dl.images.download_image_to_s3 = MagicMock(return_value=1)  # type: ignore[method-assign]
     return dl, mocks
-
-
-def test_download_source_returns_login_failed_when_login_fails(fake_s3):
-    dl, mocks = _failing_step_downloader(fake_s3)
-    dl.auth.logged_in = False
-    with patch.object(dl, "login", return_value=False):
-        res = dl.download_source(1, bucket_name="b", s3_prefix="p")
-
-    assert res.ok is False
-    assert res.errors == [Failure(FailureCode.LOGIN_FAILED)]
-    dl.auth.source_overview_html.assert_not_called()  # type: ignore[attr-defined]
 
 
 def test_download_source_fails_when_the_overview_has_no_image_count(fake_s3):
@@ -237,7 +224,9 @@ _LABEL_TABLE_HTML = """\
 def test_download_labelset_uploads_label_ids_names_and_short_codes(fake_s3):
     dl = _downloader_on(fake_s3)
 
-    with patch.object(dl.session, "get", return_value=_http_response(_LABEL_TABLE_HTML)) as get:
+    with patch.object(
+        dl.auth.session, "get", return_value=_http_response(_LABEL_TABLE_HTML)
+    ) as get:
         dl.download_labelset(9, "b", "p")
 
     assert get.call_args.args == ("https://coralnet.ucsd.edu/source/9/labelset/",)
@@ -252,7 +241,7 @@ def test_download_labelset_uploads_nothing_without_labels(fake_s3):
     dl = _downloader_on(fake_s3)
     html = '<table id="label-table"><tr><th>Name</th></tr></table>'
 
-    with patch.object(dl.session, "get", return_value=_http_response(html)):
+    with patch.object(dl.auth.session, "get", return_value=_http_response(html)):
         dl.download_labelset(9, "b", "p")
 
     assert fake_s3.objects == {}
@@ -272,7 +261,7 @@ def test_download_labelset_raises_and_uploads_nothing_when_the_page_fails(
     dl = _downloader_on(fake_s3)
 
     with (
-        patch.object(dl.session, "get", return_value=_http_response(html, status)),
+        patch.object(dl.auth.session, "get", return_value=_http_response(html, status)),
         pytest.raises(error),
     ):
         dl.download_labelset(9, "b", "p")

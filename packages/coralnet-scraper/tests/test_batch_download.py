@@ -285,7 +285,7 @@ def test_a_verification_failure_does_not_reset_the_outage_streak(fake_s3):
         1: "annotations_failed",
         2: "image_list_failed",
         3: "verification_failed",
-        4: "login_failed",
+        4: "overview_forbidden",
         5: "overview_fetch_failed",
         6: "annotations_failed",
         7: True,

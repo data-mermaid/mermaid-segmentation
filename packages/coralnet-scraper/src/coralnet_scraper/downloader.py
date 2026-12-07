@@ -116,28 +116,6 @@ class CoralNetDownloader:
         self.walker = SourceWalker(self.auth, self.s3)
         self.images = ImageFetcher(self.auth, self.s3, max_workers=self.max_workers)
 
-    @property
-    def session(self) -> requests.Session:
-        """The main logged-in CoralNet session."""
-        return self.auth.session
-
-    @property
-    def logged_in(self) -> bool:
-        """Whether the main session has logged in."""
-        return self.auth.logged_in
-
-    def login(self) -> bool:
-        """Log the main session in to CoralNet; see :meth:`CoralNetSession.login`."""
-        return self.auth.login()
-
-    def transport_stats(self) -> dict[str, Any]:
-        """Return the request accounting of every session of this client."""
-        return self.auth.sessions.stats()
-
-    def fetch_total_images(self, source_id: int) -> int | None:
-        """Return the image count on the source's overview page, or None when it lists none."""
-        return self.auth.fetch_total_images(source_id)
-
     _META_KEYS = ("x", "y", "nimages", "date", "traintime", "pk")
     _META_COLS = ("Classifier nbr", "Accuracy", "Trained on", "Date", "Traintime", "Global id")
 
@@ -187,7 +165,7 @@ class CoralNetDownloader:
             Exception: If the page fetch fails, the page has no label table, or the upload fails.
         """
         url = f"{self.auth.CORALNET_URL}/source/{source_id}/labelset/"
-        response = self.session.get(url, timeout=_PAGE_GET_TIMEOUT)
+        response = self.auth.session.get(url, timeout=_PAGE_GET_TIMEOUT)
         response.raise_for_status()
         labels = parse_labelset(response.text)
         if not labels:
@@ -374,7 +352,7 @@ class CoralNetDownloader:
 
         Returns:
             The outcome, with failures in ``errors`` and per-kind image counts in
-            ``image_failures``. A login failure or a failed overview (``overview_forbidden``,
+            ``image_failures``. A failed overview (``overview_forbidden``,
             ``source_inaccessible``, ``overview_fetch_failed``, ``overview_total_missing``) or
             a failed dataset-pool listing (``pool_listing_failed``) ends the download before any
             stage. A failed walk or annotations export ends the download, as does
@@ -384,8 +362,6 @@ class CoralNetDownloader:
         """
         sid = source_id
         logger.info("Downloading CoralNet source %s", sid)
-        if not self.logged_in and not self.login():
-            return DownloadResult(False, errors=[Failure(FailureCode.LOGIN_FAILED)])
         overview = self._read_overview(sid)
         if isinstance(overview, DownloadResult):
             return overview

@@ -7,7 +7,6 @@ import pytest
 from coralnet_scraper.models import Failure, FailureCode, ImageFailures
 
 _OUTAGE_CODES = {
-    "login_failed",
     "overview_forbidden",
     "overview_fetch_failed",
     "overview_total_missing",
@@ -26,7 +25,7 @@ def test_failure_code_is_an_outage_only_for_the_outage_codes(code):
 @pytest.mark.parametrize(
     ("failure", "text"),
     [
-        (Failure(FailureCode.LOGIN_FAILED), "login_failed"),
+        (Failure(FailureCode.EXPORT_EMPTY), "export_empty"),
         (Failure(FailureCode.WALK_COUNT_MISMATCH, "5!=6"), "walk_count_mismatch:5!=6"),
     ],
     ids=["code-alone", "code-and-detail"],

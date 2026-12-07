@@ -21,7 +21,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 import boto3
-import botocore.exceptions
 
 from coralnet_scraper import s3_io
 from coralnet_scraper.batch_download import (
@@ -274,23 +273,14 @@ def _stored_source_ids(s3: Any, bucket: str, prefix: str) -> list[int]:
 
 def _changed_source_ids(
     downloader: CoralNetDownloader, s3: Any, bucket: str, prefix: str
-) -> tuple[list[int], list[int]]:
-    """Return the marked sources whose live image count differs from their marker's.
-
-    Returns:
-        ``(changed, unchecked)``: the changed sources, and those whose count could not be read.
-    """
-    changed, unchecked = [], []
+) -> list[int]:
+    """Return the marked sources whose live image count differs from their marker's."""
+    changed = []
     for sid in _stored_source_ids(s3, bucket, prefix):
         marker = s3_io.read_json_s3(s3, bucket, s3_io.object_key_complete_marker(prefix, sid))
         if marker is None:
             continue
-        try:
-            live = downloader.fetch_total_images(sid)
-        except Exception:
-            logger.exception("Source %s: could not read the live image count", sid)
-            unchecked.append(sid)
-            continue
+        live = downloader.auth.fetch_total_images(sid)
         if live != marker[s3_io.MARKER_TOTAL_IMAGES_KEY]:
             logger.info(
                 "Source %s: %s images, %s when marked",
@@ -299,26 +289,22 @@ def _changed_source_ids(
                 marker[s3_io.MARKER_TOTAL_IMAGES_KEY],
             )
             changed.append(sid)
-    return changed, unchecked
+    return changed
 
 
 def _invalidate(
     args: argparse.Namespace, downloader: CoralNetDownloader, s3: Any, bucket: str, prefix: str
-) -> int:
+) -> None:
     """Delete the completion marker and ``_partial/`` of the sources ``args`` selects.
 
     With ``--dry-run`` it logs the keys it would delete, and deletes nothing.
-
-    Returns:
-        1 when ``--changed`` could not read some source's live count, else 0.
     """
-    unchecked: list[int] = []
     if args.invalidate_ids is not None:
         ids = args.invalidate_ids
     elif args.invalidate_all:
         ids = _stored_source_ids(s3, bucket, prefix)
     else:
-        ids, unchecked = _changed_source_ids(downloader, s3, bucket, prefix)
+        ids = _changed_source_ids(downloader, s3, bucket, prefix)
     for sid in ids:
         marker_key = s3_io.object_key_complete_marker(prefix, sid)
         partial = s3_io.partial_prefix(prefix, sid)
@@ -329,9 +315,6 @@ def _invalidate(
         s3_io.delete_prefix(s3, bucket, partial)
     verb = "Would invalidate" if args.invalidate_dry_run else "Invalidated"
     logger.info("%s %d sources: %s", verb, len(ids), ids)
-    if unchecked:
-        logger.error("Could not check %d sources: %s", len(unchecked), unchecked)
-    return 1 if unchecked else 0
 
 
 def _verify_existing(
@@ -348,12 +331,7 @@ def _verify_existing(
     for sid in ids:
         if s3_io.key_exists(s3, bucket, s3_io.object_key_complete_marker(prefix, sid)):
             continue
-        try:
-            result = downloader.verify_existing(sid, bucket, prefix)
-        except Exception as e:
-            logger.exception("Source %s: verification raised", sid)
-            failed[sid] = [Failure(FailureCode.SOURCE_RAISED, type(e).__name__)]
-            continue
+        result = downloader.verify_existing(sid, bucket, prefix)
         if result.skipped_no_confirmed or result.skipped_no_images:
             reason = "no confirmed images" if result.skipped_no_confirmed else "no images"
             logger.info("Source %s skipped: %s", sid, reason)
@@ -409,10 +387,11 @@ def main(argv: list[str] | None = None) -> int:
         downloader.requests_per_second,
     )
     if args.command == "invalidate":
-        return _invalidate(args, downloader, s3, bucket, prefix)
-    if args.command is None and not downloader.login():
-        return 1
-    discovered = discover_public_source_ids(downloader.session)
+        _invalidate(args, downloader, s3, bucket, prefix)
+        return 0
+    if args.command is None:
+        downloader.auth.login()
+    discovered = discover_public_source_ids(downloader.auth.session)
     logger.info("Discovered %d public CoralNet source ids", len(discovered))
     ids = args.source_ids if args.source_ids is not None else discovered
     if args.command == "verify-existing":
@@ -434,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
         delay_seconds=args.delay_seconds,
         breaker_cooldown_s=breaker_cooldown_s,
     )
-    transport = downloader.transport_stats()
+    transport = downloader.auth.sessions.stats()
     finished_at = datetime.now(UTC)
     report = {
         "settings": {
@@ -478,16 +457,9 @@ def main(argv: list[str] | None = None) -> int:
     summary += _summarize_failures(outcome.results)
     for line in summary:
         logger.error("%s", line)
-    try:
-        s3.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=json.dumps(report, indent=2),
-            ContentType="application/json",
-        )
-    except (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError):
-        logger.exception("Could not write run report s3://%s/%s", bucket, key)
-        return 1
+    s3.put_object(
+        Bucket=bucket, Key=key, Body=json.dumps(report, indent=2), ContentType="application/json"
+    )
     logger.info("Run report s3://%s/%s", bucket, key)
     return 1 if summary else 0
 
