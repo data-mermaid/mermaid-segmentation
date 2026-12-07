@@ -1,8 +1,8 @@
 # segdata-etl
 
-Publishes the datasets that segmentation training reads, as the versioned datasets and taxonomy that `segdata_spec` defines in `mermaid-ic-datasets`. It builds the CoralNet annotation and image tables from a scrape, loads four external raw releases, stages every dataset as pool parts and a label registry, stages versions from them, and builds the CoralNet split. Import package: `segdata_etl`; console script: `segdata`.
+Publishes the datasets that segmentation training reads, as the versioned datasets and taxonomy that `segdata_spec` defines in `mermaid-ic-datasets`.
 
-A new data source is an ETL module in `segdata_etl/datasets/` that publishes a version with its label mapping. `mermaidseg` does not change. See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
+See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 
 | Command | Does |
 |---|---|
@@ -22,45 +22,30 @@ A new data source is an ETL module in `segdata_etl/datasets/` that publishes a v
 
 ## Scope
 
-**Owns:** turning a CoralNet scrape into the annotations and images tables and the id2name JSON; checking each raw external release and writing it to its S3 prefix; staging the pool parts and label registries of `mermaid`, the four external datasets, `coralscapes_v2` and `ucsd_mosaics`, the dataset versions that committed selections resolve from the pool, and the MERMAID benthic taxonomy, and promoting them to `mermaid-ic-datasets`. The CoralNet code is in `segdata_etl/datasets/coralnet/` (the CLI stages are in `build.py`). The curation inputs, `image_blacklist.parquet` and `annotation_overrides.parquet`, are package data in `segdata_etl/datasets/coralnet/curate/data/`. The raw-release ingest modules are in `segdata_etl/ingest/`. The pool ingest modules are in `segdata_etl/datasets/`, with the shared external steps in `datasets/external.py`, the shared dense Hugging Face ingest of `coralscapes_v2` and `ucsd_mosaics` in `datasets/hf_dense.py`, and the curated label maps in `label_maps/curated/<name>.csv`. The staging that every pool ingest shares is in `pool/ingest.py`, and the pool index and keying of changed images in `pool/index.py`. `promote` is in `segdata_etl/promote.py`, and `features attach` in `segdata_etl/features.py`. The taxonomy snapshot is `segdata_etl/taxonomy.py`. The shared helpers are in `segdata_etl/common/`: `images.py`, `jpeg_header.py`, `release.py` (the `ingest` S3 writes, and the shared `INGEST_BUCKET`, `ingest_prefix(name)`, `MANIFEST_NAME` and `CLASSES_NAME`), `ingested.py` (the reader of an ingest prefix), `versions.py` (the image store and source fingerprint helpers that the ingests share), `labels.py`, `manifest.py` (the typed ingest manifest), and, for staging, `s3_objects.py` and `stage.py`:
-  - `s3_objects.py`: write-once S3 copy and put. Each write sends `IfNoneMatch="*"`; a key that already holds the same content counts as done, and other content raises `ObjectConflict`. Also `make_s3_client`, the client every `segdata` command uses: adaptive retries, and for a command with `--workers` a connection pool of the worker count plus 4.
-  - `stage.py`: the version naming, the default cache directory and the shared staging step. `stage_version` names the version, stages it with `segdata_spec.stage`, writes the copy and upload plans and prints the `version:` and `manifest_sha256:` lines.
 **Does not own:** downloading CoralNet. That is [`coralnet-scraper`](../coralnet-scraper/README.md). Nor the MERMAID parquet or the Hugging Face datasets, except as the sources of the `mermaid`, `coralscapes_v2` and `ucsd_mosaics` pool ingests.
-**Boundary:** The root `tests/test_package_boundaries.py` enforces these rules (run with the root suite): `segdata_etl` does not import `mermaidseg`; `mermaidseg` and `scripts` import neither `segdata_etl` nor `coralnet_scraper`; `coralnet_scraper` imports neither `mermaidseg` nor `segdata_etl`. Only `segdata_etl/datasets/coralnet/` may import `coralnet_scraper`, for its configuration and S3 key layout. The boundary test enforces this, so `common/`, `ingest/` and the dataset ingest modules stay free of it. The `segdata` CLI loads the CoralNet build code, and with it `coralnet_scraper` and `ibis`, only when a `build coralnet` stage or `pool ingest coralnet` runs. The argparse wiring is in `datasets/coralnet/commands.py`, which imports neither. A root `uv sync` does not install the package.
+A root `uv sync` does not install the package.
 
 ```bash
 uv run --package segdata-etl segdata <command> ...
 ```
 
-`<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. `<dataset>` is one of those, `mermaid`, `coralscapes_v2` or `ucsd_mosaics`. `build coralnet` takes a stage after it (see [Run](#run)). Staged pool parts, versions and taxonomies are published with `segdata promote`.
-
 ## CoralNet
-
-Builds the CoralNet annotations and images tables, and the label names, from a scrape on S3. [CoralNet dataset versions](#coralnet-dataset-versions) stages them for training.
 
 **End to end:** to recreate or update the CoralNet data, scrape through training, follow the [CoralNet data runbook](../../docs/runbooks/coralnet-data.md).
 
-### Inputs
-
-The build reads the per-source folders that the scraper writes under `s3://<bucket>/<prefix>/s<source_id>/`: `annotations.csv`, `image_list.csv`, `labelset.csv` and `images/<image_id>.jpg`. See the [scraper's S3 layout](../coralnet-scraper/README.md#s3-layout).
-
 ### Outputs
-
-Each run has a version tag. The default tag is the UTC date and the short git commit, `YYYYMMDD_<sha>`, or `YYYYMMDD_nogit` outside a git checkout. `--version-tag` sets it.
 
 Files are written locally to `outputs/coralnet-dataset/<version>/` (change the base with `--output-dir`):
 
-| File | Written by | Content |
-|---|---|---|
-| `coralnet_annotations_<version>.parquet` | `build-annotations` | Confirmed point annotations of the included sources: `source_id`, `image_id`, `row`, `col`, `coralnet_id`, `status`. |
-| `coralnet_id2name_<version>.json` | `build-annotations` | Label ID (as a string) to label name, merged from the included sources' `labelset.csv`. |
-| `coralnet_images_<version>.parquet` | `build-images` | One row per annotated image, from its JPEG header: `source_id`, `image_id`, `s3_key`, `width`, `height`, `longest_edge`, `file_size`, `needs_resize`, `header_status`, `error_message`. `needs_resize` is true when the longest edge is more than 2048 pixels. |
-
-With `--upload-to-s3`, each file is also uploaded to `s3://<bucket>/etl-outputs/coralnet/<version>/<file>`. An upload whose key already exists raises `RuntimeError` and stops the command, whether or not `--version-tag` is given. Pass `--overwrite` to replace existing keys.
+| File | Written by |
+|---|---|
+| `coralnet_annotations_<version>.parquet` | `build-annotations` |
+| `coralnet_id2name_<version>.json` | `build-annotations` |
+| `coralnet_images_<version>.parquet` | `build-images` |
 
 ### Run
 
-Run from the repository root. `uv run --package segdata-etl` installs the package and its dependencies on first use:
+Run from the repository root.
 
 ```bash
 uv run --package segdata-etl segdata build coralnet <stage>
@@ -80,54 +65,28 @@ Common flags, on every stage:
 |---|---|---|
 | `--version-tag` | `YYYYMMDD_<sha>` | Run version tag. It names the run only. |
 | `--overwrite` | off | Let an upload replace an existing key under `etl-outputs/coralnet/<version>/`. Without it, an upload to an existing key raises `RuntimeError`. A `pool ingest coralnet` that reads this run then reads different data. |
-| `--output-dir` | `outputs/coralnet-dataset` | Local base directory. Files go under `<output-dir>/<version>/`. |
 | `--upload-to-s3` | off | Upload each output file to `etl-outputs/coralnet/<version>/`. |
-| `--workers` | `MERMAID_CORALNET_ETL_WORKERS`, else 16 | Concurrent S3 workers. Must be at least 1. |
-| `-v`, `--verbose` | off | Debug logging. |
 
 Each invocation computes its own default version tag. If you run the stages one at a time, pass the same `--version-tag` to each so the outputs share one run directory.
 
 ### Check a build for completeness
 
-`build-annotations` excludes a source when it fails a check. Each excluded source has exactly one kind, the first check it failed:
-
-| Kind | Meaning |
-|---|---|
-| `not_complete` | The source has no `_complete.json` [completion marker](../coralnet-scraper/README.md#verification). The scraper writes it only after it verifies the source, so the build reads none of the source's CSVs. |
-| `annotations_missing` | `annotations.csv` is not on S3. |
-| `image_list_missing` | `image_list.csv` is not on S3. |
-| `labelset_missing` | `labelset.csv` is not on S3. |
-| `csv_read_failed` | A CSV exists but could not be read. |
-| `columns_missing` | A CSV lacks a required column. `annotations.csv` needs `Name`, `Row`, `Column`, `Label ID`; `image_list.csv` needs `Name`, `Image Page`; `labelset.csv` needs `Label ID`, `Name`. |
-| `annotations_empty` | `annotations.csv` has no rows. |
-| `image_list_incomplete` | An annotation row matches no `image_list.csv` row by `Name`. |
-| `label_unnamed` | A Label ID used by the source is not named by any included source's labelset. |
+The exclusion kinds and their checks are in `src/segdata_etl/datasets/coralnet/annotations.py`.
 
 A source folder without a marker is excluded as `not_complete`. To mark such sources, run `coralnet-scrape verify-existing`; see the scraper's [Run](../coralnet-scraper/README.md#run).
 
-Rows with a non-numeric `Row`, `Column` or `Label ID` are dropped with a warning; they do not exclude the source. A Label ID with two different names across the included sources raises `ValueError` and stops the build.
-
 #### Known exclusions
 
-Some sources are excluded on purpose, for example sources that are now private or deleted on CoralNet. `src/segdata_etl/datasets/coralnet/data/known_exclusions.csv` lists them, one row per source: `source_id`, `kind` and `reason`, sorted by `source_id`. `kind` is one of `private`, `deleted`, `no_confirmed`, `content_error` or `rejected`. The file is edited by hand and reviewed in git.
+`src/segdata_etl/datasets/coralnet/data/known_exclusions.csv` lists them, one row per source: `source_id`, `kind` and `reason`, sorted by `source_id`. `kind` is one of `private`, `deleted`, `no_confirmed`, `content_error` or `rejected`.
 
-`rejected` keeps a complete source out of the build until someone checks its data. `build-annotations` drops it without reading it and logs it as a listed exclusion of kind `rejected`. Put the issue that tracks the check in the reason. To let the source back in, delete its row. A selection that names the file as its `exclusions` leaves out the `rejected` and `content_error` sources; see [Build a version from a selection](#build-a-version-from-a-selection).
+`rejected` keeps a complete source out of the build until someone checks its data. Put the issue that tracks the check in the reason. To let the source back in, delete its row.
 
-At the end, `build-annotations` logs two summaries. Each gives the number of sources, then one line per kind with the sorted source ids, for example `labelset_missing: [3, 4]`:
+At the end, `build-annotations` logs two summaries.
 
 - At INFO level, the excluded sources that the file lists.
 - At ERROR level, the excluded sources that it does not list. Rows ready to paste follow, as `<source_id>,<kind>,<exclusion kind>`. Replace `<kind>` with the CoralNet reason, and the exclusion kind with a reason, before you add a row.
 
 A listed source that the build included is logged at WARNING as a stale entry. Remove its row.
-
-`build-images` logs the image count per `header_status`. `ok`, `sof_not_found_extended` and `pil_fallback` carry dimensions. `not_found`, `corrupt`, `s3_error` and `worker_exception` do not. `segdata pool ingest coralnet` keeps a `not_found`, `s3_error` or `worker_exception` image that the group's pool index holds, and drops it otherwise. It drops a `corrupt` image even when the pool holds it. See [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool).
-
-Two kinds of `not_found` image are expected and do not set exit code 1:
-
-- An image in the dataset pool. For each source with a `not_found` image, `build-images` lists the pool's `images/coralnet/s<source_id>/` in `mermaid-ic-datasets`, and logs the pooled ones as `not_found in the scrape bucket but pooled: <n>`.
-- An image that its source's marker lists in `skipped_image_ids`, logged as `not_found and skipped by the scraper: <n>`.
-
-`build-images` reads the marker of each source it builds. A marker that cannot be read (an S3 error other than not-found, malformed JSON, or JSON that is not an object) raises `RuntimeError`.
 
 Exit codes:
 
@@ -137,7 +96,7 @@ Exit codes:
 | `build-images` | Any image has no dimensions, except a `not_found` image that the pool holds or that its marker lists as skipped. |
 | `all` | Any step returns 1. Every step runs. |
 
-Every stage also ends with a non-zero code on an uncaught error, such as invalid configuration or an upload refused as above. The output files are written before the exit code is set, so a run with exit code 1 still leaves its outputs.
+The output files are written before the exit code is set, so a run with exit code 1 still leaves its outputs.
 
 #### Environment variables
 
@@ -146,12 +105,6 @@ Nothing loads `.env` for you: neither the package nor `uv run`. Copy the variabl
 ```bash
 set -a; source .env; set +a
 ```
-
-| Variable | Required | Default | Meaning |
-|---|---|---|---|
-| `MERMAID_CORALNET_BUCKET` | yes | none | Bucket that holds the scrape and the uploads. Shared with the scraper. |
-| `MERMAID_CORALNET_PREFIX` | no | `coralnet-public-images` | Key prefix of the scrape. Shared with the scraper. |
-| `MERMAID_CORALNET_ETL_WORKERS` | no | `16` | Concurrent S3 workers. Must be an integer of at least 1. `--workers` overrides it. |
 
 S3 access uses the default boto3 credential chain, for example `AWS_PROFILE`.
 
