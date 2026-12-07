@@ -13,7 +13,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
-from botocore.exceptions import ClientError
 from common.test_featurevector import featurevector_bytes
 from pool.test_seed import dense_images_table, label_counts_table, mask_bytes
 from pool.test_stage import REPO as POOL_REPO
@@ -50,6 +49,7 @@ from segdata_spec.schema import (
     DatasetTables,
     count_labels,
 )
+from segdata_spec.stage import stage_part as spec_stage_part
 from segdata_spec.stage import stage_registry as spec_stage_registry
 
 SRC_BUCKET = "coral-reef-training"
@@ -128,9 +128,60 @@ def _mermaid_tables(fake: FakeS3, rows: list[dict[str, Any]]) -> DatasetTables:
     )
 
 
+def _publish_mermaid_pool(fake: FakeS3, pool_stage: Path, tables: DatasetTables) -> dict[str, Any]:
+    """Publish ``tables`` into ``fake`` as one ``mermaid`` part and a registry; return the pool fields.
+
+    Only the ``ingest.json`` files go up, which is what promote checks a version's refs against.
+    """
+    assert tables.points is not None
+    repo = publishable_repo(Path(mermaid.__file__).resolve().parent)
+    created_at = datetime.now(UTC)
+    source = SourceInfo(type="mermaid-confirmed-annotations", uri="s3://src/a", revision="r1")
+    _, ref = spec_stage_part(
+        pool_stage,
+        bucket=DATASET_BUCKET,
+        family="mermaid",
+        group="mermaid",
+        kind="points",
+        part_tables={"images.parquet": tables.images, "points.parquet": tables.points},
+        image_store=mermaid.IMAGE_STORE,
+        source=source,
+        etl_package="segdata-etl",
+        etl_command="stage_mermaid",
+        created_at=created_at,
+        repo=repo,
+    )
+    registry, registry_sha = spec_stage_registry(
+        pool_stage,
+        bucket=DATASET_BUCKET,
+        family="mermaid",
+        labels=tables.labels,
+        source=source,
+        etl_package="segdata-etl",
+        etl_command="stage_mermaid",
+        created_at=created_at,
+        repo=repo,
+    )
+    for path in (pool_stage / DATASET_BUCKET).rglob("ingest.json"):
+        fake.put(
+            DATASET_BUCKET,
+            path.relative_to(pool_stage / DATASET_BUCKET).as_posix(),
+            path.read_bytes(),
+        )
+    return {
+        "pool": "mermaid",
+        "ingests": (ref,),
+        "labels_ingest": RegistryRef(ingest_id=registry.ingest_id, sha256=registry_sha),
+        "selection": Selection(
+            path="configs/datasets/mermaid.yaml", git_sha="a" * 40, sha256="b" * 64, policy="latest"
+        ),
+    }
+
+
 def _stage_mermaid_version(fake: FakeS3, stage: Path, tables: DatasetTables) -> StagedVersion:
-    """Stage ``tables`` as a MERMAID points version, with the copy plan of its images."""
+    """Stage ``tables`` as a MERMAID points version over a published part, with its images' copy plan."""
     labels = tables.labels
+    pool_fields = _publish_mermaid_pool(fake, stage.parent / "mermaid-pool-stage", tables)
     return stage_version(
         stage,
         repo=publishable_repo(Path(mermaid.__file__).resolve().parent),
@@ -153,6 +204,7 @@ def _stage_mermaid_version(fake: FakeS3, stage: Path, tables: DatasetTables) -> 
             src_key=mermaid._source_key,
             dst_prefix=mermaid.IMAGE_PREFIX,
         ),
+        **pool_fields,
     )
 
 
@@ -445,16 +497,6 @@ def test_a_version_staging_uploads_refuses_with_no_s3_call(repo, tmp_path):  # n
     assert fake.calls == []
 
 
-def test_plan_missing_a_line_without_a_parent_refuses_at_preflight(repo, tmp_path):  # noqa: F811
-    fake, stage, version = stage_mermaid(tmp_path)
-    rewrite_plan(stage, version, lambda lines: lines[1:])
-
-    with pytest.raises(PublishRefused, match="needs a published parent"):
-        run_promote(fake, stage, version)
-
-    assert writes(fake) == []
-
-
 @pytest.mark.parametrize(
     ("field", "edit_value"),
     [("size", lambda v: v + 1)],
@@ -477,14 +519,6 @@ def test_plan_line_disagreeing_with_images_parquet_refuses_at_preflight(
         run_promote(fake, stage, version)
 
     assert fake.calls == []
-
-
-def test_tables_only_version_without_a_parent_refuses_with_no_writes(repo, tmp_path):  # noqa: F811
-    fake, stage, version = stage_mermaid(tmp_path)
-    (version_dir(stage, "mermaid", version) / "copies.jsonl").unlink()
-    with pytest.raises(PublishRefused, match="parent"):
-        run_promote(fake, stage, version)
-    assert writes(fake) == []
 
 
 def test_rerun_after_a_crash_finds_the_images_present_and_writes_the_manifest(repo, tmp_path):  # noqa: F811
@@ -568,7 +602,7 @@ def test_planned_copy_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_
     with pytest.raises(PublishRefused, match=taken):
         run_promote(fake, stage, version)
 
-    assert {op for op, *_ in fake.calls} == {"head"}
+    assert {op for op, *_ in fake.calls} == {"get", "head"}
     assert all(c[3].get("ChecksumMode") == "ENABLED" for c in fake.ops("head")[1:])
 
 
@@ -600,7 +634,7 @@ def test_planned_copy_key_holding_same_length_other_bytes_refuses_with_only_head
     with pytest.raises(PublishRefused, match=line["dst_key"]):
         run_promote(fake, stage, version)
 
-    assert {op for op, *_ in fake.calls} == {"head"}
+    assert {op for op, *_ in fake.calls} == {"get", "head"}
 
 
 def test_table_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path):  # noqa: F811
@@ -613,7 +647,7 @@ def test_table_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path): 
     with pytest.raises(PublishRefused, match=taken):
         run_promote(fake, stage, version)
 
-    assert {op for op, *_ in fake.calls} == {"head"}
+    assert {op for op, *_ in fake.calls} == {"get", "head"}
     assert all(c[3].get("ChecksumMode") == "ENABLED" for c in fake.ops("head")[1:])
 
 
@@ -656,6 +690,10 @@ def test_zero_image_version_refuses_with_no_writes(tmp_path):
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix="images/empty/", owner="segdata"),
         etl_command="test",
         source=POOL_SOURCE,
+        pool="empty",
+        ingests=(IngestRef(group="g", ingest_id="20261101-0000000", sha256="0" * 64),),
+        labels_ingest=RegistryRef(ingest_id="20261101-0000000", sha256="0" * 64),
+        selection=Selection(path="empty.yaml", git_sha="0", sha256="0" * 64, policy="latest"),
     )
     fake.calls.clear()
 
@@ -665,93 +703,8 @@ def test_zero_image_version_refuses_with_no_writes(tmp_path):
     assert writes(fake) == []
 
 
-PARENT_VERSION = "20261101-1234567"
-PARENT_KEY = f"datasets/parent/{PARENT_VERSION}/manifest.json"
-PARENT_MANIFEST = b'{"dataset": "parent"}'
-
-
-def pin_parent(stage: Path, version: str, pinned: bytes = PARENT_MANIFEST) -> None:
-    """Add a parent pin on ``PARENT_MANIFEST`` to the staged mermaid manifest."""
-    path = version_dir(stage, "mermaid", version) / "manifest.json"
-    manifest = json.loads(path.read_bytes())
-    manifest["parents"] = [
-        {
-            "dataset": "parent",
-            "version": PARENT_VERSION,
-            "manifest_sha256": hashlib.sha256(pinned).hexdigest(),
-        }
-    ]
-    path.write_text(json.dumps(manifest))
-
-
-def test_unpublished_parent_refuses_with_no_writes(repo, tmp_path):  # noqa: F811
-    fake, stage, version = stage_mermaid(tmp_path)
-    pin_parent(stage, version)
-
-    with pytest.raises(PublishRefused, match="parent"):
-        run_promote(fake, stage, version)
-
-    assert writes(fake) == []
-
-
-def test_parent_manifest_with_other_bytes_than_the_pin_refuses_with_no_writes(
-    repo,  # noqa: F811
-    tmp_path,
-):
-    fake, stage, version = stage_mermaid(tmp_path)
-    pin_parent(stage, version)
-    fake.put(DATASET_BUCKET, PARENT_KEY, PARENT_MANIFEST + b" ")
-
-    with pytest.raises(PublishRefused, match="parent"):
-        run_promote(fake, stage, version)
-
-    assert writes(fake) == []
-
-
-def test_parent_manifest_read_denied_propagates_and_writes_nothing(repo, tmp_path):  # noqa: F811
-    fake, stage, version = stage_mermaid(tmp_path)
-    pin_parent(stage, version)
-    fake.put(DATASET_BUCKET, PARENT_KEY, PARENT_MANIFEST)
-    real_get = fake.get_object
-
-    def denied(*, Bucket, Key, **kwargs):
-        if Key == PARENT_KEY:
-            raise client_error("AccessDenied", 403, "GetObject")
-        return real_get(Bucket=Bucket, Key=Key, **kwargs)
-
-    fake.get_object = denied
-
-    with pytest.raises(ClientError):
-        run_promote(fake, stage, version)
-
-    assert writes(fake) == []
-
-
-def publish_parent(
-    fake: FakeS3, stage: Path, version: str, parent_store: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Publish a parent of the staged mermaid version, on its image store or ``parent_store``, and pin it.
-
-    Returns the version's image store.
-    """
-    parent = json.loads((version_dir(stage, "mermaid", version) / "manifest.json").read_bytes())
-    store = parent["image_store"]
-    parent.update(dataset="parent", version=PARENT_VERSION)
-    if parent_store is not None:
-        parent["image_store"] = parent_store
-    parent_bytes = json.dumps(parent).encode()
-    fake.put(DATASET_BUCKET, PARENT_KEY, parent_bytes)
-    pin_parent(stage, version, parent_bytes)
-    return store
-
-
-def stage_tables_only(
-    tmp_path: Path, parent_store: dict[str, Any] | None = None
-) -> tuple[FakeS3, Path, str, dict[str, Any]]:
-    """Stage a mermaid version without plan files, its images already in its image store.
-
-    Its one parent is published with the same image store, or with ``parent_store``.
-    """
+def stage_tables_only(tmp_path: Path) -> tuple[FakeS3, Path, str, dict[str, Any]]:
+    """Stage a mermaid version without plan files, its images already in its image store."""
     fake, stage, version = stage_mermaid(tmp_path)
     store = json.loads((version_dir(stage, "mermaid", version) / "manifest.json").read_bytes())[
         "image_store"
@@ -760,12 +713,11 @@ def stage_tables_only(
         data = fake.objects[(line["src_bucket"], line["src_key"])]
         fake.put(store["bucket"], line["dst_key"], data)
     (version_dir(stage, "mermaid", version) / "copies.jsonl").unlink()
-    publish_parent(fake, stage, version, parent_store)
     fake.calls.clear()
     return fake, stage, version, store
 
 
-def test_tables_only_version_on_its_parents_image_store_writes_tables_then_the_manifest(
+def test_tables_only_version_writes_tables_then_the_manifest(
     repo,  # noqa: F811
     tmp_path,
 ):
@@ -778,19 +730,6 @@ def test_tables_only_version_on_its_parents_image_store_writes_tables_then_the_m
     assert [op for op, *_ in log] == ["put"] * 5
     assert {k for _, _, k, _ in log[:-1]} == {prefix + t for t in _TABLES}
     assert log[-1][2] == prefix + "manifest.json"
-
-
-def test_tables_only_version_whose_parent_has_another_image_store_refuses_with_no_writes(
-    repo,  # noqa: F811
-    tmp_path,
-):
-    other = {"bucket": "elsewhere", "prefix": "", "owner": "external"}
-    fake, stage, version, _ = stage_tables_only(tmp_path, parent_store=other)
-
-    with pytest.raises(PublishRefused, match="image store"):
-        run_promote(fake, stage, version)
-
-    assert writes(fake) == []
 
 
 TAXONOMY_KEY = "taxonomy/mermaid-benthic/20261124-e6abfad/manifest.json"
@@ -826,9 +765,7 @@ def test_a_pinned_taxonomy_published_with_its_sha_lets_the_promote_proceed(repo,
     assert (DATASET_BUCKET, f"datasets/mermaid/{version}/manifest.json") in fake.objects
 
 
-def stage_carried(
-    tmp_path: Path, parent_store: dict[str, Any] | None = None
-) -> tuple[FakeS3, Path, str, str]:
+def stage_carried(tmp_path: Path) -> tuple[FakeS3, Path, str, str]:
     """Stage a mermaid version whose plan omits image i2, which is already in its image store.
 
     Returns the fake, the stage dir, the version and the carried key.
@@ -842,7 +779,6 @@ def stage_carried(
     rewrite_plan(
         stage, version, lambda lines: [x for x in lines if x["dst_key"] != line["dst_key"]]
     )
-    publish_parent(fake, stage, version, parent_store)
     fake.calls.clear()
     return fake, stage, version, line["dst_key"]
 
@@ -1257,15 +1193,26 @@ def test_v3_version_refuses_parts_on_another_image_store(tmp_path):
     assert writes(fake) == []
 
 
-def test_v2_version_is_refused_before_any_write(tmp_path):
+def _as_v1(manifest: dict[str, Any]) -> None:
+    manifest["schema_version"] = 1
+    for key in ("pool", "ingests", "labels_ingest", "selection"):
+        del manifest[key]
+
+
+def _as_v2(manifest: dict[str, Any]) -> None:
+    manifest["schema_version"] = 2
+    manifest["labels_ingest"] = manifest["labels_ingest"]["ingest_id"]
+
+
+@pytest.mark.parametrize(("schema_version", "rewrite"), [(1, _as_v1), (2, _as_v2)])
+def test_a_version_before_schema_3_is_refused_before_any_write(tmp_path, schema_version, rewrite):
     fake, stage, version, _ = stage_pooled_version(tmp_path)
     path = stage / DATASET_BUCKET / f"datasets/pooled/{version}/manifest.json"
     manifest = json.loads(path.read_bytes())
-    manifest["schema_version"] = 2
-    manifest["labels_ingest"] = manifest["labels_ingest"]["ingest_id"]
+    rewrite(manifest)
     path.write_text(json.dumps(manifest))
 
-    with pytest.raises(PublishRefused, match="schema_version 2"):
+    with pytest.raises(PublishRefused, match=f"schema_version {schema_version}"):
         run_promote(fake, stage, version, dataset="pooled")
 
     assert writes(fake) == []

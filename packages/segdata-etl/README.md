@@ -526,16 +526,16 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <data
 A staged version has one of three shapes:
 
 - A version with `copies.jsonl`, which names every key in `images.parquet` and plans server-side copies of its images from S3. A version that stages `uploads.jsonl` is refused with `PublishRefused`: only pool parts upload. `promote` writes every image and mask in the `INTELLIGENT_TIERING` storage class; tables and the manifest keep the bucket default.
-- A version whose `copies.jsonl` leaves some keys unnamed. An unnamed key is carried: its image is already published. `promote` accepts carried keys only when the version has a parent on the same image store.
+- A version whose `copies.jsonl` leaves some keys unnamed. An unnamed key is carried: its image is already published, and must be in the image store with the row's fingerprint.
 - A tables-only version, with no `copies.jsonl`. Every key is carried.
 
-A schema version 3 version resolves from the pool and has no parent; see [Build a version from a selection](#build-a-version-from-a-selection) for what `promote` checks.
+`promote` publishes only a schema version 3 version, which resolves from the pool; see [Build a version from a selection](#build-a-version-from-a-selection) for what `promote` checks.
 
 The version folder can also hold feature sets, one folder for each family under `features/`. Each one is a unit of its own; see [Feature sets in promote](#feature-sets-in-promote).
 
 `promote` writes in this order:
 
-1. Preflight, before any write. It checks the staged tables against `manifest.json`, and refuses a manifest whose `stats.n_images` is 0. It checks that `copies.jsonl`, when staged, names each image key in `images.parquet` at most once and no other key, with the same size and checksums. Every key that no plan names is carried. For a version with carried keys, it checks that a published parent has the same image store, then HEADs each carried key in the dataset bucket: each must exist with the row's ETag, size and CRC64NVME. It refuses a version whose `manifest.json` is already in the bucket with other bytes. When the manifest pins a taxonomy, it refuses the version unless that taxonomy's `manifest.json` is in the bucket with the pinned sha256. It then HEADs every planned destination key: each image and mask key, and each table key under `datasets/<dataset>/<version>/`. It refuses when a key already exists with a different ETag, size or CRC64NVME, and names up to five such keys. A key that exists with a matching fingerprint passes, so a rerun after a partial failure completes. The feature-set checks are under [Feature sets](#feature-sets-in-promote).
+1. Preflight, before any write. It checks the staged tables against `manifest.json`, and refuses a manifest whose `stats.n_images` is 0. It checks that `copies.jsonl`, when staged, names each image key in `images.parquet` at most once and no other key, with the same size and checksums. Every key that no plan names is carried. For a version with carried keys, it HEADs each carried key in the dataset bucket: each must exist with the row's ETag, size and CRC64NVME. It refuses a version whose `manifest.json` is already in the bucket with other bytes. When the manifest pins a taxonomy, it refuses the version unless that taxonomy's `manifest.json` is in the bucket with the pinned sha256. It then HEADs every planned destination key: each image and mask key, and each table key under `datasets/<dataset>/<version>/`. It refuses when a key already exists with a different ETag, size or CRC64NVME, and names up to five such keys. A key that exists with a matching fingerprint passes, so a rerun after a partial failure completes. The feature-set checks are under [Feature sets](#feature-sets-in-promote).
 2. The images: server-side copies for `copies.jsonl`. A tables-only version writes none, and a carried key is never written.
 3. The tables.
 4. `manifest.json`.
@@ -724,7 +724,7 @@ Every file the selection names must be tracked by git and clean.
 - **`pinned`** takes exactly the groups and ingest_ids in `pinned`. Each must be published, else `ManifestNotFound`.
 - **`exclusions`** leaves out the group `s<source_id>` of each source of kind `rejected` or `content_error`. A source of kind `private`, `deleted` or `no_confirmed` keeps its latest ingest. A `pinned` selection that names an excluded group raises `ValueError`.
 
-`promote --dataset` refuses a version 2 version and accepts a version 3 version once every part it names is published with the `ingest.json` bytes its ref pins and has the manifest's `kind` and `image_store`, its label registry is published with the `ingest.json` bytes that `labels_ingest.sha256` pins, and each image and mask key is in the image store with the row's ETag, size and CRC64NVME. It does not look for a parent.
+`promote --dataset` refuses a version 1 or 2 version and accepts a version 3 version once every part it names is published with the `ingest.json` bytes its ref pins and has the manifest's `kind` and `image_store`, its label registry is published with the `ingest.json` bytes that `labels_ingest.sha256` pins, and each image and mask key is in the image store with the row's ETag, size and CRC64NVME. It does not look for a parent.
 
 ### Compare a republished version
 

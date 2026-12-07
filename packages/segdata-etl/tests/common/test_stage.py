@@ -9,6 +9,7 @@ from typing import Any
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
+from v1_fixture import PLACEHOLDER_POOL
 
 from segdata_etl.common import stage
 from segdata_etl.common.stage import (
@@ -98,6 +99,7 @@ def _stage(
         image_store=STORE,
         etl_command="segdata build ds",
         source=SOURCE,
+        **PLACEHOLDER_POOL,
         **kwargs,
     )
 

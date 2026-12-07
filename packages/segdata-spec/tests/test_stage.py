@@ -10,9 +10,7 @@ from spec_helpers import EXTRACTOR, feature_index
 
 from segdata_spec import stage
 from segdata_spec.errors import (
-    ManifestNotFound,
     ObjectExists,
-    PinMismatch,
     PublishRefused,
     SchemaValidationError,
 )
@@ -21,7 +19,6 @@ from segdata_spec.layout import cache_path, pool_labels_prefix, pool_part_prefix
 from segdata_spec.manifest import (
     ImageStore,
     IngestRef,
-    ParentRef,
     Pin,
     RegistryRef,
     Selection,
@@ -38,8 +35,6 @@ from segdata_spec.pool import (
 )
 from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import (
-    compute_diff,
-    read_parent_tables,
     stage_dataset,
     stage_feature_set,
     stage_part,
@@ -132,9 +127,19 @@ def stage_dir(tmp_path: Path) -> Path:
     return tmp_path / "stage"
 
 
+POOL_FIELDS = {
+    "pool": "coralnet",
+    "ingests": (IngestRef(group="s1", ingest_id="20261206-abcdef0", sha256="b" * 64),),
+    "labels_ingest": RegistryRef(ingest_id="20261206-fedcba9", sha256="e" * 64),
+    "selection": Selection(
+        path="configs/datasets/coralnet-raw.yaml", git_sha="abc", sha256="d" * 64, policy="latest"
+    ),
+}
+
+
 def _stage(stage_dir: Path, repo: Publishable, **overrides):
     kwargs = {
-        "parent_dirs": (stage_dir,),
+        **POOL_FIELDS,
         "bucket": BUCKET,
         "dataset": "ds",
         "version": VERSION,
@@ -213,67 +218,6 @@ def test_existing_different_table_raises_and_manifest_is_not_written(stage_dir, 
     assert not (version_dir / "manifest.json").exists()
 
 
-def test_diff_counts_image_and_point_changes():
-    parent = {
-        "images.parquet": _images([("a", "e1", 1, "g"), ("b", "e2", 2, "g"), ("c", "e3", 3, "g")]),
-        "points.parquet": _points([("a", 1, 1, 5), ("b", 2, 2, 5)]),
-    }
-    child = {
-        "images.parquet": _images([("b", "e2", 2, "g"), ("c", "e9", 3, "g"), ("d", "e4", 4, "g")]),
-        "points.parquet": _points([("b", 2, 2, 5), ("b", 3, 3, 6), ("d", 1, 1, 5)]),
-    }
-
-    diff = compute_diff(parent, child)
-
-    assert diff.model_dump() == {
-        "images_added": 1,
-        "images_removed": 1,
-        "images_changed": 1,
-        "points_added": 2,
-        "points_removed": 1,
-    }
-
-
-def _parent_version(stage_dir, repo):
-    tables = _dataset_tables(
-        images=_images([("a", "e1", 10, "g1"), ("b", "e2", 20, "g1")]),
-        points=_points([("a", 1, 1, 5), ("b", 2, 2, 6)]),
-    )
-    _, sha = _stage(stage_dir, repo, dataset="parent", version="20261101-1234567", tables=tables)
-    return ParentRef(dataset="parent", version="20261101-1234567", manifest_sha256=sha)
-
-
-def test_parent_pin_mismatch_writes_nothing(stage_dir, repo):
-    parent = _parent_version(stage_dir, repo)
-    bad = parent.model_copy(update={"manifest_sha256": "0" * 64})
-    before = _files(stage_dir)
-
-    with pytest.raises(PinMismatch):
-        _stage(stage_dir, repo, parents=(bad,))
-
-    assert _files(stage_dir) == before
-
-
-def test_diff_is_taken_against_the_first_parent_only(stage_dir, repo):
-    first = _parent_version(stage_dir, repo)
-    ghost = ParentRef(dataset="ghost", version="20261001-7654321", manifest_sha256="1" * 64)
-    child = _dataset_tables(
-        images=_images([("b", "e2", 20, "g1"), ("c", "e3", 30, "g2")]),
-        points=_points([("b", 2, 2, 6)]),
-    )
-
-    manifest, _ = _stage(stage_dir, repo, parents=(first, ghost), tables=child)
-
-    assert manifest.parents == (first, ghost)
-    assert manifest.diff_from_parent.model_dump() == {
-        "images_added": 1,
-        "images_removed": 1,
-        "images_changed": 0,
-        "points_added": 0,
-        "points_removed": 1,
-    }
-
-
 def _taxonomy_kwargs(repo: Publishable, tables: TaxonomyTables) -> dict:
     return {
         "bucket": BUCKET,
@@ -342,42 +286,6 @@ def test_rerun_after_a_partial_stage_adopts_identical_tables(stage_dir, repo):
 
     assert sha == hashlib.sha256((version_dir / "manifest.json").read_bytes()).hexdigest()
     assert len(_files(stage_dir)) == 5
-
-
-def test_read_parent_tables_uses_the_first_dir_holding_the_manifest(tmp_path, repo):
-    first, second = tmp_path / "first", tmp_path / "second"
-    parent = _parent_version(second, repo)
-
-    tables = read_parent_tables([first, second], BUCKET, parent)
-
-    assert sorted(tables) == ["images.parquet", "points.parquet"]
-    parent_dir = _version_dir(second, "datasets/parent/20261101-1234567/")
-    assert tables["images.parquet"] == (parent_dir / "images.parquet").read_bytes()
-
-
-def test_read_parent_tables_prefers_the_earlier_dir(tmp_path, repo):
-    first, second = tmp_path / "first", tmp_path / "second"
-    parent = _parent_version(first, repo)
-    _parent_version(second, repo)
-    parent_dir = _version_dir(second, "datasets/parent/20261101-1234567/")
-    (parent_dir / "images.parquet").write_bytes(b"differs")
-
-    assert read_parent_tables([first, second], BUCKET, parent)["images.parquet"] != b"differs"
-
-
-def test_read_parent_tables_names_a_parent_found_in_no_dir(tmp_path):
-    ghost = ParentRef(dataset="ghost", version="20261001-7654321", manifest_sha256="1" * 64)
-
-    with pytest.raises(ManifestNotFound, match="datasets/ghost/20261001-7654321/manifest.json"):
-        read_parent_tables([tmp_path / "a", tmp_path / "b"], BUCKET, ghost)
-
-
-def test_read_parent_tables_refuses_a_manifest_that_misses_its_pin(tmp_path, repo):
-    parent = _parent_version(tmp_path, repo)
-    bad = parent.model_copy(update={"manifest_sha256": "0" * 64})
-
-    with pytest.raises(PinMismatch):
-        read_parent_tables([tmp_path], BUCKET, bad)
 
 
 def _stage_dataset_for_features(stage_dir: Path, repo: Publishable) -> Pin:
@@ -452,18 +360,8 @@ def test_atomic_write_never_overwrites_and_leaves_no_temp_file(tmp_path):
     assert sorted(tmp_path.iterdir()) == [path]
 
 
-POOL_FIELDS = {
-    "pool": "coralnet",
-    "ingests": (IngestRef(group="s1", ingest_id="20261206-abcdef0", sha256="b" * 64),),
-    "labels_ingest": RegistryRef(ingest_id="20261206-fedcba9", sha256="e" * 64),
-    "selection": Selection(
-        path="configs/datasets/coralnet-raw.yaml", git_sha="abc", sha256="d" * 64, policy="latest"
-    ),
-}
-
-
-def test_stage_dataset_with_pool_fields_writes_a_v3_manifest(stage_dir, repo):
-    manifest, _ = _stage(stage_dir, repo, **POOL_FIELDS)
+def test_stage_dataset_writes_a_v3_manifest_with_the_pool_fields(stage_dir, repo):
+    manifest, _ = _stage(stage_dir, repo)
 
     stored = json.loads((_version_dir(stage_dir) / "manifest.json").read_bytes())
     assert stored["schema_version"] == 3
@@ -476,15 +374,6 @@ def test_stage_dataset_with_pool_fields_writes_a_v3_manifest(stage_dir, repo):
     )
     assert "parents" not in stored
     assert manifest.selection == POOL_FIELDS["selection"]
-
-
-def test_stage_dataset_refuses_parents_alongside_pool_fields(stage_dir, repo):
-    parent = ParentRef(dataset="parent", version="20261101-1234567", manifest_sha256="1" * 64)
-
-    with pytest.raises(ValueError, match="parents"):
-        _stage(stage_dir, repo, parents=(parent,), **POOL_FIELDS)
-
-    assert _files(stage_dir) == []
 
 
 def _stage_part(stage_dir: Path, repo: Publishable, **overrides):

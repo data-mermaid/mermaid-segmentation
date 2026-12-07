@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
+from v1_fixture import stage_v1_version
 
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import (
@@ -37,7 +39,7 @@ SELECTION = Selection(
 
 
 def pool_fields(ingests: tuple[IngestRef, ...]) -> dict[str, object]:
-    """The ``stage_dataset`` keywords that make a version schema_version 2, resolved from ``ingests``."""
+    """The ``stage_dataset`` keywords that make a version schema_version 3, resolved from ``ingests``."""
     return {
         "pool": "test-pool",
         "ingests": ingests,
@@ -127,10 +129,14 @@ class FixtureCache:
         parents: tuple[ParentRef, ...] = (),
         ingests: tuple[IngestRef, ...] = (),
     ) -> Pin:
-        """Stage a version; a non-empty ``ingests`` makes it schema_version 2, otherwise 1."""
-        _, sha = stage_dataset(
+        """Stage a version; a non-empty ``ingests`` makes it schema_version 3, otherwise 1."""
+        stage = (
+            partial(stage_dataset, **pool_fields(ingests))
+            if ingests
+            else partial(stage_v1_version, parents=parents)
+        )
+        _, sha = stage(
             self.cache_dir,
-            parent_dirs=(self.cache_dir,),
             bucket=BUCKET,
             dataset=name,
             version=version,
@@ -153,8 +159,6 @@ class FixtureCache:
             etl_package="segdata-etl",
             etl_command="test",
             source=SOURCE,
-            parents=parents,
-            **(pool_fields(ingests) if ingests else {}),
             repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
         )
         return Pin(name=name, version=version, manifest_sha256=sha)

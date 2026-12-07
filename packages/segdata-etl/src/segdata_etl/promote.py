@@ -11,9 +11,8 @@ most once, and no other key; a version that stages ``uploads.jsonl`` is refused,
 parts upload. Every image and mask is written in the Intelligent-Tiering storage class; the tables
 and the manifest keep the bucket default.
 
-A key in ``images.parquet`` that no plan names is carried: the image is already published. A
-version with carried keys needs a published parent on the same image store, and each carried key
-must already exist there with the row's ETag, size and CRC64NVME. A version without
+A key in ``images.parquet`` that no plan names is carried: the image is already published, and
+must exist in the image store with the row's ETag, size and CRC64NVME. A version without
 ``copies.jsonl`` is tables-only: every key is carried.
 
 A version folder may also stage feature sets, one per ``features/<family>/`` with ``index.parquet``,
@@ -27,9 +26,9 @@ A unit whose manifest is already published with the staged bytes is done and ski
 writes only what remains; one published with other bytes is refused. The dataset manifest need not
 be staged when the version is published: the stage then holds only feature sets.
 
-A schema version 3 version resolves from the pool instead of a parent: each part it names must be
-published with the ``ingest.json`` bytes its ref pins, its label registry must be published with
-the version's ``labels.parquet``, and each carried key must be in its image store with the row's fingerprint.
+Only a schema version 3 version is published. It resolves from the pool: each part it names must
+be published with the ``ingest.json`` bytes its ref pins, and its label registry with the bytes
+its ``RegistryRef`` pins.
 
 ``promote_pool`` publishes the parts and label registries staged under ``pool/<family>/``. Each is a
 unit of its own: images (when its folder holds plans), then tables, then ``ingest.json`` last. A
@@ -62,7 +61,7 @@ from segdata_etl.common.s3_objects import (
     put_new,
 )
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import ManifestNotFound, PinMismatch, PublishRefused
+from segdata_spec.errors import PublishRefused
 from segdata_spec.features import check_claimed_extractor, claim_extractor
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
@@ -82,7 +81,6 @@ from segdata_spec.manifest import (
     FeatureSetManifest,
     ImageStore,
     Manifest,
-    Pin,
     RegistryRef,
     TaxonomyManifest,
     check_file_entry,
@@ -91,7 +89,7 @@ from segdata_spec.manifest import (
 from segdata_spec.pool import IngestPart, LabelRegistry
 from segdata_spec.s3 import crc64nvme_b64, exists, get_bytes, is_not_found, norm_etag
 from segdata_spec.schema import IMAGES_TABLE
-from segdata_spec.sync import check_published_manifest, require_published_taxonomy
+from segdata_spec.sync import require_published_taxonomy
 
 logger = logging.getLogger(__name__)
 
@@ -316,39 +314,6 @@ def _manifest_published(client: Any, prefix: str) -> bool:
     return exists(client, DATASET_BUCKET, prefix + MANIFEST_NAME)
 
 
-def _check_parents(client: Any, manifest: Manifest) -> list[bytes]:
-    """Refuse unless every parent's published ``manifest.json`` has the pinned bytes; return them."""
-    bodies: list[bytes] = []
-    for parent in manifest.parents:
-        pin = Pin(
-            name=parent.dataset, version=parent.version, manifest_sha256=parent.manifest_sha256
-        )
-        try:
-            bodies.append(check_published_manifest(client, DATASET_BUCKET, pin))
-        except ManifestNotFound as exc:
-            raise PublishRefused(
-                f"parent {parent.dataset} {parent.version} is not published in {DATASET_BUCKET}"
-            ) from exc
-        except PinMismatch as exc:
-            key = dataset_prefix(parent.dataset, parent.version) + MANIFEST_NAME
-            raise PublishRefused(
-                f"parent manifest s3://{DATASET_BUCKET}/{key} does not match its pin"
-            ) from exc
-    return bodies
-
-
-def _check_shared_store(manifest: Manifest, parent_bodies: Iterable[bytes]) -> None:
-    """Refuse a version with carried keys unless one parent publishes the same image store."""
-    if not manifest.parents:
-        raise PublishRefused(
-            f"a version with images no plan names, or without {COPIES_NAME}, "
-            "needs a published parent"
-        )
-    stores = [Manifest.model_validate_json(body).image_store for body in parent_bodies]
-    if manifest.image_store not in stores:
-        raise PublishRefused("no parent shares this version's image store")
-
-
 def _matches(head: Mapping[str, Any], expect: _Expected) -> bool:
     return bool(
         norm_etag(head["ETag"]) == norm_etag(expect.etag)
@@ -530,24 +495,19 @@ def _check_ingests(client: Any, manifest: Manifest) -> None:
 
 
 def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:
-    """Check the dataset unit's taxonomy, parents or pool ingests, carried images and destinations."""
+    """Check the dataset unit's taxonomy, pool ingests, carried images and destinations."""
     manifest = unit.manifest
     prefix = dataset_prefix(manifest.dataset, manifest.version)
+    if manifest.schema_version != 3:
+        raise PublishRefused(
+            f"{manifest.dataset} {manifest.version} is schema_version {manifest.schema_version}; "
+            "only a schema_version 3 version is published: build it with `segdata version build`"
+        )
     if manifest.taxonomy is not None:
         require_published_taxonomy(client, DATASET_BUCKET, manifest.taxonomy)
     planned = {s.dst_key for s in unit.steps}
     carried = {k: v for k, v in unit.expected.items() if k not in planned}
-    if manifest.schema_version == 2:
-        raise PublishRefused(
-            f"{manifest.dataset} {manifest.version} is schema_version 2, whose labels_ingest "
-            "pins no registry bytes; rebuild it with `segdata version build`"
-        )
-    if manifest.schema_version == 3:
-        _check_ingests(client, manifest)
-    else:
-        parent_bodies = _check_parents(client, manifest)
-        if carried:
-            _check_shared_store(manifest, parent_bodies)
+    _check_ingests(client, manifest)
     if carried:
         _check_present(client, manifest.image_store.bucket, carried, workers)
     destinations = {s.dst_key: s.expect for s in unit.steps}
@@ -769,8 +729,8 @@ def promote(client: Any, *, stage_dir: Path, dataset: str, version: str, workers
             folder has no ``manifest.json``, a feature set manifest lists files other than
             ``index.parquet``, every staged unit is already
             published, a unit is published with other bytes, a planned key holds other content, a
-            carried image or vector is absent or differs, or a version with carried images lacks a
-            parent on its image store; nothing was written.
+            carried image or vector is absent or differs, or the version is not schema version 3;
+            nothing was written.
         ChecksumMismatch: A staged table differs from its manifest; raised from preflight, before
             any write.
         ExtractorMismatch: Raised from preflight when a family's stored spec names another

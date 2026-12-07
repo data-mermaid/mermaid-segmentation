@@ -43,7 +43,6 @@ from segdata_spec.layout import (
     taxonomy_prefix,
 )
 from segdata_spec.manifest import (
-    DiffFromParent,
     EtlInfo,
     FeatureSetManifest,
     FeatureSetPin,
@@ -53,7 +52,6 @@ from segdata_spec.manifest import (
     IngestRef,
     LabelMapping,
     Manifest,
-    ParentRef,
     Pin,
     RegistryRef,
     Selection,
@@ -80,7 +78,6 @@ from segdata_spec.schema import (
     LABEL_COUNTS_TABLE,
     LABELS_SCHEMA,
     LABELS_TABLE,
-    POINTS_SCHEMA,
     POINTS_TABLE,
     TAXONOMY_TABLES,
     DatasetTables,
@@ -207,32 +204,6 @@ def _dataset_stats(tables: Mapping[str, pa.Table], dropped: Mapping[str, int]) -
     )
 
 
-def _anti_count(left: pa.Table, right: pa.Table, keys: list[str]) -> int:
-    return left.join(right.select(keys), keys=keys, join_type="left anti").num_rows
-
-
-def compute_diff(parent: Mapping[str, pa.Table], child: Mapping[str, pa.Table]) -> DiffFromParent:
-    """Count image and point changes from ``parent`` to ``child`` with pyarrow joins.
-
-    Tables are keyed by file name; ``points.parquet`` absent on a side counts as empty.
-    """
-    cols = ["image_id", "key", "etag", "size"]
-    p_img = parent[IMAGES_TABLE].select(cols)
-    c_img = child[IMAGES_TABLE].select(cols)
-    common = p_img.join(c_img.select(["image_id"]), keys="image_id", join_type="inner").num_rows
-    unchanged = p_img.join(c_img, keys=cols, join_type="inner").num_rows
-    point_keys = ["image_id", "row", "col", "label_id", "annotator"]
-    p_pts = parent.get(POINTS_TABLE, POINTS_SCHEMA.empty_table())
-    c_pts = child.get(POINTS_TABLE, POINTS_SCHEMA.empty_table())
-    return DiffFromParent(
-        images_added=_anti_count(c_img, p_img, ["image_id"]),
-        images_removed=_anti_count(p_img, c_img, ["image_id"]),
-        images_changed=common - unchanged,
-        points_added=_anti_count(c_pts, p_pts, point_keys),
-        points_removed=_anti_count(p_pts, c_pts, point_keys),
-    )
-
-
 def _find_manifest(dirs: Sequence[Path], bucket: str, prefix: str) -> tuple[Path, bytes]:
     for directory in dirs:
         path = cache_path(directory, bucket, prefix + MANIFEST_NAME)
@@ -279,42 +250,9 @@ def read_version_tables(
     return manifest, blobs
 
 
-def read_parent_tables(
-    parent_dirs: Sequence[Path], bucket: str, parent: ParentRef
-) -> dict[str, bytes]:
-    """Read the parent's images and points tables from the first of ``parent_dirs`` that holds them.
-
-    Returns the table bytes by file name; ``points.parquet`` is absent when the parent lacks it.
-
-    Raises:
-        ManifestNotFound: No directory holds the parent's manifest.
-        PinMismatch: The parent manifest's sha256 differs from ``parent.manifest_sha256``.
-        ChecksumMismatch: A table is missing or its size or sha256 differs from its manifest entry.
-    """
-    _, blobs = read_version_tables(
-        parent_dirs,
-        bucket,
-        parent.dataset,
-        parent.version,
-        parent.manifest_sha256,
-        (IMAGES_TABLE, POINTS_TABLE),
-    )
-    return blobs
-
-
-def _parent_tables(
-    parent_dirs: Sequence[Path], bucket: str, parent: ParentRef
-) -> dict[str, pa.Table]:
-    return {
-        name: pq.read_table(io.BytesIO(data))
-        for name, data in read_parent_tables(parent_dirs, bucket, parent).items()
-    }
-
-
 def stage_dataset(
     stage_dir: Path,
     *,
-    parent_dirs: Sequence[Path],
     bucket: str,
     dataset: str,
     version: str,
@@ -324,47 +262,35 @@ def stage_dataset(
     etl_package: str,
     etl_command: str,
     source: SourceInfo,
-    parents: Sequence[ParentRef] = (),
     label_mapping: LabelMapping | None = None,
     dropped: Mapping[str, int] | None = None,
     taxonomy: Pin | None = None,
-    pool: str | None = None,
-    ingests: Sequence[IngestRef] = (),
-    labels_ingest: RegistryRef | None = None,
-    selection: Selection | None = None,
+    pool: str,
+    ingests: Sequence[IngestRef],
+    labels_ingest: RegistryRef,
+    selection: Selection,
     repo: Publishable,
 ) -> tuple[Manifest, str]:
     """Stage a dataset version under ``<stage_dir>/<bucket>/datasets/<dataset>/<version>/``.
 
-    Returns the manifest and its sha256. The tables are written before the manifest. The first
-    parent is read from the first of ``parent_dirs`` that holds it. A rerun after a partial stage
-    adopts tables whose bytes are identical. Given any of ``pool``, ``ingests``, ``labels_ingest``
-    or ``selection``, the manifest is schema version 3 and needs all four.
+    Returns the manifest and its sha256. The manifest is schema version 3, resolved from the pool
+    by ``selection``. The tables are written before the manifest. A rerun after a partial stage
+    adopts tables whose bytes are identical.
 
     Raises:
-        ValueError: ``parents`` is given with a pool field.
-        pydantic.ValidationError: Some pool fields are given but not all four.
+        pydantic.ValidationError: ``ingests`` is empty.
         SchemaValidationError: A table fails its schema or the cross-table rules.
         PublishRefused: The version is already staged, or ``repo`` is dirty or unpushed.
-        ManifestNotFound: No directory in ``parent_dirs`` holds the first parent's manifest.
-        PinMismatch: The first parent's manifest differs from its ``ParentRef``.
-        ChecksumMismatch: A parent table differs from the parent manifest.
         ObjectExists: A staged table already exists with different bytes; the manifest is then
             not written.
     """
-    pooled = pool is not None or bool(ingests) or labels_ingest is not None or selection is not None
-    if pooled and parents:
-        raise ValueError("a version resolved from the pool (schema_version 3) cannot have parents")
     conformed = _conform_all(tables.by_file_name(), DATASET_TABLES)
     validate_dataset_tables(kind, conformed)
     blobs = {name: table_bytes(table) for name, table in conformed.items()}
     version_dir = cache_path(stage_dir, bucket, dataset_prefix(dataset, version))
     refuse_if_staged(version_dir)
-    diff = None
-    if parents:
-        diff = compute_diff(_parent_tables(parent_dirs, bucket, parents[0]), conformed)
     manifest = Manifest(
-        schema_version=3 if pooled else 1,
+        schema_version=3,
         dataset=dataset,
         version=version,
         kind=kind,
@@ -372,11 +298,9 @@ def stage_dataset(
         image_store=image_store,
         etl=_etl_info(etl_package, etl_command, repo),
         source=source,
-        parents=tuple(parents),
         label_mapping=label_mapping,
         files=_file_entries(conformed, blobs),
         stats=_dataset_stats(conformed, dropped or {}),
-        diff_from_parent=diff,
         taxonomy=taxonomy,
         pool=pool,
         ingests=tuple(ingests),
