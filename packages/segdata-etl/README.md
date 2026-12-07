@@ -156,7 +156,7 @@ uv run --package segdata-etl segdata pool ingest coralnet --stage-dir <stage> --
 
 The command reads `coralnet_annotations_<run>.parquet`, `coralnet_images_<run>.parquet` and `coralnet_id2name_<run>.json` from `etl-outputs/coralnet/<run>/` in `MERMAID_CORALNET_BUCKET`, which is required: the command raises `ValueError` when it is unset. It reads each source's `image_list.csv` and lists its `images/` folder under `MERMAID_CORALNET_PREFIX`. See [Environment variables](#environment-variables).
 
-A part is staged only when its tables or image store differ from the group's newest part, staged or published. A staged part logs `group s<id>: part <ingest_id> staged`. A source whose tables equal it logs `group s<id>: part <ingest_id> unchanged`. A source left with no image or no point stages no new part: the command logs its drop counts, goes on with the other sources, and exits 1.
+A part is staged only when its tables, drop counts, kind or image store differ from the group's newest part, staged or published. A staged part logs `group s<id>: part <ingest_id> staged`. A source whose tables equal it logs `group s<id>: part <ingest_id> unchanged`. A source left with no image or no point stages no new part: the command logs its drop counts, goes on with the other sources, and exits 1.
 
 Run a full corpus on an EC2 host in `us-east-1`.
 
@@ -259,16 +259,15 @@ uv run --package segdata-etl segdata split build \
 
 The pins are the published `coralnet`, `coralnet-raw` and `mermaid-benthic` versions. The command refuses a taxonomy that is not published, and a raw version that does not resolve from the same ingests as the curated one. `<cache>` is a local directory that the pinned tables are synced into. `--near-dup-labels` is a CSV of `image_a`, `image_b`, `source_a`, `source_b`, `label`; the last row per pair wins, and `dup` or `unsure` links the two sources. `--metadata` is a CSV of `source_id`, `admins` (separated by `;`), `latitude`, `longitude`. `--test-sources` and `--exclude-sources` list one source id per line, and `#` starts a comment. `--training-config`'s `training.class_subset` is the class space. None of these input files is committed, and no source for them is recorded.
 
-On success it writes `coralnet.csv`, `coralnet.meta.yaml`, `class_distribution.csv` and `summary.json` to `--out-dir`, and logs `wrote <out-dir>/coralnet.csv`. Run the leakage check on the new file before you copy it in.
+On success it writes `coralnet.csv`, `coralnet.meta.yaml`, `class_distribution.csv` and `summary.json` to `--out-dir`, and logs `wrote <out-dir>/coralnet.csv`. Run the leakage check on the new file before you copy it in. Copy only `coralnet.csv` into `configs/splits/`. The committed `coralnet.meta.yaml` records the manual overrides that `tests/configs/test_coralnet_split.py` checks, and it is edited by hand.
 
 ### Check a split for leakage
 
 The check reports:
 - images of val that also appear in train, and images of test that also appear in train or val, per group;
-- pairs of groups in different splits that share an image;
-- `split_group` values that span more than one split. Blank values are skipped.
+- pairs of groups in different splits that share an image.
 
-The command prints the report. With `--out-dir` it also writes `leakage_per_source.csv`, `leakage_pairs.csv` and `leakage_split_groups.csv`. It exits 1 when an image of val or test is also in an earlier split, two groups in different splits share an image, or a `split_group` spans splits, and 0 otherwise. Rows marked `excluded`, and groups the file does not list, are left out.
+The command prints the report. With `--out-dir` it also writes `leakage_per_source.csv`, `leakage_pairs.csv` and `leakage_split_groups.csv`. It exits 1 when an image of val or test is also in an earlier split or two groups in different splits share an image, and 0 otherwise. The split-file reader refuses a file whose `split_group` spans splits, counting `excluded` as a split, with `SplitFileInvalid` before any check runs. Rows marked `excluded` are left out of the checks. Groups the file does not list are left out.
 
 ```bash
 uv run --package segdata-etl segdata split leakage \
@@ -304,7 +303,7 @@ Each ingest exits 0 when every group's part is staged or reused, and 1 when a gr
 
 #### MERMAID ingest
 
-The ingest needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that is not published in `mermaid-ic-datasets` (`PublishRefused` (see [Errors](../segdata-spec/README.md#errors))), even when `--cache-dir` already holds it.
+The ingest needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that is not published in `mermaid-ic-datasets` (`PublishRefused`), even when `--cache-dir` already holds it.
 
 #### MERMAID feature set
 
@@ -384,7 +383,7 @@ uv run --package segdata-etl segdata pool seed --dataset <dataset> \
   --version <v> --manifest-sha256 <sha> --stage-dir <stage> --selection-out <selection.yaml>
 ```
 
-It refuses a dirty or unpushed git tree, a family that holds a staged or published part whose source is not a seed, since a seed would hide those parts, and a version of the same dataset dated before the one the family's newest registry was seeded from (`PublishRefused` (see [Errors](../segdata-spec/README.md#errors)), comparing the dates of the version names): seed oldest first.
+It refuses a dirty or unpushed git tree, a family that holds a staged or published part whose source is not a seed, since a seed would hide those parts, and a version of the same dataset dated before the one the family's newest registry was seeded from (`PublishRefused`, comparing the dates of the version names): seed oldest first.
 
 `--selection-out` writes the `pinned` selection that rebuilds the seeded version with `version build`. On success it logs `seeded <dataset> <v> into pool <family>: N parts`.
 

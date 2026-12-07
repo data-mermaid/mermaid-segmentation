@@ -27,12 +27,12 @@ The run records the pins in `model.json` under `lineage.data_version`. See [Data
 |---|---|---|---|
 | `coralnet` | points | [CoralNet](https://coralnet.ucsd.edu/), through `coralnet-scraper` | train (train and val groups of the split file), test |
 | `mermaid` | points | The MERMAID platform | train |
-| `coralscapes_v2` | masks | Hugging Face `josauder/coralscapesV2` | train (train and validation groups), test |
-| `ucsd_mosaics` | masks | Hugging Face `josauder/UCSD-mosaics-mirror` | train |
+| `coralscapes_v2` | `dense` | Hugging Face `josauder/coralscapesV2` | train (train and validation groups), test |
+| `ucsd_mosaics` | `dense` | Hugging Face `josauder/UCSD-mosaics-mirror` | train |
 | `catlin_seaview` | points | [data.qld.edu.au/public/Q1281](http://data.qld.edu.au/public/Q1281/) | train |
 | `moorea_labeled_corals` | points | EDI package [knb-lter-mcr.5006](https://portal.edirepository.org/nis/mapbrowse?scope=knb-lter-mcr&identifier=5006) | train |
 | `pacific_labeled_corals` | points | Dryad [doi:10.5061/dryad.m5pr3](https://datadryad.org/dataset/doi:10.5061/dryad.m5pr3) | validation |
-| `benthos_yuval` | masks | Dryad [doi:10.5061/dryad.8cz8w9gm3](https://datadryad.org/dataset/doi:10.5061/dryad.8cz8w9gm3) | validation |
+| `benthos_yuval` | `dense` | Dryad [doi:10.5061/dryad.8cz8w9gm3](https://datadryad.org/dataset/doi:10.5061/dryad.8cz8w9gm3) | validation |
 
 Every version is under `s3://mermaid-ic-datasets/datasets/<name>/<version>/`, the taxonomy under `s3://mermaid-ic-datasets/taxonomy/mermaid-benthic/<version>/`, and the image files under the `image_store` prefix of the manifest. The citation, licence and rebuild steps of each external dataset are in the [segdata-etl README](../../packages/segdata-etl/README.md#external-datasets).
 
@@ -89,10 +89,10 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
      --taxonomy-version <version> --taxonomy-manifest-sha256 <sha256>
    ```
 
-   The pin is a published `mermaid-benthic` taxonomy: the ingest refuses a label whose benthic attribute or growth form id the taxonomy lacks, and records the pin on the label registry. The ingest extends the family's label registry, so labels keep their ids, and reuses the row of an image whose source is unchanged. An image whose bytes changed gets a `~<crc8>` key. See [MERMAID](../../packages/segdata-etl/README.md#mermaid-ingest) for the flags and the keys.
+   The pin is a published `mermaid-benthic` taxonomy: the ingest refuses a label whose benthic attribute or growth form id the taxonomy lacks, and records the pin on the label registry. The ingest extends the family's label registry, so labels keep their ids, and reuses the row of an image whose source is unchanged. An image whose bytes changed gets a `~<crc8>` key. Run `segdata pool ingest mermaid --help` for the flags.
 
 2. Publish the part and the registry with `segdata promote --stage-dir <stage> --pool mermaid`. Get approval first: a published part cannot be changed. If promote stops, run it again: it skips what is already published. See [Promote pool parts](../../packages/segdata-etl/README.md#promote-pool-parts).
-3. Commit a selection YAML for the version, with `family: mermaid`, `kind: points` and `label_mode: identity`. The keys are in [Build a version from a selection](../../packages/segdata-etl/README.md#build-a-version-from-a-selection). Then stage the version from the published parts:
+3. Commit a selection YAML for the version, with `family: mermaid`, `kind: points` and `label_mode: identity`. The keys are the fields of `SelectionConfig` (`packages/segdata-etl/src/segdata_etl/pool/selection.py`). Then stage the version from the published parts:
 
    ```bash
    uv run --package segdata-etl segdata version build \
