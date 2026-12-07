@@ -332,7 +332,7 @@ def fake_s3() -> FakeS3:
 
 
 @pytest.fixture
-def paginated_downloader(fake_s3) -> CoralNetDownloader:
+def paginated_downloader(fake_s3, request) -> CoralNetDownloader:
     """A :class:`CoralNetDownloader` wired for offline paginated-export tests.
 
     - ``auth.logged_in = True`` (skip real login)
@@ -348,7 +348,7 @@ def paginated_downloader(fake_s3) -> CoralNetDownloader:
     server-side session race; that behaviour is exercised by
     ``testexport_session_creates_independent_logged_in_session_per_thread``.
     """
-    dl = CoralNetDownloader("u", "p", s3=fake_s3)
+    dl = CoralNetDownloader("u", "p", export_workers=getattr(request, "param", 1), s3=fake_s3)
     dl.auth.logged_in = True
     dl.auth._new_logged_in_session = lambda: dl.session  # type: ignore[method-assign]
     return dl
@@ -465,8 +465,10 @@ def _view_page(server: ScriptedServer, media_path: str) -> bytes:
     return f'<div id="original_image_container"><img src="{server.url}{media_path}"/>'.encode()
 
 
-def _site_downloader(server: ScriptedServer, fake_s3) -> CoralNetDownloader:
-    dl = CoralNetDownloader("u", "p", max_workers=2, s3=fake_s3)
+def _site_downloader(
+    server: ScriptedServer, fake_s3, export_workers: int = 1
+) -> CoralNetDownloader:
+    dl = CoralNetDownloader("u", "p", max_workers=2, export_workers=export_workers, s3=fake_s3)
     dl.auth.logged_in = True
     dl.auth.CORALNET_URL = server.url
     dl.auth.LOGIN_URL = f"{server.url}{_LOGIN_PATH}"

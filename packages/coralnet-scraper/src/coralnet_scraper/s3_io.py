@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import re
-from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -24,39 +23,6 @@ _POOLED_IMAGE_NAME = re.compile(r"(\d+)(?:~[^/.]*)?\.[^/.]+")
 MARKER_TOTAL_IMAGES_KEY = "total_images"
 MARKER_SKIPPED_IDS_KEY = "skipped_image_ids"
 MARKER_SKIP_REASON_KEY = "skip_reason"
-
-
-@dataclass
-class CompleteMarker:
-    """The content of a source's ``_complete.json``."""
-
-    source_id: int
-    scraper_version: str
-    completed_at: str
-    total_images: int
-    stats: dict[str, int]
-    warnings: list[str]
-    skipped_image_ids: list[int] = field(default_factory=list)
-    skip_reason: str = ""
-
-    def to_json(self) -> dict[str, Any]:
-        """Return the marker document.
-
-        ``stats`` holds the counts other than ``total_images``. ``skipped_image_ids`` (sorted)
-        and ``skip_reason`` appear only when an image was skipped.
-        """
-        document: dict[str, Any] = {
-            "source_id": self.source_id,
-            "scraper_version": self.scraper_version,
-            "completed_at": self.completed_at,
-            MARKER_TOTAL_IMAGES_KEY: self.total_images,
-            **self.stats,
-            "warnings": self.warnings,
-        }
-        if self.skipped_image_ids:
-            document[MARKER_SKIPPED_IDS_KEY] = sorted(self.skipped_image_ids)
-            document[MARKER_SKIP_REASON_KEY] = self.skip_reason
-        return document
 
 
 def base_prefix_folder(base_prefix: str) -> str:
@@ -149,19 +115,6 @@ def key_exists(client: Any, bucket: str, key: str) -> bool:
     return any(o["Key"] == key for o in resp.get("Contents", []))
 
 
-def object_size(client: Any, bucket: str, key: str) -> int | None:
-    """Return the size in bytes of the object at ``key``, or None when it does not exist.
-
-    Other ClientErrors propagate.
-    """
-    try:
-        return int(client.head_object(Bucket=bucket, Key=key)["ContentLength"])
-    except ClientError as e:
-        if e.response["Error"]["Code"] in _MISSING_KEY_CODES:
-            return None
-        raise
-
-
 def read_json_s3(client: Any, bucket: str, key: str) -> Any:
     """Return the parsed JSON document at ``key``, or None when the key is missing.
 
@@ -217,8 +170,7 @@ def delete_keys(client: Any, bucket: str, keys: list[str]) -> None:
             Bucket=bucket,
             Delete={"Objects": [{"Key": k} for k in batch], "Quiet": True},
         )
-        errors = response.get("Errors") or []
-        if errors:
+        if errors := response.get("Errors"):
             first = errors[0]
             raise RuntimeError(
                 f"Could not delete {len(errors)} key(s) from s3://{bucket}; "
@@ -229,17 +181,6 @@ def delete_keys(client: Any, bucket: str, keys: list[str]) -> None:
 def delete_prefix(client: Any, bucket: str, prefix: str) -> None:
     """Delete every object whose key starts with ``prefix``, across all listing pages."""
     delete_keys(client, bucket, list(object_sizes(client, bucket, prefix)))
-
-
-def upload_csv_body(
-    client: Any,
-    *,
-    bucket: str,
-    key: str,
-    csv_text: str,
-) -> None:
-    """Upload ``csv_text`` to ``key`` in ``bucket`` with a ``text/csv`` content type."""
-    client.put_object(Bucket=bucket, Key=key, Body=csv_text, ContentType="text/csv")
 
 
 def read_csv_s3(client: Any, bucket: str, key: str, **read_csv_kwargs: Any) -> pd.DataFrame | None:

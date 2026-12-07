@@ -255,18 +255,19 @@ class CoralNetDownloader:
     ) -> None:
         """Write the source's ``_complete.json``, then delete its ``_partial/``."""
         stats = dict(verification.stats)
-        marker = s3_io.CompleteMarker(
-            source_id=source_id,
-            scraper_version=_SCRAPER_VERSION,
-            completed_at=datetime.now(UTC).isoformat(),
-            total_images=stats.pop(s3_io.MARKER_TOTAL_IMAGES_KEY),
-            stats=stats,
-            warnings=verification.warnings,
-            skipped_image_ids=list(verification.skipped),
-            skip_reason=self.skip_reason if verification.skipped else "",
-        )
+        marker: dict[str, Any] = {
+            "source_id": source_id,
+            "scraper_version": _SCRAPER_VERSION,
+            "completed_at": datetime.now(UTC).isoformat(),
+            s3_io.MARKER_TOTAL_IMAGES_KEY: stats.pop(s3_io.MARKER_TOTAL_IMAGES_KEY),
+            **stats,
+            "warnings": verification.warnings,
+        }
+        if verification.skipped:
+            marker[s3_io.MARKER_SKIPPED_IDS_KEY] = sorted(verification.skipped)
+            marker[s3_io.MARKER_SKIP_REASON_KEY] = self.skip_reason
         key = s3_io.object_key_complete_marker(s3_prefix, source_id)
-        s3_io.write_json_s3(self.s3, bucket_name, key, marker.to_json())
+        s3_io.write_json_s3(self.s3, bucket_name, key, marker)
         s3_io.delete_prefix(self.s3, bucket_name, s3_io.partial_prefix(s3_prefix, source_id))
         logger.info("Source %s complete: s3://%s/%s", source_id, bucket_name, key)
 
