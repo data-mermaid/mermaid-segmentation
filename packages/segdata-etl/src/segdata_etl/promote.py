@@ -508,15 +508,24 @@ def _check_registry(client: Any, key: str, ref: RegistryRef) -> None:
 def _check_ingests(client: Any, manifest: Manifest) -> None:
     """Refuse unless every part the manifest resolves from, and its label registry, is published.
 
-    Each part's and the registry's ``ingest.json`` must hold the bytes its ref pins.
+    Each part's and the registry's ``ingest.json`` must hold the bytes its ref pins, and each
+    part must have the manifest's kind and image store.
     """
     pool, registry = manifest.pool, manifest.labels_ingest
-    if pool is None or registry is None:
-        raise PublishRefused("a schema_version 2 manifest names no pool or label registry")
+    # `Manifest` requires both on schema_version 2.
+    assert pool is not None and registry is not None
     for ref in manifest.ingests:
         key = pool_part_prefix(pool, ref.group, ref.ingest_id) + INGEST_NAME
-        if manifest_sha256(_published_ingest(client, key)) != ref.sha256:
+        data = _published_ingest(client, key)
+        if manifest_sha256(data) != ref.sha256:
             raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} does not match its ref")
+        part = IngestPart.model_validate_json(data)
+        if (part.kind, part.image_store) != (manifest.kind, manifest.image_store):
+            raise PublishRefused(
+                f"s3://{DATASET_BUCKET}/{key} is a {part.kind} part on "
+                f"{part.image_store.model_dump_json()}; the manifest is {manifest.kind} on "
+                f"{manifest.image_store.model_dump_json()}"
+            )
     _check_registry(client, pool_labels_prefix(pool, registry.ingest_id) + INGEST_NAME, registry)
 
 

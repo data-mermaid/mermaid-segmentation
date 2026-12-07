@@ -1,7 +1,8 @@
 """Stage dataset and taxonomy versions and pool parts as local files, the manifest last.
 
-A version's tables are written before ``manifest.json``, and a pool part's or label registry's
-tables before ``ingest.json``.
+A version's tables are written before ``manifest.json``. A new pool part or label registry is
+written in a temporary folder under ``<stage_dir>/.staging/`` and moved into place whole, so a
+crash never leaves a part or registry folder without its ``ingest.json``.
 
 ``segdata promote`` is the only code that uploads a staged version to S3.
 """
@@ -161,6 +162,26 @@ def _write_version(
     for name, data in blobs.items():
         _write_new(version_dir / name, data)
     _write_new(version_dir / manifest_name, manifest_bytes)
+
+
+def _write_ingest(
+    stage_dir: Path, ingest_dir: Path, blobs: Mapping[str, bytes], ingest_bytes: bytes
+) -> None:
+    """Write a pool part's or registry's tables and ``ingest.json`` into ``ingest_dir`` at once.
+
+    A new ``ingest_dir`` is filled in a temporary folder under ``<stage_dir>/.staging/`` and
+    renamed into place. An existing one is written file by file like a version, adopting files
+    with identical bytes.
+    """
+    if ingest_dir.exists():
+        _write_version(ingest_dir, blobs, ingest_bytes, INGEST_NAME)
+        return
+    scratch = stage_dir / ".staging"
+    scratch.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(dir=scratch, prefix=f"{ingest_dir.name}."))
+    _write_version(tmp, blobs, ingest_bytes, INGEST_NAME)
+    ingest_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp.rename(ingest_dir)
 
 
 def _etl_info(package: str, command: str, repo: Publishable) -> EtlInfo:
@@ -553,8 +574,9 @@ def stage_part(
 
     ``part_tables`` holds ``images.parquet`` and, for a points part, ``points.parquet``, for a
     dense part, ``stats/label_counts.parquet``. The
-    ingest_id is the ``created_at`` date and the content sha7. The tables are written before
-    ``ingest.json``, and a staged table with identical bytes is adopted.
+    ingest_id is the ``created_at`` date and the content sha7. A new part folder appears whole,
+    tables and ``ingest.json`` together; in a part folder already staged, a table with identical
+    bytes is adopted.
 
     Returns:
         The part's ``ingest.json`` model and the ref that pins it.
@@ -589,7 +611,7 @@ def stage_part(
     )
     part_dir = cache_path(stage_dir, bucket, pool_part_prefix(family, group, part.ingest_id))
     ingest_bytes = dump_manifest(part)
-    _write_version(part_dir, blobs, ingest_bytes, INGEST_NAME)
+    _write_ingest(stage_dir, part_dir, blobs, ingest_bytes)
     ref = IngestRef(group=group, ingest_id=part.ingest_id, sha256=manifest_sha256(ingest_bytes))
     return part, ref
 
@@ -617,8 +639,8 @@ def stage_registry(
     ingest_id is the ``created_at`` date and the sha7 of the content: ``labels.parquet``, the
     label mapping, the seed, the taxonomy pin, ``parts`` and ``dropped``. ``parts`` maps each group
     to the ingest_id staged with the registry and ``dropped`` counts drops that belong to no part.
-    ``labels.parquet`` is written before ``ingest.json``, and a staged ``labels.parquet`` with
-    identical bytes is adopted.
+    A new registry folder appears whole, ``labels.parquet`` and ``ingest.json`` together; in a
+    registry folder already staged, a ``labels.parquet`` with identical bytes is adopted.
 
     Returns:
         The registry's ``ingest.json`` model and the sha256 of its bytes.
@@ -653,5 +675,5 @@ def stage_registry(
     )
     registry_dir = cache_path(stage_dir, bucket, pool_labels_prefix(family, registry.ingest_id))
     ingest_bytes = dump_manifest(registry)
-    _write_version(registry_dir, blobs, ingest_bytes, INGEST_NAME)
+    _write_ingest(stage_dir, registry_dir, blobs, ingest_bytes)
     return registry, manifest_sha256(ingest_bytes)

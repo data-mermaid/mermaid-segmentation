@@ -529,8 +529,14 @@ def test_stage_part_writes_the_tables_then_ingest_json(stage_dir, repo, write_lo
     part, ref = _stage_part(stage_dir, repo, dropped={"missing_image": 2})
 
     part_dir = _part_dir(stage_dir, ref)
-    assert write_log[-1] == part_dir / "ingest.json"
+    assert write_log[-1].name == "ingest.json"
     assert sorted(p.name for p in write_log[:-1]) == ["images.parquet", "points.parquet"]
+    assert all(p.is_relative_to(stage_dir / ".staging") for p in write_log)
+    assert sorted(p.name for p in part_dir.iterdir()) == [
+        "images.parquet",
+        "ingest.json",
+        "points.parquet",
+    ]
     ingest = (part_dir / "ingest.json").read_bytes()
     assert ref == IngestRef(
         group="s1", ingest_id=part.ingest_id, sha256=hashlib.sha256(ingest).hexdigest()
@@ -656,6 +662,28 @@ def test_stage_part_refuses_a_part_that_disagrees_with_itself(stage_dir, repo, o
     assert _files(stage_dir) == []
 
 
+@pytest.mark.parametrize("which", ["part", "registry"])
+def test_a_stage_that_fails_before_ingest_json_leaves_no_ingest_folder(
+    which, stage_dir, repo, monkeypatch
+):
+    real = stage._atomic_write
+
+    def fail_on_ingest(path: Path, data: bytes) -> None:
+        if path.name == "ingest.json":
+            raise OSError("disk full")
+        real(path, data)
+
+    monkeypatch.setattr(stage, "_atomic_write", fail_on_ingest)
+
+    with pytest.raises(OSError, match="disk full"):
+        if which == "part":
+            _stage_part(stage_dir, repo)
+        else:
+            _stage_registry(stage_dir, repo)
+
+    assert not cache_path(stage_dir, BUCKET, "pool/").exists()
+
+
 def test_stage_part_adopts_an_identical_staged_table(tmp_path, repo):
     second, target = _partial_part_stage(tmp_path, repo, None)
 
@@ -697,7 +725,8 @@ def test_stage_registry_writes_labels_then_ingest_json_and_reads_back(stage_dir,
     registry, sha = _stage_registry(stage_dir, repo, seed=seed)
 
     registry_dir = cache_path(stage_dir, BUCKET, pool_labels_prefix("coralnet", registry.ingest_id))
-    assert write_log == [registry_dir / "labels.parquet", registry_dir / "ingest.json"]
+    assert [p.name for p in write_log] == ["labels.parquet", "ingest.json"]
+    assert all(p.is_relative_to(stage_dir / ".staging") for p in write_log)
     assert sha == hashlib.sha256((registry_dir / "ingest.json").read_bytes()).hexdigest()
     read, blobs = read_registry((stage_dir,), BUCKET, "coralnet", registry.ingest_id, sha)
     assert read == registry

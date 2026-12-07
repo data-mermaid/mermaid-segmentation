@@ -1,8 +1,8 @@
 """Stage pool parts and label registries once per content, and find the latest published ingests.
 
-A part whose tables match its group's newest part, staged or published, reuses that part; any
-other part is staged, even when an older part holds the same tables, so the group's
-latest part is always its current content. A registry is staged the same way against the
+A part whose tables, kind and image store match its group's newest part, staged or published,
+reuses that part; any other part is staged, even when an older part holds the same tables, so
+the group's latest part is always its current content. A registry is staged the same way against the
 family's newest registry: its labels, label mapping, seed, taxonomy, parts and dropped counts
 decide whether it is reused.
 """
@@ -128,7 +128,8 @@ def _refuse_taken_id(client: Any, stage_dir: Path, bucket: str, prefix: str, ing
 class PartPlan:
     """What staging a group's part does: reuse the newest part, or write a new one.
 
-    ``reused`` holds the newest part's ref when it has the same content, else None.
+    ``reused`` holds the newest part's ref when it has the same tables, kind and image store,
+    else None.
     ``ingest_id`` is the id the part has either way; ``created_at`` is the new part's time.
     """
 
@@ -144,14 +145,17 @@ def plan_group_part(
     bucket: str,
     family: str,
     group: str,
+    kind: Literal["points", "dense"],
     part_tables: Mapping[str, pa.Table],
+    image_store: ImageStore,
     created_at: datetime | None = None,
 ) -> PartPlan:
     """Decide, without writing, whether a group's part is reused and what its ingest_id is.
 
     The newest part is the one with the latest ``created_at`` among the staged and the published
-    parts. Only it is compared: an older part with the same content does not stop a new part, so
-    the group's newest part is always ``part_tables``. A new part is created at ``created_at``,
+    parts. Only it is compared, on its tables, ``kind`` and ``image_store``: an older part with the
+    same content does not stop a new part, so the group's newest part is always ``part_tables``
+    under ``image_store``. A new part is created at ``created_at``,
     which defaults to now.
 
     Raises:
@@ -163,7 +167,11 @@ def plan_group_part(
     content = content_sha256(_file_entries(part_tables, DATASET_TABLES))
     prefix = pool_group_prefix(family, group)
     newest = _newest_ingest(client, stage_dir, bucket, prefix, IngestPart)
-    if newest is not None and newest[0].content_sha256 == content:
+    if newest is not None and (
+        newest[0].content_sha256,
+        newest[0].kind,
+        newest[0].image_store,
+    ) == (content, kind, image_store):
         reused = IngestRef(group=group, ingest_id=newest[0].ingest_id, sha256=newest[1])
         return PartPlan(ingest_id=reused.ingest_id, created_at=newest[0].created_at, reused=reused)
     created = datetime.now(UTC) if created_at is None else created_at
@@ -189,7 +197,7 @@ def stage_group_part(
     created_at: datetime | None = None,
     repo: Publishable,
 ) -> tuple[IngestRef, bool]:
-    """Stage one group's part, or return the group's newest part when it has the same content.
+    """Stage one group's part, or return the group's newest part when it has the same content and store.
 
     See :func:`plan_group_part` for the reuse rule; a new part is created at ``created_at``,
     which defaults to now.
@@ -210,7 +218,9 @@ def stage_group_part(
         bucket=bucket,
         family=family,
         group=group,
+        kind=kind,
         part_tables=part_tables,
+        image_store=image_store,
         created_at=created_at,
     )
     if plan.reused is not None:
@@ -342,7 +352,9 @@ def plan_parts(
     stage_dir: Path,
     bucket: str,
     family: str,
+    kind: Literal["points", "dense"],
     tables: Iterable[tuple[str, Mapping[str, pa.Table]]],
+    image_store: ImageStore,
 ) -> dict[str, PartPlan]:
     """Plan the part of each ``(group, part tables)`` pair, new parts all created at one time."""
     created_at = datetime.now(UTC)
@@ -353,7 +365,9 @@ def plan_parts(
             bucket=bucket,
             family=family,
             group=group,
+            kind=kind,
             part_tables=part_tables,
+            image_store=image_store,
             created_at=created_at,
         )
         for group, part_tables in tables

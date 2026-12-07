@@ -176,7 +176,9 @@ def _at(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
     monkeypatch.setattr("segdata_etl.pool.stage.datetime", _Now)
 
 
-def _stage_group(client: FakeS3, stage: Path, image_ids: list[str]) -> tuple[IngestRef, bool]:
+def _stage_group(
+    client: FakeS3, stage: Path, image_ids: list[str], image_store: ImageStore = STORE
+) -> tuple[IngestRef, bool]:
     return stage_group_part(
         client,
         stage,
@@ -185,7 +187,7 @@ def _stage_group(client: FakeS3, stage: Path, image_ids: list[str]) -> tuple[Ing
         group="s1",
         kind="points",
         part_tables=part_tables("s1", image_ids),
-        image_store=STORE,
+        image_store=image_store,
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
@@ -212,6 +214,27 @@ def test_a_part_equal_to_an_older_staged_part_under_a_newer_published_part_is_st
 
     assert created
     assert ref.ingest_id not in (old.ingest_id, newer.ingest_id)
+
+
+def test_a_part_with_the_newest_parts_tables_on_another_image_store_is_staged_anew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stage = tmp_path / "stage"
+    moved = ImageStore(bucket=DATASET_BUCKET, prefix="images/coralnet-moved/", owner="segdata")
+    _at(monkeypatch, datetime(2026, 12, 1, tzinfo=UTC))
+    old, _ = _stage_group(FakeS3(), stage, ["a"])
+    _at(monkeypatch, datetime(2026, 12, 2, tzinfo=UTC))
+
+    ref, created = _stage_group(FakeS3(), stage, ["a"], moved)
+
+    assert created
+    assert ref.ingest_id != old.ingest_id
+    assert (
+        IngestPart.model_validate_json(
+            staged_ingest(stage, "s1", ref.ingest_id).read_bytes()
+        ).image_store
+        == moved
+    )
 
 
 def test_a_same_day_revert_onto_a_held_ingest_id_is_refused(

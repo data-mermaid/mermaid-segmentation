@@ -229,7 +229,15 @@ def _stage_seed(
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
     source, command = _seed_source(pin), _command_line(args)
-    planned = plan_parts(client, args.stage_dir, DATASET_BUCKET, family, sorted(parts.items()))
+    planned = plan_parts(
+        client,
+        args.stage_dir,
+        DATASET_BUCKET,
+        family,
+        manifest.kind,
+        sorted(parts.items()),
+        manifest.image_store,
+    )
     labels_ingest, _ = stage_registry(
         client,
         args.stage_dir,

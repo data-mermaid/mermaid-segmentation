@@ -1157,12 +1157,14 @@ def test_pool_promote_refuses_an_ingest_json_that_disagrees_with_its_folder(
 
 
 def stage_pooled_version(
-    tmp_path: Path, label_mapping: LabelMapping | None = None
+    tmp_path: Path,
+    label_mapping: LabelMapping | None = None,
+    store_prefix: str = POOL_STORE_PREFIX,
 ) -> tuple[FakeS3, Path, str, dict[str, IngestRef]]:
     """Stage a v2 version of groups ``s1`` and ``s2``; publish its parts, registry and images.
 
     A ``label_mapping`` makes it a mapped version: its labels then carry a MERMAID attribute
-    the registry's lack.
+    the registry's lack. ``store_prefix`` is the version's image store prefix.
 
     Returns the fake, the version's stage dir, the version and the part refs by group.
     """
@@ -1196,7 +1198,7 @@ def stage_pooled_version(
         tables=DatasetTables(
             images=images, points=points, labels=labels, label_counts=count_labels(points)
         ),
-        image_store=ImageStore(bucket=DATASET_BUCKET, prefix=POOL_STORE_PREFIX, owner="segdata"),
+        image_store=ImageStore(bucket=DATASET_BUCKET, prefix=store_prefix, owner="segdata"),
         etl_command="segdata version build",
         source=POOL_SOURCE,
         label_mapping=label_mapping,
@@ -1241,6 +1243,15 @@ def test_v2_version_refuses_an_ingest_not_published_with_its_sha(tmp_path, fault
         fake.put(DATASET_BUCKET, registry, json.dumps(published).encode())
 
     with pytest.raises(PublishRefused, match=f"pool/{POOL}/"):
+        run_promote(fake, stage, version, dataset="pooled")
+
+    assert writes(fake) == []
+
+
+def test_v2_version_refuses_parts_on_another_image_store(tmp_path):
+    fake, stage, version, _ = stage_pooled_version(tmp_path, store_prefix="images/moved/")
+
+    with pytest.raises(PublishRefused, match="images/coralnet/.*images/moved/"):
         run_promote(fake, stage, version, dataset="pooled")
 
     assert writes(fake) == []
