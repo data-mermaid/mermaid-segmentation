@@ -1,15 +1,19 @@
 """The staging every pool ingest shares: split tables by image group, then stage labels and parts.
 
 The label registry is checked to extend the family's newest one and staged before any part, so a
-run that stops partway never leaves parts without their labels. Each group's part is staged, or
-the group's newest part with the same content is reused; a part still in the stage dir gets the
-copy and upload plans of its own image and mask keys written, so a rerun restores a lost plan.
+run that stops partway never leaves parts without their labels. The groups are staged one at a
+time as they come, so an ingest can stage each group as soon as it is built. Each group's part is
+staged, or the group's newest part with the same content is reused; a part still in the stage dir
+gets the copy and upload plans of its own image and mask keys written, so a rerun restores a lost
+plan.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import logging
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,8 +22,9 @@ import pyarrow.compute as pc
 
 from segdata_etl.common.copy_plan import StagedFile, write_copies, write_plan_uploads
 from segdata_etl.common.stage import ETL_PACKAGE
+from segdata_etl.pool.families import family_rules
 from segdata_etl.pool.index import previous_labels
-from segdata_etl.pool.stage import stage_group_part, stage_registry
+from segdata_etl.pool.stage import PartPlan, plan_group_part, stage_group_part, stage_registry
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import SchemaValidationError
 from segdata_spec.git import Publishable
@@ -34,13 +39,36 @@ from segdata_spec.schema import (
     POINTS_TABLE,
 )
 
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class GroupTables:
+    """One group's part tables, its dropped counts and the plans its keys may need.
+
+    Attributes:
+        group: The image group.
+        tables: The part's tables, keyed by file name; empty images when every image was dropped.
+        dropped: The group's dropped counts by reason.
+        copies: Copy plan entries; a staged part keeps those whose destination is one of its keys.
+        uploads: Staged files; a staged part plans those whose key is one of its keys.
+        source: The part's source, when it differs from the ingest's.
+    """
+
+    group: str
+    tables: Mapping[str, pa.Table]
+    dropped: Mapping[str, int]
+    copies: Sequence[Mapping[str, Any]] = ()
+    uploads: Sequence[StagedFile] = ()
+    source: SourceInfo | None = None
+
 
 @dataclass(frozen=True)
 class StagedIngest:
     """What ``stage_ingest`` staged.
 
     Attributes:
-        refs: The ref of each group's staged or reused part, in group order.
+        refs: The ref of each group's staged or reused part, in the order the groups came.
         emptied: Each group whose images were all dropped, with its dropped counts by reason.
     """
 
@@ -77,33 +105,42 @@ def _partition_by_image_group(table: pa.Table, images: pa.Table, what: str) -> d
     return _partition(table, images.column("group").take(position))
 
 
-def _refuse_case_collisions(groups: Sequence[str]) -> None:
-    """Refuse groups that differ only by case; their folders collide on a case-insensitive disk.
+def _refuse_case_collisions(groups: Iterable[str]) -> None:
+    """Refuse a repeated group, and groups that differ only by case (colliding folders on disk).
 
     Raises:
-        ValueError: Two or more groups are equal ignoring case; every such group is named.
+        ValueError: A group repeats or two groups are equal ignoring case; every such group is named.
     """
     by_folded: dict[str, list[str]] = {}
     for group in groups:
         by_folded.setdefault(group.casefold(), []).append(group)
     colliding = sorted(g for same in by_folded.values() if len(same) > 1 for g in same)
     if colliding:
-        raise ValueError(f"groups {colliding} differ only by case")
+        raise ValueError(f"groups {colliding} repeat or differ only by case")
 
 
 def split_by_group(
-    images: pa.Table, points: pa.Table | None = None, label_counts: pa.Table | None = None
-) -> dict[str, dict[str, pa.Table]]:
-    """Split images, and points and label counts when given, into one table set per image group.
+    images: pa.Table,
+    points: pa.Table | None = None,
+    label_counts: pa.Table | None = None,
+    *,
+    dropped_by_group: Mapping[str, Mapping[str, int]],
+    copies: Sequence[Mapping[str, Any]] = (),
+    uploads: Sequence[StagedFile] = (),
+) -> list[GroupTables]:
+    """Split whole ingest tables into one ``GroupTables`` per group, in group order.
 
-    Each group's set holds the tables given, keyed by file name; a group with no row of a given
-    table gets it empty. Row order within each group is kept.
+    Each group's tables are the tables given, keyed by file name; a group with no row of a given
+    table gets it empty, and a group of ``dropped_by_group`` with no image gets every table empty.
+    Row order within each group is kept. Every group carries all of ``copies`` and ``uploads``;
+    ``stage_ingest`` plans only a part's own keys.
 
     Raises:
         SchemaValidationError: A point or label count names an image_id that is not in ``images``.
         ValueError: Two groups differ only by case.
     """
-    _refuse_case_collisions(images.column("group").unique().to_pylist())
+    image_groups = images.column("group").unique().to_pylist()
+    _refuse_case_collisions({*image_groups, *dropped_by_group})
     owned = {
         name: (table, _partition_by_image_group(table, images, what))
         for name, table, what in (
@@ -112,16 +149,30 @@ def split_by_group(
         )
         if table is not None
     }
-    return {
-        group: {
-            IMAGES_TABLE: part,
-            **{
-                name: by_group.get(group, table.slice(0, 0))
-                for name, (table, by_group) in owned.items()
+    by_group = _partition(images, images.column("group"))
+    return [
+        GroupTables(
+            group=group,
+            tables={
+                IMAGES_TABLE: by_group.get(group, images.slice(0, 0)),
+                **{
+                    name: split.get(group, table.slice(0, 0))
+                    for name, (table, split) in owned.items()
+                },
             },
-        }
-        for group, part in _partition(images, images.column("group")).items()
-    }
+            dropped=dropped_by_group.get(group, {}),
+            copies=copies,
+            uploads=uploads,
+        )
+        for group in sorted({*by_group, *dropped_by_group})
+    ]
+
+
+def _is_emptied(group: GroupTables, kind: Literal["points", "dense"]) -> bool:
+    """Whether the group stages no part: it has no image, or is a points group with no point."""
+    if group.tables[IMAGES_TABLE].num_rows == 0:
+        return True
+    return kind == "points" and group.tables[POINTS_TABLE].num_rows == 0
 
 
 def _part_keys(images: pa.Table, prefix: str) -> frozenset[str]:
@@ -147,6 +198,102 @@ def _write_part_plans(
         write_plan_uploads(stage_dir, part_prefix, own_uploads)
 
 
+def _plan_parts(
+    client: Any,
+    stage_dir: Path,
+    family: str,
+    groups: Sequence[GroupTables],
+    kind: Literal["points", "dense"],
+) -> dict[str, PartPlan]:
+    """Plan the part of every group that stages one, new parts all created at one time."""
+    created_at = datetime.now(UTC)
+    return {
+        group.group: plan_group_part(
+            client,
+            stage_dir,
+            bucket=DATASET_BUCKET,
+            family=family,
+            group=group.group,
+            part_tables=group.tables,
+            created_at=created_at,
+        )
+        for group in groups
+        if not _is_emptied(group, kind)
+    }
+
+
+def _refuse_seen_case(seen: dict[str, str], group: str) -> None:
+    """Refuse ``group`` when an earlier group equals it ignoring case, or exactly; record it otherwise.
+
+    Raises:
+        ValueError: An earlier group repeats ``group`` or differs from it only by case; both are named.
+    """
+    earlier = seen.get(group.casefold())
+    if earlier is not None:
+        raise ValueError(f"groups {sorted([earlier, group])} repeat or differ only by case")
+    seen[group.casefold()] = group
+
+
+def _stage_groups(
+    client: Any,
+    stage_dir: Path,
+    groups: Iterable[GroupTables],
+    *,
+    family: str,
+    kind: Literal["points", "dense"],
+    image_store: ImageStore,
+    source: SourceInfo,
+    plans: Mapping[str, PartPlan],
+    command: str,
+    repo: Publishable,
+) -> StagedIngest:
+    """Stage each group's part as it comes, at its planned time when ``plans`` holds it.
+
+    Every staged file of the groups' uploads that no staged part plans is deleted afterwards.
+    """
+    refs: list[IngestRef] = []
+    emptied: dict[str, dict[str, int]] = {}
+    seen: dict[str, str] = {}
+    planned: set[str] = set()
+    uploads: dict[str, StagedFile] = {}
+    for group in groups:
+        _refuse_seen_case(seen, group.group)
+        uploads.update((file.key, file) for file in group.uploads)
+        if _is_emptied(group, kind):
+            emptied[group.group] = dict(group.dropped)
+            continue
+        plan = plans.get(group.group)
+        ref, created = stage_group_part(
+            client,
+            stage_dir,
+            bucket=DATASET_BUCKET,
+            family=family,
+            group=group.group,
+            kind=kind,
+            part_tables=group.tables,
+            image_store=image_store,
+            source=source if group.source is None else group.source,
+            etl_package=ETL_PACKAGE,
+            etl_command=command,
+            dropped=group.dropped,
+            created_at=None if plan is None else plan.created_at,
+            repo=repo,
+        )
+        logger.info(
+            "group %s: part %s %s", group.group, ref.ingest_id, "staged" if created else "unchanged"
+        )
+        part_prefix = pool_part_prefix(family, group.group, ref.ingest_id)
+        if cache_path(stage_dir, DATASET_BUCKET, part_prefix).is_dir():
+            keys = _part_keys(group.tables[IMAGES_TABLE], image_store.prefix)
+            _write_part_plans(stage_dir, part_prefix, keys, group.copies, group.uploads)
+            planned |= keys
+        refs.append(ref)
+    for key in uploads:
+        if key not in planned:
+            cache_path(stage_dir, DATASET_BUCKET, key).unlink(missing_ok=True)
+    return StagedIngest(refs=refs, emptied=dict(sorted(emptied.items())))
+
+
 def stage_ingest(
     client: Any,
     stage_dir: Path,
@@ -154,48 +301,51 @@ def stage_ingest(
     *,
     family: str,
     kind: Literal["points", "dense"],
-    images: pa.Table,
-    points: pa.Table | None,
-    label_counts: pa.Table | None,
+    groups: Iterable[GroupTables],
     labels: pa.Table,
     label_mapping: LabelMapping | None,
     taxonomy: Pin | None,
-    renamable: Sequence[str] = ("name",),
-    external_ids: bool,
     image_store: ImageStore,
     source: SourceInfo,
-    dropped_by_group: Mapping[str, Mapping[str, int]],
-    copies: Sequence[Mapping[str, Any]] = (),
-    uploads: Sequence[StagedFile] = (),
+    release_dropped: Mapping[str, int] | None = None,
     command: str,
     repo: Publishable,
 ) -> StagedIngest:
-    """Stage the family's label registry, then one part per image group.
+    """Stage the family's label registry, then one part per group of ``groups``.
 
-    A group of ``dropped_by_group`` with no image in ``images``, or a points group with no point
-    left, stages no part and is reported in ``StagedIngest.emptied``; the caller logs it and
-    decides the exit status. ``labels`` must extend the family's newest staged or published
-    registry, read through ``cache_dir``.
+    ``labels`` must extend the family's newest staged or published registry, read through
+    ``cache_dir``, under the family's rules. With no ``release_dropped``, the registry is staged
+    first and ``groups`` is consumed one group at a time, each staged before the next is taken.
+    With ``release_dropped``, every group is taken first and its part planned, and the registry
+    records each group's part ingest_id and the release drops before the parts are staged.
 
-    A part still in the stage dir, new or reused, gets the ``copies`` and ``uploads`` whose
-    destination keys are its image and mask keys under ``image_store``'s prefix. A part reused
-    from the bucket gets none, and every staged file of ``uploads`` that no staged part plans is
-    deleted from the stage dir.
+    A group with no image, or a points group with no point, stages no part and is reported in
+    ``StagedIngest.emptied``; the caller logs it and decides the exit status. A part still in the
+    stage dir, new or reused, gets the copies and uploads of its group whose destination keys are
+    its image and mask keys under ``image_store``'s prefix. A part reused from the bucket gets
+    none, and every staged file of the groups' uploads that no staged part plans is deleted from
+    the stage dir.
 
     Raises:
         SchemaValidationError: ``labels`` do not extend the newest registry, nothing being
-            staged; a point or label count names an image outside ``images``; or a table fails
-            its schema.
-        ValueError: ``family`` is not a lowercase key segment or a group not a group segment;
-            or two groups differ only by case, nothing being staged.
+            staged; or a table fails its schema.
+        ValueError: ``family`` is not a known pool family or a group not a group segment; or two
+            groups differ only by case, the groups before the second being staged.
         PublishRefused: ``repo`` is dirty or unpushed.
         ObjectExists: A staged file already exists with different bytes, or a new part's
             ingest_id is already held by an older part of its group created the same day.
     """
-    parts = split_by_group(images, points, label_counts)
+    rules = family_rules(family)
     prev = previous_labels(client, stage_dir, cache_dir, family)
     earlier = LABELS_SCHEMA.empty_table() if prev is None else prev
-    check_registry_superset(earlier, labels, external_ids=external_ids, renamable=renamable)
+    check_registry_superset(
+        earlier, labels, external_ids=rules.external_ids, renamable=rules.renamable
+    )
+    plans: dict[str, PartPlan] = {}
+    if release_dropped:
+        groups = list(groups)
+        _refuse_case_collisions(group.group for group in groups)
+        plans = _plan_parts(client, stage_dir, family, groups, kind)
     stage_registry(
         client,
         stage_dir,
@@ -207,40 +357,19 @@ def stage_ingest(
         etl_command=command,
         label_mapping=label_mapping,
         taxonomy=taxonomy,
+        parts={group: plan.ingest_id for group, plan in plans.items()} if release_dropped else None,
+        dropped=dict(release_dropped) if release_dropped else None,
         repo=repo,
     )
-    if kind == "points":
-        parts = {group: tables for group, tables in parts.items() if tables[POINTS_TABLE].num_rows}
-    emptied = {
-        group: dict(dropped_by_group.get(group, {}))
-        for group in {*dropped_by_group, *images.column("group").to_pylist()}
-        if group not in parts
-    }
-    refs = []
-    planned: set[str] = set()
-    for group, tables in sorted(parts.items()):
-        ref, _ = stage_group_part(
-            client,
-            stage_dir,
-            bucket=DATASET_BUCKET,
-            family=family,
-            group=group,
-            kind=kind,
-            part_tables=tables,
-            image_store=image_store,
-            source=source,
-            etl_package=ETL_PACKAGE,
-            etl_command=command,
-            dropped=dropped_by_group.get(group, {}),
-            repo=repo,
-        )
-        part_prefix = pool_part_prefix(family, group, ref.ingest_id)
-        if cache_path(stage_dir, DATASET_BUCKET, part_prefix).is_dir():
-            keys = _part_keys(tables[IMAGES_TABLE], image_store.prefix)
-            _write_part_plans(stage_dir, part_prefix, keys, copies, uploads)
-            planned |= keys
-        refs.append(ref)
-    for file in uploads:
-        if file.key not in planned:
-            cache_path(stage_dir, DATASET_BUCKET, file.key).unlink(missing_ok=True)
-    return StagedIngest(refs=refs, emptied=dict(sorted(emptied.items())))
+    return _stage_groups(
+        client,
+        stage_dir,
+        groups,
+        family=family,
+        kind=kind,
+        image_store=image_store,
+        source=source,
+        plans=plans,
+        command=command,
+        repo=repo,
+    )

@@ -11,6 +11,7 @@ from typing import Any
 import pandas as pd
 
 from segdata_etl.common.labels import label_mapping_record
+from segdata_etl.common.points import drop_points_outside
 from segdata_etl.datasets import external
 from segdata_etl.label_maps.curated import curated_source
 
@@ -133,7 +134,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     points = external.drop_unreadable_points(points, probe)
     # Bounds depend only on (image_id, row, col), so a position leaves with all its annotator
     # rows; points_out_of_bounds counts point rows, as in the other external ingests.
-    points, out_of_bounds = external.drop_points_outside(points, probe.images, probe.sniffed)
+    points, out_of_bounds = drop_points_outside(points, external.probe_sizes(probe))
     return external.stage_external_ingest(
         dataset=DATASET,
         kind="points",

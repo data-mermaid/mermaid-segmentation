@@ -47,6 +47,7 @@ from segdata_etl.common.labels import (
     taxonomy_name_index,
     taxonomy_pin_from_args,
 )
+from segdata_etl.common.points import drop_points_outside
 from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import (
     EXTENSIONS,
@@ -56,7 +57,7 @@ from segdata_etl.common.s3_objects import (
 )
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_etl.label_maps.curated import curated_source, load_curated
-from segdata_etl.pool.ingest import stage_ingest
+from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable, publishable_repo
 from segdata_spec.layout import image_prefix
@@ -228,10 +229,16 @@ def require_known_labels(points: pa.Table, labels: pa.Table) -> None:
         raise ValueError(f"{len(unknown)} points carry label ids not in labels.parquet: {ids}")
 
 
-def _sizes_table(images: Iterable[IngestedImage], sniffed: Mapping[str, ImageHeader]) -> pa.Table:
+def probe_sizes(probe: IngestedProbe) -> pa.Table:
+    """Return the ``image_id``, ``group``, ``width`` and ``height`` of each readable probed image."""
     rows = [
-        (image.image_id, image.group, sniffed[image.key].width, sniffed[image.key].height)
-        for image in images
+        (
+            image.image_id,
+            image.group,
+            probe.sniffed[image.key].width,
+            probe.sniffed[image.key].height,
+        )
+        for image in probe.images
     ]
     return pa.table(
         {
@@ -241,41 +248,6 @@ def _sizes_table(images: Iterable[IngestedImage], sniffed: Mapping[str, ImageHea
             "height": pa.array([r[3] for r in rows], pa.int64()),
         }
     )
-
-
-def drop_points_outside(
-    points: pa.Table, images: Iterable[IngestedImage], sniffed: Mapping[str, ImageHeader]
-) -> tuple[pa.Table, dict[str, int]]:
-    """Drop points outside their image's sniffed size; return the kept points and drops by group.
-
-    A point is inside when ``0 <= row < height`` and ``0 <= col < width``. Kept points stay in
-    order. Only a group with a dropped point is counted, and the total is logged. Point rows are
-    counted, so a long-form position with several annotator rows counts once per row.
-
-    Raises:
-        ValueError: A point's image has no sniffed size.
-    """
-    positioned = points.select(["image_id", "row", "col"]).append_column(
-        "_position", pa.array(range(points.num_rows), pa.int64())
-    )
-    joined = positioned.join(
-        _sizes_table(images, sniffed), "image_id", join_type="left outer"
-    ).sort_by("_position")
-    row, col = joined.column("row"), joined.column("col")
-    inside = pc.and_kleene(
-        pc.and_kleene(pc.greater_equal(row, 0), pc.less(row, joined.column("height"))),
-        pc.and_kleene(pc.greater_equal(col, 0), pc.less(col, joined.column("width"))),
-    )
-    unsized = joined.filter(pc.is_null(inside))
-    if unsized.num_rows:
-        ids = sorted(set(unsized.column("image_id").to_pylist()))[:5]
-        raise ValueError(f"{unsized.num_rows} points whose image has no sniffed size: {ids}")
-    kept = points.filter(inside)
-    outside = joined.filter(pc.invert(inside)).column("group")
-    by_group = {row["values"]: row["counts"] for row in pc.value_counts(outside).to_pylist()}
-    if by_group:
-        logger.info("dropped %d points outside their image", len(outside))
-    return kept, dict(sorted(by_group.items()))
 
 
 def drops_by_group(
@@ -514,18 +486,19 @@ def stage_external_ingest(
         args.cache_dir,
         family=dataset,
         kind=kind,
-        images=pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA),
-        points=points,
-        label_counts=label_counts,
+        groups=split_by_group(
+            pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA),
+            points,
+            label_counts,
+            dropped_by_group=dropped_by_group,
+            copies=_ingested_copy_plan(rows, probe, ingested=ingested, dataset=dataset),
+            uploads=uploads,
+        ),
         labels=labels,
         label_mapping=label_mapping,
         taxonomy=taxonomy_pin_from_args(args),
-        external_ids=True,
         image_store=versions.image_store(DATASET_BUCKET, dataset),
         source=source,
-        dropped_by_group=dropped_by_group,
-        copies=_ingested_copy_plan(rows, probe, ingested=ingested, dataset=dataset),
-        uploads=uploads,
         command=build_command(dataset, args),
         repo=repo,
     )
@@ -604,7 +577,7 @@ def build_point_dataset(
     require_known_labels(points, labels)
     probe = probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
     points = drop_unreadable_points(points, probe)
-    points, out_of_bounds = drop_points_outside(points, probe.images, probe.sniffed)
+    points, out_of_bounds = drop_points_outside(points, probe_sizes(probe))
     return stage_external_ingest(
         dataset=dataset,
         kind="points",

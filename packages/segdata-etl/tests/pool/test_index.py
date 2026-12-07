@@ -3,15 +3,33 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 import pytest
 from s3_fake import FakeS3, crc64nvme
 
 from pool.test_seed import publish_pool
-from pool.test_stage import FAMILY, _stage_registry_once, labels_table
-from segdata_etl.pool.index import assign_pool_keys, previous_labels, stored_matches
+from pool.test_stage import (
+    FAMILY,
+    REPO,
+    SOURCE,
+    STORE,
+    _stage_registry_once,
+    labels_table,
+    part_tables,
+)
+from segdata_etl.pool.index import (
+    assign_pool_keys,
+    group_index,
+    previous_labels,
+    stored_ids,
+    stored_matches,
+)
 from segdata_spec import DATASET_BUCKET
+from segdata_spec.stage import stage_part
 
 # CRC64NVME whose bytes are 0a1b2c3d4e5f6071.
 NEW_CRC = "ChssPU5fYHE="
@@ -81,3 +99,56 @@ def test_previous_labels_reads_a_published_registry_through_the_cache_dir(tmp_pa
     assert labels is not None
     assert labels.to_pylist() == labels_table().to_pylist()
     assert [p.name for p in cache.rglob("labels.parquet")] == ["labels.parquet"]
+
+
+def _stage_at(stage: Path, tables: dict[str, pa.Table], day: int) -> None:
+    stage_part(
+        stage,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        group="s1",
+        kind="points",
+        part_tables=tables,
+        image_store=STORE,
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        created_at=datetime(2026, 12, day, tzinfo=UTC),
+        repo=REPO,
+    )
+
+
+def test_group_index_keeps_each_images_row_from_the_newest_part_that_holds_it(tmp_path):
+    client = FakeS3()
+    _stage_at(tmp_path / "published", part_tables("s1", ["1", "2"]), 1)
+    publish_pool(client, tmp_path / "published")
+    newer = part_tables("s1", ["2", "3"])
+    images = newer["images.parquet"]
+    keys = images.set_column(
+        images.schema.get_field_index("key"), "key", [["2~0a1b2c3d.jpg", "3.jpg"]]
+    )
+    _stage_at(tmp_path / "stage", {**newer, "images.parquet": keys}, 2)
+
+    index = group_index(client, tmp_path / "stage", tmp_path / "cache", FAMILY, "s1")
+
+    assert index.images.column("image_id").to_pylist() == ["1", "2", "3"]
+    assert {i: key for i, (key, _, _) in index.objects.items()} == {
+        "1": "1.jpg",
+        "2": "2~0a1b2c3d.jpg",
+        "3": "3.jpg",
+    }
+    assert index.published_keys == {"1.jpg", "2.jpg"}
+
+
+def test_group_index_of_a_group_with_no_part_is_empty(tmp_path):
+    index = group_index(FakeS3(), tmp_path / "stage", tmp_path / "cache", FAMILY, "s1")
+
+    assert (index.images.num_rows, index.objects) == (0, {})
+
+
+def test_stored_ids_strip_only_a_crc_suffix_and_the_extension():
+    fake = FakeS3()
+    for name in ("c~0a1b2c3d.jpg", "x~y.png", "a.b.png"):
+        fake.put(DATASET_BUCKET, f"images/mermaid/{name}", b"x")
+
+    assert stored_ids(fake, "images/mermaid/") == {"c", "x~y", "a.b"}

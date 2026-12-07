@@ -8,7 +8,6 @@ import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
 
-from segdata_etl.common.copy_plan import ImageHeader
 from segdata_etl.common.ingested import IngestedObject
 from segdata_etl.common.labels import label_mapping_record, load_taxonomy
 from segdata_etl.datasets import external
@@ -126,31 +125,6 @@ def test_ingested_images_refuses_a_duplicate_image_id_naming_both_keys() -> None
 def test_image_key_takes_png_extension_from_media_type() -> None:
     image = external.IngestedImage(image_id="7", group="g", key="x/7.png", etag="e")
     assert external.image_key(image, "image/png") == "g/7.png"
-
-
-SIZES = {"7.jpg": ImageHeader("image/jpeg", 4, 3), "9.jpg": ImageHeader("image/jpeg", 2, 2)}
-IMAGE_7 = external.IngestedImage(image_id="7", group="g", key="7.jpg", etag="e")
-IMAGE_9 = external.IngestedImage(image_id="9", group="h", key="9.jpg", etag="e")
-
-
-def test_drop_points_outside_drops_each_edge_past_the_last_pixel_and_counts_them_by_group() -> None:
-    points = _points(
-        ("7", 2, 3, 1),
-        ("9", 1, 1, 6),
-        ("7", 3, 0, 2),
-        ("7", 0, 4, 3),
-        ("7", -1, 0, 4),
-        ("7", 0, -1, 5),
-    )
-    kept, dropped = external.drop_points_outside(points, [IMAGE_7, IMAGE_9], SIZES)
-    assert kept.column("label_id").to_pylist() == [1, 6]
-    assert kept.schema == points.schema
-    assert dropped == {"g": 4}
-
-
-def test_drop_points_outside_refuses_a_point_whose_image_has_no_size() -> None:
-    with pytest.raises(ValueError, match=r"no sniffed size.*'8'"):
-        external.drop_points_outside(_points(("7", 0, 0, 1), ("8", 0, 0, 1)), [IMAGE_7], SIZES)
 
 
 def test_drops_by_group_counts_unreadable_images_in_every_group_and_out_of_bounds_where_given() -> (

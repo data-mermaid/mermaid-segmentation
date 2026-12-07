@@ -44,7 +44,7 @@ from segdata_etl.common.s3_objects import (
 )
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_etl.label_maps.curated import curated_source, load_curated
-from segdata_etl.pool.ingest import stage_ingest
+from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
@@ -426,15 +426,17 @@ def run_ingest(source: DenseSource, args: argparse.Namespace, client: Any) -> in
         args.cache_dir,
         family=source.dataset,
         kind="dense",
-        images=pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
-        points=None,
-        label_counts=label_counts_table(out.counts),
+        groups=split_by_group(
+            pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
+            label_counts=label_counts_table(out.counts),
+            dropped_by_group=out.dropped_by_group(),
+            uploads=out.files,
+        ),
         labels=labels,
         label_mapping=label_mapping_record(
             labels, sha256=mapping_file.sha256, path=mapping_file.path, git_sha=repo.git.sha
         ),
         taxonomy=pin,
-        external_ids=True,
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix=source.image_prefix, owner="segdata"),
         source=SourceInfo(
             type="huggingface",
@@ -443,8 +445,6 @@ def run_ingest(source: DenseSource, args: argparse.Namespace, client: Any) -> in
             citation=source.citation,
             license=source.license,
         ),
-        dropped_by_group=out.dropped_by_group(),
-        uploads=out.files,
         command=_command_line(source, args),
         repo=repo,
     )

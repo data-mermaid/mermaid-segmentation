@@ -27,7 +27,7 @@ from segdata_etl.common.copy_plan import StagedFile, copy_plan, stage_bytes
 from segdata_etl.common.featurevector import gather_features, stage_features
 from segdata_etl.common.stage import StagedVersion, next_version, stage_version
 from segdata_etl.datasets import mermaid
-from segdata_etl.pool.ingest import stage_ingest
+from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ChecksumMismatch, ExtractorMismatch, PublishRefused
 from segdata_spec.git import GitState, publishable_repo
@@ -1334,17 +1334,17 @@ def stage_dense_part(stage: Path, *, upload_mask: bool) -> IngestRef:
         stage.parent / "cache",
         family=POOL,
         kind="dense",
-        images=dense_images_table([("a", "s1")]),
-        points=None,
-        label_counts=label_counts_table([("a", 1, 1)]),
+        groups=split_by_group(
+            dense_images_table([("a", "s1")]),
+            label_counts=label_counts_table([("a", 1, 1)]),
+            dropped_by_group={},
+            uploads=uploads,
+        ),
         labels=labels_table(),
         label_mapping=None,
         taxonomy=None,
-        external_ids=False,
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix=POOL_STORE_PREFIX, owner="segdata"),
         source=POOL_SOURCE,
-        dropped_by_group={},
-        uploads=uploads,
         command="test",
         repo=POOL_REPO,
     ).refs

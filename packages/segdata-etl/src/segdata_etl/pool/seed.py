@@ -335,9 +335,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
     rules = family_rules(family)
     images = _read_parquet(blobs[IMAGES_TABLE])
     if manifest.kind == "dense":
-        parts = split_by_group(images, label_counts=_read_parquet(blobs[LABEL_COUNTS_TABLE]))
+        split = split_by_group(
+            images, label_counts=_read_parquet(blobs[LABEL_COUNTS_TABLE]), dropped_by_group={}
+        )
     else:
-        parts = split_by_group(images, _read_parquet(blobs[POINTS_TABLE]))
+        split = split_by_group(images, _read_parquet(blobs[POINTS_TABLE]), dropped_by_group={})
+    parts = {group.group: group.tables for group in split}
     groups = sorted(parts)
     invalid = _invalid_groups(groups)
     if args.dry_run:

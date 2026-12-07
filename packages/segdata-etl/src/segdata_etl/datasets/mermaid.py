@@ -3,8 +3,7 @@
 The ingest reads the nightly annotations parquet and the source image headers, never writes to S3,
 and leaves under ``--stage-dir`` one part of group ``mermaid`` in the ``mermaid`` pool family, with
 the ``copies.jsonl`` a later promote step runs to copy the images into the dataset bucket, and the
-label registry. An image whose source ETag matches its row in the group's latest published part
-reuses that row with no read. Bytes equal to the pooled or stored object keep its key; other bytes
+label registry. An image whose source ETag matches its row in the group's pool index reuses that row with no read. Bytes equal to the pooled or stored object keep its key; other bytes
 get a key suffixed with their CRC64NVME, so a published object is never replaced. Feature vectors
 attach later, with ``segdata features attach``, once a version is promoted.
 """
@@ -16,7 +15,6 @@ import hashlib
 import io
 import json
 import logging
-import re
 import shlex
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +34,6 @@ from segdata_etl.common.copy_plan import (
     copy_plan,
 )
 from segdata_etl.common.copy_plan import probe_image as probe_source_image
-from segdata_etl.common.release import list_keys
 from segdata_etl.common.s3_objects import EXTENSIONS, split_s3_uri
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_etl.common.versions import bare_fingerprints
@@ -44,13 +41,12 @@ from segdata_etl.pool.families import RENAMABLE_COLUMNS
 from segdata_etl.pool.index import (
     PoolIndex,
     assign_pool_keys,
-    part_images,
-    pool_index,
+    group_index,
     previous_labels,
+    stored_ids,
     stored_matches,
 )
-from segdata_etl.pool.ingest import stage_ingest
-from segdata_etl.pool.stage import latest_ingests
+from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
@@ -69,8 +65,6 @@ IMAGE_STORE = ImageStore(bucket=DATASET_BUCKET, prefix=IMAGE_PREFIX, owner="segd
 GROUP = "mermaid"
 ANNOTATOR = "default"
 DEFAULT_WORKERS = 16
-# A stored key's tail after its image id: the optional 8-hex CRC suffix and the extension.
-_KEY_TAIL = re.compile(r"(?:~[0-9a-f]{8})?\.[^./]+$")
 
 
 class AnnotationsChanged(Exception):
@@ -333,14 +327,6 @@ def points_table(labelled: pd.DataFrame) -> pa.Table:
     )
 
 
-def _stored_ids(client: Any) -> frozenset[str]:
-    """Return the image ids under ``IMAGE_PREFIX``: each key less its extension and CRC suffix."""
-    return frozenset(
-        _KEY_TAIL.sub("", key[len(IMAGE_PREFIX) :])
-        for key in list_keys(client, DATASET_BUCKET, IMAGE_PREFIX)
-    )
-
-
 def _suffixed_key(row: Mapping[str, Any], suffix: str) -> str:
     return f"{row['image_id']}~{suffix}.{EXTENSIONS[row['media_type']]}"
 
@@ -350,12 +336,13 @@ def _key_probed(
 ) -> tuple[list[dict[str, Any]], frozenset[str]]:
     """Key the probed rows by ``assign_pool_keys``; return them and the keys already pooled.
 
-    A key is pooled when the latest part holds it or the image store holds the probed bytes there.
+    A key is pooled when a published part of the group names it or the image store holds the
+    probed bytes there.
     """
     matches = stored_matches(client, rows, index.objects, stored, IMAGE_PREFIX)
     keys = assign_pool_keys(rows, index.objects, stored, matches, _suffixed_key)
     keyed = [{**row, "key": key} for row, key in zip(rows, keys, strict=True)]
-    pooled = {key for key, _, _ in index.objects.values()}
+    pooled = set(index.published_keys)
     pooled.update(row["key"] for row in keyed if row["image_id"] in matches)
     return keyed, frozenset(pooled)
 
@@ -371,7 +358,7 @@ def _part_rows(
     verbatim = {row["image_id"]: row for row in index.images.to_pylist()}
     reused = [verbatim[o.image_id] for o in outcomes if o.row is not None and o.reused]
     probed = [o.row for o in outcomes if o.row is not None and not o.reused]
-    keyed, pooled = _key_probed(client, probed, index, _stored_ids(client))
+    keyed, pooled = _key_probed(client, probed, index, stored_ids(client, IMAGE_PREFIX))
     rows = sorted([*reused, *keyed], key=lambda row: row["image_id"])
     copies = copy_plan(
         [row for row in rows if row["key"] not in pooled],
@@ -439,8 +426,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     repo = publishable_repo(Path(__file__).resolve().parent)
     source = read_annotations(client, args.annotations_uri)
     annotations, n_after_cutoff = apply_cutoff(source.table, args.annotation_date_cutoff)
-    latest = {ref.group: ref for ref in latest_ingests(client, DATASET_BUCKET, FAMILY)}.get(GROUP)
-    index = pool_index(part_images(client, args.stage_dir, args.cache_dir, FAMILY, latest))
+    index = group_index(client, args.stage_dir, args.cache_dir, FAMILY, GROUP)
     pool_rows = {row["image_id"]: row for row in bare_fingerprints(index.images).to_pylist()}
     outcomes = _probe_all(client, first_regions(annotations), pool_rows, args.workers)
     images, copies = _part_rows(client, outcomes, index)
@@ -457,9 +443,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
         args.cache_dir,
         family=FAMILY,
         kind="points",
-        images=images,
-        points=points_table(labelled),
-        label_counts=None,
+        groups=split_by_group(
+            images,
+            points_table(labelled),
+            dropped_by_group={GROUP: _dropped_counts(n_after_cutoff, outcomes, points_per_image)},
+            copies=copies,
+        ),
         labels=registry,
         label_mapping=LabelMapping(
             source="identity",
@@ -468,16 +457,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
             n_mapped=registry.num_rows,
         ),
         taxonomy=None,
-        renamable=RENAMABLE_COLUMNS,
-        external_ids=False,
         image_store=IMAGE_STORE,
         source=SourceInfo(
             type="mermaid-confirmed-annotations",
             uri=args.annotations_uri,
             revision=_revision(source, args.annotation_date_cutoff),
         ),
-        dropped_by_group={GROUP: _dropped_counts(n_after_cutoff, outcomes, points_per_image)},
-        copies=copies,
         command=_command_line(args),
         repo=repo,
     )

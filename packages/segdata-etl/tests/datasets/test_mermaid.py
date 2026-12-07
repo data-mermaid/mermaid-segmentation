@@ -486,14 +486,6 @@ def test_a_published_part_with_quoted_fingerprints_is_reused_unchanged(repo, tmp
     assert [p for p in again.rglob("*") if p.is_file()] == []
 
 
-def test_stored_ids_strip_only_a_crc_suffix_and_the_extension():
-    fake = FakeS3()
-    for name in ("c~0a1b2c3d.jpg", "x~y.png", "a.b.png"):
-        fake.put(DATASET_BUCKET, f"images/mermaid/{name}", b"x")
-
-    assert mermaid._stored_ids(fake) == {"c", "x~y", "a.b"}
-
-
 def crc8(data: bytes) -> str:
     return base64.b64decode(crc64nvme(data)).hex()[:8]
 
