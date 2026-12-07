@@ -8,8 +8,9 @@ from pathlib import Path
 
 from segdata_etl.datasets.coralnet.known_exclusions import excluded_groups
 
-# A MERMAID benthic attribute keeps its id when renamed, so its label keeps its label_id.
-RENAMABLE_COLUMNS = ("name", "mermaid_benthic_attribute")
+# A MERMAID benthic attribute or growth form keeps its id when renamed, so its label keeps its
+# label_id.
+RENAMABLE_COLUMNS = ("name", "mermaid_benthic_attribute", "mermaid_growth_form")
 
 
 @dataclass(frozen=True)

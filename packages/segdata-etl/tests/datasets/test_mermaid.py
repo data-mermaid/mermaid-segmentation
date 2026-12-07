@@ -459,6 +459,24 @@ def test_a_renamed_benthic_attribute_keeps_its_label_id_and_takes_the_new_name(r
     assert [p["label_id"] for p in table(only_part(stage), "points.parquet")] == [1]
 
 
+def test_a_renamed_growth_form_keeps_its_label_id_and_takes_the_new_name(repo, tmp_path):
+    fake = FakeS3()
+    seed(fake, [ann("i1", "p1", 1, 1, BRANCHING)], {"i1": png_bytes(4, 4)})
+    stage = tmp_path / "stage"
+    ingest(fake, stage)
+    earlier = registry_dirs(stage)
+    renamed = ("bbb", "Hard coral", "g9", "Arborescent")
+    seed(fake, [ann("i1", "p1", 1, 1, renamed)], {"i1": png_bytes(4, 4)})
+
+    assert ingest(fake, stage) == 0
+
+    (registry,) = registry_dirs(stage) - earlier
+    assert {
+        i: (r["name"], r["mermaid_growth_form"]) for i, r in registry_labels(registry).items()
+    } == {1: ("Hard coral::Arborescent", "Arborescent")}
+    assert [p["label_id"] for p in table(only_part(stage), "points.parquet")] == [1]
+
+
 def seed_two_images(fake: FakeS3, a: bytes, b: bytes) -> None:
     seed(fake, [ann("a", "p1", 1, 1), ann("b", "p2", 2, 2)], {"a": a, "b": b})
 
@@ -625,10 +643,13 @@ def earlier_labels(entries: list[tuple[int, str, str | None]]) -> pa.Table:
 
 
 def label_ids_by_pair(
-    labels: list[tuple[str, str, str | None, str | None]], earlier: pa.Table
+    labels: list[tuple[str, str, str | None, str | None]],
+    earlier: pa.Table,
+    form_ids: dict[str, str] | None = None,
 ) -> dict[tuple[str, str | None], int]:
     rows = [ann("i1", f"p{n}", n, n, label) for n, label in enumerate(labels)]
-    labelled, _ = mermaid.with_label_ids(pd.DataFrame(rows), earlier)
+    known = mermaid.earlier_label_ids(earlier, form_ids or {})
+    labelled, _ = mermaid.with_label_ids(pd.DataFrame(rows), known)
     return {
         (r.benthic_attribute_id, r.growth_form_name): int(r.label_id)
         for r in labelled.itertuples(index=False)
@@ -644,13 +665,25 @@ def test_earlier_label_id_gaps_are_kept_and_new_pairs_number_from_the_maximum():
     assert ids == {("a", None): 1, ("c", None): 5, ("b", None): 6, ("d", None): 7}
 
 
-def test_earlier_label_ids_match_on_the_growth_form_name():
-    earlier = earlier_labels([(4, "b", "Branching")])
-    labels = [("b", "B", "g9", "Branching"), ("b", "B", "g3", "Massive")]
+def test_earlier_label_ids_match_on_the_growth_form_id_their_name_resolves_to():
+    earlier = earlier_labels([(4, "b", "Branching"), (6, "b", "Massive")])
+    form_ids = {"Branching": "g9", "Massive": "g3"}
+    labels = [
+        ("b", "B", "g9", "Arborescent"),
+        ("b", "B", "g3", "Massive"),
+        ("b", "B", "g7", "Branching"),
+    ]
 
-    ids = label_ids_by_pair(labels, earlier)
+    ids = label_ids_by_pair(labels, earlier, form_ids)
 
-    assert ids == {("b", "Branching"): 4, ("b", "Massive"): 5}
+    assert ids == {("b", "Arborescent"): 4, ("b", "Massive"): 6, ("b", "Branching"): 7}
+
+
+def test_earlier_label_ids_refuse_a_growth_form_name_the_taxonomy_lacks():
+    earlier = earlier_labels([(4, "b", "Branching"), (5, "b", "Tabular")])
+
+    with pytest.raises(ValueError, match=r"\['Tabular'\]"):
+        mermaid.earlier_label_ids(earlier, {"Branching": "g9"})
 
 
 def test_cutoff_keeps_the_named_day_and_drops_the_next_midnight(repo, tmp_path):

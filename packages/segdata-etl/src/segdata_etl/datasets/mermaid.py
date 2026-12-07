@@ -48,6 +48,7 @@ from segdata_etl.pool.index import (
     stored_ids,
 )
 from segdata_etl.pool.ingest import split_by_group, stage_ingest
+from segdata_etl.pool.stage import newest_registry
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
@@ -218,23 +219,44 @@ def _gf_id(frame: pd.DataFrame) -> pd.Series:
     return frame["growth_form_id"].fillna("")
 
 
-def _earlier_label_ids(earlier_labels: pa.Table) -> dict[tuple[str, str], int]:
-    """Map the earlier registry's ``(benthic_attribute_id, growth_form_name or '')`` to its ``label_id``."""
+def growth_form_ids(taxonomy: Taxonomy) -> dict[str, str]:
+    """Map each growth form name of ``taxonomy`` to its id."""
+    forms = taxonomy.growth_forms
+    return dict(zip(forms.column("name").to_pylist(), forms.column("id").to_pylist(), strict=True))
+
+
+def earlier_label_ids(
+    earlier_labels: pa.Table, form_ids: Mapping[str, str]
+) -> dict[tuple[str, str], int]:
+    """Map the earlier registry's ``(benthic_attribute_id, growth_form_id or '')`` to its ``label_id``.
+
+    The registry records growth form names; ``form_ids`` resolves them to ids, so a growth form
+    renamed since keeps its label.
+
+    Raises:
+        ValueError: A growth form name of ``earlier_labels`` is not in ``form_ids``.
+    """
+    rows = earlier_labels.to_pylist()
+    unknown = sorted(
+        {r["mermaid_growth_form"] for r in rows if r["mermaid_growth_form"]} - set(form_ids)
+    )
+    if unknown:
+        raise ValueError(f"the earlier registry names growth forms the taxonomy lacks: {unknown}")
     return {
-        (row["mermaid_benthic_attribute_id"], row["mermaid_growth_form"] or ""): row["label_id"]
-        for row in earlier_labels.to_pylist()
+        (
+            row["mermaid_benthic_attribute_id"],
+            form_ids[row["mermaid_growth_form"]] if row["mermaid_growth_form"] else "",
+        ): row["label_id"]
+        for row in rows
     }
 
 
-def _assign_label_ids(pairs: pd.DataFrame, earlier_labels: pa.Table | None) -> list[int]:
+def _assign_label_ids(pairs: pd.DataFrame, known: Mapping[tuple[str, str], int]) -> list[int]:
     """Reuse the earlier id for each matching pair; number the rest upward from its maximum."""
-    known = {} if earlier_labels is None else _earlier_label_ids(earlier_labels)
     next_id = max(known.values(), default=0) + 1
     ids = []
-    for ba_id, gf_name in zip(
-        pairs["benthic_attribute_id"], pairs["growth_form_name"].fillna(""), strict=True
-    ):
-        label_id = known.get((ba_id, gf_name))
+    for ba_id, gf_id in zip(pairs["benthic_attribute_id"], pairs["_gf"], strict=True):
+        label_id = known.get((ba_id, gf_id))
         if label_id is None:
             label_id, next_id = next_id, next_id + 1
         ids.append(label_id)
@@ -242,12 +264,12 @@ def _assign_label_ids(pairs: pd.DataFrame, earlier_labels: pa.Table | None) -> l
 
 
 def with_label_ids(
-    annotations: pd.DataFrame, earlier_labels: pa.Table | None = None
+    annotations: pd.DataFrame, known: Mapping[tuple[str, str], int]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Give each BA+GF pair a ``label_id``, in ``(benthic_attribute_id, growth_form_id or '')`` order.
 
-    Without ``earlier_labels`` the pairs are numbered 1..N. With the family's newest registry
-    labels, a pair keeps its earlier id and a new pair is numbered upward from their maximum id.
+    A pair in ``known`` (from ``earlier_label_ids``) keeps its id; the other pairs are numbered
+    upward from the largest known id, from 1 when ``known`` is empty.
 
     Returns the annotations with a ``label_id`` column and the labels frame.
     """
@@ -258,7 +280,7 @@ def with_label_ids(
         .sort_values(["benthic_attribute_id", "_gf"])
         .reset_index(drop=True)
     )
-    pairs["label_id"] = _assign_label_ids(pairs, earlier_labels)
+    pairs["label_id"] = _assign_label_ids(pairs, known)
     ids = pairs.set_index(["benthic_attribute_id", "_gf"])["label_id"]
     keyed = frame.set_index(["benthic_attribute_id", "_gf"]).index
     labelled = annotations.assign(label_id=ids.reindex(keyed).to_numpy())
@@ -427,6 +449,20 @@ def _revision(file: AnnotationsFile, cutoff: str) -> str:
     )
 
 
+def _earlier_form_ids(client: Any, args: argparse.Namespace, taxonomy: Taxonomy) -> dict[str, str]:
+    """Return the growth form ids by name of the taxonomy the newest registry's names come from.
+
+    That is the registry's own taxonomy pin; a registry without one (a seed of a version that
+    pinned none) is read with ``taxonomy``, the taxonomy of this ingest.
+    """
+    registry = newest_registry(client, args.stage_dir, DATASET_BUCKET, FAMILY)
+    assert registry is not None, "previous_labels found the registry"
+    if registry.taxonomy is None:
+        return growth_form_ids(taxonomy)
+    earlier = load_taxonomy(client, DATASET_BUCKET, registry.taxonomy, cache_dir=args.cache_dir)
+    return growth_form_ids(earlier)
+
+
 def run(args: argparse.Namespace, client: Any) -> int:
     """Stage the MERMAID pool part, its copy plan and the label registry under ``args.stage_dir``.
 
@@ -455,9 +491,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
     images, copies = _part_rows(client, outcomes, index)
     points_per_image = annotations["image_id"].astype(str).value_counts().to_dict()
     prev = previous_labels(client, args.stage_dir, args.cache_dir, FAMILY)
+    known = (
+        {} if prev is None else earlier_label_ids(prev, _earlier_form_ids(client, args, taxonomy))
+    )
     labelled, pairs = with_label_ids(
         annotations[annotations["image_id"].astype(str).isin(images["image_id"].to_pylist())],
-        prev,
+        known,
     )
     _require_taxonomy_ids(pairs, taxonomy)
     registry = registry_labels(prev, pairs)
