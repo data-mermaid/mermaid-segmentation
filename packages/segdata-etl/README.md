@@ -120,7 +120,7 @@ At the end, `build-annotations` logs two summaries. Each gives the number of sou
 
 A listed source that the build included is logged at WARNING as a stale entry. Remove its row.
 
-`build-images` logs the image count per `header_status`. `ok`, `sof_not_found_extended` and `pil_fallback` carry dimensions. `not_found`, `corrupt`, `s3_error` and `worker_exception` do not. `segdata pool ingest coralnet` keeps a `not_found`, `s3_error` or `worker_exception` image from the group's latest published part when that part holds it, and drops it otherwise. It drops a `corrupt` image even when the pool holds it. See [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool).
+`build-images` logs the image count per `header_status`. `ok`, `sof_not_found_extended` and `pil_fallback` carry dimensions. `not_found`, `corrupt`, `s3_error` and `worker_exception` do not. `segdata pool ingest coralnet` keeps a `not_found`, `s3_error` or `worker_exception` image that the group's pool index holds, and drops it otherwise. It drops a `corrupt` image even when the pool holds it. See [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool).
 
 Two kinds of `not_found` image are expected and do not set exit code 1:
 
@@ -165,7 +165,7 @@ CoralNet reaches training in two steps: `segdata pool ingest coralnet` stages a 
 
 | Command | Stages | Built from |
 |---|---|---|
-| `segdata pool ingest coralnet` | One pool part per changed source, with `copies.jsonl`, and the label registry | A build run under `etl-outputs/coralnet/<run>/`, the original images of the scrape, and each group's latest published part. |
+| `segdata pool ingest coralnet` | One pool part per changed source, with `copies.jsonl`, and the label registry | A build run under `etl-outputs/coralnet/<run>/`, the original images of the scrape, and each group's pool index. |
 | `segdata version build --selection configs/datasets/coralnet-raw.yaml` | `coralnet-raw`, tables only | The published parts and registry, with the registry's labels. |
 | `segdata version build --selection configs/datasets/coralnet.yaml` | `coralnet`, tables only | The same parts and registry, curated, with labels mapped by a committed label-mapping snapshot. See [Write the curated selection](#write-the-curated-selection). |
 
@@ -199,36 +199,41 @@ The command reads `coralnet_annotations_<run>.parquet`, `coralnet_images_<run>.p
 
 Before it probes any image, the command reads the `_complete.json` marker of each source in the build run. A source with no marker, or a marker with no `completed_at`, raises `RuntimeError` naming the sources, and nothing is staged. The marker's `completed_at` is the revision recorded on the source's part.
 
-Each source is group `s<source_id>`. Its images are compared with the group's latest published part, the part with the newest `created_at`:
+Each source is group `s<source_id>`. Its images are compared with the group's pool index: every staged and published part of the group, each image taking its row from the newest part (by `created_at`) that holds it. A part staged earlier in the stage directory is in the index.
 
 | Image | Outcome |
 |---|---|
-| Listed in the scrape, and its ETag equals the part row's source fingerprint | The part row is reused. No request. |
-| Absent from the scrape listing, and in the part | The part row is reused. No request. |
-| `not_found`, `s3_error` or `worker_exception` in the build, and in the part | Kept with the part's width and height, then sorted by the other rows of this table. A `corrupt` image is dropped as `no_dimensions` even when the part holds it. |
-| Listed in the scrape and not matched above | Probed: a HEAD, plus a full read when the original is multipart or has no CRC64NVME checksum, to compute the ETag, size and CRC64NVME its copy will carry. Bytes equal to the part row keep its key. Other bytes get the key `s<source_id>/<image_id>~<first 8 hex digits of the CRC64NVME>.<ext>`, so a published object is never replaced. |
-| Probed, not in the part, and an object of its id is in `images/coralnet/s<source_id>/` | A returning image. A HEAD of its unsuffixed key compares the size and CRC64NVME: equal bytes keep the unsuffixed key, other bytes get the suffixed key. |
-| In neither the scrape listing nor the part | Dropped as `source_missing`. |
+| Listed in the scrape, and its ETag equals the index row's source fingerprint | The row is reused. No request. |
+| Absent from the scrape listing, and in the index | The row is reused. No request. |
+| `not_found`, `s3_error` or `worker_exception` in the build, and in the index | Kept with the index row's width and height, then sorted by the other rows of this table. A `corrupt` image is dropped as `no_dimensions` even when the index holds it. |
+| Listed in the scrape and not matched above | Probed: a HEAD, plus a full read when the original is multipart or has no CRC64NVME checksum, to compute the ETag, size and CRC64NVME its copy will carry. Bytes equal to the index row keep its key. Other bytes get the key `s<source_id>/<image_id>~<first 8 hex digits of the CRC64NVME>.<ext>`, so a published object is never replaced. |
+| Probed, not in the index, and an object of its id is in `images/coralnet/s<source_id>/` | A returning image. A HEAD of its unsuffixed key compares the size and CRC64NVME: equal bytes keep the unsuffixed key, other bytes get the suffixed key. |
+| In neither the scrape listing nor the index | Dropped as `pooled_unindexed` when `images/coralnet/s<source_id>/` holds an object of its id, else as `source_missing`. |
 
-`copies.jsonl`, staged beside the part's tables, plans one server-side copy from the scrape bucket for each image whose key is new: not a key of the part, and not a returning image's matching unsuffixed key. No image is copied during the ingest.
+A reused row whose width and height differ from the build's is dropped as `size_changed`: its bytes changed without a new probe. After the rows are settled, a point outside its image's final width and height is dropped as `points_out_of_bounds`.
+
+`copies.jsonl`, staged beside the part's tables, plans one server-side copy from the scrape bucket for each image whose key is new: not a key of a published part, and not a returning image's matching unsuffixed key. No image is copied during the ingest.
 
 An image is kept when it has dimensions (or is `not_found`, `s3_error` or `worker_exception` and in the part), has at least one annotation, has its original or its part row, and is a JPEG or PNG. The media type is JPEG when `header_status` is `ok`; otherwise the command reads the first 8 bytes of the original.
 
-A part is staged only when its tables differ from the group's newest part, staged or published. A source whose tables equal it logs `part <ingest_id> unchanged`. A source whose images are all dropped stages no new part: the command logs its drop counts, goes on with the other sources, and exits 1. A group with an earlier published part keeps that part as its latest. If a source's content reverts on the same UTC day to an older part that is not the newest, the new part would take that part's ingest_id, and the command raises `ObjectExists` and stops. The label registry is staged before the first source, so it and the parts of the sources before that one stay staged.
+A part is staged only when its tables differ from the group's newest part, staged or published. A source whose tables equal it logs `part <ingest_id> unchanged`. A source left with no image or no point stages no new part: the command logs its drop counts, goes on with the other sources, and exits 1. A group with an earlier published part keeps that part as its latest. If a source's content reverts on the same UTC day to an older part that is not the newest, the new part would take that part's ingest_id, and the command raises `ObjectExists` and stops. A new registry whose ingest_id another registry of the family holds is refused the same way. The label registry is staged before the first source, so it and the parts of the sources before that one stay staged.
 
 The part's `stats.dropped`:
 
 | Key | Unit | Counts |
 |---|---|---|
-| `no_dimensions` | images | Images whose `header_status` carries no dimensions, except `not_found`, `s3_error` and `worker_exception` images the part holds, and skipped images. `corrupt` images count here even when the part holds them. |
-| `skipped_by_scraper` | images | Annotated `not_found` images that the part lacks and that the source's marker lists in `skipped_image_ids`. Their points are dropped too. |
+| `no_dimensions` | images | Images whose `header_status` carries no dimensions, except `not_found`, `s3_error` and `worker_exception` images the index holds, and skipped and unindexed images. `corrupt` images count here even when the index holds them. |
+| `skipped_by_scraper` | images | Annotated `not_found` images that the index lacks, that no object of `images/coralnet/s<source_id>/` matches, and that the source's marker lists in `skipped_image_ids`. Their points are dropped too. |
+| `pooled_unindexed` | images | Images, `not_found` in the build or in neither the scrape listing nor the index, whose id the image store holds in `images/coralnet/s<source_id>/` while no part describes them. A `promote` that stopped after it copied images leaves such images. The ingest logs a warning with their ids: run `promote --pool` again, then this ingest. |
+| `size_changed` | images | Reused index rows whose width and height differ from the build's. |
+| `points_out_of_bounds` | points | Point rows outside their image's final width and height, whether the image was probed or reused. |
 | `no_annotations` | images | Images with dimensions and no annotation. |
 | `annotations_without_image` | annotation rows | Annotations whose image is not in the images parquet. |
-| `source_missing` | images | Kept images in neither the scrape nor the part, or whose original is gone at the probe. |
+| `source_missing` | images | Kept images in neither the scrape nor the index, and not in the image store, or whose original is gone at the probe. |
 | `unsupported_format` | images | Originals that are neither JPEG nor PNG. |
 | `source_name_missing` | images | Images with a null `source_name`. These images stay in the part. |
 
-**Label registry.** The command merges the build's id2name into the family's newest label registry, staged or published, at `pool/coralnet/_labels/<ingest_id>/`. Every earlier id keeps its row. A renamed label keeps its id and takes the new name. New CoralNet ids are added and the rows are kept in id order, so a new id may fall between earlier ones. The registry is staged before any source part, and only when its content changes.
+**Label registry.** The command merges the build's id2name into the family's newest label registry, staged or published, at `pool/coralnet/_labels/<ingest_id>/`. The registry records no taxonomy pin. Every earlier id keeps its row. A renamed label keeps its id and takes the new name. New CoralNet ids are added and the rows are kept in id order, so a new id may fall between earlier ones. The registry is staged before any source part, and only when its content changes.
 
 Run a full corpus on an EC2 host in `us-east-1`. The full reads dominate the run time and the transfer.
 
@@ -315,7 +320,7 @@ The curated selection names its curation inputs and a label-mapping snapshot, bo
 
 The manifest records the mapping under `label_mapping`: `source` is `mermaid_api`, `sha256` is the snapshot's records digest, `fetched_at` is the snapshot's fetch time, `n_labels` and `n_mapped` give the label count and the mapped count, `path` is the snapshot's repo-relative path and `git_ref` is the `HEAD` SHA it was read at. It records the selection's taxonomy pin under `taxonomy`.
 
-`stats.dropped` sums the parts' dropped counts, and a curated version adds:
+`stats.dropped` of a curated version holds only these curation counts. The parts' and the registry's drops are not added:
 
 | Key | Unit | Counts |
 |---|---|---|
@@ -324,7 +329,7 @@ The manifest records the mapping under `label_mapping`: `source` is `mermaid_api
 
 The published `coralnet@20261124-cfc389d` holds the labels the `cleaned_up_rerun` model trained on. Its manifest records `label_mapping.source = cleaned_up_rerun_json`. `configs/data_config.yaml` holds its pins. To reproduce that training set, pin that version.
 
-`promote --dataset` publishes a mapped version once its label registry is published; an identity version's `labels.parquet` must equal the registry's. See [Build a version from a selection](#build-a-version-from-a-selection).
+`promote --dataset` publishes a version once every part and its label registry are published with the `ingest.json` bytes the manifest pins. See [Build a version from a selection](#build-a-version-from-a-selection).
 
 ## CoralNet split
 
@@ -430,34 +435,38 @@ Each dataset:
 
 | Dataset | Flags | Source | Group | Plan file |
 |---|---|---|---|---|
-| `mermaid` | `--annotation-date-cutoff YYYY-MM-DD` (required): keep annotations with `updated_on` on or before that date (UTC); the whole day is included. `--annotations-uri` (default `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.parquet`). `--cache-dir` (default `outputs/segdata-cache`): local cache for the fetched pool part and registry; the stage directory is read first. | Images `mermaid/<image_id>.png`, else `.jpg`, in `coral-reef-training`. | `mermaid` for every image. | `copies.jsonl` |
+| `mermaid` | `--annotation-date-cutoff YYYY-MM-DD` (required): keep annotations with `updated_on` on or before that date (UTC); the whole day is included. `--annotations-uri` (default `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.parquet`). `--taxonomy-version` and `--taxonomy-manifest-sha256` (required): pin of the `mermaid-benthic` taxonomy. `--cache-dir` (default `outputs/segdata-cache`): local cache for the taxonomy and the fetched pool part and registry; the stage directory is read first. | Images `mermaid/<image_id>.png`, else `.jpg`, in `coral-reef-training`. | `mermaid` for every image. | `copies.jsonl` |
 | `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals`, `benthos_yuval` | `--taxonomy-version` and `--taxonomy-manifest-sha256` (required): pin of the `mermaid-benthic` taxonomy. `--cache-dir` (default `outputs/segdata-cache`): where the taxonomy and the family's label registry are synced. `--ingest-bucket` (default `dev-datamermaid-sm-sources`): bucket that holds the ingest prefix. | The prefix `external_validation_datasets/<dataset>/`. | Catlin: the region. Moorea: the year. Pacific and Benthos: the site. | `copies.jsonl`; Benthos also `uploads.jsonl` for its masks |
 | `coralscapes_v2` | `--revision` (default `8a4567b2fbec14882e09aebff63a7a1ca5e24dca`). `--taxonomy-version` and `--taxonomy-manifest-sha256` (required): pin of the `mermaid-benthic` taxonomy. `--cache-dir` (default `outputs/segdata-cache`): local cache for the taxonomy and the fetched pool parts and registry. | `josauder/coralscapesV2`, `instances` config. Licence `apache-2.0`. | The HF split: `train`, `validation` or `test`. | `uploads.jsonl` |
 | `ucsd_mosaics` | `--revision` (default `6a6483841f8ee20bd7d8ee2aa760f10d1e9db704`). The taxonomy pin and `--cache-dir`, as for `coralscapes_v2`. | `josauder/UCSD-mosaics-mirror`. Licence CC BY-NC 4.0, under UC San Diego Library's copyright terms. | The `site` column, lowercased. Two sites that differ only by case raise `ValueError`. | `uploads.jsonl` |
 
 `mermaid`, `catlin_seaview`, `moorea_labeled_corals` and `pacific_labeled_corals` are points datasets: a part holds `images.parquet` and `points.parquet`. `benthos_yuval`, `coralscapes_v2` and `ucsd_mosaics` are dense datasets: a part holds `images.parquet` and `stats/label_counts.parquet`, the mask pixels of each image and label with label 0 left out. A group keeps its source's case, as in the Catlin region `IND_CHA` and the Benthos site `CR_DoubleWreck`.
 
-The plan files sit beside a part's tables, and `promote --pool` runs them. `copies.jsonl` lists one server-side copy per image whose key is new. `uploads.jsonl` lists staged files to upload. The external ingests plan each image as a copy from the ingest prefix to `images/<dataset>/<group>/<image_id>.<ext>`. Benthos also stages each mask byte for byte at `<group>/<image_id>_mask.png`. The Hugging Face ingests stage each image and mask byte for byte under `<stage>/mermaid-ic-datasets/images/<dataset>/`, as `<group>/<stem>.<ext>` and `<group>/<stem>_label.png`.
+The plan files sit beside a part's tables, and `promote --pool` runs them. `copies.jsonl` lists one server-side copy per image whose key is new. `uploads.jsonl` lists staged files to upload. The external ingests plan each image as a copy from the ingest prefix to `images/<dataset>/<group>/<image_id>[~<crc8>].<ext>`. Benthos also stages each mask byte for byte at `<group>/<image_id>[~<crc8>]_mask.png`. The Hugging Face ingests stage each image and mask byte for byte under `<stage>/mermaid-ic-datasets/images/<dataset>/`, as `<group>/<stem>[~<crc8>].<ext>` and `<group>/<stem>[~<crc8>]_label.png`. A key has the `~<crc8>` suffix when the bytes of an image or mask the pool or the image store already holds changed; see [Changed bytes](#rules-every-ingest-follows). An image or mask whose key is already pooled is neither copied nor uploaded.
 
 Each ingest exits 0 when every group's part is staged or reused, and 1 when a group lost every image. See [Rules every ingest follows](#rules-every-ingest-follows).
 
 #### MERMAID ingest
 
-The ingest reads the annotations parquet, then HEADs `mermaid/<image_id>.png`, else `.jpg`, for each image. It stages one part of group `mermaid`. An image whose source ETag equals its row in the group's latest published part reuses that row with no read. For any other image the ingest reads the header, and the whole object when its ETag is multipart or it has no CRC64NVME checksum.
+The ingest reads the annotations parquet, then HEADs `mermaid/<image_id>.png`, else `.jpg`, for each image. It stages one part of group `mermaid`. An image whose source ETag equals its row in the group's pool index reuses that row with no read. The index holds every staged and published part of the group, each image taking its row from the newest part that holds it. For any other image the ingest reads the header, and the whole object when its ETag is multipart or it has no CRC64NVME checksum.
 
-An image key is `<image_id>.<ext>`. Bytes equal to the pooled or stored object keep its key. Other bytes of an image that the pool or the image store already holds get the key `<image_id>~<first 8 hex digits of the CRC64NVME>.<ext>`, so a published object is never replaced. `copies.jsonl` lists one copy from `coral-reef-training` to `mermaid-ic-datasets` for each key the pool does not hold. The ingest does not copy an image.
+An image key is `<image_id>.<ext>`. Bytes equal to the pooled or stored object keep its key. Other bytes of an image that the pool or the image store already holds get the key `<image_id>~<first 8 hex digits of the CRC64NVME>.<ext>`, so a published object is never replaced. `copies.jsonl` lists one copy from `coral-reef-training` to `mermaid-ic-datasets` for each key that no published part of the group names and the image store does not hold with the probed bytes. The ingest does not copy an image.
 
-The labels are the BA+GF pairs, named `BA::GF`. The trailing `::` stays when there is no growth form. The registry keeps every earlier label, so a pair keeps its `label_id`, even when no point uses it now. A new pair is numbered from the registry's highest id plus 1. The match uses the growth-form name, so renaming a growth form in MERMAID gives its pairs new ids. A renamed benthic attribute keeps its id and updates the `name` and `mermaid_benthic_attribute` columns, the registry's `renamable` columns. The registry records no taxonomy pin.
+The labels are the BA+GF pairs, named `BA::GF`. The trailing `::` stays when there is no growth form. The registry keeps every earlier label, so a pair keeps its `label_id`, even when no point uses it now. A new pair is numbered from the registry's highest id plus 1. The match uses the growth-form name, so renaming a growth form in MERMAID gives its pairs new ids. A renamed benthic attribute keeps its id and updates the `name` and `mermaid_benthic_attribute` columns, the registry's `renamable` columns.
+
+The ingest needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that is not published in `mermaid-ic-datasets` (`PublishRefused`), even when `--cache-dir` already holds it. It refuses with `ValueError`, naming the ids, a label whose benthic attribute id or non-empty growth form id is not in the taxonomy. It records the pin on the label registry.
 
 A MERMAID version is a points dataset. [MERMAID feature set](#mermaid-feature-set) attaches its feature vectors after the version is promoted.
 
 #### Ingested external and Hugging Face datasets
 
-The ingests of the datasets that carry a taxonomy pin need the pinned `mermaid-benthic` taxonomy, and refuse a pin that is not published in `mermaid-ic-datasets`, even when `--cache-dir` already holds it. They map the labels with the curated CSVs in `segdata_etl/label_maps/curated/`. Each curated target is looked up in the taxonomy, ignoring case. A target that is found takes the taxonomy's canonical name and its `mermaid_benthic_attribute_id`. A target that is not found keeps its curated value, with a null id. The registry records the taxonomy pin and, for the label mapping, its `path`, `git_ref` and `n_unresolved` (the count of targets with no taxonomy match).
+The external and Hugging Face ingests need the pinned `mermaid-benthic` taxonomy, and refuse a pin that is not published in `mermaid-ic-datasets`, even when `--cache-dir` already holds it. They map the labels with the curated CSVs in `segdata_etl/label_maps/curated/`. Each curated target is looked up in the taxonomy, ignoring case. A target that is found takes the taxonomy's canonical name and its `mermaid_benthic_attribute_id`. A target that is not found keeps its curated value, with a null id. The registry records the taxonomy pin and, for the label mapping, its `path`, `git_ref` and `n_unresolved` (the count of targets with no taxonomy match).
 
 A curated CSV has one key for the whole file, set by how the dataset is ingested, not by whether it has masks. The Hugging Face ingests (`coralscapes_v2`, `ucsd_mosaics`) key it by `label_id`, with a unique id in every row whose `name` must match the dataset's vocabulary. The ingests that read an ingest prefix (`catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`) key it by lowercased `name`, and its rows have an empty `label_id`. Loading a file with mixed or wrong keys fails. The label ids are the dataset's own: the ids in `classes.json` of an ingest prefix, or the ids of the Hugging Face vocabulary.
 
-The ingests of an ingest prefix read `manifest.json` and the other files that `segdata ingest` wrote. An ingest raises `ValueError` when the manifest is not the shape `segdata ingest` writes, or when its `dataset_name` or `s3.prefix` does not match the dataset. The message says to re-run `segdata ingest <name>`. The bucket is not compared. The part's `source` has type `ingest-prefix` and records the citation and licence from the ingest manifest. The release-level drops in the manifest's `ingestion.dropped` are logged, not recorded in a part.
+The ingests of an ingest prefix read `manifest.json` and the other files that `segdata ingest` wrote. An ingest raises `ValueError` when the manifest is not the shape `segdata ingest` writes, or when its `dataset_name` or `s3.prefix` does not match the dataset. The message says to re-run `segdata ingest <name>`. The bucket is not compared. The part's `source` has type `ingest-prefix` and records the citation and licence from the ingest manifest. The release-level drops in the manifest's `ingestion.dropped` belong to no part. When that map is not empty, the label registry records them as `dropped`, and the ingest_id of each part it stages as `parts`. A version that selects exactly those parts adds the drops to its `stats.dropped`; see [Build a version from a selection](#build-a-version-from-a-selection).
+
+Each image and each Benthos mask is keyed through its group's pool index: bytes equal to the pooled row keep its key, and changed bytes of an image or mask that the pool or the image store holds get the `~<crc8>` suffix. The Hugging Face ingests key each image and mask the same way.
 
 Each Benthos mask must pass the dense check (`label_pixel_counts` in `hf_dense.py`) and list exactly the labels of its tile's ingested rows. The first mask that fails stops the whole ingest with a `ValueError` before anything is staged. The Hugging Face ingests drop such an image as `mask_invalid` instead.
 
@@ -489,7 +498,7 @@ uv run --package segdata-etl segdata features attach mermaid \
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset mermaid --version <v>
 ```
 
-The flags, the extractor spec and the checks are in [Attach a feature set](#attach-a-feature-set). An image under a `~<crc8>` key gets its feature vector at `<image_id>~<crc8>.featurevector`, so the vector of replaced bytes never takes the key of the earlier vector.
+The flags, the extractor spec and the checks are in [Attach a feature set](#attach-a-feature-set). An image under a `~<crc8>` key gets its feature vector at `<image_id>~<crc8>.featurevector`, so the vector of replaced bytes never takes the key of the earlier vector. A vector that no longer covers its image's points moves to a point-hashed key; see [Phases](#phases).
 
 #### Make a version
 
@@ -551,7 +560,7 @@ For each set, `promote` claims the family with `segdata_spec.features.claim_extr
 
 ## Attach a feature set
 
-`segdata features attach` stages feature vectors that already exist as a feature set of a published dataset version. `segdata promote` then publishes the set. An image whose file already exists in the family, at `features/<store>/<family>/<image_id>.featurevector` in `mermaid-ic-datasets`, adopts that file. Every other image's vector is copied in from the source that the template names. The layout of a feature set is in the [segdata-spec README](../segdata-spec/README.md#feature-sets). Use it for a published version that has no feature set for the family, such as a `mermaid` version. The command is in `segdata_etl/features.py`, and the shared gathering code in `segdata_etl/common/featurevector.py`.
+`segdata features attach` stages feature vectors that already exist as a feature set of a published dataset version. `segdata promote` then publishes the set. An image whose file already exists in the family, at `features/<store>/<family>/<image_id>[~<crc8>].featurevector` in `mermaid-ic-datasets` (`~<crc8>` is the suffix of an image key that has one), adopts that file when it covers the image's points. A file that covers all but some of them moves the image to a point-hashed key (see [Point-hashed keys](#point-hashed-keys)). Every other image's vector is copied in from the source that the template names. The layout of a feature set is in the [segdata-spec README](../segdata-spec/README.md#feature-sets). Use it for a published version that has no feature set for the family, such as a `mermaid` version. The command is in `segdata_etl/features.py`, and the shared gathering code in `segdata_etl/common/featurevector.py`.
 
 ```bash
 uv run --package segdata-etl segdata features attach <dataset> \
@@ -584,13 +593,13 @@ The template is a Python format string. Its fields are the `images.parquet` row'
 |---|---|
 | MERMAID | `s3://coral-reef-training/mermaid/{image_id}_featurevector` |
 
-CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set.py` writes CoralNet vectors straight into the family, so a CoralNet attach adopts every image's family file and never resolves the template.
+CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set.py` writes CoralNet vectors straight into the family, so a CoralNet attach adopts every image's family file and never resolves the template. An image whose family file lacks points has no source at its point-hashed key: the attach stops, or leaves the image out with `--allow-missing`.
 
 ### Phases
 
 1. Refuse a set that is already published or staged. Read the version's `images.parquet` and `points.parquet`; a version without `points.parquet` is refused.
 2. Read the family's `_extractor_spec.json`, if it exists. Stop with `ExtractorMismatch` when it names another extractor.
-3. HEAD each image's family file in `mermaid-ic-datasets`. An image whose file exists adopts it: its template source is never called and nothing is copied for it.
+3. HEAD each image's family file in `mermaid-ic-datasets`, and read the files that exist. A file that is readable, `feature_dim` wide and matches its HEAD, and covers every point of its image, is adopted: the image's template source is never called and nothing is copied for it. A file that lacks points of its image, and has no other problem, is not adopted: the image moves to its point-hashed key (below), and steps 3 to 5 apply there. Any other problem in the file is refused in step 5.
 4. Resolve the template for the other images and HEAD their sources. Absent sources are collected. Without `--allow-missing` they stop the command, which names the count and the first ten image ids.
 5. For each `images.parquet` group in turn, GET the vectors of that group's images, adopted files and template sources alike, guarded by the HEAD ETag, and verify them. Only one group's points are held in memory at a time.
 6. Stage the set: `index.parquet` with adopted and copied files together, the set's `manifest.json`, and `copies.jsonl` with one write-once copy for each verified template source, guarded by the source ETag.
@@ -600,6 +609,10 @@ CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set
 A vector is usable when it is a readable npz, its `feat` array is `feature_dim` wide, and it holds every `(row, col)` point that `points.parquet` lists for its image. An adopted file must also have the ETag, size and CRC64NVME of its bytes, as a copy must; its index row records them. A file without a CRC64NVME checksum is refused: writers put feature files with `ChecksumAlgorithm='CRC64NVME'`. The command reads all vectors and reports every refused vector, by source key and reason, in one error before it stages anything. A source that changes between its HEAD and its read stops the command with `SourceChanged`.
 
 With `--allow-missing`, the images with neither a family file nor a source vector are counted in the set's `n_missing` and have no index row.
+
+### Point-hashed keys
+
+An image's base key is `features/<store>/<family>/<image_id>[~<crc8>].featurevector`. When the base file lacks points of its image, because the image has more points than when the file was written, the image's key becomes `<image_id>[~<crc8>]~p<digest>.featurevector`. `<digest>` is the first 8 hex digits of the sha256 of the image's distinct points, sorted by `(row, col)`, as one `<row>,<col>` line each: the points (1, 3) and (2, 4) hash `1,3\n2,4\n`. The key changes with the points and with nothing else. A file already at that key is adopted under the same checks; otherwise the template source is copied there. The base file stays in the family. A file that covers its image's points keeps the base key.
 
 ### Resume
 
@@ -623,11 +636,14 @@ No command in this section writes to S3 except `promote`.
 
 These rules hold for `pool seed` and for every `pool ingest`.
 
-- **Registry.** The labels must extend the family's newest staged or published registry (the [registry rule](../segdata-spec/README.md#pool)), or the command raises `SchemaValidationError` and stages nothing. The registry is staged before any part, and only when its content changes. It may record a taxonomy pin. The ingests of the external and Hugging Face datasets record the pin they map to, and `pool seed` records the pin of a version that has one. `pool ingest coralnet` and `pool ingest mermaid` record none. `version build` raises `ValueError` for an identity selection whose `taxonomy` differs from its registry's pin. A registry that records no taxonomy is not checked.
+- **Registry.** The labels must extend the family's newest staged or published registry (the [registry rule](../segdata-spec/README.md#pool), with the `external_ids` and `renamable` settings of the family in `pool/families.py`), or the command raises `SchemaValidationError` and stages nothing. A family that `pool/families.py` does not list raises `ValueError`. The registry is compared only with the family's newest registry, and staged only when its content differs from it; an older registry with the same content does not stop a new one. It may record a taxonomy pin. `pool ingest mermaid` and the ingests of the external and Hugging Face datasets record the pin they map to, and `pool seed` records the pin of a version that has one. `pool ingest coralnet` records none. `version build` raises `ValueError` for an identity selection whose `taxonomy` differs from its registry's pin. A registry that records no taxonomy is not checked.
+- **Registry parts and drops.** `pool seed` and the external ingests whose release records drops stage the registry after planning every part's ingest_id, and the registry records them as `parts` (group to ingest_id) and, for an external ingest, the release-level drops as `dropped`. The other ingests record neither. The registry is staged before any part. A version adds a registry's drops to its `stats.dropped` only when it selects exactly the registry's parts. A seeded part records no drops: `pool seed` stages it without `dropped`, and the seeded version's drops sit on the seed registry (`seed.dropped`). A version built from seeded parts that a later `pool ingest` reused, with that ingest's registry, counts only the drops recorded on its parts and on that registry.
+- **Ingest ids.** A new part or registry whose ingest_id a staged or published part of its group, or registry of its family, already holds raises `ObjectExists`. The id repeats when the content reverts on the same UTC day to an older ingest that is not the newest. On a later day the id is new.
 - **Dense parts.** A dense part holds `stats/label_counts.parquet` in place of `points.parquet`. `version build` of a dense selection takes the version's label counts from the parts.
 - **Group names.** A group matches `[A-Za-z0-9][A-Za-z0-9._-]*` with no `..`, so it keeps its source's case. A family stays a lowercase key segment, `[a-z0-9][a-z0-9._-]*`, and so does an image store segment. Groups that differ only by case are refused with `ValueError` and nothing is staged, because their folders collide on a case-insensitive disk.
-- **Emptied group.** When an ingest drops every image of a group, it stages no part for that group, logs the group's drop counts at ERROR and exits 1. It goes on with the other groups. A group with an earlier published part keeps that part as its latest.
-- **Changed bytes.** `pool ingest coralnet` and `pool ingest mermaid` store an image whose bytes changed under a key with the suffix `~<crc8>`, the first 8 hex digits of its CRC64NVME. A suffixed key never replaces a published object. A curated build refuses an override of such an image, and `features attach` gives its feature vector the same suffix.
+- **Emptied group.** When an ingest leaves a group with no image, or a points group with no point, it stages no part for that group, logs the group's drop counts at ERROR and exits 1. It goes on with the other groups. A group with an earlier published part keeps that part as its latest.
+- **Pool index.** A group's index holds every staged and published part of the group, each image taking its row from the newest part (by `created_at`) that holds it. An ingest compares the bytes it probes with the index rows.
+- **Changed bytes.** Every `pool ingest` (CoralNet, MERMAID, external and Hugging Face) stores an image or mask whose bytes changed, when the pool or the image store already holds that image or mask, under a key with the suffix `~<crc8>`, the first 8 hex digits of its CRC64NVME: `<id>~<crc8>.<ext>`, a mask `<group>/<id>~<crc8>_mask.png`, a Hugging Face mask `<group>/<stem>~<crc8>_label.png`. A suffixed key never replaces a published object. A curated build refuses an override of such an image, and `features attach` gives its feature vector the same suffix.
 
 ### Seed the pool from a version
 
@@ -636,9 +652,9 @@ uv run --package segdata-etl segdata pool seed --dataset <dataset> \
   --version <v> --manifest-sha256 <sha> --stage-dir <stage> --selection-out <selection.yaml>
 ```
 
-`pool seed` reads the version's tables from `--stage-dir`, else syncs them (not the images) into `--cache-dir`. It stages one part per `images.parquet` group, with that group's image and point rows verbatim and in version order. For a dense version, a part holds the group's image rows and label counts instead. The labels go to the family's label registry, with the version's pin, its `stats.dropped`, its label mapping and its taxonomy pin. Each part keeps the version's image store, so no image is copied. The source recorded on each part and on the registry has type `segdata-seed`, the version's S3 prefix as its URI and the manifest sha256 as its revision.
+`pool seed` reads the version's tables from `--stage-dir`, else syncs them (not the images) into `--cache-dir`. It stages one part per `images.parquet` group, with that group's image and point rows verbatim and in version order. For a dense version, a part holds the group's image rows and label counts instead. The labels go to the family's label registry, with the version's pin, its `stats.dropped`, its label mapping, its taxonomy pin and the ingest_id of every group's part, reused parts included. The command plans the parts' ingest_ids, stages the registry, then stages the parts at the planned time. Each part keeps the version's image store, so no image is copied. The source recorded on each part and on the registry has type `segdata-seed`, the version's S3 prefix as its URI and the manifest sha256 as its revision.
 
-Before it stages anything, the command checks that every group is a group key segment and no two groups differ only by case (else `ValueError`), and that the labels extend the family's newest staged or published registry (else `SchemaValidationError`). It refuses a dirty or unpushed git tree, and a family that holds a staged or published part whose source is not a seed (`PublishRefused`): a seed would hide those parts. A part whose content equals its group's newest part, staged or published, is reused, not staged again; so is a registry whose content is already staged or published. A registry's content includes its label mapping, seed and taxonomy pin, so the same labels with another label mapping give a new registry.
+Before it stages anything, the command checks that the family is one `pool/families.py` lists (else `ValueError`, also with `--dry-run`), that every group is a group key segment and no two groups differ only by case (else `ValueError`), and that the labels extend the family's newest staged or published registry under the family's rules (else `SchemaValidationError`). It refuses a dirty or unpushed git tree, a family that holds a staged or published part whose source is not a seed, since a seed would hide those parts, and a version of the same dataset dated before the one the family's newest registry was seeded from (`PublishRefused`, comparing the dates of the version names): seed oldest first. A version with the same date as that one is not refused. A part whose content equals its group's newest part, staged or published, is reused, not staged again; so is a registry whose content equals the family's newest registry. A registry's content includes its label mapping, seed, taxonomy pin, parts and `dropped`, so the same labels with another label mapping give a new registry.
 
 | Flag | Default | Effect |
 |---|---|---|
@@ -659,7 +675,7 @@ Publishing is irreversible, as for a version. Get explicit approval before you r
 uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <family>
 ```
 
-`--version` does not apply with `--pool`. `promote --pool` publishes every part and registry staged under `pool/<family>/`. Each is a unit of its own: its images when its folder holds copy or upload plans, then its tables, then `ingest.json` last. Seeded parts hold no plans, so every image key is carried. A part from a `pool ingest` holds `copies.jsonl`, `uploads.jsonl` or both for its new keys, and carries the rest. A carried key must already be in the image store with the row's ETag, size and CRC64NVME.
+`--version` does not apply with `--pool`. `promote --pool` publishes every part and registry staged under `pool/<family>/`, the label registries before the groups' parts. Each is a unit of its own: its images when its folder holds copy or upload plans, then its tables, then `ingest.json` last. Seeded parts hold no plans, so every image key is carried. A part from a `pool ingest` holds `copies.jsonl`, `uploads.jsonl` or both for its new keys, and carries the rest. A carried key must already be in the image store with the row's ETag, size and CRC64NVME.
 
 Preflight refuses, before any write, when nothing is staged for the family, a folder has no `ingest.json`, an `ingest.json` names another family, group or ingest_id than its folder, a table differs from `ingest.json`, a unit is published with other `ingest.json` bytes, a carried image is absent or differs, a planned image key holds other content, or a part's table key already holds other bytes. A unit published with its staged `ingest.json` bytes is skipped, so a rerun writes only what is left. `promote --pool` does not check the registry rule; `pool seed` does.
 
@@ -674,7 +690,7 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <data
 
 The selection resolves against the bucket, so promote its parts and registry first. The build fetches each selected part and the registry into `--cache-dir`, unless `--stage-dir` holds them, and verifies them. It resolves the tables (see [Pool](../segdata-spec/README.md#pool)). With `curate`, it applies the overrides, then the blacklist, and refuses with `ValueError` an override of an image whose key has a `~` suffix. With `label_mode: mapped`, it maps the registry's labels by the `label_mapping` snapshot and checks the targets against the `taxonomy` pin, which must be published (else `PublishRefused`). The CoralNet details are in [What a curated build does](#what-a-curated-build-does). It computes `stats/label_counts.parquet` from the points of a points version, and takes it from the parts of a dense version. It names the version as in [Stage directory, version name and publish guard](#stage-directory-version-name-and-publish-guard) and prints the `version:` and `manifest_sha256:` lines. Every image key is carried, so the version has no copy or upload plan.
 
-The manifest records `pool`, `ingests`, `labels_ingest` and `selection`: the file's path relative to the repo root, the `HEAD` SHA, a sha256 and its policy. The sha256 covers the selection YAML and every file it names (`exclusions`, `curate.overrides`, `curate.blacklist`, `label_mapping.path`): it hashes one `<path>:<sha256 of the file>` line per file, sorted. Its `source` takes `type`, `citation` and `license` from the selection, `s3://mermaid-ic-datasets/pool/<family>/` as its URI and the selection sha256 as its revision. `stats.dropped` sums the parts' dropped counts, plus the registry seed's dropped counts when the parts are exactly the pool's published seed parts of that seed's version (a subset, or any other part, adds none), plus the curation's. `label_mapping` comes from the registry for an identity selection, and from the snapshot for a mapped one. A mapped version records its `taxonomy` pin.
+The manifest records `pool`, `ingests`, `labels_ingest` (`{ingest_id, sha256}`: the registry's ingest_id and the sha256 of its `ingest.json`) and `selection`. The selection record holds the file's path relative to the repo root, the `HEAD` SHA, a sha256 and its policy. The sha256 covers the selection YAML and every file it names (`exclusions`, `curate.overrides`, `curate.blacklist`, `label_mapping.path`): it hashes one `<path>:<sha256 of the file>` line per file, sorted. Its `source` takes `type`, `citation` and `license` from the selection, `s3://mermaid-ic-datasets/pool/<family>/` as its URI and the selection sha256 as its revision. `stats.dropped` sums the parts' dropped counts, plus the registry's drops when the selected parts are exactly the parts the registry records in `parts` (a subset, or any other part, adds none): the seed's dropped counts for a seeded registry, else the registry's own `dropped`. A curated version records only the curation's drops. `label_mapping` comes from the registry for an identity selection, and from the snapshot for a mapped one. A mapped version records its `taxonomy` pin.
 
 | Flag | Default | Effect |
 |---|---|---|
@@ -706,7 +722,7 @@ Every file the selection names must be tracked by git and clean.
 - **`pinned`** takes exactly the groups and ingest_ids in `pinned`. Each must be published, else `ManifestNotFound`.
 - **`exclusions`** leaves out the group `s<source_id>` of each source of kind `rejected` or `content_error`. A source of kind `private`, `deleted` or `no_confirmed` keeps its latest ingest. A `pinned` selection that names an excluded group raises `ValueError`.
 
-`promote --dataset` accepts a version 2 version once every part it names is published with the `ingest.json` bytes its ref pins, its label registry is published, and each image and mask key is in the image store with the row's ETag, size and CRC64NVME. A version whose `label_mapping.source` is not `mermaid_api` must also have the registry's `labels.parquet`. It does not look for a parent.
+`promote --dataset` accepts a version 2 version once every part it names is published with the `ingest.json` bytes its ref pins, its label registry is published with the `ingest.json` bytes that `labels_ingest.sha256` pins, and each image and mask key is in the image store with the row's ETag, size and CRC64NVME. It does not look for a parent.
 
 ### Compare a republished version
 
@@ -773,7 +789,7 @@ A run writes in this order:
 
 ### Ingestion keys
 
-Every dataset records `ingestion.images_uploaded`: the number of images this run sent to S3, not counting images skipped because their keys exist. `ingestion.dropped` maps each drop name to a count; `segdata pool ingest` logs it and records none of it in a part. `ingestion.details` holds the rest.
+Every dataset records `ingestion.images_uploaded`: the number of images this run sent to S3, not counting images skipped because their keys exist. `ingestion.dropped` maps each drop name to a count; `segdata pool ingest` records it on the label registry, not in a part. `ingestion.details` holds the rest.
 
 | Dataset | `dropped` | `details` |
 |---|---|---|

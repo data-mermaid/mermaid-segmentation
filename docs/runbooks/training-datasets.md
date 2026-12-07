@@ -61,7 +61,7 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
 1. Write the ETL module in `packages/segdata-etl/src/segdata_etl/datasets/`, on the pattern of an existing module of the same kind: `catlin_seaview.py` (points), `benthos_yuval.py` or `ucsd_mosaics.py` (masks).
 2. Map its labels to the MERMAID taxonomy. External and dense datasets use a curated CSV in `packages/segdata-etl/src/segdata_etl/label_maps/curated/<name>.csv`. The mapping goes into the published version's `labels.parquet`. The CSV has one key for the whole file, set by the ingest path rather than by masks versus points: lowercased `name` for a dataset ingested from an ingest prefix (`benthos_yuval` included), `label_id` for a Hugging Face dense ingest (`coralscapes_v2`, `ucsd_mosaics`).
 3. Register the module in `_EXTERNAL_POOL_INGESTS` in `packages/segdata-etl/src/segdata_etl/cli.py` so that `segdata pool ingest <name>` runs it. The module exports `DATASET`, `add_arguments` and `run`. A dataset ingested from an ingest prefix also needs an ingest module in `segdata_etl/ingest/`, listed in `DATASET_MODULES`; a Hugging Face dataset does not.
-4. If the taxonomy pin that the dataset maps to is not yet published, stage it with `segdata taxonomy --stage-dir <stage>` and publish it with `segdata promote --stage-dir <stage> --taxonomy mermaid-benthic --version <tax>`. The pool ingests of the external and dense datasets refuse a pin that is only staged. See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
+4. If the taxonomy pin that the dataset maps to is not yet published, stage it with `segdata taxonomy --stage-dir <stage>` and publish it with `segdata promote --stage-dir <stage> --taxonomy mermaid-benthic --version <tax>`. The pool ingests of `mermaid` and of the external and dense datasets refuse a pin that is only staged. See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
 5. Ingest the dataset into the pool, publish the parts, then build and publish a version. Write the selection YAML that `version build` reads, for example at `configs/datasets/<name>.yaml`. Commit and push first, because staging refuses a dirty or unpushed tree and a selection that git does not track. Record the `version` and `manifest_sha256` that `version build` prints.
 
    ```bash
@@ -89,7 +89,7 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
      --taxonomy-version <version> --taxonomy-manifest-sha256 <sha256>
    ```
 
-   The ingest extends the family's label registry, so labels keep their ids, and reuses the row of an image whose source is unchanged. An image whose bytes changed gets a `~<crc8>` key. See [MERMAID](../../packages/segdata-etl/README.md#mermaid-ingest) for the flags and the keys.
+   The pin is a published `mermaid-benthic` taxonomy: the ingest refuses a label whose benthic attribute or growth form id the taxonomy lacks, and records the pin on the label registry. The ingest extends the family's label registry, so labels keep their ids, and reuses the row of an image whose source is unchanged. An image whose bytes changed gets a `~<crc8>` key. See [MERMAID](../../packages/segdata-etl/README.md#mermaid-ingest) for the flags and the keys.
 
 2. Publish the part and the registry with `segdata promote --stage-dir <stage> --pool mermaid`. Get approval first: a published part cannot be changed. If promote stops, run it again: it skips what is already published. See [Promote pool parts](../../packages/segdata-etl/README.md#promote-pool-parts).
 3. Commit a selection YAML for the version, with `family: mermaid`, `kind: points` and `label_mode: identity`. The keys are in [Build a version from a selection](../../packages/segdata-etl/README.md#build-a-version-from-a-selection). Then stage the version from the published parts:
@@ -112,7 +112,7 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
    uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset mermaid --version <version>
    ```
 
-   The attach stops when an image has no vector unless you pass `--allow-missing`. An image under a `~<crc8>` key gets a vector key with the same suffix. See [MERMAID feature set](../../packages/segdata-etl/README.md#mermaid-feature-set) and [Attach a feature set](../../packages/segdata-etl/README.md#attach-a-feature-set).
+   The attach stops when an image has no vector unless you pass `--allow-missing`. An image under a `~<crc8>` key gets a vector key with the same suffix. A vector that no longer covers its image's points moves to a key with a `~p<8 hex>` suffix. See [MERMAID feature set](../../packages/segdata-etl/README.md#mermaid-feature-set) and [Attach a feature set](../../packages/segdata-etl/README.md#attach-a-feature-set).
 
 6. Replace the `mermaid` pin in `configs/data_config.yaml` with the `version` and `manifest_sha256` from step 3.
 7. [Regenerate the derived configs](derived-configs.md).
