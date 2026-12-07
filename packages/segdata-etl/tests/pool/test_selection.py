@@ -13,11 +13,14 @@ import pytest
 import yaml
 from s3_fake import FakeS3
 
-from pool.test_seed import labels_of, publish_pool, staged_ref
-from pool.test_stage import FAMILY, REPO, SOURCE, labels_table, stage_spec_part
+from pool.test_seed import publish_pool, staged_ref
+from pool.test_stage import (
+    FAMILY,
+    _published_registry,
+    stage_spec_part,
+)
 from segdata_etl.pool.selection import (
     SelectionConfig,
-    parse_selection,
     resolve_labels_ingest,
     resolve_selection,
     selection_record,
@@ -25,7 +28,6 @@ from segdata_etl.pool.selection import (
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ManifestNotFound, PinMismatch, PublishRefused
 from segdata_spec.git import probe_git
-from segdata_spec.stage import stage_registry
 
 
 def config(**overrides: Any) -> dict[str, Any]:
@@ -90,25 +92,19 @@ def test_latest_policy_resolves_the_newest_part_of_each_group(tmp_path):
     ]
 
 
-def test_latest_policy_without_labels_ingest_takes_the_newest_registry(tmp_path):
-    stage = tmp_path / "stage"
-    for labels in (labels_table(), labels_of({1: "x", 2: "y"})):
-        registry, sha = stage_registry(
-            stage,
-            bucket=DATASET_BUCKET,
-            family=FAMILY,
-            labels=labels,
-            source=SOURCE,
-            etl_package="segdata-etl",
-            etl_command="test",
-            created_at=datetime.now(UTC),
-            repo=REPO,
-        )
+def test_latest_policy_without_labels_ingest_takes_the_newest_registry_by_created_at():
     fake = FakeS3()
-    publish_pool(fake, stage)
+    # The newer registry sorts first by key, so only created_at can pick it.
+    newer = _published_registry("20261202-ddddddd", datetime(2026, 12, 2, 9, tzinfo=UTC))
+    older = _published_registry("20261202-eeeeeee", datetime(2026, 12, 2, 7, tzinfo=UTC))
+    fake.put(DATASET_BUCKET, f"pool/{FAMILY}/_labels/20261202-ddddddd/ingest.json", newer)
+    fake.put(DATASET_BUCKET, f"pool/{FAMILY}/_labels/20261202-eeeeeee/ingest.json", older)
     cfg = SelectionConfig.model_validate(config(policy="latest", labels_ingest=None))
 
-    assert resolve_labels_ingest(cfg, fake) == (registry.ingest_id, sha)
+    assert resolve_labels_ingest(cfg, fake) == (
+        "20261202-ddddddd",
+        hashlib.sha256(newer).hexdigest(),
+    )
 
 
 def test_latest_policy_with_no_published_registry_is_not_found():
@@ -127,7 +123,7 @@ def test_unknown_key_in_the_yaml_is_refused():
     data = yaml.safe_dump(config(groups=["s1"])).encode()
 
     with pytest.raises(pydantic.ValidationError, match="groups"):
-        parse_selection(data)
+        SelectionConfig.model_validate(yaml.safe_load(data))
 
 
 def _git(repo: Path, *args: str) -> None:

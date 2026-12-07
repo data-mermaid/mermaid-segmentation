@@ -161,11 +161,6 @@ def stored_ids(client: Any, image_prefix: str) -> frozenset[str]:
     )
 
 
-def crc_suffix(crc64nvme_b64: str) -> str:
-    """Return the first hex digits of a base64 CRC64NVME, the suffix of a changed image's key."""
-    return base64.b64decode(crc64nvme_b64).hex()[:_CRC_SUFFIX_LENGTH]
-
-
 def stored_matches(
     client: Any,
     rows: Sequence[Mapping[str, Any]],
@@ -223,7 +218,7 @@ def assign_pool_keys(
         elif held is None and (image_id not in stored or image_id in matches):
             keys.append(row[key_column])
         else:
-            keys.append(make_key(row, crc_suffix(row[crc_column])))
+            keys.append(make_key(row, base64.b64decode(row[crc_column]).hex()[:_CRC_SUFFIX_LENGTH]))
     return keys
 
 
