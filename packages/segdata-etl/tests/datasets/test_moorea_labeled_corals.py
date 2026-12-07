@@ -1,20 +1,32 @@
-"""``segdata build moorea_labeled_corals`` from a fake ingest prefix into a local stage."""
+"""``segdata pool ingest moorea_labeled_corals`` from a fake ingest prefix into a local stage.
+
+The staging every external ingest shares (per-group parts, the registry, drops by group, the
+recorded command, re-ingesting a published prefix) is tested here, once for all four ingests.
+"""
 
 from __future__ import annotations
 
 import io
 import json
+import logging
 from pathlib import Path
 
 import pandas as pd
 import pytest
+from pool.test_seed import publish_pool
 from s3_fake import FakeS3
 
 from segdata_etl.datasets import moorea_labeled_corals
+from segdata_spec import DATASET_BUCKET
+from segdata_spec.manifest import Pin
 
 from .conftest import (
     INGEST_BUCKET,
+    TAXONOMY_VERSION,
     Staged,
+    assert_copies_match_sources,
+    assert_curated_label_mapping,
+    ingest_args,
     ingest_manifest_bytes,
     ingested_etag,
     jpeg,
@@ -22,9 +34,10 @@ from .conftest import (
     no_mask,
     png,
     probed_columns,
-    stage_version,
+    stage_pool,
 )
 
+DATASET = moorea_labeled_corals.DATASET
 PREFIX = "external_validation_datasets/moorea_labeled_corals/"
 CLASSES = {"unlabeled": 0, "Acrop": 3, "Sand": 8, "Porit": 11}
 # (year, image_id, ext) -> bytes
@@ -40,6 +53,7 @@ ANNOTATIONS: list[Annotation] = [
     ("2009", "mcr_c", ".jpg", 2, 4, "Porit", "Porit"),
     ("2009", "mcr_c", ".jpg", 0, 0, "Acrop", "acrop"),
 ]
+UNREADABLE = b"not an image"
 
 
 def _parquet(rows: list[Annotation]) -> bytes:
@@ -50,14 +64,18 @@ def _parquet(rows: list[Annotation]) -> bytes:
     return buf.getvalue()
 
 
-def _ingested(s3: FakeS3, annotations: list[Annotation] = ANNOTATIONS) -> None:
+def _ingested(
+    s3: FakeS3,
+    annotations: list[Annotation] = ANNOTATIONS,
+    images: dict[tuple[str, str, str], bytes] = IMAGES,
+) -> None:
     dropped = {"damaged_images": 2, "off_annotations": 13}
     files = {
         "manifest.json": ingest_manifest_bytes("moorea_labeled_corals", dropped),
         "classes.json": json.dumps(CLASSES).encode(),
         "moorea_labeled_corals_annotations.parquet": _parquet(annotations),
     }
-    for (year, image_id, ext), data in IMAGES.items():
+    for (year, image_id, ext), data in images.items():
         files[f"images/{year}/{image_id}{ext}"] = data
     for name, data in files.items():
         s3.put(INGEST_BUCKET, PREFIX + name, data)
@@ -76,11 +94,11 @@ def s3() -> FakeS3:
 
 
 @pytest.fixture
-def staged(s3: FakeS3, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Staged:
-    return stage_version(moorea_labeled_corals, s3, repo, tmp_path, capsys)
+def staged(s3: FakeS3, repo: Path, tmp_path: Path) -> Staged:
+    return stage_pool(DATASET, s3, repo, tmp_path)
 
 
-def test_build_groups_images_by_year_and_keeps_the_png_extension(staged: Staged) -> None:
+def test_ingest_groups_images_by_year_and_keeps_the_png_extension(staged: Staged) -> None:
     def row(year: str, image_id: str, ext: str, media: str, w: int, h: int) -> dict[str, object]:
         data = IMAGES[(year, image_id, f".{ext}")]
         return {
@@ -97,26 +115,128 @@ def test_build_groups_images_by_year_and_keeps_the_png_extension(staged: Staged)
             "attrs": None,
         }
 
-    assert sorted(staged.version.images.to_pylist(), key=lambda r: r["image_id"]) == [
+    assert sorted(staged.rows("images"), key=lambda r: r["image_id"]) == [
         row("2008", "mcr_a", "jpg", "image/jpeg", 7, 5),
         row("2008", "mcr_b", "png", "image/png", 6, 4),
         row("2009", "mcr_c", "jpg", "image/jpeg", 5, 3),
     ]
 
 
-def test_build_takes_point_labels_from_the_case_merged_source_label_name(staged: Staged) -> None:
-    version = staged.version
-    assert version.points is not None
-    assert version.points.to_pylist() == [
+def test_ingest_takes_point_labels_from_the_case_merged_source_label_name(staged: Staged) -> None:
+    assert staged.rows("points") == [
         {"image_id": "mcr_a", "row": 1, "col": 2, "label_id": 3, "annotator": "default"},
         {"image_id": "mcr_b", "row": 3, "col": 5, "label_id": 8, "annotator": "default"},
         {"image_id": "mcr_c", "row": 2, "col": 4, "label_id": 11, "annotator": "default"},
         {"image_id": "mcr_c", "row": 0, "col": 0, "label_id": 3, "annotator": "default"},
     ]
-    assert [
-        (r["label_id"], r["mermaid_benthic_attribute_id"]) for r in version.labels.to_pylist()
-    ] == [
-        (3, "ba-acro"),
-        (8, "ba-sand"),
-        (11, None),
+
+
+def test_ingest_stages_one_part_per_group_each_planning_only_its_images(staged: Staged) -> None:
+    assert {group: part.ingest.group for group, part in staged.parts.items()} == {
+        "2008": "2008",
+        "2009": "2009",
+    }
+    assert_copies_match_sources(
+        staged,
+        {
+            image_id: (f"{PREFIX}images/{year}/{image_id}{ext}", data)
+            for (year, image_id, ext), data in IMAGES.items()
+        },
+    )
+    assert not (staged.stage / DATASET_BUCKET / "images").exists()
+    for part in staged.parts.values():
+        assert part.ingest.image_store.prefix == "images/moorea_labeled_corals/"
+        assert part.ingest.source.uri == f"s3://{INGEST_BUCKET}/{PREFIX}"
+
+
+def test_ingest_stages_the_curated_labels_and_taxonomy_pin_in_the_registry(
+    staged: Staged,
+) -> None:
+    def label(label_id: int, name: str, ba_id: str | None, ba: str) -> dict[str, object]:
+        return {
+            "label_id": label_id,
+            "name": name,
+            "mermaid_benthic_attribute_id": ba_id,
+            "mermaid_benthic_attribute": ba,
+            "mermaid_growth_form": None,
+            "mapping_source": "curated",
+        }
+
+    assert staged.registry.labels.to_pylist() == [
+        label(3, "Acrop", "ba-acro", "Acropora"),
+        label(8, "Sand", "ba-sand", "Sand"),
+        label(11, "Porit", None, "porites"),
     ]
+    assert staged.registry.ingest.taxonomy == Pin(
+        name="mermaid-benthic", version=TAXONOMY_VERSION, manifest_sha256=staged.taxonomy_sha
+    )
+    assert_curated_label_mapping(staged.registry, DATASET)
+
+
+def test_ingest_records_the_pool_ingest_command(staged: Staged) -> None:
+    command = (
+        f"segdata pool ingest moorea_labeled_corals --stage-dir {staged.stage}"
+        f" --taxonomy-version {TAXONOMY_VERSION} --taxonomy-manifest-sha256 {staged.taxonomy_sha}"
+    )
+    assert {part.ingest.etl.command for part in staged.parts.values()} == {command}
+    assert staged.registry.ingest.etl.command == command
+
+
+def test_ingest_counts_an_unreadable_header_in_its_own_group_only(
+    repo: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    s3 = FakeS3()
+    _ingested(s3, images={**IMAGES, ("2008", "mcr_a", ".jpg"): UNREADABLE})
+
+    with caplog.at_level(logging.INFO):
+        staged = stage_pool(DATASET, s3, repo, tmp_path)
+
+    dropped = {group: part.ingest.stats.dropped for group, part in staged.parts.items()}
+    assert dropped == {
+        "2008": {"image_unreadable_header": 1},
+        "2009": {"image_unreadable_header": 0},
+    }
+    assert [r["image_id"] for r in staged.rows("points")] == ["mcr_b", "mcr_c", "mcr_c"]
+    assert "'off_annotations': 13" in caplog.text
+
+
+def test_ingest_counts_a_point_outside_its_image_in_its_own_group_only(
+    repo: Path, tmp_path: Path
+) -> None:
+    s3 = FakeS3()
+    # mcr_c is 5 wide, so col 5 is outside it.
+    _ingested(s3, [*ANNOTATIONS, ("2009", "mcr_c", ".jpg", 0, 5, "Sand", "sand")])
+
+    staged = stage_pool(DATASET, s3, repo, tmp_path)
+
+    dropped = {group: part.ingest.stats.dropped for group, part in staged.parts.items()}
+    assert dropped == {
+        "2008": {"image_unreadable_header": 0},
+        "2009": {"image_unreadable_header": 0, "points_out_of_bounds": 1},
+    }
+
+
+def test_ingest_stages_no_part_for_a_group_whose_images_are_all_unreadable_and_exits_one(
+    repo: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    s3 = FakeS3()
+    _ingested(s3, images={**IMAGES, ("2009", "mcr_c", ".jpg"): UNREADABLE})
+
+    with caplog.at_level(logging.ERROR):
+        staged = stage_pool(DATASET, s3, repo, tmp_path, status=1)
+
+    assert list(staged.parts) == ["2008"]
+    assert "2009" in caplog.text
+    assert "'image_unreadable_header': 1" in caplog.text
+
+
+def test_reingesting_a_published_prefix_stages_nothing(
+    s3: FakeS3, staged: Staged, tmp_path: Path
+) -> None:
+    publish_pool(s3, staged.stage)
+    again = tmp_path / "again"
+
+    args = ingest_args(DATASET, again, staged.taxonomy_sha)
+    assert args.run(args, s3) == 0
+
+    assert [p for p in again.rglob("*") if p.is_file()] == []

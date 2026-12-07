@@ -112,13 +112,22 @@ def _plan(path: Path) -> list[str]:
 
 
 def test_stage_ingest_stages_the_registry_before_any_part(tmp_path):
-    images = dense_images_table([("a", "Bad")])
+    images = dense_images_table([("a", "-bad")])
 
-    with pytest.raises(ValueError, match="Bad"):
+    with pytest.raises(ValueError, match="-bad"):
         _run(tmp_path, images)
 
     labels = tmp_path / "stage" / DATASET_BUCKET / "pool" / FAMILY / "_labels"
     assert [p.name for p in labels.glob("*/ingest.json")] == ["ingest.json"]
+
+
+def test_stage_ingest_refuses_groups_that_differ_only_by_case_before_anything_is_staged(tmp_path):
+    images = dense_images_table([("a", "ATL"), ("b", "atl"), ("c", "s1")])
+
+    with pytest.raises(ValueError, match=r"\['ATL', 'atl'\]"):
+        _run(tmp_path, images)
+
+    assert not (tmp_path / "stage").exists()
 
 
 def test_stage_ingest_writes_each_parts_plans_with_only_its_own_keys(tmp_path):

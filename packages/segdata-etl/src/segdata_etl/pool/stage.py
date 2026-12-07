@@ -164,7 +164,7 @@ def stage_group_part(
         The part's ref, and True when this call staged it, False when it reused a part.
 
     Raises:
-        ValueError: ``family`` or ``group`` is not a lowercase key segment.
+        ValueError: ``family`` is not a lowercase key segment, or ``group`` not a group segment.
         SchemaValidationError: A table fails its schema.
         PublishRefused: ``repo`` is dirty or unpushed.
         ObjectExists: A staged file already exists with different bytes, or the new part's

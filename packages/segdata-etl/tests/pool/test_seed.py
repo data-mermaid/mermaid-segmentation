@@ -332,27 +332,54 @@ def test_dry_run_lists_every_group_and_stages_nothing(repo, tmp_path, capsys):
 
 def test_dry_run_with_an_invalid_group_exits_non_zero_and_stages_nothing(repo, tmp_path, capsys):
     stage = tmp_path / "stage"
-    images = images_table([("a", "s1"), ("b", "S2")])
+    images = images_table([("a", "s1"), ("b", "_s2")])
     pin = stage_source(stage, OLD, images, points_table([("a", 1, 1, 1)]))
     files = staged_files(stage)
 
     assert run_seed(FakeS3(), tmp_path, pin, "--dry-run") == 1
 
-    assert capsys.readouterr().out.splitlines() == ["S2 (invalid key segment)", "s1"]
+    assert capsys.readouterr().out.splitlines() == ["_s2 (invalid key segment)", "s1"]
     assert staged_files(stage) == files
 
 
 def test_invalid_group_outside_a_dry_run_raises_and_stages_nothing(repo, tmp_path):
     stage = tmp_path / "stage"
-    # "zZ" sorts after "s1", so staging group by group would write s1 before failing.
-    images = images_table([("a", "s1"), ("b", "zZ")])
+    # "z..z" sorts after "s1", so staging group by group would write s1 before failing.
+    images = images_table([("a", "s1"), ("b", "z..z")])
     pin = stage_source(stage, OLD, images, points_table([("a", 1, 1, 1)]))
     files = staged_files(stage)
 
-    with pytest.raises(ValueError, match="zZ"):
+    with pytest.raises(ValueError, match=r"z\.\.z"):
         run_seed(FakeS3(), tmp_path, pin)
 
     assert staged_files(stage) == files
+
+
+def test_groups_that_differ_only_by_case_raise_and_stage_nothing(repo, tmp_path):
+    stage = tmp_path / "stage"
+    images = images_table([("a", "ATL"), ("b", "atl")])
+    pin = stage_source(stage, OLD, images, points_table([("a", 1, 1, 1)]))
+    files = staged_files(stage)
+
+    with pytest.raises(ValueError, match=r"\['ATL', 'atl'\]"):
+        run_seed(FakeS3(), tmp_path, pin)
+
+    assert staged_files(stage) == files
+
+
+def test_uppercase_groups_are_seeded_and_pinned_with_their_case(repo, tmp_path):
+    stage = tmp_path / "stage"
+    images = images_table([("c", "ATL"), ("b", "PAC_USA")])
+    pin = stage_source(stage, OLD, images, points_table([("c", 5, 5, 1), ("b", 1, 1, 1)]))
+    out = tmp_path / "selection.yaml"
+
+    assert run_seed(FakeS3(), tmp_path, pin, "--selection-out", str(out)) == 0
+
+    pool = stage / DATASET_BUCKET / "pool" / FAMILY
+    assert sorted(p.name for p in pool.iterdir() if p.name != "_labels") == ["ATL", "PAC_USA"]
+    config = SelectionConfig.model_validate(yaml.safe_load(out.read_text()))
+    assert config.pinned is not None
+    assert sorted(config.pinned) == ["ATL", "PAC_USA"]
 
 
 def test_a_point_on_an_image_outside_the_version_is_refused_even_in_a_dry_run(repo, tmp_path):

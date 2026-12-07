@@ -36,6 +36,7 @@ from segdata_spec.layout import (
     INGEST_NAME,
     LABELS_DIR,
     cache_path,
+    check_group_segment,
     check_segment,
     dataset_prefix,
     image_store_segment,
@@ -127,7 +128,7 @@ def _invalid_groups(groups: Sequence[str]) -> set[str]:
     invalid = set()
     for group in groups:
         try:
-            check_segment(group, "group")
+            check_group_segment(group)
         except ValueError:
             invalid.add(group)
     return invalid
@@ -247,18 +248,20 @@ def _stage_seed(
 def run(args: argparse.Namespace, client: Any) -> int:
     """Seed the pool from one version; with ``--dry-run``, list its groups and stage nothing.
 
-    Every group is checked to be a lowercase key segment, and the labels to extend the family's
-    newest staged or published registry, before anything is staged.
+    Every group is checked to be a group key segment, no two equal ignoring case, and the labels
+    to extend the family's newest staged or published registry, before anything is staged. A dry
+    run also raises on groups that differ only by case, rather than listing them.
 
     Returns:
-        0 on success; 1 when a dry run finds an invalid group; 2 when the version's image store is
-        not ``images/<segment>/`` and no ``--family`` is given.
+        0 on success; 1 when a dry run finds a group that is not a group key segment; 2 when the
+        version's image store is not ``images/<segment>/`` and no ``--family`` is given.
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
         PublishRefused: The git tree is dirty or unpushed, or the family holds a staged or
             published part that an ingest made; nothing is staged.
-        ValueError: The family or a group is not a lowercase key segment; nothing is staged.
+        ValueError: The family is not a lowercase key segment, a group not a group segment (not
+            in a dry run), or two groups differ only by case (in a dry run too); nothing is staged.
         SchemaValidationError: A point or label count names an image outside the version, or the labels do not
             extend the family's newest registry; nothing is staged.
         ManifestNotFound: The version is neither staged nor published.
@@ -288,7 +291,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         _report_groups(groups, invalid)
         return 1 if invalid else 0
     if invalid:
-        raise ValueError(f"groups {sorted(invalid)} are not lowercase key segments")
+        raise ValueError(f"groups {sorted(invalid)} are not group key segments")
     labels = _read_parquet(blobs[LABELS_TABLE])
     previous = previous_labels(client, args.stage_dir, args.cache_dir, family)
     if previous is not None:

@@ -201,8 +201,8 @@ def resolve_selection(cfg: SelectionConfig, client: Any, root: Path) -> list[Ing
 
     Raises:
         ManifestNotFound: A pinned ingest is not published.
-        ValueError: The family or a pinned group is not a lowercase key segment, the exclusions
-            file is malformed, or a pinned group is excluded.
+        ValueError: The family is not a lowercase key segment or a pinned group not a group
+            segment, the exclusions file is malformed, or a pinned group is excluded.
     """
     excluded = _excluded_groups(root, cfg)
     if cfg.policy == "latest":

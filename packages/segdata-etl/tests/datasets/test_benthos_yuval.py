@@ -1,4 +1,4 @@
-"""``segdata build benthos_yuval`` from a fake ingest prefix of tiles and masks into a local stage."""
+"""``segdata pool ingest benthos_yuval`` from a fake ingest prefix of tiles and masks into a local stage."""
 
 from __future__ import annotations
 
@@ -18,16 +18,15 @@ from .conftest import (
     INGEST_BUCKET,
     Staged,
     assert_copies_match_sources,
-    build_args,
+    ingest_args,
     ingest_manifest_bytes,
     ingested_etag,
     make_repo,
     mask_png,
-    plan_lines,
     png,
     probed_columns,
     publish_fixture_taxonomy,
-    stage_version,
+    stage_pool,
 )
 
 PREFIX = "external_validation_datasets/benthos_yuval/"
@@ -93,15 +92,15 @@ def s3() -> FakeS3:
 
 
 @pytest.fixture
-def staged(s3: FakeS3, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Staged:
-    return stage_version(benthos_yuval, s3, repo, tmp_path, capsys)
+def staged(s3: FakeS3, repo: Path, tmp_path: Path) -> Staged:
+    return stage_pool(benthos_yuval.DATASET, s3, repo, tmp_path)
 
 
 def _file(s3: FakeS3, name: str) -> bytes:
     return s3.objects[(INGEST_BUCKET, PREFIX + name)]
 
 
-def test_build_names_tiles_by_site_with_their_mask_columns(s3: FakeS3, staged: Staged) -> None:
+def test_ingest_names_tiles_by_site_with_their_mask_columns(s3: FakeS3, staged: Staged) -> None:
     def row(site: str, stem: str, w: int, h: int) -> dict[str, object]:
         image = _file(s3, f"images/{site}/{stem}.png")
         mask = _file(s3, f"labels/{site}/{stem}.png")
@@ -120,14 +119,14 @@ def test_build_names_tiles_by_site_with_their_mask_columns(s3: FakeS3, staged: S
             "attrs": None,
         }
 
-    assert sorted(staged.version.images.to_pylist(), key=lambda r: r["image_id"]) == [
+    assert sorted(staged.rows("images"), key=lambda r: r["image_id"]) == [
         row("CR_DoubleWreck", "0_0", 3, 3),
         row("RS24", "0_0", 4, 4),
         row("RS24", "0_4", 4, 2),
     ]
 
 
-def test_build_plans_image_copies_and_stages_each_mask_for_upload(
+def test_ingest_plans_image_copies_and_stages_each_mask_for_upload(
     s3: FakeS3, staged: Staged
 ) -> None:
     assert_copies_match_sources(
@@ -140,12 +139,12 @@ def test_build_plans_image_copies_and_stages_each_mask_for_upload(
             for site, stem in TILES
         },
     )
-    expected = []
+    uploads = {}
     for site, stem in sorted(TILES):
         mask = _file(s3, f"labels/{site}/{stem}.png")
         key = f"images/benthos_yuval/{site}/{site}_{stem}_mask.png"
         assert (staged.stage / DATASET_BUCKET / key).read_bytes() == mask
-        expected.append(
+        uploads.setdefault(site, []).append(
             {
                 "local_path": f"{DATASET_BUCKET}/{key}",
                 "dst_bucket": DATASET_BUCKET,
@@ -155,16 +154,15 @@ def test_build_plans_image_copies_and_stages_each_mask_for_upload(
                 "content_type": "image/png",
             }
         )
-    assert plan_lines(staged.stage, staged.pin, "uploads.jsonl") == expected
+    assert {group: part.uploads for group, part in staged.parts.items()} == uploads
 
 
-def test_build_stages_a_dense_version_counting_mask_pixels_without_unlabeled(
+def test_ingest_stages_dense_parts_counting_mask_pixels_without_unlabeled(
     staged: Staged,
 ) -> None:
-    version = staged.version
-    assert version.manifest.kind == "dense"
-    assert version.points is None
-    assert version.label_counts.to_pylist() == [
+    assert {part.ingest.kind for part in staged.parts.values()} == {"dense"}
+    assert {part.points for part in staged.parts.values()} == {None}
+    assert sorted(staged.rows("label_counts"), key=lambda r: (r["image_id"], r["label_id"])) == [
         {"image_id": "CR_DoubleWreck_0_0", "label_id": 3, "n": 9},
         {"image_id": "RS24_0_0", "label_id": 1, "n": 7},
         {"image_id": "RS24_0_0", "label_id": 3, "n": 4},
@@ -189,7 +187,7 @@ def test_build_stages_a_dense_version_counting_mask_pixels_without_unlabeled(
         "rgb-mask",
     ],
 )
-def test_build_refuses_a_bad_mask_before_staging(
+def test_ingest_refuses_a_bad_mask_before_staging(
     repo: Path,
     tmp_path: Path,
     masks: dict[tuple[str, str], np.ndarray | None],
@@ -202,40 +200,35 @@ def test_build_refuses_a_bad_mask_before_staging(
     taxonomy_sha = publish_fixture_taxonomy(s3, repo)
 
     with pytest.raises(ValueError, match=message):
-        benthos_yuval.run(build_args(benthos_yuval, stage, taxonomy_sha), s3)
+        benthos_yuval.run(ingest_args(benthos_yuval.DATASET, stage, taxonomy_sha), s3)
 
     assert not stage.exists()
 
 
-def test_build_drops_a_tile_with_an_unreadable_header_with_its_mask_and_counts(
-    repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_ingest_drops_a_tile_with_an_unreadable_header_with_its_mask_and_counts(
+    repo: Path, tmp_path: Path
 ) -> None:
     s3 = FakeS3()
     _ingested(s3)
     s3.put(INGEST_BUCKET, PREFIX + "images/RS24/0_4.png", b"not an image")
 
-    staged = stage_version(benthos_yuval, s3, repo, tmp_path, capsys)
+    staged = stage_pool(benthos_yuval.DATASET, s3, repo, tmp_path)
 
-    assert staged.version.manifest.stats.dropped == {"image_unreadable_header": 1}
-    assert sorted(r["image_id"] for r in staged.version.images.to_pylist()) == [
-        "CR_DoubleWreck_0_0",
-        "RS24_0_0",
-    ]
+    assert staged.parts["RS24"].ingest.stats.dropped == {"image_unreadable_header": 1}
+    assert [r["image_id"] for r in staged.parts["RS24"].images.to_pylist()] == ["RS24_0_0"]
     assert not (
         staged.stage / DATASET_BUCKET / "images/benthos_yuval/RS24/RS24_0_4_mask.png"
     ).exists()
-    assert [r["dst_key"] for r in plan_lines(staged.stage, staged.pin, "uploads.jsonl")] == [
-        "images/benthos_yuval/CR_DoubleWreck/CR_DoubleWreck_0_0_mask.png",
-        "images/benthos_yuval/RS24/RS24_0_0_mask.png",
+    assert [r["dst_key"] for r in staged.parts["RS24"].uploads] == [
+        "images/benthos_yuval/RS24/RS24_0_0_mask.png"
     ]
-    assert staged.version.label_counts.to_pylist() == [
-        {"image_id": "CR_DoubleWreck_0_0", "label_id": 3, "n": 9},
+    assert staged.parts["RS24"].label_counts.to_pylist() == [
         {"image_id": "RS24_0_0", "label_id": 1, "n": 7},
         {"image_id": "RS24_0_0", "label_id": 3, "n": 4},
     ]
 
 
-def test_build_refuses_a_mask_with_no_tile_before_staging(repo: Path, tmp_path: Path) -> None:
+def test_ingest_refuses_a_mask_with_no_tile_before_staging(repo: Path, tmp_path: Path) -> None:
     s3 = FakeS3()
     _ingested(s3)
     s3.put(INGEST_BUCKET, PREFIX + "labels/RS24/9_9.png", mask_png(np.ones((4, 4))))
@@ -243,6 +236,6 @@ def test_build_refuses_a_mask_with_no_tile_before_staging(repo: Path, tmp_path: 
     taxonomy_sha = publish_fixture_taxonomy(s3, repo)
 
     with pytest.raises(ValueError, match=r"benthos masks.*unexpected \['labels/RS24/9_9.png'\]"):
-        benthos_yuval.run(build_args(benthos_yuval, stage, taxonomy_sha), s3)
+        benthos_yuval.run(ingest_args(benthos_yuval.DATASET, stage, taxonomy_sha), s3)
 
     assert not stage.exists()

@@ -1,4 +1,4 @@
-"""``segdata build benthos_yuval``: stage the ingested Benthos tiles and masks as a dense version."""
+"""``segdata pool ingest benthos_yuval``: stage a dense pool part per site of the ingested Benthos tiles and masks."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ _UNLABELED = 0
 
 
 def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Add the shared external-builder options; Benthos needs no others and no ``workdir``."""
+    """Add the shared external-ingest options; Benthos needs no others and no ``workdir``."""
     del workdir
     external.add_build_arguments(parser)
 
@@ -162,10 +162,13 @@ def _mask_label_counts(stats: Mapping[str, Mapping[int, int]]) -> pa.Table:
 
 
 def run(args: argparse.Namespace, client: Any) -> int:
-    """Stage a new dense ``benthos_yuval`` version and print its version and manifest sha256.
+    """Stage a dense ``benthos_yuval`` pool part per site and the family's label registry.
 
     Every kept tile's mask is downloaded and checked before anything is staged; the masks are
     staged for upload and the tiles planned as copies.
+
+    Returns:
+        0 when every group's part is staged or reused, 1 when some group lost every image.
 
     Raises:
         PublishRefused: The git tree is dirty or unpushed.
@@ -173,7 +176,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     inputs = external.read_external_inputs(args, client, DATASET)
     repo, ingested, source = inputs.repo, inputs.ingested, inputs.source
     mapping_file = curated_source(DATASET)
-    dropped, labels = inputs.dropped, inputs.labels
+    labels = inputs.labels
     images = _with_masks(external.ingested_images(ingested.objects, benthos_identity))
     external.require_same_ids(
         {image.image_id for image in images},
@@ -190,7 +193,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     masks = _read_masks(client, probe.images, ingested=ingested, workers=args.workers)
     label_ids = labels.column("label_id").to_pylist()
     stats = _checked_counts(probe.images, probe.sniffed, masks, tile_labels, label_ids)
-    return external.publish_version(
+    return external.stage_external_ingest(
         dataset=DATASET,
         kind="dense",
         labels=labels,
@@ -202,7 +205,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
             path=mapping_file.path,
             git_sha=repo.git.sha,
         ),
-        dropped=dropped,
+        dropped_by_group=external.drops_by_group(images, probe.unreadable, {}),
         repo=repo,
         client=client,
         probe=probe,

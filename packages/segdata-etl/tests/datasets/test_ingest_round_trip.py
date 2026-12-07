@@ -1,13 +1,14 @@
-"""``segdata ingest <name>`` followed by ``segdata build <name>`` on the same prefix.
+"""``segdata ingest <name>`` followed by ``segdata pool ingest <name>`` on the same prefix.
 
-The build reads the manifest the ingest wrote, so the staged manifest's licence, citation and drop
-counts are the ones the ingest recorded for the planted damaged or dropped items.
+The pool ingest reads the manifest the ingest wrote, so every staged part's licence and citation are
+the ingest's, and the drop counts it logs are the ones the ingest recorded for the planted damaged or
+dropped items.
 """
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
-from types import ModuleType
 
 import numpy as np
 import pytest
@@ -25,38 +26,37 @@ from ingest.raw_trees import (
 from s3_fake import FakeS3
 
 from segdata_etl import cli
-from segdata_etl.datasets import (
-    benthos_yuval,
-    catlin_seaview,
-    moorea_labeled_corals,
-    pacific_labeled_corals,
-)
-from segdata_spec.manifest import Manifest
 
-from .conftest import Staged, make_repo, stage_version
+from .conftest import make_repo, stage_pool
 
 
-def _ingest_then_build(
+def _ingest_then_pool(
     name: str,
-    builder: ModuleType,
     raw: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
     *workdir_flags: str,
-) -> Manifest:
-    """Ingest ``raw`` through the CLI parser's defaults, build from that prefix, return the manifest."""
+) -> None:
+    """Ingest ``raw`` through the CLI parser's defaults, then pool-ingest that prefix.
+
+    Asserts every staged part carries the ingest's licence and citation and no drop.
+    """
     s3 = FakeS3()
     argv = ["ingest", name, "--data-dir", str(raw), "--workers", "2", *workdir_flags]
     args = cli.build_parser().parse_args(argv)
     assert args.run(args, s3) == 0
     repo = make_repo(tmp_path, monkeypatch)
-    staged: Staged = stage_version(builder, s3, repo, tmp_path, capsys)
-    return staged.version.manifest
+    with caplog.at_level(logging.INFO):
+        staged = stage_pool(name, s3, repo, tmp_path)
+    for part in staged.parts.values():
+        assert part.ingest.stats.dropped == {"image_unreadable_header": 0}
+        assert part.ingest.source.license
+        assert part.ingest.source.citation
 
 
-def test_catlin_build_records_the_ingest_source_and_damaged_image_count(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_catlin_pool_ingest_records_the_ingest_source_and_damaged_image_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     jpg = jpg_bytes(64)
     raw = write_catlin_tree(
@@ -69,45 +69,34 @@ def test_catlin_build_records_the_ingest_source_and_damaged_image_count(
         {"ATL/1": jpg, "ATL/2": jpg[: len(jpg) // 2], "PAC_AUS/7": jpg},
     )
 
-    manifest = _ingest_then_build(
+    _ingest_then_pool(
         "catlin_seaview",
-        catlin_seaview,
         raw,
         tmp_path,
         monkeypatch,
-        capsys,
+        caplog,
         "--workdir",
         str(tmp_path / "work"),
     )
 
-    assert manifest.stats.dropped == {"damaged_images": 2, "image_unreadable_header": 0}
-    assert manifest.source.license
-    assert manifest.source.citation
+    assert "'damaged_images': 2" in caplog.text
 
 
-def test_moorea_build_records_the_ingest_source_damaged_images_and_off_points(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_moorea_pool_ingest_records_the_ingest_source_damaged_images_and_off_points(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     raw = tmp_path / "raw"
     add_moorea_image(raw, "2008", "good.jpg", ["1;1;Sand", "2;2;OFF", "3;3;Off"])
     bad = jpg_bytes()
     add_moorea_image(raw, "2008", "bad.jpg", ["2;2;Coral"], bad[: len(bad) // 2])
 
-    manifest = _ingest_then_build(
-        "moorea_labeled_corals", moorea_labeled_corals, raw, tmp_path, monkeypatch, capsys
-    )
+    _ingest_then_pool("moorea_labeled_corals", raw, tmp_path, monkeypatch, caplog)
 
-    assert manifest.stats.dropped == {
-        "damaged_images": 1,
-        "image_unreadable_header": 0,
-        "off_annotations": 2,
-    }
-    assert manifest.source.license
-    assert manifest.source.citation
+    assert "{'damaged_images': 1, 'off_annotations': 2}" in caplog.text
 
 
-def test_pacific_build_records_the_ingest_source_and_both_annotation_drop_counts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_pacific_pool_ingest_records_the_ingest_source_and_both_annotation_drop_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     raw = tmp_path / "raw"
     # One heron_reef evaluation row has labelid 99 (in no labelmap), another imageid 5 (in no
@@ -125,37 +114,24 @@ def test_pacific_build_records_the_ingest_source_and_both_annotation_drop_counts
                 annotations=planted if (site, subset) == ("heron_reef", "evaluation") else None,
             )
 
-    manifest = _ingest_then_build(
-        "pacific_labeled_corals", pacific_labeled_corals, raw, tmp_path, monkeypatch, capsys
-    )
+    _ingest_then_pool("pacific_labeled_corals", raw, tmp_path, monkeypatch, caplog)
 
-    assert manifest.stats.dropped == {
-        "annotations_unknown_archived": 1,
-        "annotations_unmapped_imageid": 1,
-        "image_unreadable_header": 0,
-    }
-    assert manifest.source.license
-    assert manifest.source.citation
+    assert "{'annotations_unknown_archived': 1, 'annotations_unmapped_imageid': 1}" in caplog.text
 
 
-def test_benthos_build_records_the_ingest_source_and_no_drops(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_benthos_pool_ingest_records_the_ingest_source_and_no_drops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     raw = write_benthos_raw(
         tmp_path / "raw", rs24_mask=np.array([[1, 2, 2, 1], [1, 1, 2, 2]], dtype=np.uint8)
     )
 
-    manifest = _ingest_then_build(
+    _ingest_then_pool(
         "benthos_yuval",
-        benthos_yuval,
         raw,
         tmp_path,
         monkeypatch,
-        capsys,
+        caplog,
         "--workdir",
         str(tmp_path / "work"),
     )
-
-    assert manifest.stats.dropped == {"image_unreadable_header": 0}
-    assert manifest.source.license
-    assert manifest.source.citation

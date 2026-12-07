@@ -1,4 +1,4 @@
-"""``segdata build pacific_labeled_corals``: stage the ingested Pacific prefix as a dataset version."""
+"""``segdata pool ingest pacific_labeled_corals``: stage a pool part per site of the ingested Pacific prefix."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import pandas as pd
 from segdata_etl.common.labels import label_mapping_record
 from segdata_etl.datasets import external
 from segdata_etl.label_maps.curated import curated_source
-from segdata_spec.schema import count_labels
 
 DATASET = "pacific_labeled_corals"
 ANNOTATORS = ("archived", "host", *(f"visitor{i}" for i in range(1, 6)))
@@ -22,7 +21,7 @@ _SHOWN = 5
 
 
 def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Add the shared external-builder options; Pacific needs no others and no ``workdir``."""
+    """Add the shared external-ingest options; Pacific needs no others and no ``workdir``."""
     del workdir
     external.add_build_arguments(parser)
 
@@ -106,16 +105,19 @@ def _with_attrs(
 
 
 def run(args: argparse.Namespace, client: Any) -> int:
-    """Stage a new ``pacific_labeled_corals`` version and print its version and manifest sha256.
+    """Stage a ``pacific_labeled_corals`` pool part per site and the family's label registry.
 
-    Points are long form, one row per annotator label; label counts count every such row.
+    Points are long form, one row per annotator label.
+
+    Returns:
+        0 when every group's part is staged or reused, 1 when some group lost every image.
 
     Raises:
         PublishRefused: The git tree is dirty or unpushed.
     """
     inputs = external.read_external_inputs(args, client, DATASET)
     repo, ingested, source = inputs.repo, inputs.ingested, inputs.source
-    dropped, labels = inputs.dropped, inputs.labels
+    labels = inputs.labels
     mapping_file = curated_source(DATASET)
     points = external.build_points(_long_annotations(ingested.annotations), ingested.classes)
     _require_unique_positions(ingested.annotations)
@@ -130,14 +132,13 @@ def run(args: argparse.Namespace, client: Any) -> int:
     probe = external.probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
     points = external.drop_unreadable_points(points, probe)
     # Bounds depend only on (image_id, row, col), so a position leaves with all its annotator
-    # rows; points_out_of_bounds counts point rows, as in the other builders.
-    points, dropped = external.drop_points_outside(points, probe.images, probe.sniffed, dropped)
-    return external.publish_version(
+    # rows; points_out_of_bounds counts point rows, as in the other external ingests.
+    points, out_of_bounds = external.drop_points_outside(points, probe.images, probe.sniffed)
+    return external.stage_external_ingest(
         dataset=DATASET,
         kind="points",
         points=points,
         labels=labels,
-        label_counts=count_labels(points),
         source=source,
         label_mapping=label_mapping_record(
             labels,
@@ -145,7 +146,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
             path=mapping_file.path,
             git_sha=repo.git.sha,
         ),
-        dropped=dropped,
+        dropped_by_group=external.drops_by_group(images, probe.unreadable, out_of_bounds),
         repo=repo,
         client=client,
         probe=probe,

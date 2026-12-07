@@ -73,6 +73,20 @@ def _partition_by_image_group(table: pa.Table, images: pa.Table, what: str) -> d
     return _partition(table, images.column("group").take(position))
 
 
+def _refuse_case_collisions(groups: Sequence[str]) -> None:
+    """Refuse groups that differ only by case; their folders collide on a case-insensitive disk.
+
+    Raises:
+        ValueError: Two or more groups are equal ignoring case; every such group is named.
+    """
+    by_folded: dict[str, list[str]] = {}
+    for group in groups:
+        by_folded.setdefault(group.casefold(), []).append(group)
+    colliding = sorted(g for same in by_folded.values() if len(same) > 1 for g in same)
+    if colliding:
+        raise ValueError(f"groups {colliding} differ only by case")
+
+
 def split_by_group(
     images: pa.Table, points: pa.Table | None = None, label_counts: pa.Table | None = None
 ) -> dict[str, dict[str, pa.Table]]:
@@ -83,7 +97,9 @@ def split_by_group(
 
     Raises:
         SchemaValidationError: A point or label count names an image_id that is not in ``images``.
+        ValueError: Two groups differ only by case.
     """
+    _refuse_case_collisions(images.column("group").unique().to_pylist())
     owned = {
         name: (table, _partition_by_image_group(table, images, what))
         for name, table, what in (
@@ -162,11 +178,13 @@ def stage_ingest(
         SchemaValidationError: ``labels`` do not extend the newest registry, nothing being
             staged; a point or label count names an image outside ``images``; or a table fails
             its schema.
-        ValueError: ``family`` or a group is not a lowercase key segment.
+        ValueError: ``family`` is not a lowercase key segment or a group not a group segment;
+            or two groups differ only by case, nothing being staged.
         PublishRefused: ``repo`` is dirty or unpushed.
         ObjectExists: A staged file already exists with different bytes, or a new part's
             ingest_id is already held by an older part of its group created the same day.
     """
+    parts = split_by_group(images, points, label_counts)
     prev = previous_labels(client, stage_dir, cache_dir, family)
     earlier = LABELS_SCHEMA.empty_table() if prev is None else prev
     check_registry_superset(earlier, labels, external_ids=external_ids, renamable=renamable)
@@ -183,7 +201,6 @@ def stage_ingest(
         taxonomy=taxonomy,
         repo=repo,
     )
-    parts = split_by_group(images, points, label_counts)
     emptied = {
         group: dict(counts) for group, counts in dropped_by_group.items() if group not in parts
     }
