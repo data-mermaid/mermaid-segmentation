@@ -6,7 +6,7 @@ Downloads public CoralNet sources (images, labelsets, annotations) to S3. Import
 
 - **Does not own:** turning a scrape into the dataset versions that training reads. That is [`segdata-etl`](../segdata-etl/README.md).
 - **End to end:** to recreate or update the CoralNet data, scrape through training, follow the [CoralNet data runbook](../../docs/runbooks/coralnet-data.md).
-- **Dataset pool:** The scraper reads that prefix, so it needs S3 read access to `mermaid-ic-datasets`. See [Pool images](#pool-images).
+- **Dataset pool:** The scraper reads the pool prefix `images/coralnet/s<source_id>/`, so it needs S3 read access to `mermaid-ic-datasets`. See [Pool images](#pool-images).
 - **Boundary:** A root `uv sync` does not install it.
 
 ## S3 layout
@@ -30,7 +30,7 @@ Run `coralnet-scrape --help`, `coralnet-scrape verify-existing --help` or `coral
 
 `invalidate` changes state only. Run the plain command afterwards to download. It deletes the marker and `_partial/`, which cannot be undone unless the bucket has S3 versioning enabled. Run it with `--dry-run` first and check the sources it lists.
 
-Failure codes are `FailureCode` in `src/coralnet_scraper/models.py`. Exit codes are in the docstrings of `src/coralnet_scraper/scrape_coralnet_s3.py`.
+Failure codes are `FailureCode` in `src/coralnet_scraper/models.py`. Exit codes of the default run and `verify-existing` are in the docstrings of `main` and `_verify_existing` in `src/coralnet_scraper/scrape_coralnet_s3.py`. `invalidate` exits 0, or 1 with a traceback. A usage error exits 2.
 
 ### Retries and circuit breaker
 
@@ -40,15 +40,11 @@ The retry counts and thresholds are constants in `http.py`, `walker.py`, `export
 
 `main` in `src/coralnet_scraper/scrape_coralnet_s3.py` builds the report written to `<prefix>/_runs/`.
 
-The run log prints the same transport figures at the end. To choose a request rate from these figures, follow [Tune the request rate](../../docs/runbooks/coralnet-data.md#tune-the-request-rate).
+The run log prints the report's `transport` figures at the end. To choose a request rate from these figures, follow [Tune the request rate](../../docs/runbooks/coralnet-data.md#tune-the-request-rate).
 
 ### Environment variables
 
-Nothing loads `.env` for you: neither the package nor `uv run`. Copy the variables from `.env.example` into `.env`, then export them in your shell before the command:
-
-```bash
-set -a; source .env; set +a
-```
+Load `.env` into your shell first; see [Quick start](../../README.md#quick-start).
 
 `.env.example` lists the variables; `src/coralnet_scraper/config.py` reads and validates them.
 
