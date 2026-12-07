@@ -44,17 +44,13 @@ def _image_status_detail_table(soup: BeautifulSoup) -> Tag | None:
     header = soup.find("h4", string="Image Status")
     if not header:
         return None
-    table = header.find_next_sibling("table", class_="detail_box_table")
-    return table if isinstance(table, Tag) else None
+    return cast("Tag | None", header.find_next_sibling("table", class_="detail_box_table"))
 
 
 @dataclass(frozen=True)
 class ImageStatusCounts:
     """Parsed from the ``Image Status`` ``detail_box_table`` on the source overview."""
 
-    table_found: bool
-    unclassified: int | None = None
-    unconfirmed: int | None = None
     confirmed: int | None = None
     total_images: int | None = None
 
@@ -64,49 +60,22 @@ def parse_image_status_counts(html: str) -> ImageStatusCounts:
     soup = BeautifulSoup(html, "html.parser")
     table = _image_status_detail_table(soup)
     if not table:
-        return ImageStatusCounts(table_found=False)
+        return ImageStatusCounts()
 
-    uc: int | None = None
-    uq: int | None = None
     cf: int | None = None
     total: int | None = None
 
-    def _linked_int(row: Tag) -> int | None:
-        link = row.find("a")
-        if not link:
-            return None
-        try:
-            return int(link.get_text().strip().replace(",", ""))
-        except ValueError:
-            return None
+    def _linked_int(row: Tag) -> int:
+        return int(cast(Tag, row.find("a")).get_text().strip().replace(",", ""))
 
     for tr in table.find_all("tr"):
         row_text = " ".join(td.get_text() for td in tr.find_all("td"))
-        val = _linked_int(tr)
-        if "Unclassified:" in row_text:
-            uc = val
-        elif "Unconfirmed:" in row_text:
-            uq = val
-        elif "Confirmed:" in row_text:
-            cf = val
+        if "Confirmed:" in row_text:
+            cf = _linked_int(tr)
         elif "Total images:" in row_text:
-            total = val
+            total = _linked_int(tr)
 
-    return ImageStatusCounts(
-        table_found=True,
-        unclassified=uc,
-        unconfirmed=uq,
-        confirmed=cf,
-        total_images=total,
-    )
-
-
-def parse_total_images_from_source_html(html: str) -> int:
-    """Extract 'Total images' count from source overview HTML; 0 if unknown."""
-    c = parse_image_status_counts(html)
-    if c.total_images is None:
-        return 0
-    return c.total_images
+    return ImageStatusCounts(confirmed=cf, total_images=total)
 
 
 _TOTAL_POINTS_RE = re.compile(r"total of (\d[\d,]*) points")
@@ -147,18 +116,9 @@ def classifier_plot_data_from_source_html(html: str) -> list[dict] | None:
         if script.string and "Classifier overview" in script.string:
             text = script.string
             marker = "let classifierPlotData = "
-            idx = text.find(marker)
-            if idx == -1:
-                continue
-            idx += len(marker)
-            end = text.find("];", idx)
-            if end == -1:
-                continue
-            blob = text[idx : end + 1].replace("'", '"')
-            try:
-                return json.loads(blob)
-            except json.JSONDecodeError:
-                return None
+            idx = text.index(marker) + len(marker)
+            end = text.index("];", idx)
+            return json.loads(text[idx : end + 1].replace("'", '"'))
     return None
 
 
@@ -175,8 +135,7 @@ def parse_export_annotations_prep_form(html: str) -> str | None:
     form = soup.find("form", {"id": _EXPORT_FORM_ID})
     if not form:
         return None
-    csrf = form.find("input", {"name": "csrfmiddlewaretoken"})
-    return cast("str | None", csrf["value"]) if csrf else None
+    return cast(str, cast(Tag, form.find("input", {"name": "csrfmiddlewaretoken"}))["value"])
 
 
 @dataclass(frozen=True)
@@ -206,7 +165,7 @@ def parse_labelset(html: str) -> list[LabelsetRow]:
                 LabelsetRow(
                     label_id=cast(str, link["href"]).split("/")[-2],
                     name=link.get_text().strip(),
-                    short_code=cells[1].get_text().strip() if len(cells) > 1 else "",
+                    short_code=cells[1].get_text().strip(),
                 )
             )
     return labels
@@ -248,16 +207,14 @@ class BrowsePage:
 def parse_browse_page(html: str) -> BrowsePage:
     """Return a browse page's thumbnails, its "Next page" link and whether it has the export form.
 
-    A thumbnail without an ``/image/<id>/`` link is skipped; one without a title gets ``""``.
+    A thumbnail whose link is not ``/image/<id>/`` is skipped.
     """
     soup = BeautifulSoup(html, "html.parser")
     thumbs = []
     for wrapper in soup.find_all("span", class_="thumb_wrapper"):
-        link = wrapper.find("a")
-        match = IMAGE_HREF_ID.search(cast(str, link.get("href", ""))) if link else None
+        match = IMAGE_HREF_ID.search(cast(str, cast(Tag, wrapper.find("a"))["href"]))
         if match:
-            img = wrapper.find("img")
-            thumbs.append((int(match.group(1)), cast(str, img.get("title", "")) if img else ""))
+            thumbs.append((int(match.group(1)), cast(str, cast(Tag, wrapper.find("img"))["title"])))
     next_anchor = soup.find("a", title="Next page")
     return BrowsePage(
         thumbs=thumbs,

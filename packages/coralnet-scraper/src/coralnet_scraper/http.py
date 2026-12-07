@@ -40,26 +40,18 @@ def redact_url_query(text: str) -> str:
     return _URL_QUERY.sub(r"\1?<redacted>", text)
 
 
-class _RedactUrlQuery(logging.Filter):
+def _redact_record(record: logging.LogRecord) -> bool:
     """Logging filter that redacts URL queries from a record's message."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = redact_url_query(record.getMessage())
-        record.args = None
-        return True
+    record.msg = redact_url_query(record.getMessage())
+    record.args = None
+    return True
 
 
-_URL_QUERY_FILTER = _RedactUrlQuery()
 # Presigned media URLs carry CoralNet's credentials in the query. The retry warning
 # stays for live visibility; CountingRetry still counts retries for the Transport summary.
 # Both loggers write request URLs: the pool on retries and requests, util.retry on each retry.
 for _name in ("urllib3.connectionpool", "urllib3.util.retry"):
-    logging.getLogger(_name).addFilter(_URL_QUERY_FILTER)
-
-
-def user_agent() -> str:
-    """Return the User-Agent sent on every request; ``MERMAID_CORALNET_USER_AGENT`` overrides it."""
-    return os.getenv(ENV_USER_AGENT) or DEFAULT_USER_AGENT
+    logging.getLogger(_name).addFilter(_redact_record)
 
 
 class _Tally:
@@ -95,16 +87,14 @@ class CountingRetry(Retry):
     is carried over so every copy counts into the same place.
     """
 
-    def __init__(self, *args: Any, tally: _Tally | None = None, **kwargs: Any) -> None:
-        """Create the policy; ``tally`` is the shared counter, a fresh one when ``None``."""
+    def __init__(self, *args: Any, tally: _Tally, **kwargs: Any) -> None:
+        """Create the policy; ``tally`` is the shared counter."""
         super().__init__(*args, **kwargs)
-        self.tally = tally if tally is not None else _Tally()
+        self.tally = tally
 
     def new(self, **kw: Any) -> Self:
         """Return urllib3's copy of this policy, counting into the same tally."""
-        retry = super().new(**kw)
-        retry.tally = self.tally
-        return retry
+        return super().new(tally=self.tally, **kw)
 
     def increment(
         self,
@@ -213,13 +203,12 @@ class SessionFactory:
             pool_maxsize=self.pool_size,
         )
 
-    def _count_response(self, response: requests.Response, *args: Any, **kwargs: Any) -> None:
-        self._final_status.add(str(response.status_code))
-
     def _session(self, adapter: HTTPAdapter) -> requests.Session:
         session = requests.Session()
-        session.headers["User-Agent"] = user_agent()
+        session.headers["User-Agent"] = os.getenv(ENV_USER_AGENT) or DEFAULT_USER_AGENT
         session.mount("https://", adapter)
         session.mount("http://", adapter)
-        session.hooks["response"].append(self._count_response)
+        session.hooks["response"].append(
+            lambda r, *_, **__: self._final_status.add(str(r.status_code))
+        )
         return session

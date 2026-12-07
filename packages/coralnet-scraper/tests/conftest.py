@@ -332,13 +332,12 @@ def fake_s3() -> FakeS3:
 
 
 @pytest.fixture
-def paginated_downloader(fake_s3) -> CoralNetDownloader:
+def paginated_downloader(fake_s3, request) -> CoralNetDownloader:
     """A :class:`CoralNetDownloader` wired for offline paginated-export tests.
 
-    - ``auth.logged_in = True`` (skip real login)
     - ``s3 = fake_s3`` (in-memory S3)
-    - Export worker session creation short-circuited to return ``dl.session``
-      so a single ``patch.object(dl.session, ...)`` intercepts every request.
+    - Export worker session creation short-circuited to return ``dl.auth.session``
+      so a single ``patch.object(dl.auth.session, ...)`` intercepts every request.
 
     Each exported page costs one browse GET (the worker's own CSRF token), one
     ``export_prep`` POST and one serve GET.
@@ -348,9 +347,8 @@ def paginated_downloader(fake_s3) -> CoralNetDownloader:
     server-side session race; that behaviour is exercised by
     ``testexport_session_creates_independent_logged_in_session_per_thread``.
     """
-    dl = CoralNetDownloader("u", "p", s3=fake_s3)
-    dl.auth.logged_in = True
-    dl.auth._new_logged_in_session = lambda: dl.session  # type: ignore[method-assign]
+    dl = CoralNetDownloader("u", "p", export_workers=getattr(request, "param", 1), s3=fake_s3)
+    dl.auth._new_logged_in_session = lambda: dl.auth.session  # type: ignore[method-assign]
     return dl
 
 
@@ -437,9 +435,7 @@ def _http_response(
 
 
 def _downloader_on(fake_s3) -> CoralNetDownloader:
-    dl = CoralNetDownloader("u", "p", max_workers=3, s3=fake_s3)
-    dl.auth.logged_in = True
-    return dl
+    return CoralNetDownloader("u", "p", max_workers=3, s3=fake_s3)
 
 
 _BASE = "/source/1/browse/images/"
@@ -465,12 +461,13 @@ def _view_page(server: ScriptedServer, media_path: str) -> bytes:
     return f'<div id="original_image_container"><img src="{server.url}{media_path}"/>'.encode()
 
 
-def _site_downloader(server: ScriptedServer, fake_s3) -> CoralNetDownloader:
-    dl = CoralNetDownloader("u", "p", max_workers=2, s3=fake_s3)
-    dl.auth.logged_in = True
+def _site_downloader(
+    server: ScriptedServer, fake_s3, export_workers: int = 1
+) -> CoralNetDownloader:
+    dl = CoralNetDownloader("u", "p", max_workers=2, export_workers=export_workers, s3=fake_s3)
     dl.auth.CORALNET_URL = server.url
     dl.auth.LOGIN_URL = f"{server.url}{_LOGIN_PATH}"
-    dl.auth._new_logged_in_session = lambda: dl.session  # type: ignore[method-assign]
+    dl.auth._new_logged_in_session = lambda: dl.auth.session  # type: ignore[method-assign]
     return dl
 
 

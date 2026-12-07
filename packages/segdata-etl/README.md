@@ -93,7 +93,7 @@ Each invocation computes its own default version tag. If you run the stages one 
 
 | Kind | Meaning |
 |---|---|
-| `not_complete` | The source has no `_complete.json` [completion marker](../coralnet-scraper/README.md#resume). The scraper writes it only after it verifies the source, so the build reads none of the source's CSVs. |
+| `not_complete` | The source has no `_complete.json` [completion marker](../coralnet-scraper/README.md#verification). The scraper writes it only after it verifies the source, so the build reads none of the source's CSVs. |
 | `annotations_missing` | `annotations.csv` is not on S3. |
 | `image_list_missing` | `image_list.csv` is not on S3. |
 | `labelset_missing` | `labelset.csv` is not on S3. |

@@ -9,7 +9,6 @@ from enum import StrEnum
 class FailureCode(StrEnum):
     """Why a source failed; the value is the code written into logs and run reports."""
 
-    LOGIN_FAILED = "login_failed"
     OVERVIEW_FORBIDDEN = "overview_forbidden"
     OVERVIEW_FETCH_FAILED = "overview_fetch_failed"
     OVERVIEW_TOTAL_MISSING = "overview_total_missing"
@@ -44,7 +43,6 @@ class FailureCode(StrEnum):
 
 _BREAKER_CODES = frozenset(
     {
-        FailureCode.LOGIN_FAILED,
         FailureCode.OVERVIEW_FORBIDDEN,
         FailureCode.OVERVIEW_FETCH_FAILED,
         FailureCode.OVERVIEW_TOTAL_MISSING,

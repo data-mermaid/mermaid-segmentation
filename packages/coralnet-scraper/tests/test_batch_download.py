@@ -75,14 +75,14 @@ def test_run_batch_download_records_a_raising_skip_check(fake_s3):
     downloader = MagicMock()
     ok = MagicMock(skipped_no_confirmed=False)
     downloader.download_source.return_value = ok
-    real = bd.should_skip_download
+    real = bd.key_exists
 
-    def flaky(*, source_id, **kwargs):
-        if source_id == 2:
+    def flaky(s3_client, bucket, key):
+        if key == bd.object_key_complete_marker("p", 2):
             raise RuntimeError("s3 down")
-        return real(source_id=source_id, **kwargs)
+        return real(s3_client, bucket, key)
 
-    with patch.object(bd, "should_skip_download", side_effect=flaky):
+    with patch.object(bd, "key_exists", side_effect=flaky):
         results = _run(fake_s3, downloader)
 
     assert downloader.download_source.call_count == 2
@@ -285,7 +285,7 @@ def test_a_verification_failure_does_not_reset_the_outage_streak(fake_s3):
         1: "annotations_failed",
         2: "image_list_failed",
         3: "verification_failed",
-        4: "login_failed",
+        4: "overview_forbidden",
         5: "overview_fetch_failed",
         6: "annotations_failed",
         7: True,
@@ -360,15 +360,15 @@ def test_a_cooldown_then_an_outage_stops_the_run(fake_s3):
 def test_a_raising_skip_check_while_a_trip_is_pending_stops_the_run(fake_s3):
     script: dict[int, bool | str | list[str] | Exception] = dict.fromkeys(range(1, 6), False)
     script.update({6: True, 7: True})
-    real = bd.should_skip_download
+    real = bd.key_exists
 
-    def flaky(*, source_id, **kwargs):
-        if source_id == 6:
+    def flaky(s3_client, bucket, key):
+        if key == bd.object_key_complete_marker("p", 6):
             raise RuntimeError("s3 down")
-        return real(source_id=source_id, **kwargs)
+        return real(s3_client, bucket, key)
 
     with (
-        patch.object(bd, "should_skip_download", side_effect=flaky),
+        patch.object(bd, "key_exists", side_effect=flaky),
         patch.object(bd.time, "sleep") as sleep,
     ):
         outcome, attempted = _batch(fake_s3, script, cooldown=600)

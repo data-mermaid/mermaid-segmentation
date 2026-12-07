@@ -33,7 +33,6 @@ from coralnet_scraper.parsers import (
     parse_labelset,
     parse_points_per_image,
     parse_source_access,
-    parse_total_images_from_source_html,
 )
 from coralnet_scraper.progress import SourceProgress, Stage
 from coralnet_scraper.session import _PAGE_GET_TIMEOUT, CoralNetSession
@@ -46,17 +45,6 @@ _SOURCE_INACCESSIBLE_STATUS = 404  # a missing source overview; a 403 is a block
 _SCRAPER_VERSION = importlib.metadata.version("coralnet-scraper")
 
 _T = TypeVar("_T")
-
-
-def _image_list_frame(refs: list[ImageRef]) -> pd.DataFrame:
-    """Return the ``image_list.csv`` frame of the walk; ``Image URL`` stays empty."""
-    return pd.DataFrame(
-        {
-            "Name": [r.name for r in refs],
-            "Image Page": [r.view_path for r in refs],
-            "Image URL": pd.NA,
-        }
-    )
 
 
 class CoralNetDownloader:
@@ -93,14 +81,12 @@ class CoralNetDownloader:
             skip: Image ids per source id, named as unfetchable from CoralNet. They are not
                 downloaded, and a source passes verification without their objects; its marker
                 records them with ``skip_reason``.
-            skip_reason: Why the ``skip`` images cannot be fetched; required with ``skip``.
+            skip_reason: Why the ``skip`` images cannot be fetched.
 
         Raises:
             ValueError: If a worker count is not an integer of at least 1, the rate is
-                not a positive number, or ``skip`` is given without ``skip_reason``.
+                not a positive number.
         """
-        if skip and not skip_reason.strip():
-            raise ValueError("skip needs a skip_reason")
         self.max_workers = (
             validate_workers(max_workers) if max_workers is not None else get_scraper_workers()
         )
@@ -130,28 +116,6 @@ class CoralNetDownloader:
         self.walker = SourceWalker(self.auth, self.s3)
         self.images = ImageFetcher(self.auth, self.s3, max_workers=self.max_workers)
 
-    @property
-    def session(self) -> requests.Session:
-        """The main logged-in CoralNet session."""
-        return self.auth.session
-
-    @property
-    def logged_in(self) -> bool:
-        """Whether the main session has logged in."""
-        return self.auth.logged_in
-
-    def login(self) -> bool:
-        """Log the main session in to CoralNet; see :meth:`CoralNetSession.login`."""
-        return self.auth.login()
-
-    def transport_stats(self) -> dict[str, Any]:
-        """Return the request accounting of every session of this client."""
-        return self.auth.transport_stats()
-
-    def fetch_total_images(self, source_id: int) -> int | None:
-        """Return the image count on the source's overview page, or None when it lists none."""
-        return self.auth.fetch_total_images(source_id)
-
     _META_KEYS = ("x", "y", "nimages", "date", "traintime", "pk")
     _META_COLS = ("Classifier nbr", "Accuracy", "Trained on", "Date", "Traintime", "Global id")
 
@@ -161,7 +125,7 @@ class CoralNetDownloader:
         bucket_name: str,
         s3_prefix: str = DEFAULT_PREFIX,
         *,
-        overview_html: str | None = None,
+        overview_html: str,
     ) -> None:
         """Upload the source's classifier history as ``metadata.csv``.
 
@@ -169,21 +133,12 @@ class CoralNetDownloader:
             source_id: CoralNet source id.
             bucket_name: Destination S3 bucket.
             s3_prefix: Destination key prefix.
-            overview_html: Already-fetched overview page; fetched when ``None``.
+            overview_html: The already-fetched overview page.
 
         Raises:
-            Exception: If the overview fetch, parse or upload fails.
+            Exception: If the parse or upload fails.
         """
-        html = (
-            overview_html
-            if overview_html is not None
-            else self.auth.source_overview_html(source_id)
-        )
-        total_images = parse_total_images_from_source_html(html)
-        if total_images:
-            logger.info("Total images (website): %s", total_images)
-
-        classifier_data = classifier_plot_data_from_source_html(html)
+        classifier_data = classifier_plot_data_from_source_html(overview_html)
         if not classifier_data:
             logger.warning("No classifier metadata found for source %s", source_id)
             return
@@ -210,7 +165,7 @@ class CoralNetDownloader:
             Exception: If the page fetch fails, the page has no label table, or the upload fails.
         """
         url = f"{self.auth.CORALNET_URL}/source/{source_id}/labelset/"
-        response = self.session.get(url, timeout=_PAGE_GET_TIMEOUT)
+        response = self.auth.session.get(url, timeout=_PAGE_GET_TIMEOUT)
         response.raise_for_status()
         labels = parse_labelset(response.text)
         if not labels:
@@ -255,18 +210,19 @@ class CoralNetDownloader:
     ) -> None:
         """Write the source's ``_complete.json``, then delete its ``_partial/``."""
         stats = dict(verification.stats)
-        marker = s3_io.CompleteMarker(
-            source_id=source_id,
-            scraper_version=_SCRAPER_VERSION,
-            completed_at=datetime.now(UTC).isoformat(),
-            total_images=stats.pop(s3_io.MARKER_TOTAL_IMAGES_KEY),
-            stats=stats,
-            warnings=verification.warnings,
-            skipped_image_ids=list(verification.skipped),
-            skip_reason=self.skip_reason if verification.skipped else "",
-        )
+        marker: dict[str, Any] = {
+            "source_id": source_id,
+            "scraper_version": _SCRAPER_VERSION,
+            "completed_at": datetime.now(UTC).isoformat(),
+            s3_io.MARKER_TOTAL_IMAGES_KEY: stats.pop(s3_io.MARKER_TOTAL_IMAGES_KEY),
+            **stats,
+            "warnings": verification.warnings,
+        }
+        if verification.skipped:
+            marker[s3_io.MARKER_SKIPPED_IDS_KEY] = sorted(verification.skipped)
+            marker[s3_io.MARKER_SKIP_REASON_KEY] = self.skip_reason
         key = s3_io.object_key_complete_marker(s3_prefix, source_id)
-        s3_io.write_json_s3(self.s3, bucket_name, key, marker.to_json())
+        s3_io.write_json_s3(self.s3, bucket_name, key, marker)
         s3_io.delete_prefix(self.s3, bucket_name, s3_io.partial_prefix(s3_prefix, source_id))
         logger.info("Source %s complete: s3://%s/%s", source_id, bucket_name, key)
 
@@ -380,7 +336,7 @@ class CoralNetDownloader:
     ) -> DownloadResult:
         """Download one source's artifacts to S3, resuming the stages a previous run finished.
 
-        Logs in when needed, then runs metadata, labelset, the browse walk (and
+        The caller must log in first. Runs metadata, labelset, the browse walk (and
         ``image_list.csv``), the annotation export and the images, recording each finished
         stage in ``_partial/state.json``. Then the source is verified; only when every step
         succeeded and verification passes is ``_complete.json`` written and ``_partial/``
@@ -396,7 +352,7 @@ class CoralNetDownloader:
 
         Returns:
             The outcome, with failures in ``errors`` and per-kind image counts in
-            ``image_failures``. A login failure or a failed overview (``overview_forbidden``,
+            ``image_failures``. A failed overview (``overview_forbidden``,
             ``source_inaccessible``, ``overview_fetch_failed``, ``overview_total_missing``) or
             a failed dataset-pool listing (``pool_listing_failed``) ends the download before any
             stage. A failed walk or annotations export ends the download, as does
@@ -406,8 +362,6 @@ class CoralNetDownloader:
         """
         sid = source_id
         logger.info("Downloading CoralNet source %s", sid)
-        if not self.logged_in and not self.login():
-            return DownloadResult(False, errors=[Failure(FailureCode.LOGIN_FAILED)])
         overview = self._read_overview(sid)
         if isinstance(overview, DownloadResult):
             return overview
@@ -495,7 +449,18 @@ class CoralNetDownloader:
         refs = self.walker.walk_source(source_id, bucket_name, s3_prefix, progress=progress)
         if not progress.is_done(Stage.WALK):
             list_key = s3_io.object_key_image_list_csv(s3_prefix, source_id)
-            _upload_csv(self.s3, bucket_name, list_key, _image_list_frame(refs))
+            _upload_csv(
+                self.s3,
+                bucket_name,
+                list_key,
+                pd.DataFrame(
+                    {
+                        "Name": [r.name for r in refs],
+                        "Image Page": [r.view_path for r in refs],
+                        "Image URL": pd.NA,
+                    }
+                ),
+            )
             logger.info("Image list CSV s3://%s/%s", bucket_name, list_key)
             progress.finish(Stage.WALK)
         return refs
