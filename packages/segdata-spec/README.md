@@ -55,24 +55,25 @@ Images and masks are not under these prefixes. Their keys are `image_store.prefi
 
 ## Manifest versions
 
-`manifest.json` (`Manifest` in `manifest.py`) has `schema_version` 1 or 2. Both carry the same `files`, `stats`, `image_store`, `etl`, `source`, `label_mapping` and `taxonomy`. They differ in how they record where the version came from:
+`manifest.json` (`Manifest` in `manifest.py`) has `schema_version` 1, 2 or 3. All three carry the same `files`, `stats`, `image_store`, `etl`, `source`, `label_mapping` and `taxonomy`. They differ in how they record where the version came from:
 
-| Field | Version 1 | Version 2 |
+| Field | Version 1 | Versions 2 and 3 |
 |---|---|---|
 | `parents` | The versions it was built from (`ParentRef`), possibly none | Absent |
 | `diff_from_parent` | The change against the first parent, when there is one | Absent |
 | `pool` | Absent | The pool family the version resolves from (see [Pool](#pool)) |
 | `ingests` | Absent | One `IngestRef` per part: `group`, `ingest_id`, and the sha256 of the part's `ingest.json` |
-| `labels_ingest` | Absent | `RegistryRef` of the family's label registry: its `ingest_id` and the sha256 of its `ingest.json` |
+| `labels_ingest` | Absent | Version 3: `RegistryRef` of the family's label registry, its `ingest_id` and the sha256 of its `ingest.json`. Version 2: the registry's `ingest_id` alone |
 | `selection` | Absent | `Selection`: `path` (relative to the repo root), `git_sha`, `sha256` and `policy` (`latest` or `pinned`) |
 
-- A version 2 manifest needs all four pool fields. Validation refuses a version 1 manifest that sets a pool field, and a version 2 manifest that sets `parents` or `diff_from_parent` or lacks a pool field.
+- A version 2 or 3 manifest needs all four pool fields. Validation refuses a version 1 manifest that sets a pool field, a version 2 or 3 manifest that sets `parents` or `diff_from_parent` or lacks a pool field, and a `labels_ingest` of the other pooled version's form.
+- Version 2 is read only. `stage_dataset` never writes it, and `segdata promote` refuses it, because its `labels_ingest` pins no registry bytes. The `20261207-3a2c5c5` versions of seven datasets are version 2.
 - `dump_manifest` leaves out the other version's keys. A version 1 manifest is unchanged: it serializes to the bytes it was published with, so its pin stays valid, and every reader accepts it.
-- `stage_dataset` writes version 2 when it is given any of `pool`, `ingests`, `labels_ingest` or `selection`, and raises `ValueError` when it is also given `parents`.
+- `stage_dataset` writes version 3 when it is given any of `pool`, `ingests`, `labels_ingest` or `selection`, and raises `ValueError` when it is also given `parents`.
 
 ## Pool
 
-The pool stores a family's tables as write-once parts, one series per group, and one append-only label registry per family. A version 2 manifest resolves its tables from parts and one registry. The `ingest.json` models, the readers and the resolver are in `pool.py`. `stage.stage_part` and `stage.stage_registry` stage parts and registries under `<stage_dir>/<bucket>/`, in the cache layout. Both take the `created_at` of the ingest as a required keyword; it sets the date of the `ingest_id`.
+The pool stores a family's tables as write-once parts, one series per group, and one append-only label registry per family. A version 2 or 3 manifest resolves its tables from parts and one registry. The `ingest.json` models, the readers and the resolver are in `pool.py`. `stage.stage_part` and `stage.stage_registry` stage parts and registries under `<stage_dir>/<bucket>/`, in the cache layout. Both take the `created_at` of the ingest as a required keyword; it sets the date of the `ingest_id`.
 
 - **Group:** a group is a group key segment (`layout.check_group_segment`: `[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`), so it keeps its source's case. A family stays a lowercase key segment. The layout does not compare groups: `segdata-etl` refuses groups that differ only by case.
 - **Part** (`IngestPart`): `pool/<family>/<group>/<ingest_id>/` holds `images.parquet`, a second table by kind, and `ingest.json`. A points part holds `points.parquet`. A dense part holds `stats/label_counts.parquet`, and no other table. `ingest.json` records `family`, `group`, `ingest_id`, `kind`, `image_store`, `source`, `etl`, `files`, `stats` (`PartStats`: `n_images`, `n_points`, `image_bytes`, `dropped`), `created_at` and `content_sha256`. `stage_part` raises `SchemaValidationError` when the tables do not match `kind`, a row's `group` is not the part's group, an `image_id` repeats, or a point (points part) or a label count (dense part) names an image outside the part.

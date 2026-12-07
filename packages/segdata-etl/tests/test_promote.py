@@ -1213,7 +1213,7 @@ def stage_pooled_version(
     return fake, stage, staged.version, refs
 
 
-def test_v2_version_with_published_refs_and_present_images_promotes_manifest_last(tmp_path):
+def test_v3_version_with_published_refs_and_present_images_promotes_manifest_last(tmp_path):
     fake, stage, version, _ = stage_pooled_version(tmp_path)
 
     run_promote(fake, stage, version, dataset="pooled")
@@ -1228,7 +1228,7 @@ def test_v2_version_with_published_refs_and_present_images_promotes_manifest_las
 @pytest.mark.parametrize(
     "fault", ["unpublished", "other_bytes", "registry_unpublished", "registry_other_bytes"]
 )
-def test_v2_version_refuses_an_ingest_not_published_with_its_sha(tmp_path, fault):
+def test_v3_version_refuses_an_ingest_not_published_with_its_sha(tmp_path, fault):
     fake, stage, version, refs = stage_pooled_version(tmp_path)
     (registry,) = [k for _, k in fake.objects if k.startswith(f"pool/{POOL}/_labels/")]
     if fault == "unpublished":
@@ -1248,10 +1248,24 @@ def test_v2_version_refuses_an_ingest_not_published_with_its_sha(tmp_path, fault
     assert writes(fake) == []
 
 
-def test_v2_version_refuses_parts_on_another_image_store(tmp_path):
+def test_v3_version_refuses_parts_on_another_image_store(tmp_path):
     fake, stage, version, _ = stage_pooled_version(tmp_path, store_prefix="images/moved/")
 
     with pytest.raises(PublishRefused, match="images/coralnet/.*images/moved/"):
+        run_promote(fake, stage, version, dataset="pooled")
+
+    assert writes(fake) == []
+
+
+def test_v2_version_is_refused_before_any_write(tmp_path):
+    fake, stage, version, _ = stage_pooled_version(tmp_path)
+    path = stage / DATASET_BUCKET / f"datasets/pooled/{version}/manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["schema_version"] = 2
+    manifest["labels_ingest"] = manifest["labels_ingest"]["ingest_id"]
+    path.write_text(json.dumps(manifest))
+
+    with pytest.raises(PublishRefused, match="schema_version 2"):
         run_promote(fake, stage, version, dataset="pooled")
 
     assert writes(fake) == []
@@ -1268,7 +1282,7 @@ MAPPED = LabelMapping(
 )
 
 
-def test_mapped_v2_version_promotes_with_its_registry_published_and_other_labels(tmp_path):
+def test_mapped_v3_version_promotes_with_its_registry_published_and_other_labels(tmp_path):
     fake, stage, version, _ = stage_pooled_version(tmp_path, label_mapping=MAPPED)
 
     run_promote(fake, stage, version, dataset="pooled")
@@ -1276,7 +1290,7 @@ def test_mapped_v2_version_promotes_with_its_registry_published_and_other_labels
     assert writes(fake)[-1][2] == f"datasets/pooled/{version}/manifest.json"
 
 
-def test_mapped_v2_version_refuses_an_unpublished_registry(tmp_path):
+def test_mapped_v3_version_refuses_an_unpublished_registry(tmp_path):
     fake, stage, version, _ = stage_pooled_version(tmp_path, label_mapping=MAPPED)
     (registry,) = [k for _, k in fake.objects if k.startswith(f"pool/{POOL}/_labels/")]
     del fake.objects[(DATASET_BUCKET, registry)]
@@ -1287,7 +1301,7 @@ def test_mapped_v2_version_refuses_an_unpublished_registry(tmp_path):
     assert writes(fake) == []
 
 
-def test_mapped_v2_version_refuses_a_registry_published_with_other_bytes(tmp_path):
+def test_mapped_v3_version_refuses_a_registry_published_with_other_bytes(tmp_path):
     fake, stage, version, _ = stage_pooled_version(tmp_path, label_mapping=MAPPED)
     (registry,) = [k for _, k in fake.objects if k.startswith(f"pool/{POOL}/_labels/")]
     published = json.loads(fake.objects[(DATASET_BUCKET, registry)])
@@ -1300,7 +1314,7 @@ def test_mapped_v2_version_refuses_a_registry_published_with_other_bytes(tmp_pat
     assert writes(fake) == []
 
 
-def test_v2_version_refuses_a_carried_key_missing_from_the_image_store(tmp_path):
+def test_v3_version_refuses_a_carried_key_missing_from_the_image_store(tmp_path):
     fake, stage, version, _ = stage_pooled_version(tmp_path)
     del fake.objects[(DATASET_BUCKET, f"{POOL_STORE_PREFIX}c.jpg")]
 

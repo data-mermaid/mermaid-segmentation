@@ -462,11 +462,11 @@ POOL_FIELDS = {
 }
 
 
-def test_stage_dataset_with_pool_fields_writes_a_v2_manifest(stage_dir, repo):
+def test_stage_dataset_with_pool_fields_writes_a_v3_manifest(stage_dir, repo):
     manifest, _ = _stage(stage_dir, repo, **POOL_FIELDS)
 
     stored = json.loads((_version_dir(stage_dir) / "manifest.json").read_bytes())
-    assert stored["schema_version"] == 2
+    assert stored["schema_version"] == 3
     assert stored["ingests"] == [
         {"group": "s1", "ingest_id": "20261206-abcdef0", "sha256": "b" * 64}
     ]

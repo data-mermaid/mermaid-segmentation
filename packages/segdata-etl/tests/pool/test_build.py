@@ -91,7 +91,7 @@ def test_seed_then_build_reproduces_a_sorted_source_version_byte_for_byte(repo, 
     manifest = json.loads((built / "manifest.json").read_bytes())
     pool = stage / DATASET_BUCKET / "pool" / FAMILY
     (s1,), (s2,), (labels,) = (sorted((pool / g).iterdir()) for g in ("s1", "s2", "_labels"))
-    assert manifest["schema_version"] == 2
+    assert manifest["schema_version"] == 3
     assert manifest["pool"] == FAMILY
     assert manifest["labels_ingest"] == {
         "ingest_id": labels.name,

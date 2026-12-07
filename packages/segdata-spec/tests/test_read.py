@@ -323,7 +323,7 @@ def test_open_tables_reads_a_synced_v2_version(fake_s3, tmp_path, cache):
 
     tables = open_tables(cache, BUCKET, pin)
 
-    assert tables.manifest.schema_version == 2
+    assert tables.manifest.schema_version == 3
     assert tables.manifest.ingests == (ref,)
     assert tables.images.column("image_id").to_pylist() == ["a", "b", "c"]
 

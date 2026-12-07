@@ -1,4 +1,4 @@
-"""``segdata version build``: stage a schema_version 2 dataset version resolved from pool parts.
+"""``segdata version build``: stage a schema_version 3 dataset version resolved from pool parts.
 
 The committed selection names the parts and the label registry. They are read from the stage dir,
 else fetched into the cache, and resolved into the version's tables. A selection with ``curate``

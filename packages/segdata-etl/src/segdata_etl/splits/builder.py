@@ -408,7 +408,7 @@ def _require_declared_parent(manifest: Manifest, raw: Pin) -> None:
 def require_same_ingests(curated: Manifest, raw_manifest: Manifest, raw: Pin) -> None:
     """Refuse a raw version that the curated version was not built from.
 
-    Two schema_version 2 versions match when they resolve from the same ingests. A schema_version 1
+    Two pooled versions of the same schema version match when they resolve from the same ingests. A schema_version 1
     curated version must list the raw pin in its ``parents``.
 
     Args:

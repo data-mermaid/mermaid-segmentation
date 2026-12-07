@@ -137,7 +137,7 @@ def stage_version(
     The version is the first free name against ``stage_dir`` and the bucket (``client``). Prints
     ``version:`` and ``manifest_sha256:``.
     ``pool``, ``ingests``, ``labels_ingest`` and ``selection`` go to ``stage_dataset``: given any, the
-    manifest is schema version 2 and needs all four.
+    manifest is schema version 3 and needs all four.
 
     Raises:
         SchemaValidationError: A table fails its schema or the cross-table rules.

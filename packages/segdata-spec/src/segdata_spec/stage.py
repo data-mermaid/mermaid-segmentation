@@ -339,7 +339,7 @@ def stage_dataset(
     Returns the manifest and its sha256. The tables are written before the manifest. The first
     parent is read from the first of ``parent_dirs`` that holds it. A rerun after a partial stage
     adopts tables whose bytes are identical. Given any of ``pool``, ``ingests``, ``labels_ingest``
-    or ``selection``, the manifest is schema version 2 and needs all four.
+    or ``selection``, the manifest is schema version 3 and needs all four.
 
     Raises:
         ValueError: ``parents`` is given with a pool field.
@@ -354,7 +354,7 @@ def stage_dataset(
     """
     pooled = pool is not None or bool(ingests) or labels_ingest is not None or selection is not None
     if pooled and parents:
-        raise ValueError("a version resolved from the pool (schema_version 2) cannot have parents")
+        raise ValueError("a version resolved from the pool (schema_version 3) cannot have parents")
     conformed = _conform_all(tables.by_file_name(), DATASET_TABLES)
     validate_dataset_tables(kind, conformed)
     blobs = {name: table_bytes(table) for name, table in conformed.items()}
@@ -364,7 +364,7 @@ def stage_dataset(
     if parents:
         diff = compute_diff(_parent_tables(parent_dirs, bucket, parents[0]), conformed)
     manifest = Manifest(
-        schema_version=2 if pooled else 1,
+        schema_version=3 if pooled else 1,
         dataset=dataset,
         version=version,
         kind=kind,

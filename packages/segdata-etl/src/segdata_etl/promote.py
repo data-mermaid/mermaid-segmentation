@@ -27,7 +27,7 @@ A unit whose manifest is already published with the staged bytes is done and ski
 writes only what remains; one published with other bytes is refused. The dataset manifest need not
 be staged when the version is published: the stage then holds only feature sets.
 
-A schema version 2 version resolves from the pool instead of a parent: each part it names must be
+A schema version 3 version resolves from the pool instead of a parent: each part it names must be
 published with the ``ingest.json`` bytes its ref pins, its label registry must be published with
 the version's ``labels.parquet``, and each carried key must be in its image store with the row's fingerprint.
 
@@ -512,8 +512,8 @@ def _check_ingests(client: Any, manifest: Manifest) -> None:
     part must have the manifest's kind and image store.
     """
     pool, registry = manifest.pool, manifest.labels_ingest
-    # `Manifest` requires both on schema_version 2.
-    assert pool is not None and registry is not None
+    # `Manifest` requires both, and a RegistryRef, on schema_version 3.
+    assert pool is not None and isinstance(registry, RegistryRef)
     for ref in manifest.ingests:
         key = pool_part_prefix(pool, ref.group, ref.ingest_id) + INGEST_NAME
         data = _published_ingest(client, key)
@@ -538,6 +538,11 @@ def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:
     planned = {s.dst_key for s in unit.steps}
     carried = {k: v for k, v in unit.expected.items() if k not in planned}
     if manifest.schema_version == 2:
+        raise PublishRefused(
+            f"{manifest.dataset} {manifest.version} is schema_version 2, whose labels_ingest "
+            "pins no registry bytes; rebuild it with `segdata version build`"
+        )
+    if manifest.schema_version == 3:
         _check_ingests(client, manifest)
     else:
         parent_bodies = _check_parents(client, manifest)

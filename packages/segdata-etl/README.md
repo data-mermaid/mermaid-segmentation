@@ -14,7 +14,7 @@ A new data source is an ETL module in `segdata_etl/datasets/` that publishes a v
 | `segdata pool ingest coralnet` | Stages one pool part per changed CoralNet source of a build run, and the label registry (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)). |
 | `segdata pool snapshot-mappings coralnet` | Writes the live MERMAID LabelMapping API's CoralNet rows as a snapshot JSON (see [Write the curated selection](#write-the-curated-selection)). |
 | `segdata pool seed` | Splits a dataset version into per-group pool parts and a label registry (see [Seed the pool from a version](#seed-the-pool-from-a-version)). |
-| `segdata version build` | Stages a schema version 2 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
+| `segdata version build` | Stages a schema version 3 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
 | `segdata pool verify-republish` | Compares an old version's tables with its republished version (see [Compare a republished version](#compare-a-republished-version)). |
 | `segdata features attach` | Stages existing feature vectors as a feature set of a published version, for `segdata promote` (see [Attach a feature set](#attach-a-feature-set)). |
 | `segdata taxonomy` | Stages the MERMAID benthic taxonomy as a version (see [Taxonomy snapshot](#taxonomy-snapshot)). |
@@ -383,7 +383,7 @@ uv run --package segdata-etl segdata split build \
 
 `build` stops with a `ValueError` before it writes any output file when:
 
-The curated and raw versions do not match. Two schema version 2 versions match when they list the same ingests. A schema version 1 `coralnet` version must declare the raw pin among its `parents`. Versions of different schema versions never match.
+The curated and raw versions do not match. Two schema version 2, or two schema version 3, versions match when they list the same ingests. A schema version 1 `coralnet` version must declare the raw pin among its `parents`. Versions of different schema versions never match.
 A raw image of a source in the split universe has no `crc64nvme`, so it cannot be matched as a duplicate. The universe is the curated sources minus `--exclude-sources`. The error gives the count and the sorted source ids.
 A `--test-sources` id is not in the universe (for example, it is also in `--exclude-sources`). The error lists the sorted ids.
 
@@ -527,7 +527,7 @@ A staged version has one of three shapes:
 - A version whose `copies.jsonl` leaves some keys unnamed. An unnamed key is carried: its image is already published. `promote` accepts carried keys only when the version has a parent on the same image store.
 - A tables-only version, with no `copies.jsonl`. Every key is carried.
 
-A schema version 2 version resolves from the pool and has no parent; see [Build a version from a selection](#build-a-version-from-a-selection) for what `promote` checks.
+A schema version 3 version resolves from the pool and has no parent; see [Build a version from a selection](#build-a-version-from-a-selection) for what `promote` checks.
 
 The version folder can also hold feature sets, one folder for each family under `features/`. Each one is a unit of its own; see [Feature sets in promote](#feature-sets-in-promote).
 
@@ -620,7 +620,7 @@ An image's base key is `features/<store>/<family>/<image_id>[~<crc8>].featurevec
 
 ## Dataset pool
 
-The pool holds a family's tables as write-once per-group parts and an append-only label registry. A schema version 2 dataset version resolves its tables from them. The layout, the `ingest.json` models and the rules are in the [segdata-spec README](../segdata-spec/README.md#pool). The code is in `segdata_etl/pool/`.
+The pool holds a family's tables as write-once per-group parts and an append-only label registry. A schema version 2 or 3 dataset version resolves its tables from them. The layout, the `ingest.json` models and the rules are in the [segdata-spec README](../segdata-spec/README.md#pool). The code is in `segdata_etl/pool/`.
 
 The flow:
 
@@ -686,7 +686,7 @@ uv run --package segdata-etl segdata version build --selection <selection.yaml> 
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <v>
 ```
 
-`version build` (`segdata_etl/pool/build.py`) stages a schema version 2 version of a points or a dense dataset. It refuses a dirty or unpushed git tree, and a selection file, or a file it names, that git does not track. With a clean tree, a tracked file matches `HEAD`, so the selection and its files must be committed at `HEAD`.
+`version build` (`segdata_etl/pool/build.py`) stages a schema version 3 version of a points or a dense dataset. It refuses a dirty or unpushed git tree, and a selection file, or a file it names, that git does not track. With a clean tree, a tracked file matches `HEAD`, so the selection and its files must be committed at `HEAD`.
 
 The selection resolves against the bucket, so promote its parts and registry first. The build fetches each selected part and the registry into `--cache-dir`, unless `--stage-dir` holds them, and verifies them. It resolves the tables (see [Pool](../segdata-spec/README.md#pool)). With `curate`, it applies the overrides, then the blacklist, and refuses with `ValueError` an override of an image whose key has a `~` suffix. With `label_mode: mapped`, it maps the registry's labels by the `label_mapping` snapshot and checks the targets against the `taxonomy` pin, which must be published (else `PublishRefused`). The CoralNet details are in [What a curated build does](#what-a-curated-build-does). It computes `stats/label_counts.parquet` from the points of a points version, and takes it from the parts of a dense version. It names the version as in [Stage directory, version name and publish guard](#stage-directory-version-name-and-publish-guard) and prints the `version:` and `manifest_sha256:` lines. Every image key is carried, so the version has no copy or upload plan.
 
@@ -722,7 +722,7 @@ Every file the selection names must be tracked by git and clean.
 - **`pinned`** takes exactly the groups and ingest_ids in `pinned`. Each must be published, else `ManifestNotFound`.
 - **`exclusions`** leaves out the group `s<source_id>` of each source of kind `rejected` or `content_error`. A source of kind `private`, `deleted` or `no_confirmed` keeps its latest ingest. A `pinned` selection that names an excluded group raises `ValueError`.
 
-`promote --dataset` accepts a version 2 version once every part it names is published with the `ingest.json` bytes its ref pins and has the manifest's `kind` and `image_store`, its label registry is published with the `ingest.json` bytes that `labels_ingest.sha256` pins, and each image and mask key is in the image store with the row's ETag, size and CRC64NVME. It does not look for a parent.
+`promote --dataset` refuses a version 2 version and accepts a version 3 version once every part it names is published with the `ingest.json` bytes its ref pins and has the manifest's `kind` and `image_store`, its label registry is published with the `ingest.json` bytes that `labels_ingest.sha256` pins, and each image and mask key is in the image store with the row's ETag, size and CRC64NVME. It does not look for a parent.
 
 ### Compare a republished version
 
