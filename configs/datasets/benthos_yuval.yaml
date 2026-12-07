@@ -13,7 +13,7 @@ exclusions: null
 curate: null
 label_mapping: null
 source:
-  type: legacy-prefix
+  type: ingest-prefix
   citation: Yuval, M., Alonso, I., Murillo, A. C., Treibitz, T. (2021). Repeatable
     semantic reef-mapping through photogrammetry and label-augmentation. Dryad. doi:10.5061/dryad.8cz8w9gm3
   license: CC0 1.0 (Dryad)

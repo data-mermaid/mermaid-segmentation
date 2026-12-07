@@ -1,15 +1,13 @@
 """Check a split file against a dataset version for images shared across splits.
 
 Two images are the same when their ``(crc64nvme, size)`` match; ``run`` refuses images without a
-CRC64NVME in listed sources; ``check_leakage`` on its own skips them. Groups the split file does not
-list are ignored.
+CRC64NVME in listed sources. Groups the split file does not list are ignored.
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -44,22 +42,12 @@ class LeakageReport:
         )
 
 
-def _keyed_images(split_table: pd.DataFrame, images: pd.DataFrame) -> pd.DataFrame:
-    split_of = split_table.set_index("group")["split"]
-    keyed = images[["group", *IMAGE_KEY]].copy()
-    keyed["split"] = keyed["group"].map(split_of)
-    return keyed[keyed["split"].notna()]
-
-
 def _per_source(keyed: pd.DataFrame) -> pd.DataFrame:
-    comparable = keyed[keyed["crc64nvme"].notna()]
     tables = []
     for eval_split, other_split in EVAL_PAIRS:
-        other = pd.MultiIndex.from_frame(
-            comparable.loc[comparable["split"] == other_split, IMAGE_KEY]
-        )
+        other = pd.MultiIndex.from_frame(keyed.loc[keyed["split"] == other_split, IMAGE_KEY])
         x = keyed[keyed["split"] == eval_split]
-        dup = pd.MultiIndex.from_frame(x[IMAGE_KEY]).isin(other) & x["crc64nvme"].notna().to_numpy()
+        dup = pd.MultiIndex.from_frame(x[IMAGE_KEY]).isin(other)
         t = (
             x.assign(dup=dup)
             .groupby("group")["dup"]
@@ -74,7 +62,7 @@ def _per_source(keyed: pd.DataFrame) -> pd.DataFrame:
 
 
 def _source_pairs(keyed: pd.DataFrame) -> pd.DataFrame:
-    rows = keyed[keyed["crc64nvme"].notna()].drop_duplicates(["group", *IMAGE_KEY])
+    rows = keyed.drop_duplicates(["group", *IMAGE_KEY])
     pairs = rows.merge(rows, on=IMAGE_KEY, suffixes=("_a", "_b"))
     pairs = pairs[(pairs["group_a"] < pairs["group_b"]) & (pairs["split_a"] != pairs["split_b"])]
     return (
@@ -102,7 +90,9 @@ def check_leakage(split_table: pd.DataFrame, images: pd.DataFrame) -> LeakageRep
         images: ``group``, ``crc64nvme`` and ``size`` per image.
     """
     split_table = split_table[split_table["split"] != "excluded"]
-    keyed = _keyed_images(split_table, images)
+    keyed = images[["group", *IMAGE_KEY]].copy()
+    keyed["split"] = keyed["group"].map(split_table.set_index("group")["split"])
+    keyed = keyed[keyed["split"].notna()]
     return LeakageReport(
         per_source=_per_source(keyed),
         source_pairs=_source_pairs(keyed),
@@ -130,14 +120,6 @@ def format_report(report: LeakageReport) -> str:
     return "\n".join(lines)
 
 
-def write_report(report: LeakageReport, out_dir: Path) -> None:
-    """Write the report's three tables as CSVs in ``out_dir``."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    report.per_source.to_csv(out_dir / "leakage_per_source.csv", index=False)
-    report.source_pairs.to_csv(out_dir / "leakage_pairs.csv", index=False)
-    report.spanning_split_groups.to_csv(out_dir / "leakage_split_groups.csv", index=False)
-
-
 def run(args: argparse.Namespace, client: Any) -> int:
     """Check ``args.split_file`` against the pinned version; return 1 on leakage, else 0.
 
@@ -154,5 +136,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
     report = check_leakage(split_table, images)
     print(format_report(report))
     if args.out_dir is not None:
-        write_report(report, args.out_dir)
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        report.per_source.to_csv(args.out_dir / "leakage_per_source.csv", index=False)
+        report.source_pairs.to_csv(args.out_dir / "leakage_pairs.csv", index=False)
+        report.spanning_split_groups.to_csv(args.out_dir / "leakage_split_groups.csv", index=False)
     return 1 if report.has_leakage else 0

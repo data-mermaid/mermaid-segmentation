@@ -12,7 +12,6 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
 from segdata_etl.datasets import hf_dense
@@ -60,9 +59,8 @@ SOURCE = DenseSource(
 )
 
 
-def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Add ``--revision``, the taxonomy pin and ``--cache-dir``; ``workdir`` is unused because the ingest stages under ``--stage-dir``."""
-    del workdir
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add ``--revision``, the taxonomy pin and ``--cache-dir``."""
     hf_dense.add_build_arguments(parser, SOURCE)
 
 

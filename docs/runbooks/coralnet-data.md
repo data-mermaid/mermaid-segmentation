@@ -167,7 +167,7 @@ The version's manifest records the mapping under `label_mapping`: the snapshot's
 
 ### Duplicates in new sources
 
-`image_blacklist.parquet` and `annotation_overrides.parquet` in `packages/segdata-etl/src/segdata_etl/datasets/coralnet/curate/data/` cover only the sources they were built from. Duplicate images in new sources are not removed. See the build's [Known gaps](../../packages/segdata-etl/README.md#known-gaps) and [issue #231](https://github.com/data-mermaid/mermaid-segmentation/issues/231).
+`image_blacklist.parquet` and `annotation_overrides.parquet` in `packages/segdata-etl/src/segdata_etl/datasets/coralnet/curate/data/` cover only the sources they were built from. Duplicates are removed only from the curated `coralnet` version, and only the images `image_blacklist.parquet` lists, so duplicate images in new sources stay. See the build's [Known gaps](../../packages/segdata-etl/README.md#known-gaps).
 
 ## Publish CoralNet dataset versions
 
@@ -176,7 +176,7 @@ This procedure takes a CoralNet build into the dataset pool in `s3://mermaid-ic-
 ### Preconditions
 
 - A build run in `etl-outputs/coralnet/<run>/`. See [Build the dataset](#build-the-dataset). `pool ingest coralnet` ingests `20260623_nogit` unless you pass `--build-run`.
-- A git checkout of this repository. Commit and push before you stage: every stage and publish command refuses a tree with uncommitted changes to tracked files, and a HEAD that no remote branch contains. `pool ingest coralnet` checks this before it probes any image.
+- A git checkout of this repository. Commit and push before you stage: every stage command refuses a tree with uncommitted changes to tracked files, and a HEAD that no remote branch contains. `promote` does not check the tree; it publishes what was staged. `pool ingest coralnet` checks this before it probes any image.
 - The environment from [Before you start](#before-you-start). `pool ingest coralnet` requires `MERMAID_CORALNET_BUCKET` (it raises `ValueError` when unset) and reads `MERMAID_CORALNET_PREFIX`.
 - AWS credentials that read the scrape bucket and `mermaid-ic-datasets`. `promote` also needs credentials that write `mermaid-ic-datasets`.
 - Network access to `api.datamermaid.org`, for the taxonomy and for `pool snapshot-mappings coralnet`.
@@ -206,7 +206,7 @@ The probe results are checkpointed under `<stage>/checkpoints/`. If the run stop
 uv run --package segdata-etl segdata promote --stage-dir <stage> --pool coralnet
 ```
 
-`promote --pool` copies the planned originals into `s3://mermaid-ic-datasets/images/coralnet/`, then writes the label registry and each part's tables and `ingest.json`; the registry goes first. See [Promote pool parts](../../packages/segdata-etl/README.md#promote-pool-parts).
+`promote --pool` writes the label registry first, then, part by part, copies the part's planned originals into `s3://mermaid-ic-datasets/images/coralnet/` and writes its tables and `ingest.json`. See [Promote pool parts](../../packages/segdata-etl/README.md#promote-pool-parts).
 
 After this step, the scrape originals of the published images can be deleted. See [Delete scrape originals](../../packages/segdata-etl/README.md#delete-scrape-originals).
 
@@ -284,7 +284,7 @@ Each version folder holds `manifest.json` and the tables. `segdata split build` 
 | `PublishRefused: HEAD <sha> is not contained in any remote branch` | Push the branch and run again. An ingest rerun probes only the images the checkpoint lacks. |
 | `PublishRefused: working tree has uncommitted changes to tracked files` | Commit or discard the changes and run again. |
 | `PublishRefused: selection ... is not committed` or `selection input ... is not committed` (`version build`) | Commit the selection and every file it names, push, and run again. |
-| `PublishRefused: ... is already published in mermaid-ic-datasets` (`promote`) | That version or part is already in the bucket with other bytes. Nothing was written. Pin the published version. |
+| `PublishRefused: ... is already published in mermaid-ic-datasets` (`promote`) | That version or part is already in the bucket. With other bytes, nothing was written: pin the published version. With the same bytes (a rerun after a successful `promote`), there is nothing left to publish. |
 | `PublishRefused: taxonomy ... is not published` | The taxonomy pin is only staged or cached. [Publish the taxonomy](#publish-the-taxonomy) first. |
 | `RuntimeError: sources ... have no completion marker with a completed_at` (`pool ingest`) | A source in the build run has no `_complete.json`, or its marker has no `completed_at`. Nothing was staged. Get the source marked by the scraper and rebuild, or ingest with `--source-ids` that leave it out. |
 | `pool ingest` exits 1 and logs `no image or no point left, no part staged` | No new part is staged for the source. A group with an earlier published part keeps that part as its latest, so `latest` selections still resolve it. The other sources are staged. Read the logged drop counts; for `source_missing`, rescrape the source (`invalidate --source-ids <id>`, then the scraper), rebuild, and ingest again. |
@@ -297,7 +297,8 @@ Each version folder holds `manifest.json` and the tables. `segdata split build` 
 | `PublishRefused: ... is not published` (`promote --dataset`) | A part or the label registry the version names is not published. [Publish the pool parts](#publish-the-pool-parts) first. Nothing was written. |
 | `PublishRefused: ... does not match its ref` (`promote --dataset`) | A part or the label registry in the bucket holds other `ingest.json` bytes than the manifest pins. Nothing was written. Build the version again from the published parts and registry. |
 | `pool ingest` warns that images were dropped as `pooled_unindexed` | The image store holds those images but no part describes them, as when a `promote --pool` stopped after it copied images. Run `promote --pool` again, then `pool ingest` again. |
-| `PublishRefused: ... is not staged` or `... does not match the manifest` (`promote`) | The `--stage-dir`, `--dataset` or `--version` is wrong, or a staged file changed after staging. Stage the version again. |
+| `PublishRefused: ... is not staged` (`promote`) | The `--stage-dir`, `--dataset` or `--version` is wrong, or a staged file changed after staging. Stage the version again. |
+| `ChecksumMismatch: staged table ... does not match its manifest` or `... is missing` (`promote`) | A staged file changed after staging. Stage the version again. |
 | `PublishRefused: plan keys differ from images.parquet` (`promote`) | `copies.jsonl` names a key that is not in `images.parquet`, or names a key twice. Stage again. |
 | `ManifestNotFound` from `version build` | A pinned part, or the label registry, is not published. Publish it, or fix the selection. |
 | `ValueError: pinned groups ... are excluded` (`version build`) | A `pinned` selection names a group that its exclusions file leaves out. Remove the group from `pinned`. |
@@ -313,9 +314,9 @@ Each version folder holds `manifest.json` and the tables. `segdata split build` 
 
 | Failure | What to do |
 |---|---|
-| Scraper exit 1: login failure | Check `CORALNET_USERNAME` and `CORALNET_PASSWORD`, then run again. |
+| Scraper exit 1: `RuntimeError` or `HTTPError` traceback from the login | For `RuntimeError`, check `CORALNET_USERNAME` and `CORALNET_PASSWORD`. For `HTTPError`, check that CoralNet is up. Then run again. |
 | Scraper exit 1: a source failed with `source_inaccessible:<reason>` | The source is missing or private on CoralNet. Running again does not help. The failure does not stop the run. |
-| Scraper stopped with `Run stopped early: circuit_open` (exit 1) | CoralNet is likely down or rejecting requests, so the [circuit breaker](../../packages/coralnet-scraper/README.md#retries-and-circuit-breaker) stopped the run. Failures such as `overview_forbidden` (HTTP 403) count toward the breaker. Wait, then check the transport tallies in the [run report](../../packages/coralnet-scraper/README.md#run-report). Run the same command again. If the tallies show 429 retries, lower `--requests-per-second`. |
+| Scraper stopped with `Run stopped early: circuit_open` (exit 1) | CoralNet is likely down or rejecting requests, so the [circuit breaker](../../packages/coralnet-scraper/README.md#retries-and-circuit-breaker) stopped the run. By default the run first pauses 600 s (`--breaker-cooldown`) and probes the next source; it stops when the probe fails too. Failures such as `overview_forbidden` (HTTP 403) count toward the breaker. Wait, then check the transport tallies in the [run report](../../packages/coralnet-scraper/README.md#run-report). Run the same command again. If the tallies show 429 retries, lower `--requests-per-second`. |
 | Scraper exit 1: a source failed with any other kind, except `verification_failed` | The source has no marker, so run the scraper again without flags. To retry only that source, add `--source-ids <id>`. |
 | Scraper exit 1: a source failed with `verification_failed` | The log lists the [verification codes](../../packages/coralnet-scraper/README.md#verification). The source has no marker and its `_partial/` is discarded. Run the scraper again without flags. If the same codes repeat, check the source on CoralNet. |
 | Scraper exit 1: a source failed with `pool_listing_failed` | The scraper could not list the source's images in `mermaid-ic-datasets`. Check that the credentials read that bucket, then run the same command again. The failure does not stop the run. |
@@ -337,4 +338,4 @@ After a scrape, always rebuild under a new version tag.
 
 ## Known gaps
 
-See the build's [Known gaps](../../packages/segdata-etl/README.md#known-gaps) and [issue #231](https://github.com/data-mermaid/mermaid-segmentation/issues/231).
+Duplicates are removed only from the curated `coralnet` version, and only the images `image_blacklist.parquet` lists. See the build's [Known gaps](../../packages/segdata-etl/README.md#known-gaps).

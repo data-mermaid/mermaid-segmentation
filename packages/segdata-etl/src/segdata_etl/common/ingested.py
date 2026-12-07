@@ -11,10 +11,9 @@ import pandas as pd
 from botocore.client import BaseClient
 from pydantic import ValidationError
 
-from segdata_etl.common.manifest import IngestManifest, read_ingest_manifest
+from segdata_etl.common.manifest import IngestManifest
 from segdata_etl.common.release import (
     CLASSES_NAME,
-    INGEST_BUCKET,
     MANIFEST_NAME,
     annotations_parquet_name,
     ingest_prefix,
@@ -59,7 +58,7 @@ def _parse_manifest(manifest_raw: bytes, name: str, bucket: str) -> IngestManife
     """Parse the manifest bytes and check it describes the ``name`` ingest prefix."""
     manifest_uri = f"s3://{bucket}/{ingest_prefix(name)}/{MANIFEST_NAME}"
     try:
-        manifest = read_ingest_manifest(manifest_raw)
+        manifest = IngestManifest.model_validate_json(manifest_raw)
     except ValidationError as exc:
         raise ValueError(
             f"{manifest_uri} is not the manifest shape `segdata ingest` writes; "
@@ -77,7 +76,7 @@ def _parse_manifest(manifest_raw: bytes, name: str, bucket: str) -> IngestManife
     return manifest
 
 
-def read_ingested(client: BaseClient, name: str, *, bucket: str = INGEST_BUCKET) -> IngestedDataset:
+def read_ingested(client: BaseClient, name: str, *, bucket: str) -> IngestedDataset:
     """Read the annotations, classes, manifest and object listing of an ingested dataset.
 
     Raises:

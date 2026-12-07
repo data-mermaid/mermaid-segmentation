@@ -21,11 +21,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 import boto3
-import botocore.exceptions
 
 from coralnet_scraper import s3_io
 from coralnet_scraper.batch_download import (
-    BatchOutcome,
     discover_public_source_ids,
     load_coralnet_credentials,
     run_batch_download,
@@ -88,58 +86,15 @@ def _skip_image_map(text: str) -> dict[int, frozenset[int]]:
     """Parse ``SID:IMAGE_ID[,SID:IMAGE_ID...]`` into image ids per source id.
 
     Raises:
-        argparse.ArgumentTypeError: An entry is not two non-negative integers joined by ``:``,
-            or the text names no image.
+        argparse.ArgumentTypeError: An entry is not two non-negative integers joined by ``:``.
     """
     skip: dict[int, set[int]] = {}
     for entry in (e.strip() for e in text.split(",")):
-        if not entry:
-            continue
         sid, sep, image_id = entry.partition(":")
         if not (sep and sid.strip().isdigit() and image_id.strip().isdigit()):
             raise argparse.ArgumentTypeError(f"expected SID:IMAGE_ID, got {entry!r}")
         skip.setdefault(int(sid), set()).add(int(image_id))
-    if not skip:
-        raise argparse.ArgumentTypeError("--skip-images names no image")
     return {sid: frozenset(ids) for sid, ids in skip.items()}
-
-
-def _build_run_report(
-    *,
-    settings: dict[str, Any],
-    started_at: datetime,
-    finished_at: datetime,
-    transport: dict[str, Any],
-    outcome: BatchOutcome,
-) -> dict[str, Any]:
-    """Return the JSON-ready run report of one batch run."""
-    return {
-        "settings": settings,
-        "started_at": started_at.isoformat(),
-        "finished_at": finished_at.isoformat(),
-        "duration_s": round((finished_at - started_at).total_seconds(), 3),
-        "transport": transport,
-        "sources": {
-            str(sid): {"ok": res.ok, "errors": [str(f) for f in res.errors]}
-            for sid, res in outcome.results.items()
-        },
-        "skipped": {
-            "complete": outcome.skipped_complete,
-            "no_confirmed": sorted(
-                sid for sid, res in outcome.results.items() if res.skipped_no_confirmed
-            ),
-            "no_images": sorted(
-                sid for sid, res in outcome.results.items() if res.skipped_no_images
-            ),
-        },
-        "stopped": outcome.stopped,
-    }
-
-
-def _summary_lines(outcome: BatchOutcome) -> list[str]:
-    """Return the end-of-run error lines: the early-stop reason, if any, then the failures."""
-    stop = [f"Run stopped early: {outcome.stopped}"] if outcome.stopped else []
-    return stop + _summarize_failures(outcome.results)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -279,11 +234,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
-def _listing_shrank(previous: list[int] | None, current: list[int]) -> bool:
-    """Return whether ``current`` lists under :data:`_MIN_LISTING_RATIO` of ``previous``."""
-    return previous is not None and len(current) < _MIN_LISTING_RATIO * len(previous)
-
-
 def _guard_discovery(
     s3: Any, bucket: str, prefix: str, discovered: list[int], *, allow_drop: bool
 ) -> bool:
@@ -297,7 +247,8 @@ def _guard_discovery(
         return False
     key = s3_io.discovered_source_ids_key(prefix)
     previous = s3_io.read_json_s3(s3, bucket, key)
-    if _listing_shrank(previous, discovered) and not allow_drop:
+    shrank = previous is not None and len(discovered) < _MIN_LISTING_RATIO * len(previous)
+    if shrank and not allow_drop:
         logger.error(
             "CoralNet lists %d sources, %d last run; stopping (--allow-source-drop to run)",
             len(discovered),
@@ -322,23 +273,14 @@ def _stored_source_ids(s3: Any, bucket: str, prefix: str) -> list[int]:
 
 def _changed_source_ids(
     downloader: CoralNetDownloader, s3: Any, bucket: str, prefix: str
-) -> tuple[list[int], list[int]]:
-    """Return the marked sources whose live image count differs from their marker's.
-
-    Returns:
-        ``(changed, unchecked)``: the changed sources, and those whose count could not be read.
-    """
-    changed, unchecked = [], []
+) -> list[int]:
+    """Return the marked sources whose live image count differs from their marker's."""
+    changed = []
     for sid in _stored_source_ids(s3, bucket, prefix):
         marker = s3_io.read_json_s3(s3, bucket, s3_io.object_key_complete_marker(prefix, sid))
         if marker is None:
             continue
-        try:
-            live = downloader.fetch_total_images(sid)
-        except Exception:
-            logger.exception("Source %s: could not read the live image count", sid)
-            unchecked.append(sid)
-            continue
+        live = downloader.auth.fetch_total_images(sid)
         if live != marker[s3_io.MARKER_TOTAL_IMAGES_KEY]:
             logger.info(
                 "Source %s: %s images, %s when marked",
@@ -347,26 +289,22 @@ def _changed_source_ids(
                 marker[s3_io.MARKER_TOTAL_IMAGES_KEY],
             )
             changed.append(sid)
-    return changed, unchecked
+    return changed
 
 
 def _invalidate(
     args: argparse.Namespace, downloader: CoralNetDownloader, s3: Any, bucket: str, prefix: str
-) -> int:
+) -> None:
     """Delete the completion marker and ``_partial/`` of the sources ``args`` selects.
 
     With ``--dry-run`` it logs the keys it would delete, and deletes nothing.
-
-    Returns:
-        1 when ``--changed`` could not read some source's live count, else 0.
     """
-    unchecked: list[int] = []
     if args.invalidate_ids is not None:
         ids = args.invalidate_ids
     elif args.invalidate_all:
         ids = _stored_source_ids(s3, bucket, prefix)
     else:
-        ids, unchecked = _changed_source_ids(downloader, s3, bucket, prefix)
+        ids = _changed_source_ids(downloader, s3, bucket, prefix)
     for sid in ids:
         marker_key = s3_io.object_key_complete_marker(prefix, sid)
         partial = s3_io.partial_prefix(prefix, sid)
@@ -377,9 +315,6 @@ def _invalidate(
         s3_io.delete_prefix(s3, bucket, partial)
     verb = "Would invalidate" if args.invalidate_dry_run else "Invalidated"
     logger.info("%s %d sources: %s", verb, len(ids), ids)
-    if unchecked:
-        logger.error("Could not check %d sources: %s", len(unchecked), unchecked)
-    return 1 if unchecked else 0
 
 
 def _verify_existing(
@@ -396,12 +331,7 @@ def _verify_existing(
     for sid in ids:
         if s3_io.key_exists(s3, bucket, s3_io.object_key_complete_marker(prefix, sid)):
             continue
-        try:
-            result = downloader.verify_existing(sid, bucket, prefix)
-        except Exception as e:
-            logger.exception("Source %s: verification raised", sid)
-            failed[sid] = [Failure(FailureCode.SOURCE_RAISED, type(e).__name__)]
-            continue
+        result = downloader.verify_existing(sid, bucket, prefix)
         if result.skipped_no_confirmed or result.skipped_no_images:
             reason = "no confirmed images" if result.skipped_no_confirmed else "no images"
             logger.info("Source %s skipped: %s", sid, reason)
@@ -420,14 +350,16 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         Process exit code: 0 when every source downloads (or none are attempted), 1 when
-        the CoralNet login fails, the source listing is empty or shrank below 95% of the previous run's
-        (unless ``--allow-source-drop``), any source download fails, or the circuit breaker
-        stops the run. A failed or stopped run logs ``Run stopped early: <reason>`` first
-        when it stopped, then one error line with the failed-source count and one per error
-        kind. Every run that
-        reaches the batch loop writes a JSON run report to ``<prefix>/_runs/``. The
-        ``verify-existing`` and ``invalidate`` subcommands read no credentials, do not log
-        in, and return their own codes.
+        the source listing is empty or shrank below 95% of the previous run's (unless
+        ``--allow-source-drop``), any source download fails, or the circuit breaker stops
+        the run. A failed or stopped run logs ``Run stopped early: <reason>`` first when it
+        stopped, then one error line with the failed-source count and one per error kind.
+        Every run that reaches the batch loop writes a JSON run report to
+        ``<prefix>/_runs/``. The ``verify-existing`` and ``invalidate`` subcommands read no
+        credentials, do not log in, and return their own codes.
+
+    Raises:
+        RuntimeError: If the CoralNet login fails; the process exits 1 with a traceback.
     """
     args = _parse_args(argv)
     logging.basicConfig(
@@ -457,10 +389,11 @@ def main(argv: list[str] | None = None) -> int:
         downloader.requests_per_second,
     )
     if args.command == "invalidate":
-        return _invalidate(args, downloader, s3, bucket, prefix)
-    if args.command is None and not downloader.login():
-        return 1
-    discovered = discover_public_source_ids(downloader.session)
+        _invalidate(args, downloader, s3, bucket, prefix)
+        return 0
+    if args.command is None:
+        downloader.auth.login()
+    discovered = discover_public_source_ids(downloader.auth.session)
     logger.info("Discovered %d public CoralNet source ids", len(discovered))
     ids = args.source_ids if args.source_ids is not None else discovered
     if args.command == "verify-existing":
@@ -477,21 +410,22 @@ def main(argv: list[str] | None = None) -> int:
         bucket=bucket,
         s3_prefix=prefix,
         s3_client=s3,
-        prune=bool(args.prune),
-        dry_run=bool(args.dry_run),
-        delay_seconds=float(args.delay_seconds),
+        prune=args.prune,
+        dry_run=args.dry_run,
+        delay_seconds=args.delay_seconds,
         breaker_cooldown_s=breaker_cooldown_s,
     )
-    transport = downloader.transport_stats()
-    report = _build_run_report(
-        settings={
+    transport = downloader.auth.sessions.stats()
+    finished_at = datetime.now(UTC)
+    report = {
+        "settings": {
             "scraper_workers": downloader.max_workers,
             "export_workers": downloader.export_workers,
             "requests_per_second": downloader.requests_per_second,
             "source_ids": args.source_ids,
-            "prune": bool(args.prune),
-            "dry_run": bool(args.dry_run),
-            "allow_source_drop": bool(args.allow_source_drop),
+            "prune": args.prune,
+            "dry_run": args.dry_run,
+            "allow_source_drop": args.allow_source_drop,
             "breaker_cooldown_s": breaker_cooldown_s,
             "skip_images": (
                 None
@@ -500,26 +434,34 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "skip_reason": args.skip_reason,
         },
-        started_at=started_at,
-        finished_at=datetime.now(UTC),
-        transport=transport,
-        outcome=outcome,
-    )
+        "started_at": started_at.isoformat(),
+        "finished_at": finished_at.isoformat(),
+        "duration_s": round((finished_at - started_at).total_seconds(), 3),
+        "transport": transport,
+        "sources": {
+            str(sid): {"ok": res.ok, "errors": [str(f) for f in res.errors]}
+            for sid, res in outcome.results.items()
+        },
+        "skipped": {
+            "complete": outcome.skipped_complete,
+            "no_confirmed": sorted(
+                sid for sid, res in outcome.results.items() if res.skipped_no_confirmed
+            ),
+            "no_images": sorted(
+                sid for sid, res in outcome.results.items() if res.skipped_no_images
+            ),
+        },
+        "stopped": outcome.stopped,
+    }
     key = s3_io.run_report_key(prefix, started_at, uuid.uuid4().hex[:8])
     logger.info("Transport: %s", json.dumps(transport, sort_keys=True))
-    summary = _summary_lines(outcome)
+    summary = [f"Run stopped early: {outcome.stopped}"] if outcome.stopped else []
+    summary += _summarize_failures(outcome.results)
     for line in summary:
         logger.error("%s", line)
-    try:
-        s3.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=json.dumps(report, indent=2),
-            ContentType="application/json",
-        )
-    except (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError):
-        logger.exception("Could not write run report s3://%s/%s", bucket, key)
-        return 1
+    s3.put_object(
+        Bucket=bucket, Key=key, Body=json.dumps(report, indent=2), ContentType="application/json"
+    )
     logger.info("Run report s3://%s/%s", bucket, key)
     return 1 if summary else 0
 

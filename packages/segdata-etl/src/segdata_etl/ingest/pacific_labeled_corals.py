@@ -104,13 +104,11 @@ def _read_labelmap(site_dir: Path) -> dict[int, str]:
 
 def _read_imagemap(path: Path) -> dict[int, str]:
     """Read ``{imageid: filename}``; the filename column is ``imagefile`` or ``image``."""
-    mapping: dict[int, str] = {}
-    for raw in _read_csv_dicts(path):
-        name = (raw.get("imagefile") or raw.get("image") or "").strip()
-        if not name:
-            raise KeyError(f"No filename column in {path}")
-        mapping[int(raw["imageid"])] = name
-    return mapping
+    # The raw file is sometimes imagefile and sometimes image; tolerate both.
+    return {
+        int(raw["imageid"]): (raw["imagefile"] if "imagefile" in raw else raw["image"]).strip()
+        for raw in _read_csv_dicts(path)
+    }
 
 
 def _read_shared_labelmap(data_root: Path) -> dict[int, str]:
@@ -188,7 +186,12 @@ def _build_record(
     }
     for col in OTHER_ANNOTATOR_COLS:
         raw_val = raw.get(col)
-        record[col] = labelid_to_name.get(int(raw_val), pd.NA) if raw_val else pd.NA
+        if raw_val and int(raw_val) not in labelid_to_name:
+            raise ValueError(
+                f"{subset.subset_dir / 'annotations.txt'}: imageid {imageid} row {raw['row']} "
+                f"col {raw['col']}: {col} label id {raw_val} is not in the label map"
+            )
+        record[col] = labelid_to_name[int(raw_val)] if raw_val else pd.NA
     return record, None
 
 

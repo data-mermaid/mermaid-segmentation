@@ -82,12 +82,6 @@ def _check_image_list(
     return ids, failures
 
 
-def _bad_columns(annotations: pd.DataFrame) -> bool:
-    """Return whether the annotations lack ``Name`` or carry HTML or unnamed columns."""
-    junk = any("<" in str(c) or str(c).startswith("Unnamed") for c in annotations.columns)
-    return "Name" not in annotations.columns or junk
-
-
 def _check_annotation_names(annotations: pd.DataFrame, list_names: set[str]) -> list[Failure]:
     """Return the failures of annotation names: null, or absent from the image list."""
     failures = []
@@ -162,7 +156,9 @@ def verify_source(
     annotations = s3_io.read_csv_s3(s3, bucket, ann_key, encoding="utf-8")
     assert image_list is not None and annotations is not None  # both listed just above
     ids, v.failures = _check_image_list(image_list, expected_total)
-    if _bad_columns(annotations):
+    if "Name" not in annotations.columns or any(
+        "<" in str(c) or str(c).startswith("Unnamed") for c in annotations.columns
+    ):
         v.failures.append(Failure(FailureCode.ANNOTATIONS_BAD_COLUMNS))
         return v
     list_names = {strip_status(n) for n in image_list["Name"].dropna()}

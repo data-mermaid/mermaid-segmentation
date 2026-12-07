@@ -5,7 +5,8 @@ and ``feat`` (float64 [n, dim]); the version's ``points.parquet`` ``row`` and ``
 directly with ``rows`` and ``cols``.
 
 ``gather_features`` decides each image's vector: a file already in the family is adopted, and any
-other image's vector comes from a source template outside the dataset bucket. Every vector is
+other image's vector comes from an optional source template outside the dataset bucket, or is
+missing when no template is given. Every vector is
 HEADed, then read and checked to cover each of its image's points, one ``images.parquet`` group at
 a time so only that group's points are held as Python objects. Nothing is written to S3;
 ``stage_features`` stages the index, the set manifest and the ``copies.jsonl`` that ``segdata
@@ -79,12 +80,6 @@ class VectorFacts:
     lacking: int = 0
 
 
-def vector_points(data: bytes) -> set[Point]:
-    """Return the ``(row, col)`` points a ``.featurevector`` holds features for."""
-    with np.load(io.BytesIO(data), allow_pickle=False) as npz:
-        return set(zip(npz["rows"].tolist(), npz["cols"].tolist(), strict=True))
-
-
 def _array_problem(
     rows: np.ndarray, cols: np.ndarray, feat: np.ndarray, feature_dim: int
 ) -> str | None:
@@ -137,18 +132,6 @@ def read_vector(
     return VectorFacts(md5_hex(data), len(data), crc64nvme_b64(data), n_points, problem, lacking)
 
 
-def refuse_invalid(facts: Mapping[str, VectorFacts], keys: Mapping[str, str]) -> None:
-    """Raise once for every refused vector, naming the first ones by key with their reasons.
-
-    Raises:
-        FeatureVectorsInvalid: A vector has a ``problem``.
-    """
-    refused = sorted(i for i, f in facts.items() if f.problem is not None)
-    if refused:
-        named = [f"{keys[i]}: {facts[i].problem}" for i in refused[:NAMED_IDS]]
-        raise FeatureVectorsInvalid(f"{len(refused)} feature vector(s) refused: {named}")
-
-
 def points_by_image(points: pa.Table) -> dict[str, list[Point]]:
     """Group the ``(row, col)`` pairs of a ``points.parquet`` table by image id."""
     grouped: dict[str, list[Point]] = {}
@@ -156,12 +139,6 @@ def points_by_image(points: pa.Table) -> dict[str, list[Point]]:
     for image_id, row, col in zip(*columns, strict=True):
         grouped.setdefault(image_id, []).append((row, col))
     return grouped
-
-
-def refusal(what: str, image_ids: Collection[str]) -> str:
-    """Describe ``image_ids`` as a count and the first ids in sorted order."""
-    first = sorted(image_ids)[:NAMED_IDS]
-    return f"{len(image_ids)} image(s) {what}: {first}"
 
 
 def read_extractor_spec(path: Path) -> dict[str, Any]:
@@ -177,20 +154,6 @@ def read_extractor_spec(path: Path) -> dict[str, Any]:
     if missing:
         raise ValueError(f"{path} lacks extractor identity keys: {missing}")
     return spec
-
-
-def template_fields(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the template fields of an ``images.parquet`` row: its attrs, then image_id, key, group."""
-    attrs = json.loads(row["attrs"]) if row["attrs"] else {}
-    return {**attrs, "image_id": row["image_id"], "key": row["key"], "group": row["group"]}
-
-
-def _template_names(template: str) -> set[str]:
-    names = set()
-    for _, name, _, _ in string.Formatter().parse(template):
-        if name is not None:
-            names.add(name)
-    return names
 
 
 def _refuse_shared_sources(sources: Mapping[str, Source]) -> None:
@@ -213,12 +176,13 @@ def resolve_sources(rows: Iterable[Mapping[str, Any]], template: str) -> dict[st
         ValueError: The template has a positional or dotted field, names a field a row lacks,
             does not yield an ``s3://bucket/key`` URI, or yields the same source for two images.
     """
-    names = _template_names(template)
+    names = {name for _, name, _, _ in string.Formatter().parse(template) if name is not None}
     if any(not name.isidentifier() for name in names):
         raise ValueError(f"source template fields must be plain names: {sorted(names)}")
     sources: dict[str, Source] = {}
     for row in rows:
-        fields = template_fields(row)
+        attrs = json.loads(row["attrs"]) if row["attrs"] else {}
+        fields = {**attrs, "image_id": row["image_id"], "key": row["key"], "group": row["group"]}
         unknown = sorted(names - set(fields))
         if unknown:
             raise ValueError(
@@ -255,20 +219,19 @@ class Head(NamedTuple):
     crc64nvme: str | None
 
 
-def _destination_head(client: Any, key: str) -> Head | None:
-    head = head_with_checksum(client, DATASET_BUCKET, key)
-    if head is None:
-        return None
-    return Head(head["ETag"], head["ContentLength"], head.get("ChecksumCRC64NVME"))
-
-
 def probe_destinations(
     client: Any, destinations: Mapping[str, str], workers: int
 ) -> dict[str, Head]:
     """HEAD every image's family file in the dataset bucket; return the HEADs of those that exist."""
     ids = sorted(destinations)
-    heads = _pool_map(lambda i: _destination_head(client, destinations[i]), ids, workers)
-    return {i: h for i, h in zip(ids, heads, strict=True) if h is not None}
+    heads = _pool_map(
+        lambda i: head_with_checksum(client, DATASET_BUCKET, destinations[i]), ids, workers
+    )
+    return {
+        i: Head(h["ETag"], h["ContentLength"], h.get("ChecksumCRC64NVME"))
+        for i, h in zip(ids, heads, strict=True)
+        if h is not None
+    }
 
 
 def _metadata_problem(facts: VectorFacts, head: Head) -> str | None:
@@ -285,11 +248,6 @@ def _metadata_problem(facts: VectorFacts, head: Head) -> str | None:
         f"object holds ETag {held[0]}, size {held[1]} and CRC64NVME {held[2]}, not the "
         f"{facts.etag}, {facts.size} and {facts.crc64nvme} of its bytes"
     )
-
-
-def _join_problems(*problems: str | None) -> str | None:
-    """Join the problems that are set with ``"; "``, or return None when none is."""
-    return "; ".join(p for p in problems if p is not None) or None
 
 
 def points_by_group(points: pa.Table, images: pa.Table) -> dict[str, pa.Table]:
@@ -324,30 +282,6 @@ def _read_sources(
     return dict(zip(ids, facts, strict=True))
 
 
-def verify_sources(
-    client: Any,
-    sources: Mapping[str, Source],
-    etags: Mapping[str, str],
-    images: pa.Table,
-    points: pa.Table,
-    feature_dim: int,
-    workers: int,
-    adopted: Mapping[str, Head],
-) -> dict[str, VectorFacts]:
-    """Read every present source, group by group, and check it is usable.
-
-    A vector is usable when it is readable, ``feature_dim`` wide and covers its image's points;
-    an ``adopted`` family file, keyed by image id to its HEAD, must also match its HEAD's ETag,
-    size and CRC64NVME, as a copy must.
-
-    Raises:
-        FeatureVectorsInvalid: A vector is refused; raised once, after every group.
-        SourceChanged: A source no longer matches its HEAD ETag.
-    """
-    by_id = _read_facts(client, sources, etags, images, points, feature_dim, workers)
-    return _check_facts(by_id, sources, adopted)
-
-
 def _check_facts(
     by_id: dict[str, VectorFacts], sources: Mapping[str, Source], adopted: Mapping[str, Head]
 ) -> dict[str, VectorFacts]:
@@ -359,10 +293,16 @@ def _check_facts(
     for image_id, head in adopted.items():
         facts = by_id[image_id]
         if facts.problem is None or facts.lacking:
+            problems = (facts.problem, _metadata_problem(facts, head))
             by_id[image_id] = dataclasses.replace(
-                facts, problem=_join_problems(facts.problem, _metadata_problem(facts, head))
+                facts, problem="; ".join(p for p in problems if p is not None) or None
             )
-    refuse_invalid(by_id, {i: f"s3://{sources[i][0]}/{sources[i][1]}" for i in by_id})
+    refused = sorted(i for i, f in by_id.items() if f.problem is not None)
+    if refused:
+        named = [
+            f"s3://{sources[i][0]}/{sources[i][1]}: {by_id[i].problem}" for i in refused[:NAMED_IDS]
+        ]
+        raise FeatureVectorsInvalid(f"{len(refused)} feature vector(s) refused: {named}")
     return by_id
 
 
@@ -526,7 +466,7 @@ def gather_features(
     client: Any,
     images: pa.Table,
     points: pa.Table,
-    template: str,
+    template: str | None,
     *,
     image_store: ImageStore,
     family: str,
@@ -538,9 +478,10 @@ def gather_features(
 
     An image whose family file already exists in the dataset bucket adopts it, and its template
     source is never resolved. Every other image's vector is ``template`` filled from its
-    ``images.parquet`` row, copied into the family by promote. Each vector, adopted or not, must be
-    readable, ``feature_dim`` wide and cover its image's points; an adopted file must also carry the
-    ETag, size and CRC64NVME of its bytes.
+    ``images.parquet`` row, copied into the family by promote. With no ``template``, no source is
+    resolved and every image that adopts no file counts as missing. Each vector, adopted or not,
+    must be readable, ``feature_dim`` wide and cover its image's points; an adopted file must also
+    carry the ETag, size and CRC64NVME of its bytes.
 
     An image whose file at its base key (``family_destinations``) fails only the coverage check,
     its points having grown since the file was written, moves to ``_point_destinations``. The file
@@ -550,7 +491,9 @@ def gather_features(
     Raises:
         ValueError: The image store or ``family`` is not a valid feature store, or the template
             does not resolve for a row that adopts no file.
-        FeatureVectorsMissing: Sources are absent and ``allow_missing`` is false.
+        FeatureVectorsMissing: Images have neither a family file nor a present template source
+            (with no ``template``, every image without a family file), and ``allow_missing`` is
+            false.
         FeatureVectorsInvalid: A vector is refused.
         SourceChanged: A source no longer matches its HEAD ETag.
     """
@@ -564,18 +507,25 @@ def gather_features(
     adopted = {i: h for i, h in base_heads.items() if i in kept}
     adopted_moved = probe_destinations(client, {i: destinations[i] for i in moved}, workers)
     adopted.update(adopted_moved)
-    template_sources = resolve_sources([r for r in rows if r["image_id"] not in adopted], template)
-    etags, missing = probe_sources(client, template_sources, workers)
+    pending = [r for r in rows if r["image_id"] not in adopted]
+    template_sources: dict[str, Source] = {}
+    if template is None:
+        etags: dict[str, str] = {}
+        missing = sorted(r["image_id"] for r in pending)
+    else:
+        template_sources = resolve_sources(pending, template)
+        etags, missing = probe_sources(client, template_sources, workers)
     if missing and not allow_missing:
-        raise FeatureVectorsMissing(refusal("have no source feature vector", missing))
+        raise FeatureVectorsMissing(
+            f"{len(missing)} image(s) have no source feature vector: {sorted(missing)[:NAMED_IDS]}"
+        )
     sources = {
         **{i: template_sources[i] for i in etags},
         **{i: (DATASET_BUCKET, destinations[i]) for i in adopted_moved},
     }
     all_etags = {**etags, **{i: head.etag for i, head in adopted_moved.items()}}
-    facts = verify_sources(
-        client, sources, all_etags, images, points, feature_dim, workers, adopted_moved
-    )
+    by_id = _read_facts(client, sources, all_etags, images, points, feature_dim, workers)
+    facts = _check_facts(by_id, sources, adopted_moved)
     facts.update(kept)
     return GatheredFeatures(
         copies=[

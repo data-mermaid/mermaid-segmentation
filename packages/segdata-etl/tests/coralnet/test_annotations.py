@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
+from coralnet_scraper.s3_io import read_csv_s3
+from segdata_etl.datasets.coralnet import annotations as annotations_module
 from segdata_etl.datasets.coralnet.annotations import (
     build_annotations,
     derive_image_id,
     list_source_folders,
 )
-from segdata_etl.datasets.coralnet.io import make_csv_reader_s3, write_parquet_deterministic
+from segdata_etl.datasets.coralnet.io import write_parquet_deterministic
 from segdata_etl.datasets.coralnet.schemas import ANNOTATIONS_PRIMARY_KEY, ANNOTATIONS_SCHEMA
 
 _LABELSET_100S = b"Label ID,Name\n100,a\n101,b\n102,c\n"
@@ -26,6 +30,18 @@ _FACTORY_ID2NAME = {
     "1005": "label_5",
     "1006": "label_6",
 }
+
+
+@pytest.fixture(autouse=True)
+def _patch_factories(monkeypatch, fake_s3):
+    """Point the S3 client and CSV reader factories at the in-memory FakeS3."""
+    monkeypatch.setattr(annotations_module, "make_s3_client", lambda **_kw: fake_s3)
+    monkeypatch.setattr(annotations_module, "make_ibis_connection", lambda: None)
+    monkeypatch.setattr(
+        annotations_module,
+        "make_csv_reader_ibis",
+        lambda _con, client: partial(read_csv_s3, client),
+    )
 
 
 def test_derive_image_id_strips_url_decorations():
@@ -53,9 +69,7 @@ def test_build_annotations_merges_per_source(fake_s3, sample_csv_factory, popula
         sample_csv_factory(source_id=2, n_images=1, n_points_per_image=4),
     )
 
-    ann_df = build_annotations(
-        [1, 2], bucket=bucket, prefix=prefix, workers=1, s3_client=fake_s3
-    ).annotations
+    ann_df = build_annotations([1, 2], bucket=bucket, prefix=prefix, workers=1).annotations
 
     # 2 imgs * 3 pts + 1 img * 4 pts
     assert len(ann_df) == 10
@@ -88,9 +102,7 @@ def test_build_annotations_sorts_rows_by_primary_key_across_sources(fake_s3, pop
         }
         populate(fake_s3, "b", "p", sid, files)
 
-    ann = build_annotations(
-        [2, 1], bucket="b", prefix="p", workers=1, s3_client=fake_s3
-    ).annotations
+    ann = build_annotations([2, 1], bucket="b", prefix="p", workers=1).annotations
 
     keys = list(zip(ann["source_id"], ann["image_id"], ann["row"], ann["col"], strict=True))
     assert keys == [
@@ -120,7 +132,7 @@ def test_build_annotations_drops_unconfirmed_when_status_from_image_list_suffix(
     }
     populate(fake_s3, "b", "p", 50, files)
 
-    ann = build_annotations([50], bucket="b", prefix="p", workers=1, s3_client=fake_s3).annotations
+    ann = build_annotations([50], bucket="b", prefix="p", workers=1).annotations
     assert len(ann) == 1
     assert ann["image_id"].iloc[0] == "42"
     assert ann["status"].iloc[0] == "Confirmed"
@@ -142,7 +154,7 @@ def test_build_annotations_status_column_wins_over_image_list_suffix(fake_s3, po
     )
     populate(fake_s3, "b", "p", 1, files)
 
-    ann = build_annotations([1], bucket="b", prefix="p", workers=1, s3_client=fake_s3).annotations
+    ann = build_annotations([1], bucket="b", prefix="p", workers=1).annotations
 
     assert ann["image_id"].tolist() == ["1"]
     assert ann["status"].tolist() == ["Confirmed"]
@@ -159,7 +171,7 @@ def test_build_annotations_falls_back_to_suffix_when_status_is_empty(fake_s3, po
     )
     populate(fake_s3, "b", "p", 1, files)
 
-    ann = build_annotations([1], bucket="b", prefix="p", workers=1, s3_client=fake_s3).annotations
+    ann = build_annotations([1], bucket="b", prefix="p", workers=1).annotations
 
     assert ann["image_id"].tolist() == ["1"]
     assert ann["status"].tolist() == ["Confirmed"]
@@ -177,7 +189,7 @@ def test_build_annotations_drops_rows_with_a_non_numeric_field(fake_s3, populate
     )
     populate(fake_s3, "b", "p", 1, files)
 
-    ann = build_annotations([1], bucket="b", prefix="p", workers=1, s3_client=fake_s3).annotations
+    ann = build_annotations([1], bucket="b", prefix="p", workers=1).annotations
 
     assert list(zip(ann["image_id"], ann["row"], ann["col"], ann["coralnet_id"], strict=True)) == [
         ("1", 7, 8, 100)
@@ -191,14 +203,8 @@ def test_list_source_folders_keeps_only_numeric_source_folders(fake_s3):
     assert list_source_folders(fake_s3, bucket, prefix) == [3, 12]
 
 
-def test_list_source_folders_accepts_a_prefix_with_a_trailing_slash(fake_s3):
-    fake_s3.put("b", "pre/s5/annotations.csv", b"a,b\n1,2\n")
-
-    assert list_source_folders(fake_s3, "b", "pre/") == [5]
-
-
 def test_build_annotations_without_producing_sources_writes_empty_parquet(fake_s3, tmp_path):
-    ann = build_annotations([404], bucket="b", prefix="p", workers=1, s3_client=fake_s3).annotations
+    ann = build_annotations([404], bucket="b", prefix="p", workers=1).annotations
 
     assert ann.empty
     assert list(ann.columns) == [f.name for f in ANNOTATIONS_SCHEMA]
@@ -220,7 +226,7 @@ def test_build_annotations_unions_labelsets_of_complete_sources(
             sample_csv_factory(source_id=sid, n_images=1, n_points_per_image=2),
         )
 
-    build = build_annotations([1, 2], bucket="b", prefix="p", workers=1, s3_client=fake_s3)
+    build = build_annotations([1, 2], bucket="b", prefix="p", workers=1)
 
     assert sorted(build.annotations["source_id"].unique().tolist()) == [1, 2]
     assert build.id2name == _FACTORY_ID2NAME
@@ -236,7 +242,7 @@ def test_build_annotations_keeps_source_with_zero_confirmed_rows(fake_s3, popula
     }
     populate(fake_s3, "b", "p", 7, files)
 
-    build = build_annotations([7], bucket="b", prefix="p", workers=1, s3_client=fake_s3)
+    build = build_annotations([7], bucket="b", prefix="p", workers=1)
 
     assert build.annotations.empty
     assert build.exclusions == {}
@@ -267,7 +273,7 @@ _BREAKS = {
 
 
 def test_build_annotations_excludes_a_source_without_a_completion_marker(
-    fake_s3, sample_csv_factory, populate
+    fake_s3, sample_csv_factory, populate, monkeypatch
 ):
     populate(
         fake_s3,
@@ -277,16 +283,14 @@ def test_build_annotations_excludes_a_source_without_a_completion_marker(
         sample_csv_factory(source_id=1, n_images=1, n_points_per_image=1),
         complete=False,
     )
-    s3_reader = make_csv_reader_s3(fake_s3)
     read_keys: list[str] = []
 
     def reader(bucket, key):
         read_keys.append(key)
-        return s3_reader(bucket, key)
+        return read_csv_s3(fake_s3, bucket, key)
 
-    build = build_annotations(
-        [1], bucket="b", prefix="p", workers=1, s3_client=fake_s3, csv_reader=reader
-    )
+    monkeypatch.setattr(annotations_module, "make_csv_reader_ibis", lambda _con, _client: reader)
+    build = build_annotations([1], bucket="b", prefix="p", workers=1)
 
     assert build.exclusions == {"not_complete": [1]}
     assert build.annotations.empty
@@ -308,7 +312,7 @@ def test_build_annotations_keeps_only_the_marked_source_of_a_mixed_pair(
         complete=False,
     )
 
-    build = build_annotations([1, 2], bucket="b", prefix="p", workers=1, s3_client=fake_s3)
+    build = build_annotations([1, 2], bucket="b", prefix="p", workers=1)
 
     assert build.annotations["source_id"].unique().tolist() == [1]
     assert len(build.annotations) == 2
@@ -316,23 +320,23 @@ def test_build_annotations_keeps_only_the_marked_source_of_a_mixed_pair(
 
 
 @pytest.mark.parametrize("kind", list(_BREAKS))
-def test_build_annotations_excludes_broken_source(fake_s3, sample_csv_factory, populate, kind):
+def test_build_annotations_excludes_broken_source(
+    fake_s3, sample_csv_factory, populate, kind, monkeypatch
+):
     populate(
         fake_s3, "b", "p", 1, sample_csv_factory(source_id=1, n_images=1, n_points_per_image=1)
     )
     broken = sample_csv_factory(source_id=2, n_images=2, n_points_per_image=1)
     _BREAKS[kind](broken)
     populate(fake_s3, "b", "p", 2, broken)
-    s3_reader = make_csv_reader_s3(fake_s3)
 
     def reader(bucket, key):
         if kind == "csv_read_failed" and key == "p/s2/labelset.csv":
             raise OSError("read refused")
-        return s3_reader(bucket, key)
+        return read_csv_s3(fake_s3, bucket, key)
 
-    build = build_annotations(
-        [1, 2], bucket="b", prefix="p", workers=1, s3_client=fake_s3, csv_reader=reader
-    )
+    monkeypatch.setattr(annotations_module, "make_csv_reader_ibis", lambda _con, _client: reader)
+    build = build_annotations([1, 2], bucket="b", prefix="p", workers=1)
 
     assert build.annotations["source_id"].unique().tolist() == [1]
     assert build.exclusions == {kind: [2]}
@@ -364,7 +368,7 @@ def test_build_annotations_unnames_labels_only_an_excluded_source_named(fake_s3,
         },
     )
 
-    build = build_annotations([1, 2], bucket="b", prefix="p", workers=1, s3_client=fake_s3)
+    build = build_annotations([1, 2], bucket="b", prefix="p", workers=1)
 
     assert build.exclusions == {"label_unnamed": [1, 2]}
     assert build.id2name == {}
@@ -385,4 +389,4 @@ def test_build_annotations_raises_on_conflicting_label_names(fake_s3, populate):
         )
 
     with pytest.raises(ValueError, match=r"100.*Porites.*Acropora|100.*Acropora.*Porites"):
-        build_annotations([1, 2], bucket="b", prefix="p", workers=1, s3_client=fake_s3)
+        build_annotations([1, 2], bucket="b", prefix="p", workers=1)

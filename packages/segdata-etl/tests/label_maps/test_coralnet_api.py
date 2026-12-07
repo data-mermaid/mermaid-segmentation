@@ -13,7 +13,6 @@ from segdata_etl.label_maps.coralnet_api import (
     CoralNetLabelMapping,
     CoralNetLabelMappings,
     api_labels,
-    coralnet_mapping_digest,
     fetch_coralnet_label_mappings,
     load_coralnet_label_mappings,
     parse_coralnet_label_mappings,
@@ -51,7 +50,17 @@ PATH = "/v1/labelmappings/"
 
 
 def _row(provider_id: object, **extra: object) -> dict:
-    return {"id": f"id-{provider_id}", "provider_id": provider_id, **extra}
+    return {
+        "id": f"id-{provider_id}",
+        "benthic_attribute_id": None,
+        "benthic_attribute_name": None,
+        "growth_form_id": None,
+        "growth_form_name": None,
+        "provider": None,
+        "provider_id": provider_id,
+        "provider_label": None,
+        **extra,
+    }
 
 
 def _mappings(records: dict[int, CoralNetLabelMapping]) -> CoralNetLabelMappings:
@@ -103,7 +112,7 @@ def test_parse_rejects_non_integer_provider_id() -> None:
 
 
 def test_digest_matches_mermaidseg() -> None:
-    assert coralnet_mapping_digest(_DIGEST_RECORDS) == MAIN_DIGEST
+    assert _mappings(_DIGEST_RECORDS).sha256 == MAIN_DIGEST
 
 
 def test_api_labels_carry_attribute_growth_form_and_unmapped_ids() -> None:

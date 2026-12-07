@@ -477,14 +477,15 @@ def test_a_point_on_an_image_outside_the_version_is_refused_even_in_a_dry_run(re
         run_seed(FakeS3(), tmp_path, pin, "--dry-run")
 
 
-def test_store_outside_images_without_family_is_a_usage_error(repo, tmp_path):
+def test_store_outside_images_without_family_is_refused(repo, tmp_path):
     stage = tmp_path / "stage"
     store = ImageStore(bucket="external", prefix="catlin/", owner="external")
     images = images_table([("a", "s1")])
     pin = stage_source(stage, OLD, images, points_table([("a", 1, 1, 1)]), store=store)
     files = staged_files(stage)
 
-    assert run_seed(FakeS3(), tmp_path, pin) == 2
+    with pytest.raises(ValueError, match="pass --family"):
+        run_seed(FakeS3(), tmp_path, pin)
 
     assert staged_files(stage) == files
 

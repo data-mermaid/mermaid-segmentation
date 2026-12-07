@@ -11,12 +11,11 @@ import hashlib
 from pathlib import Path
 from typing import Any, Literal, Self
 
-import yaml
 from botocore.exceptions import ClientError
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from segdata_etl.pool.families import family_rules
-from segdata_etl.pool.stage import latest_ingests, latest_registry
+from segdata_etl.datasets.coralnet.known_exclusions import excluded_groups
+from segdata_etl.pool.stage import latest_ingests, published_ingests
 from segdata_spec import DATASET_BUCKET
 from segdata_spec import git as spec_git
 from segdata_spec.errors import ManifestNotFound, PinMismatch, PublishRefused
@@ -92,28 +91,6 @@ class SelectionConfig(_Config):
         return self
 
 
-def parse_selection(data: bytes) -> SelectionConfig:
-    """Parse selection YAML bytes.
-
-    Raises:
-        yaml.YAMLError: ``data`` is not YAML.
-        pydantic.ValidationError: A key is unknown or missing, or a value is invalid.
-    """
-    return SelectionConfig.model_validate(yaml.safe_load(data))
-
-
-def dump_selection(config: SelectionConfig) -> str:
-    """Return ``config`` as YAML in field order, the form ``parse_selection`` reads back."""
-    data: dict[str, Any] = config.model_dump(mode="json")
-    return yaml.safe_dump(data, sort_keys=False)
-
-
-def _files_sha256(files: dict[str, bytes]) -> str:
-    """Return the sha256 of the sorted lines ``<path>:<sha256 of bytes>``, one per file."""
-    lines = sorted(f"{name}:{hashlib.sha256(blob).hexdigest()}\n" for name, blob in files.items())
-    return hashlib.sha256("".join(lines).encode()).hexdigest()
-
-
 def _named_files(cfg: SelectionConfig) -> list[str]:
     """Return the repo-relative paths of every file ``cfg`` names."""
     paths = [cfg.exclusions]
@@ -163,7 +140,14 @@ def selection_record(
     return Selection(
         path=relative,
         git_sha=git.sha,
-        sha256=_files_sha256({**files, relative: data}),
+        sha256=hashlib.sha256(
+            "".join(
+                sorted(
+                    f"{name}:{hashlib.sha256(blob).hexdigest()}\n"
+                    for name, blob in {**files, relative: data}.items()
+                )
+            ).encode()
+        ).hexdigest(),
         policy=cfg.policy,
     )
 
@@ -183,24 +167,23 @@ def _ingest_sha256(client: Any, key: str) -> str:
 
 
 def _excluded_groups(root: Path, cfg: SelectionConfig) -> set[str]:
-    """Return the groups ``cfg``'s exclusions file leaves out, read by its family's hook.
+    """Return the groups ``cfg``'s exclusions file leaves out.
 
     Raises:
-        ValueError: ``cfg`` names an exclusions file and its family has no exclusions hook, the
-            family is unknown, or the file is malformed.
+        ValueError: ``cfg`` names an exclusions file and its family is not ``coralnet``, or the
+            file is malformed.
     """
     if cfg.exclusions is None:
         return set()
-    hook = family_rules(cfg.family).excluded_groups
-    if hook is None:
+    if cfg.family != "coralnet":
         raise ValueError(f"family {cfg.family!r} reads no exclusions file; got {cfg.exclusions}")
-    return hook(root / cfg.exclusions)
+    return excluded_groups(root / cfg.exclusions)
 
 
 def resolve_selection(cfg: SelectionConfig, client: Any, root: Path) -> list[IngestRef]:
     """Return the refs of the published parts ``cfg`` selects, sorted by group.
 
-    With an exclusions file, read relative to the repo ``root`` by the family's hook, the groups
+    With an exclusions file, read relative to the repo ``root``, the groups
     it names are left out; for CoralNet those are its ``rejected`` and ``content_error`` sources
     and its other kinds keep their latest ingest.
 
@@ -239,7 +222,8 @@ def resolve_labels_ingest(cfg: SelectionConfig, client: Any) -> tuple[str, str]:
     if cfg.labels_ingest is not None:
         key = pool_labels_prefix(cfg.family, cfg.labels_ingest) + INGEST_NAME
         return cfg.labels_ingest, _ingest_sha256(client, key)
-    latest = latest_registry(client, DATASET_BUCKET, cfg.family)
-    if latest is None:
+    _, registries = published_ingests(client, DATASET_BUCKET, cfg.family)
+    if not registries:
         raise ManifestNotFound(f"pool family {cfg.family!r} has no published label registry")
-    return latest
+    registry, sha = max(registries, key=lambda item: item[0].created_at)
+    return registry.ingest_id, sha

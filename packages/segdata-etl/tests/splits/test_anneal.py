@@ -24,7 +24,7 @@ def _run(eligible, fixed=None, seed=0, iters=20_000):
         1.0,
         iters,
         seed,
-        fixed,
+        np.full(groups, -1) if fixed is None else np.asarray(fixed),
     )
 
 

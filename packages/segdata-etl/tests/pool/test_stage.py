@@ -14,7 +14,7 @@ from s3_fake import FakeS3, crc64nvme, md5_hex
 
 from segdata_etl.pool.stage import (
     latest_ingests,
-    latest_registry,
+    newest_registry,
     stage_group_part,
     stage_registry,
 )
@@ -317,7 +317,9 @@ def test_a_registry_reverting_to_an_older_registrys_content_is_staged_as_the_new
 
     assert len(set(ids)) == 3
     assert ids[2].startswith("20261203-")
-    assert latest_registry(client, DATASET_BUCKET, FAMILY)[0] == ids[2]
+    newest = newest_registry(client, stage, DATASET_BUCKET, FAMILY)
+    assert newest is not None
+    assert newest.ingest_id == ids[2]
 
 
 def test_a_registry_matching_an_older_registry_created_the_same_day_is_refused(
@@ -486,7 +488,7 @@ def _published_registry(ingest: str, created: datetime) -> bytes:
     return dump_manifest(registry)
 
 
-def test_latest_ingests_picks_the_newest_created_at_per_group_and_the_newest_registry():
+def test_latest_ingests_picks_the_newest_created_at_per_group():
     fake = FakeS3()
     # The newer s1 part sorts first by key, so only created_at can pick it.
     objects = {
@@ -517,7 +519,3 @@ def test_latest_ingests_picks_the_newest_created_at_per_group_and_the_newest_reg
         IngestRef(group="s1", ingest_id="20261201-aaaaaaa", sha256=sha("s1/20261201-aaaaaaa")),
         IngestRef(group="s2", ingest_id="20261101-ccccccc", sha256=sha("s2/20261101-ccccccc")),
     ]
-    assert latest_registry(fake, DATASET_BUCKET, FAMILY) == (
-        "20261202-ddddddd",
-        sha("_labels/20261202-ddddddd"),
-    )

@@ -56,7 +56,8 @@ def validate_image_bytes(data: io.BytesIO) -> str:
     try:
         data.seek(0)
         with Image.open(data, formats=_IMAGE_FORMATS) as im:
-            fmt = im.format or ""
+            fmt = im.format
+            assert fmt
             im.verify()
         data.seek(0)
         with Image.open(data, formats=_IMAGE_FORMATS) as im:
@@ -81,7 +82,7 @@ def _check_image_response(resp: requests.Response) -> str:
     resp.raise_for_status()
     if not 200 <= resp.status_code < 300:
         raise ImageInvalid(f"status {resp.status_code}")
-    content_type = resp.headers.get("Content-Type", "")
+    content_type = resp.headers["Content-Type"]
     if not content_type.startswith(_IMAGE_CONTENT_TYPES):
         raise ImageInvalid(f"content type {content_type!r}")
     return content_type
@@ -110,13 +111,6 @@ def _read_image_body(resp: requests.Response, deadline: float) -> io.BytesIO:
     if declared is not None and unencoded and buf.tell() != int(declared):
         raise ImageInvalid(f"received {buf.tell()} of {declared} bytes")
     return buf
-
-
-def _next_image_streak(streak: int, outcome: FailureCode | None) -> int:
-    """Return the failed-image streak after ``outcome``: reset by ok, unchanged by not tried."""
-    if outcome is None:
-        return 0
-    return streak if outcome is FailureCode.IMAGES_OUTAGE else streak + 1
 
 
 class ImageFetcher:
@@ -178,7 +172,7 @@ class ImageFetcher:
             Bucket=bucket_name,
             Key=s3_key,
             Body=body,
-            ContentType=Image.MIME.get(fmt, "application/octet-stream"),
+            ContentType=Image.MIME[fmt],
             Metadata={"source-format": fmt, "source-bytes": str(size)},
         )
         return size
@@ -272,7 +266,8 @@ class ImageFetcher:
                 for i, fut in enumerate(concurrent.futures.as_completed(futures), 1):
                     outcome = fut.result()
                     outcomes[outcome] += 1
-                    streak = _next_image_streak(streak, outcome)
+                    if outcome is not FailureCode.IMAGES_OUTAGE:
+                        streak = 0 if outcome is None else streak + 1
                     if streak >= _IMAGE_OUTAGE_STREAK and not stop.is_set():
                         stop.set()
                         logger.warning(

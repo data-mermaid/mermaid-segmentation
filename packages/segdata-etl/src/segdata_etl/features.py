@@ -1,8 +1,9 @@
 """``segdata features attach``: stage existing feature vectors as a feature set of a published version.
 
 ``common.featurevector.gather_features`` adopts the files already in the family and verifies the
-template sources for the rest; the set and its ``copies.jsonl`` are staged under ``--stage-dir``,
-and ``segdata promote`` publishes them. Nothing here writes to S3.
+template sources for the rest, if ``--source-template`` is given; the set and its
+``copies.jsonl`` are staged under ``--stage-dir``, and ``segdata promote`` publishes them. Nothing
+here writes to S3.
 """
 
 from __future__ import annotations
@@ -38,14 +39,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--family", required=True, help="Feature family, a lowercase key segment")
     parser.add_argument(
         "--source-template",
-        required=True,
-        help="s3://bucket/key template; fields are image_id, key, group and the row's attrs keys",
+        help=(
+            "Optional s3://bucket/key template; fields are image_id, key, group and the row's "
+            "attrs keys. Without it, every image adopts its existing family file, and an image "
+            "with none counts as missing"
+        ),
     )
     parser.add_argument(
         "--extractor-spec",
         type=Path,
         required=True,
-        help="JSON file: class_path, crop_size, feature_dim, weights_uri, weights_sha256",
+        help="JSON file: class_path, crop_size, feature_dim, weights_sha256",
     )
     parser.add_argument(
         "--allow-missing",
@@ -69,7 +73,7 @@ def attach(
     client: Any,
     pin: Pin,
     family: str,
-    template: str,
+    template: str | None,
     extractor: Mapping[str, Any],
     *,
     stage_dir: Path,
@@ -80,6 +84,9 @@ def attach(
     repo: Publishable,
 ) -> FeatureSetPin:
     """Stage the existing vectors of a published version as feature set ``family``; write nothing to S3.
+
+    ``template`` names the ``s3://bucket/key`` source of each image that adopts no family file;
+    with ``None``, no source is resolved and every such image counts as missing.
 
     Returns:
         The pin of the staged set, which ``segdata promote`` publishes.
@@ -92,7 +99,9 @@ def attach(
         ValueError: The version has no points, the image store or ``family`` is not a valid
             feature store, or the template does not resolve for a row that adopts no file;
             raised before any source call.
-        FeatureVectorsMissing: Sources are absent and ``allow_missing`` is false.
+        FeatureVectorsMissing: Images have neither a family file nor a present template source
+            (with no ``template``, every image without a family file), and ``allow_missing`` is
+            false.
         FeatureVectorsInvalid: A vector is unreadable, of another width than the extractor's
             ``feature_dim``, or lacks one of its image's points.
     """
@@ -159,13 +168,10 @@ def _command_line(args: argparse.Namespace) -> str:
         args.manifest_sha256,
         "--family",
         args.family,
-        "--source-template",
-        args.source_template,
-        "--extractor-spec",
-        str(args.extractor_spec),
-        "--stage-dir",
-        str(args.stage_dir),
     ]
+    if args.source_template is not None:
+        parts += ["--source-template", args.source_template]
+    parts += ["--extractor-spec", str(args.extractor_spec), "--stage-dir", str(args.stage_dir)]
     if args.allow_missing:
         parts.append("--allow-missing")
     return shlex.join(parts)
@@ -176,8 +182,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed, or has no ``uv.lock``; raised before
-            any S3 call.
+        PublishRefused: The git tree is dirty or unpushed; raised before any S3 call.
     """
     extractor = read_extractor_spec(args.extractor_spec)
     repo = publishable_repo(Path(__file__).resolve().parent)

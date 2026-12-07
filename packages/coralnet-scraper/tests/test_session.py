@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from unittest.mock import MagicMock, patch
 
+import pytest
 import requests
 from conftest import (
     _LOGIN_PATH,
@@ -63,14 +64,13 @@ def test_login_posts_the_credentials_with_the_login_pages_csrf_token():
     dl = CoralNetDownloader("alice", "secret")
 
     with (
-        patch.object(dl.session, "get", return_value=_http_response(_login_get_html())),
+        patch.object(dl.auth.session, "get", return_value=_http_response(_login_get_html())),
         patch.object(
-            dl.session, "post", return_value=_http_response("<html>Sign out</html>")
+            dl.auth.session, "post", return_value=_http_response("<html>Sign out</html>")
         ) as post,
     ):
-        ok = dl.login()
+        dl.auth.login()
 
-    assert ok is True
     assert post.call_args.args == (_LOGIN_URL,)
     assert post.call_args.kwargs["data"] == {
         "username": "alice",
@@ -91,6 +91,6 @@ def test_login_fails_when_the_result_page_shows_no_sign_out_link(http_server):
     http_server.script(_LOGIN_PATH, login_page, Reply(200, b"<html>Welcome</html>"))
     dl = _login_downloader(http_server)
 
-    assert dl.login() is False
-    assert dl.logged_in is False
+    with pytest.raises(RuntimeError):
+        dl.auth.login()
     assert len(_posts_to(http_server, _LOGIN_PATH)) == 1

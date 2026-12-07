@@ -42,40 +42,28 @@ def get_prefix() -> str:
 
 
 def validate_workers(workers: int) -> int:
-    """Return ``workers`` when it is an integer of at least 1, otherwise raise ``ValueError``."""
-    if isinstance(workers, bool) or not isinstance(workers, int):
-        raise ValueError(f"scraper workers must be an integer, got {workers!r}")
+    """Return ``workers`` when it is at least 1, otherwise raise ``ValueError``."""
     if workers < 1:
         raise ValueError(f"scraper workers must be >= 1, got {workers}")
     return workers
 
 
-def get_scraper_workers(default: int = DEFAULT_SCRAPER_WORKERS) -> int:
-    """Return the scraper worker count from the environment, or ``default`` when it is unset.
-
-    Args:
-        default: Worker count used when ``MERMAID_CORALNET_SCRAPER_WORKERS`` is not set.
-
-    Returns:
-        The environment value, validated to be at least 1, or ``default`` unchanged when the
-        variable is unset.
+def get_scraper_workers() -> int:
+    """Return the scraper worker count from the environment, or the default when it is unset.
 
     Raises:
         ValueError: If the environment value is not an integer of at least 1.
     """
-    return _workers_from_env(ENV_SCRAPER_WORKERS, default)
+    return _workers_from_env(ENV_SCRAPER_WORKERS, DEFAULT_SCRAPER_WORKERS)
 
 
-def get_export_workers(default: int = DEFAULT_EXPORT_WORKERS) -> int:
-    """Return the paginated-export worker count from the environment, or ``default`` when unset.
-
-    Args:
-        default: Worker count used when ``MERMAID_CORALNET_EXPORT_WORKERS`` is not set.
+def get_export_workers() -> int:
+    """Return the paginated-export worker count from the environment, or the default when unset.
 
     Raises:
         ValueError: If the environment value is not an integer of at least 1.
     """
-    return _workers_from_env(ENV_EXPORT_WORKERS, default)
+    return _workers_from_env(ENV_EXPORT_WORKERS, DEFAULT_EXPORT_WORKERS)
 
 
 def _workers_from_env(name: str, default: int) -> int:

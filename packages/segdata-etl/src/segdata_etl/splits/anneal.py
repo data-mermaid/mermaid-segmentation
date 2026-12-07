@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import numpy as np
 
 
@@ -20,14 +18,13 @@ def anneal(
     w_cov: float,
     iters: int,
     seed: int,
-    fixed: Any = None,
+    fixed: np.ndarray,
 ) -> tuple[np.ndarray, float]:
     """Assign eligible groups to 0 (train), 1 (val), 2 (test); returns (assignment, cost).
 
-    ``fixed``: per group, a split it is pinned to, or -1 (free; the default for every group).
+    ``fixed``: per group, a split it is pinned to, or -1 (free).
     """
     rng = np.random.default_rng(seed)
-    fixed = np.full(len(n), -1) if fixed is None else np.asarray(fixed)
     idx = np.flatnonzero(eligible & (fixed < 0))
     a = np.where(fixed >= 0, fixed, 0)
     p0 = max(sum(targets) - n[fixed > 0].sum(), 0) / n[idx].sum()

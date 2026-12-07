@@ -118,7 +118,7 @@ class _Copy:
     src_etag: str
     dst_key: str
     expect: _Expected
-    storage_class: str = IMAGE_STORAGE_CLASS
+    storage_class: str
 
 
 @dataclass(frozen=True)
@@ -160,8 +160,6 @@ class _Plan:
 
 def _read_manifest(version_dir: Path, dataset: str, version: str) -> tuple[bytes, Manifest]:
     path = version_dir / MANIFEST_NAME
-    if not path.is_file():
-        raise PublishRefused(f"{path} is not staged")
     data = path.read_bytes()
     manifest = Manifest.model_validate_json(data)
     if (manifest.dataset, manifest.version) != (dataset, version):
@@ -171,14 +169,6 @@ def _read_manifest(version_dir: Path, dataset: str, version: str) -> tuple[bytes
     if manifest.stats.n_images == 0:
         raise PublishRefused(f"{path} holds no images")
     return data, manifest
-
-
-def _verify_tables(version_dir: Path, manifest: Manifest) -> dict[str, bytes]:
-    """Check each listed table against the manifest; return the staged bytes by table name."""
-    tables = {name: _read_table(version_dir, name, manifest) for name in manifest.files}
-    if IMAGES_TABLE not in tables:
-        raise PublishRefused("the manifest lists no images.parquet")
-    return tables
 
 
 def _table_expectations(tables: Mapping[str, bytes], prefix: str) -> dict[str, _Expected]:
@@ -214,10 +204,6 @@ def _image_expectations(images: bytes, prefix: str) -> dict[str, _Expected]:
                 row["mask_etag"], row["mask_size"], row["mask_crc64nvme"]
             )
     return expected
-
-
-def _read_lines(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def _require_filled(line: Mapping[str, Any], fields: Iterable[str], where: str) -> None:
@@ -285,7 +271,8 @@ def _plan_steps(
     present = [n for n in (COPIES_NAME, UPLOADS_NAME) if (plan_dir / n).is_file()]
     steps: list[_Copy | _Upload] = []
     for name in present:
-        for number, line in enumerate(_read_lines(plan_dir / name), start=1):
+        lines = map(json.loads, (plan_dir / name).read_text().splitlines())
+        for number, line in enumerate(lines, start=1):
             where = f"{name} line {number}"
             if line.get("dst_bucket") != DATASET_BUCKET:
                 raise PublishRefused(f"{where}: destination bucket is not {DATASET_BUCKET}")
@@ -307,11 +294,6 @@ def _index_expectations(index: bytes) -> dict[str, _Expected]:
         row["key"]: _Expected(row["etag"], row["size"], row["crc64nvme"])
         for row in pq.read_table(BytesIO(index)).to_pylist()
     }
-
-
-def _manifest_published(client: Any, prefix: str) -> bool:
-    """Return whether ``manifest.json`` exists under the version folder ``prefix`` in the dataset bucket."""
-    return exists(client, DATASET_BUCKET, prefix + MANIFEST_NAME)
 
 
 def _matches(head: Mapping[str, Any], expect: _Expected) -> bool:
@@ -389,7 +371,9 @@ def _staged_dataset(stage_dir: Path, version_dir: Path, dataset: str, version: s
     if (version_dir / UPLOADS_NAME).is_file():
         raise PublishRefused(f"{version_dir / UPLOADS_NAME}: a dataset version stages copies only")
     manifest_bytes, manifest = _read_manifest(version_dir, dataset, version)
-    tables = _verify_tables(version_dir, manifest)
+    tables = {name: _read_table(version_dir, name, manifest) for name in manifest.files}
+    if IMAGES_TABLE not in tables:
+        raise PublishRefused("the manifest lists no images.parquet")
     expected = _image_expectations(tables[IMAGES_TABLE], manifest.image_store.prefix)
     steps = _plan_steps(stage_dir, version_dir, expected, IMAGES_TABLE, IMAGE_STORAGE_CLASS)
     return _DatasetUnit(manifest, manifest_bytes, steps, tables, expected)
@@ -464,12 +448,6 @@ def _published_ingest(client: Any, key: str) -> bytes:
         raise
 
 
-def _check_registry(client: Any, key: str, ref: RegistryRef) -> None:
-    """Refuse unless the registry at ``key`` is published with the bytes ``ref`` pins."""
-    if manifest_sha256(_published_ingest(client, key)) != ref.sha256:
-        raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} does not match its ref")
-
-
 def _check_ingests(client: Any, manifest: Manifest) -> None:
     """Refuse unless every part the manifest resolves from, and its label registry, is published.
 
@@ -491,7 +469,9 @@ def _check_ingests(client: Any, manifest: Manifest) -> None:
                 f"{part.image_store.model_dump_json()}; the manifest is {manifest.kind} on "
                 f"{manifest.image_store.model_dump_json()}"
             )
-    _check_registry(client, pool_labels_prefix(pool, registry.ingest_id) + INGEST_NAME, registry)
+    key = pool_labels_prefix(pool, registry.ingest_id) + INGEST_NAME
+    if manifest_sha256(_published_ingest(client, key)) != registry.sha256:
+        raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} does not match its ref")
 
 
 def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:
@@ -508,8 +488,7 @@ def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:
     planned = {s.dst_key for s in unit.steps}
     carried = {k: v for k, v in unit.expected.items() if k not in planned}
     _check_ingests(client, manifest)
-    if carried:
-        _check_present(client, manifest.image_store.bucket, carried, workers)
+    _check_present(client, manifest.image_store.bucket, carried, workers)
     destinations = {s.dst_key: s.expect for s in unit.steps}
     _check_destinations(
         client, {**destinations, **_table_expectations(unit.tables, prefix)}, workers
@@ -528,8 +507,7 @@ def _check_family(
     check_claimed_extractor(client, DATASET_BUCKET, store, manifest.family, manifest.extractor)
     planned = {s.dst_key for s in unit.steps}
     carried = {k: v for k, v in unit.expected.items() if k not in planned}
-    if carried:
-        _check_present(client, DATASET_BUCKET, carried, workers)
+    _check_present(client, DATASET_BUCKET, carried, workers)
     destinations = {s.dst_key: s.expect for s in unit.steps}
     tables = _table_expectations({FEATURE_INDEX_NAME: unit.index}, prefix)
     _check_destinations(client, {**destinations, **tables}, workers)
@@ -802,7 +780,7 @@ def _taxonomy_preflight(
     version_dir = cache_path(stage_dir, DATASET_BUCKET, prefix)
     manifest_bytes, manifest = _read_taxonomy_manifest(version_dir, name, version)
     tables = {table: _read_table(version_dir, table, manifest) for table in manifest.files}
-    if _manifest_published(client, prefix):
+    if exists(client, DATASET_BUCKET, prefix + MANIFEST_NAME):
         raise PublishRefused(f"taxonomy {name} {version} is already published in {DATASET_BUCKET}")
     _check_destinations(client, _table_expectations(tables, prefix), workers)
     return _TaxonomyPlan(manifest, manifest_bytes, prefix, tables)
@@ -913,8 +891,7 @@ def _check_pool_unit(client: Any, unit: _PoolUnit, workers: int) -> None:
     """Check the unit's carried images and its destinations."""
     planned = {s.dst_key for s in unit.steps}
     carried = {k: v for k, v in unit.expected.items() if k not in planned}
-    if carried:
-        _check_present(client, unit.image_bucket, carried, workers)
+    _check_present(client, unit.image_bucket, carried, workers)
     destinations = {s.dst_key: s.expect for s in unit.steps}
     tables = _table_expectations(unit.tables, unit.prefix)
     _check_destinations(client, {**destinations, **tables}, workers)
@@ -945,13 +922,6 @@ def _pool_preflight(
     return pending, len(units) - len(pending)
 
 
-def _write_pool_unit(client: Any, unit: _PoolUnit, workers: int, tally: Counter[str]) -> None:
-    _write_images(client, unit.steps, workers, tally)
-    _write_tables(client, unit.tables, unit.prefix, tally)
-    _put_manifest(client, unit.prefix + INGEST_NAME, unit.ingest_bytes)
-    tally["ingests"] += 1
-
-
 def promote_pool(client: Any, *, stage_dir: Path, family: str, workers: int) -> None:
     """Upload the parts and label registries staged under ``pool/<family>/``, write-once.
 
@@ -971,7 +941,10 @@ def promote_pool(client: Any, *, stage_dir: Path, family: str, workers: int) -> 
     tally: Counter[str] = Counter()
     try:
         for unit in pending:
-            _write_pool_unit(client, unit, workers, tally)
+            _write_images(client, unit.steps, workers, tally)
+            _write_tables(client, unit.tables, unit.prefix, tally)
+            _put_manifest(client, unit.prefix + INGEST_NAME, unit.ingest_bytes)
+            tally["ingests"] += 1
     except BaseException:
         logger.error(
             "promote of pool %s failed: %d objects and %d tables written, %d of %d ingests "

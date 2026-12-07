@@ -18,6 +18,12 @@ from segdata_etl.datasets.coralnet.schemas import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _patch_client(monkeypatch, fake_s3):
+    """Point the per-thread S3 client factory at the in-memory FakeS3."""
+    monkeypatch.setattr(images, "_get_thread_client", lambda: fake_s3)
+
+
 def test_build_images_handles_missing_objects(fake_s3, jpeg_small_bytes):
     ann_df = pd.DataFrame(
         {
@@ -30,7 +36,7 @@ def test_build_images_handles_missing_objects(fake_s3, jpeg_small_bytes):
         }
     )
     fake_s3.put("b", "p/s1/images/present.jpg", jpeg_small_bytes)
-    img_df = build_images(ann_df, bucket="b", prefix="p", workers=1, s3_client=fake_s3)
+    img_df = build_images(ann_df, bucket="b", prefix="p", workers=1)
     statuses = dict(zip(img_df["image_id"], img_df["header_status"], strict=False))
     assert statuses["present"] == "ok"
     assert statuses["missing"] == "not_found"
@@ -41,7 +47,7 @@ def test_build_images_on_empty_annotations_writes_empty_parquet(fake_s3, tmp_pat
         {"source_id": pd.Series(dtype="int32"), "image_id": pd.Series(dtype="string")}
     )
 
-    img_df = build_images(ann_df, bucket="b", prefix="p", workers=1, s3_client=fake_s3)
+    img_df = build_images(ann_df, bucket="b", prefix="p", workers=1)
 
     assert img_df.empty
     assert list(img_df.columns) == [f.name for f in IMAGES_SCHEMA]
@@ -74,7 +80,7 @@ def test_build_images_sequential_path_records_worker_exception(
 
     monkeypatch.setattr(fake_s3, "get_object", get_object)
 
-    img_df = build_images(ann_df, bucket="b", prefix="p", workers=1, s3_client=fake_s3)
+    img_df = build_images(ann_df, bucket="b", prefix="p", workers=1)
 
     by_id = img_df.set_index("image_id")
     assert len(img_df) == 2
@@ -101,7 +107,7 @@ def test_build_images_longest_edge_and_resize_boundary(
     fake_s3.put("b", "p/s1/images/img.jpg", make_jpeg(width, height))
     ann_df = pd.DataFrame({"source_id": [1], "image_id": ["img"]})
 
-    img_df = build_images(ann_df, bucket="b", prefix="p", workers=1, s3_client=fake_s3)
+    img_df = build_images(ann_df, bucket="b", prefix="p", workers=1)
 
     row = img_df.iloc[0]
     assert (row["width"], row["height"]) == (width, height)

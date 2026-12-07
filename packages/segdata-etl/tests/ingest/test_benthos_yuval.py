@@ -15,7 +15,7 @@ from PIL import Image
 from segdata_etl.common import images
 from segdata_etl.ingest import benthos_yuval
 
-from .raw_trees import rgb, write_benthos_raw
+from .raw_trees import rgb, save_png, write_benthos_raw
 
 B = "bkt"
 P = "ds"
@@ -89,14 +89,20 @@ def test_be2_raw_ids_map_to_global_ids_and_unknown_to_zero(tmp_path, fake_s3):
     assert cr.tolist() == [[2, 1]]
 
 
-def test_be3_mismatched_image_and_mask_crop_to_smaller_size(tmp_path, fake_s3):
+def test_be3_mismatched_image_and_mask_sizes_raise(tmp_path, fake_s3):
     mask = np.full((4, 6), 1, dtype=np.uint8)
     root = write_benthos_raw(tmp_path / "raw", rs24_mask=mask, rs24_image=rgb(5, 3))
 
-    benthos_yuval.run(_args(tmp_path, root), fake_s3)
+    with pytest.raises(ValueError, match="RS24"):
+        benthos_yuval.run(_args(tmp_path, root), fake_s3)
 
-    assert _png(fake_s3, f"{P}/images/RS24/0_0.png").size == (3, 4)
-    assert _png(fake_s3, f"{P}/labels/RS24/0_0.png").size == (3, 4)
+
+def test_be3_rgb_mask_raises(tmp_path, fake_s3):
+    root = write_benthos_raw(tmp_path / "raw", rs24_mask=np.ones((2, 2), dtype=np.uint8))
+    save_png(root / "ManualRS24.png", rgb(2, 2))
+
+    with pytest.raises(ValueError, match="not single-channel"):
+        benthos_yuval.run(_args(tmp_path, root), fake_s3)
 
 
 def test_be4_missing_required_file_is_named(tmp_path, fake_s3):

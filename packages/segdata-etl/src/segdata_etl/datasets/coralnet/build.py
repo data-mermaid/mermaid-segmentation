@@ -13,7 +13,6 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 
 import pandas as pd
 
@@ -31,7 +30,7 @@ from .config import (
     get_workers,
 )
 from .images import build_images
-from .io import compute_version_tag, upload_to_s3, write_parquet_deterministic
+from .io import compute_version_tag, write_parquet_deterministic
 from .known_exclusions import REJECTED, KnownExclusion, load_known_exclusions, split_exclusions
 from .markers import read_markers, skipped_mask, skipped_of
 from .schemas import (
@@ -101,7 +100,7 @@ def _maybe_upload(run: _Run, local_path: Path) -> None:
             f"s3://{run.bucket}/{key} already exists; pass --overwrite to replace it"
         )
     logger.info("Uploading %s -> s3://%s/%s", local_path, run.bucket, key)
-    upload_to_s3(client, local_path, run.bucket, key)
+    client.upload_file(str(local_path), run.bucket, key)
 
 
 def _summarize_exclusions(exclusions: dict[str, list[int]], what: str = "excluded") -> list[str]:
@@ -117,12 +116,6 @@ def _summarize_exclusions(exclusions: dict[str, list[int]], what: str = "exclude
     lines = [f"{n_excluded} source(s) {what}"]
     lines += [f"{kind}: {sorted(exclusions[kind])}" for kind in sorted(exclusions)]
     return lines
-
-
-def _write_id2name(id2name: dict[str, str], out_path: Path) -> None:
-    """Write ``id2name`` as JSON with sorted keys, so equal maps give equal bytes."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(id2name, sort_keys=True, indent=2) + "\n")
 
 
 def _log_exclusions(
@@ -179,7 +172,7 @@ def _step_build_annotations(run: _Run, source_ids: list[int] | None) -> int:
     )
     logger.info("Wrote annotations parquet: %s (%d rows)", out_path, len(build.annotations))
     json_path = run.path("id2name", suffix="json")
-    _write_id2name(build.id2name, json_path)
+    json_path.write_text(json.dumps(build.id2name, sort_keys=True, indent=2) + "\n")
     logger.info("Wrote id2name: %s (%d labels)", json_path, len(build.id2name))
     _maybe_upload(run, out_path)
     _maybe_upload(run, json_path)
@@ -206,7 +199,7 @@ def _pooled_mask(images_df: pd.DataFrame, pooled: Mapping[int, frozenset[int]]) 
 def _log_header_statuses(
     images_df: pd.DataFrame,
     pooled: Mapping[int, frozenset[int]],
-    skipped: Mapping[int, frozenset[str]] = MappingProxyType({}),
+    skipped: Mapping[int, frozenset[str]],
 ) -> bool:
     """Log the image count per ``header_status``; return whether every image is accounted for.
 

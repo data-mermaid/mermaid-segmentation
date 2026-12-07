@@ -13,7 +13,7 @@ exclusions: null
 curate: null
 label_mapping: null
 source:
-  type: legacy-prefix
+  type: ingest-prefix
   citation: Beijbom et al., 'Automated Annotation of Coral Reef Survey Images', IEEE
     CVPR, 2012.
   license: CC BY 4.0

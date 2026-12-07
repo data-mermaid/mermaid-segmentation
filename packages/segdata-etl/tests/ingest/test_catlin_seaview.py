@@ -122,36 +122,38 @@ def test_ca2_truncated_jpg_is_dropped_recorded_and_not_uploaded(tmp_path, fake_s
     assert _json(fake_s3, "classes.json") == {"unlabeled": 0, "Sand": 1}
 
 
-def test_ca3_rows_with_nan_fields_are_dropped(tmp_path, fake_s3):
+@pytest.mark.parametrize(
+    ("row", "error"),
+    [
+        (",2,2,Sand", ValueError),
+        ("1,,3,Sand", ValueError),
+        ("1,4,,Sand", ValueError),
+        ("1,5,5,", ValueError),
+        ("2.5,6,6,Sand", (TypeError, ValueError)),
+    ],
+    ids=["quadratid", "x", "y", "label_name", "fractional-quadratid"],
+)
+def test_ca3_a_row_with_a_nan_field_raises(tmp_path, fake_s3, row, error):
     root = write_catlin_tree(
         tmp_path / "raw",
-        {"ATL": (f"{CATLIN_CSV_HEADER}\n1,1,1,Sand\n,2,2,Sand\n1,,3,Sand\n1,4,,Sand\n1,5,5,\n")},
+        {"ATL": f"{CATLIN_CSV_HEADER}\n1,1,1,Sand\n{row}\n"},
         {"ATL/1": jpg_bytes(64)},
     )
 
-    catlin_seaview.run(_args(tmp_path, root), fake_s3)
+    with pytest.raises(error):
+        catlin_seaview.run(_args(tmp_path, root), fake_s3)
 
-    assert len(_parquet(fake_s3)) == 1
 
-
-def test_ca4_missing_region_csv_is_skipped_others_ingest(tmp_path, fake_s3):
+def test_ca4_missing_region_csv_raises_naming_it(tmp_path, fake_s3):
     root = write_catlin_tree(
         tmp_path / "raw",
         {"IND_CHA": f"{CATLIN_CSV_HEADER}\n3,1,1,Sand\n"},
         {"IND_CHA/3": jpg_bytes(64)},
     )
+    (root / "tabular-data" / "annotations_ATL.csv").unlink()
 
-    catlin_seaview.run(_args(tmp_path, root), fake_s3)
-
-    assert _parquet(fake_s3)["region"].tolist() == ["IND_CHA"]
-
-
-def test_ca4_no_region_csvs_raises_runtime_error(tmp_path, fake_s3):
-    root = write_catlin_tree(tmp_path / "raw", {}, {})
-
-    with pytest.raises(RuntimeError, match="nothing to ingest"):
+    with pytest.raises(FileNotFoundError, match=r"annotations_ATL\.csv"):
         catlin_seaview.run(_args(tmp_path, root), fake_s3)
-    assert fake_s3.objects == {}
 
 
 def test_ca5_csv_missing_required_column_raises_naming_it(tmp_path, fake_s3):
@@ -246,7 +248,11 @@ def _download_bodies() -> dict[str, bytes]:
     base = catlin_seaview.BASE_URL
     bodies = {
         f"{base}/tabular-data.zip": _zip_bytes(
-            {"tabular-data/annotations_ATL.csv": f"{CATLIN_CSV_HEADER}\n1,1,1,Sand\n"}
+            {
+                f"tabular-data/annotations_{region}.csv": CATLIN_CSV_HEADER
+                + ("\n1,1,1,Sand\n" if region == "ATL" else "")
+                for region in catlin_seaview.REGIONS
+            }
         )
     }
     for region in catlin_seaview.REGIONS:

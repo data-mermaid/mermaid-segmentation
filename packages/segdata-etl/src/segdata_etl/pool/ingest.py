@@ -181,13 +181,6 @@ def _is_emptied(group: GroupTables, kind: Literal["points", "dense"]) -> bool:
     return kind == "points" and group.tables[POINTS_TABLE].num_rows == 0
 
 
-def _part_keys(images: pa.Table, prefix: str) -> frozenset[str]:
-    """Return the destination keys of the images and masks of ``images`` under ``prefix``."""
-    keys = images.column("key").to_pylist()
-    masks = [key for key in images.column("mask_key").to_pylist() if key is not None]
-    return frozenset(prefix + key for key in [*keys, *masks])
-
-
 def _write_part_plans(
     stage_dir: Path,
     part_prefix: str,
@@ -202,18 +195,6 @@ def _write_part_plans(
         write_copies(stage_dir, part_prefix, own_copies)
     if own_uploads:
         write_plan_uploads(stage_dir, part_prefix, own_uploads)
-
-
-def _refuse_seen_case(seen: dict[str, str], group: str) -> None:
-    """Refuse ``group`` when an earlier group equals it ignoring case, or exactly; record it otherwise.
-
-    Raises:
-        ValueError: An earlier group repeats ``group`` or differs from it only by case; both are named.
-    """
-    earlier = seen.get(group.casefold())
-    if earlier is not None:
-        raise ValueError(f"groups {sorted([earlier, group])} repeat or differ only by case")
-    seen[group.casefold()] = group
 
 
 def _stage_groups(
@@ -240,7 +221,12 @@ def _stage_groups(
     planned: set[str] = set()
     uploads: dict[str, StagedFile] = {}
     for group in groups:
-        _refuse_seen_case(seen, group.group)
+        earlier = seen.get(group.group.casefold())
+        if earlier is not None:
+            raise ValueError(
+                f"groups {sorted([earlier, group.group])} repeat or differ only by case"
+            )
+        seen[group.group.casefold()] = group.group
         refuse_case_variants(held, family, [group.group])
         uploads.update((file.key, file) for file in group.uploads)
         if _is_emptied(group, kind):
@@ -268,7 +254,11 @@ def _stage_groups(
         )
         part_prefix = pool_part_prefix(family, group.group, ref.ingest_id)
         if cache_path(stage_dir, DATASET_BUCKET, part_prefix).is_dir():
-            keys = _part_keys(group.tables[IMAGES_TABLE], image_store.prefix)
+            images = group.tables[IMAGES_TABLE]
+            masks = [key for key in images.column("mask_key").to_pylist() if key is not None]
+            keys = frozenset(
+                image_store.prefix + key for key in [*images.column("key").to_pylist(), *masks]
+            )
             _write_part_plans(stage_dir, part_prefix, keys, group.copies, group.uploads)
             planned |= keys
         refs.append(ref)

@@ -21,6 +21,7 @@ from typing import Any
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+import yaml
 
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR, stage_version
 from segdata_etl.datasets.coralnet.curate.build import curate_frames
@@ -32,8 +33,6 @@ from segdata_etl.label_maps.coralnet_api import (
 from segdata_etl.pool.fetch import fetch_pool_objects
 from segdata_etl.pool.selection import (
     SelectionConfig,
-    SelectionCurate,
-    parse_selection,
     resolve_labels_ingest,
     resolve_selection,
     selection_record,
@@ -56,7 +55,6 @@ from segdata_spec.manifest import (
     SourceInfo,
 )
 from segdata_spec.pool import (
-    IngestPart,
     LabelRegistry,
     read_part,
     read_registry,
@@ -115,14 +113,6 @@ def _registry_drops(registry: LabelRegistry, refs: Sequence[IngestRef]) -> dict[
     return registry.dropped
 
 
-def _sum_dropped(parts: Sequence[IngestPart], seed_dropped: dict[str, int]) -> dict[str, int]:
-    """Sum the parts' dropped counts and ``seed_dropped``, sorted by key."""
-    total: Counter[str] = Counter(seed_dropped)
-    for part in parts:
-        total.update(part.stats.dropped)
-    return dict(sorted(total.items()))
-
-
 def _check_registry_taxonomy(cfg: SelectionConfig, registry: LabelRegistry) -> None:
     """Refuse an identity selection whose taxonomy differs from its registry's.
 
@@ -169,7 +159,6 @@ def _resolve(
     )
     read = [read_part(dirs, DATASET_BUCKET, cfg.family, ref) for ref in refs]
     parts = [(part, {n: _read_parquet(b) for n, b in blobs.items()}) for part, blobs in read]
-    selected = [part for part, _ in parts]
     registry, registry_blobs = read_registry(
         dirs, DATASET_BUCKET, cfg.family, labels_id, labels_sha
     )
@@ -179,33 +168,20 @@ def _resolve(
     )
     if cfg.kind == "dense":
         label_counts = resolve_label_counts(parts)
-    elif points is None:
-        raise SchemaValidationError("a points selection resolved no points table")
     else:
+        assert points is not None
         label_counts = count_labels(points)
+    dropped = Counter(_registry_drops(registry, refs))
+    for part, _ in parts:
+        dropped.update(part.stats.dropped)
     return _Resolved(
         tables=DatasetTables(
             images=images, points=points, labels=labels, label_counts=label_counts
         ),
         image_store=parts[0][0].image_store,
-        dropped=_sum_dropped(selected, _registry_drops(registry, refs)),
+        dropped=dict(sorted(dropped.items())),
         label_mapping=registry.label_mapping,
     )
-
-
-def _check_override_keys(images: pd.DataFrame, overrides: pd.DataFrame) -> None:
-    """Refuse when an overridden image's key carries a ``~<crc8>`` suffix.
-
-    The suffix marks an image whose bytes changed after the overrides were authored, and the
-    overrides record no dimensions to check them against.
-
-    Raises:
-        ValueError: An overridden image has a suffixed key; the message lists those keys.
-    """
-    overridden = images[images["image_id"].isin(set(overrides["image_id"].astype(str)))]
-    suffixed = sorted(k for k in overridden["key"] if "~" in PurePosixPath(k).stem)
-    if suffixed:
-        raise ValueError(f"overrides name images whose bytes changed since: {suffixed}")
 
 
 def _curated(resolved: _Resolved, overrides: pd.DataFrame, blacklist_ids: set[str]) -> _Resolved:
@@ -219,7 +195,10 @@ def _curated(resolved: _Resolved, overrides: pd.DataFrame, blacklist_ids: set[st
     if points is None:
         raise SchemaValidationError("a curated selection resolved no points table")
     images = resolved.tables.images.to_pandas()
-    _check_override_keys(images, overrides)
+    overridden = images[images["image_id"].isin(set(overrides["image_id"].astype(str)))]
+    suffixed = sorted(k for k in overridden["key"] if "~" in PurePosixPath(k).stem)
+    if suffixed:
+        raise ValueError(f"overrides name images whose bytes changed since: {suffixed}")
     curated = curate_frames(images, points.to_pandas(), overrides, blacklist_ids)
     return replace(
         resolved,
@@ -231,19 +210,6 @@ def _curated(resolved: _Resolved, overrides: pd.DataFrame, blacklist_ids: set[st
         ),
         dropped=dict(sorted(curated.dropped.items())),
     )
-
-
-def _read_curate(root: Path, curate: SelectionCurate) -> tuple[pd.DataFrame, set[str]]:
-    """Return the overrides and the blacklisted image ids at the repo-relative ``curate`` paths."""
-    blacklist = pd.read_parquet(root / curate.blacklist, columns=["image_id"])
-    return pd.read_parquet(root / curate.overrides), set(blacklist["image_id"].astype(str))
-
-
-def _id_to_name(labels: pa.Table) -> dict[int, str | None]:
-    """``label_id -> name`` of a ``labels.parquet``, with the empty-string name read as None."""
-    ids = labels.column("label_id").to_pylist()
-    names = labels.column("name").to_pylist()
-    return {int(i): (n or None) for i, n in zip(ids, names, strict=True)}
 
 
 def _mapped(
@@ -265,7 +231,9 @@ def _mapped(
     Raises:
         ValueError: A mapped benthic attribute or growth form is absent from the taxonomy.
     """
-    labels, mapping = api_labels(_id_to_name(resolved.tables.labels), mappings, *taxonomy_ids)
+    names = resolved.tables.labels.select(["label_id", "name"]).to_pylist()
+    id2name = {row["label_id"]: row["name"] or None for row in names}
+    labels, mapping = api_labels(id2name, mappings, *taxonomy_ids)
     return replace(
         resolved,
         tables=replace(resolved.tables, labels=labels),
@@ -285,20 +253,6 @@ def _taxonomy_ids(client: Any, cache_dir: Path, pin: Pin) -> tuple[set[str], set
     return (
         set(taxonomy.benthic_attributes.column("id").to_pylist()),
         set(taxonomy.growth_forms.column("id").to_pylist()),
-    )
-
-
-def _command_line(args: argparse.Namespace) -> str:
-    return shlex.join(
-        [
-            "segdata",
-            "version",
-            "build",
-            "--selection",
-            str(args.selection),
-            "--stage-dir",
-            str(args.stage_dir),
-        ]
     )
 
 
@@ -325,13 +279,18 @@ def run(args: argparse.Namespace, client: Any) -> int:
     repo = publishable_repo(here)
     root = spec_git.find_repo_root(here)
     data = args.selection.read_bytes()
-    cfg = parse_selection(data)
+    cfg = SelectionConfig.model_validate(yaml.safe_load(data))
     selection = selection_record(root, repo.git, args.selection, data, cfg)
     refs = resolve_selection(cfg, client, root)
     labels_ref = resolve_labels_ingest(cfg, client)
     resolved = _resolve(client, args.stage_dir, args.cache_dir, cfg, refs, labels_ref)
     if cfg.curate is not None:
-        resolved = _curated(resolved, *_read_curate(root, cfg.curate))
+        blacklist = pd.read_parquet(root / cfg.curate.blacklist, columns=["image_id"])
+        resolved = _curated(
+            resolved,
+            pd.read_parquet(root / cfg.curate.overrides),
+            set(blacklist["image_id"].astype(str)),
+        )
     if cfg.label_mode == "mapped":
         assert cfg.label_mapping is not None and cfg.taxonomy is not None
         resolved = _mapped(
@@ -349,7 +308,17 @@ def run(args: argparse.Namespace, client: Any) -> int:
         kind=cfg.kind,
         tables=resolved.tables,
         image_store=resolved.image_store,
-        etl_command=_command_line(args),
+        etl_command=shlex.join(
+            [
+                "segdata",
+                "version",
+                "build",
+                "--selection",
+                str(args.selection),
+                "--stage-dir",
+                str(args.stage_dir),
+            ]
+        ),
         source=SourceInfo(
             type=cfg.source.type,
             uri=f"s3://{DATASET_BUCKET}/{pool_prefix(cfg.family)}",
