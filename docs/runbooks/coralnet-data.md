@@ -65,7 +65,7 @@ Use an unused tag; see [Run](../../packages/segdata-etl/README.md#run).
 
 ### Check the build
 
-1. Read the summary that each stage logs: the excluded sources from `build-annotations` (it excludes a source with no `_complete.json` as `not_complete`), and the count per `header_status` from `build-images`. Exclusions that [`known_exclusions.csv`](../../packages/segdata-etl/README.md#known-exclusions) lists are expected. Any other exclusion sets exit code 1 and prints rows to paste; add a row only when the exclusion is permanent, for example a source that is now private or deleted on CoralNet.
+1. Read the summary that each stage logs: the excluded sources from `build-annotations` (it excludes a source with no `_complete.json` as `not_complete`), and the count per `header_status` from `build-images`. Exclusions that [`known_exclusions.csv`](../../packages/segdata-etl/README.md#known-exclusions) lists are expected. Any other exclusion sets exit code 1 and prints rows to paste; add a row only when the exclusion is permanent, for example a source that is now private or deleted on CoralNet. To keep a complete source out until its data is checked, add it as `rejected` with the tracking issue in the reason.
 2. Check the exit code. Exit code 1 from `all` means at least one stage reported failures. Every stage still runs and writes its outputs.
 3. Confirm that `etl-outputs/coralnet/<run>/` in the bucket holds three files:
    - `coralnet_annotations_<run>.parquet`

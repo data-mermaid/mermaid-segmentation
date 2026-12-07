@@ -106,7 +106,9 @@ Rows with a non-numeric `Row`, `Column` or `Label ID` are dropped with a warning
 
 #### Known exclusions
 
-Some sources are excluded on purpose, for example sources that are now private or deleted on CoralNet. `src/segdata_etl/datasets/coralnet/data/known_exclusions.csv` lists them, one row per source: `source_id`, `kind` and `reason`, sorted by `source_id`. `kind` is one of `private`, `deleted`, `no_confirmed` or `content_error`. The file is edited by hand and reviewed in git. It also records which sources a `coralnet-raw` version drops on purpose; see [Stage coralnet-raw](#stage-coralnet-raw).
+Some sources are excluded on purpose, for example sources that are now private or deleted on CoralNet. `src/segdata_etl/datasets/coralnet/data/known_exclusions.csv` lists them, one row per source: `source_id`, `kind` and `reason`, sorted by `source_id`. `kind` is one of `private`, `deleted`, `no_confirmed`, `content_error` or `rejected`. The file is edited by hand and reviewed in git. It also records which sources a `coralnet-raw` version drops on purpose; see [Stage coralnet-raw](#stage-coralnet-raw).
+
+`rejected` keeps a complete source out of the build until someone checks its data. `build-annotations` drops it without reading it and logs it as a listed exclusion of kind `rejected`. Put the issue that tracks the check in the reason. `segdata build coralnet raw` refuses a build run that still holds a `rejected` source, for example one built before the row was added, with `RejectedSourceInBuild`. To let the source back in, delete its row.
 
 At the end, `build-annotations` logs two summaries. Each gives the number of sources, then one line per kind with the sorted source ids, for example `labelset_missing: [3, 4]`:
 

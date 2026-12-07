@@ -1077,6 +1077,34 @@ def test_a_listed_parent_source_missing_from_the_build_is_dropped_and_logged(
     assert "Dropping parent source s2: made private" in caplog.text
 
 
+def test_a_build_run_holding_a_rejected_source_is_refused_before_any_probe(
+    staging: RecordingS3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    known = {2: KnownExclusion(2, "rejected", "evaluate in #390")}
+    monkeypatch.setattr(raw, "load_known_exclusions", lambda: known)
+    stage = tmp_path / "stage"
+    argv = ["build", "coralnet", "raw", "--stage-dir", str(stage), "--build-run", "run1"]
+
+    with pytest.raises(raw.RejectedSourceInBuild, match=r"\[2\]"):
+        cli.main([*argv, "--workers", "1"])
+
+    assert staging.image_heads() == [] and staging.image_gets() == []
+    assert not (stage / DATASET_BUCKET).exists()
+
+
+def test_a_build_run_holding_a_source_listed_under_another_kind_is_staged(
+    staging: RecordingS3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    known = {2: KnownExclusion(2, "private", "made private")}
+    monkeypatch.setattr(raw, "load_known_exclusions", lambda: known)
+    stage = tmp_path / "stage"
+
+    _stage_raw(stage)
+
+    rows = pq.read_table(_only_version(stage) / "images.parquet").to_pylist()
+    assert {row["group"] for row in rows} == {"s1", "s2"}
+
+
 def test_a_pinned_source_without_a_parent_is_refused_before_any_probe(
     staging: RecordingS3, tmp_path: Path
 ) -> None:
