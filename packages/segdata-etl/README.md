@@ -664,7 +664,7 @@ Before it stages anything, the command checks that the family is one `pool/famil
 | `--version`, `--manifest-sha256` | required | Pin of the version, staged or published. |
 | `--stage-dir` | required | Local directory the parts are staged in. Pass the same directory to `promote --pool`. |
 | `--cache-dir` | `outputs/segdata-cache` | Local cache for the synced version and fetched pool objects. The stage directory is read first. |
-| `--family` | the version's image store | Pool family. Without it, the family is the segment of the version's `images/<segment>/` image store. When the store has another form, the flag is required and the command exits 2 without it. |
+| `--family` | the version's image store | Pool family. Without it, the family is the segment of the version's `images/<segment>/` image store. When the store has another form, the flag is required and the command raises `ValueError` (`...; pass --family`) without it. |
 | `--selection-out` | off | Write the pinned selection YAML that names every part and the registry, for `version build`. |
 | `--dry-run` | off | Print each group, marking an invalid one `(invalid key segment)`, and stage nothing. Exits 1 when a group is invalid. Groups that differ only by case raise `ValueError`. |
 | `-v`, `--verbose` | off | Debug logging. |
@@ -772,7 +772,7 @@ Every ingest command writes the same set of files under `s3://<bucket>/<prefix>/
 | `schema.parquet_columns` | Each parquet column and what it holds. |
 | `ingestion` | What the run did: `dropped` (drop name to count), `images_uploaded` and `details`, which differ for each dataset (see [Ingestion keys](#ingestion-keys)). |
 
-The manifest is a typed model, `IngestManifest` in `segdata_etl/common/manifest.py`. `segdata pool ingest` reads it with `read_ingest_manifest`, and raises a `ValueError` in two cases: the manifest is not the shape `segdata ingest` writes (the message names the manifest's S3 path and says to re-run `segdata ingest <name>`), or its `dataset_name` or `s3.prefix` does not match the dataset being ingested. The bucket is not compared. Re-ingest a prefix that holds an older manifest before you run `segdata pool ingest` on it.
+The manifest is a typed model, `IngestManifest` in `segdata_etl/common/manifest.py`. `segdata pool ingest` validates it with `IngestManifest.model_validate_json`, and raises a `ValueError` in two cases: the manifest is not the shape `segdata ingest` writes (the message names the manifest's S3 path and says to re-run `segdata ingest <name>`), or its `dataset_name` or `s3.prefix` does not match the dataset being ingested. The bucket is not compared. Re-ingest a prefix that holds an older manifest before you run `segdata pool ingest` on it.
 
 The defaults are `--bucket dev-datamermaid-sm-sources` and `--prefix external_validation_datasets/<name>`.
 
@@ -932,7 +932,7 @@ All images in the Dryad release decode.
 
 ```text
 <data-dir>/<site>/labelmap.txt                    # labelid,name
-<data-dir>/<site>/<subset>/imagemap.txt           # imageid,imagefile
+<data-dir>/<site>/<subset>/imagemap.txt           # imageid,imagefile (the second column is named `image` in some files)
 <data-dir>/<site>/<subset>/annotations.txt        # imageid,row,col,archived[,host,visitor1..visitor5]
 <data-dir>/<site>/<subset>/imgs/<file>.JPG
 ```
