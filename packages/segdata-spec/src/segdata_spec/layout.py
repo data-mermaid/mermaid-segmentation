@@ -22,6 +22,8 @@ TABLES_MARKER_ID = "tables"
 FEATURES_MARKER_ID = "features"
 _RESERVED_MARKER_IDS = {TABLES_MARKER_ID, FEATURES_MARKER_ID}
 _SEGMENT = re.compile(r"[a-z0-9][a-z0-9._-]*")
+# A pool group keeps its source's case (Catlin regions, Benthos sites); no group starts with "_".
+_GROUP_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _IMAGE_STORE_PREFIX = re.compile(r"images/([^/]+)/")
 FEATURE_EXTENSION = ".featurevector"
 # The folder of a dataset version that holds its feature sets, one subfolder per family.
@@ -51,16 +53,16 @@ def pool_group_prefix(family: str, group: str) -> str:
     """Return ``pool/<family>/<group>/``, the key prefix of one group's parts.
 
     Raises:
-        ValueError: ``family`` or ``group`` is not a lowercase key segment.
+        ValueError: ``family`` is not a lowercase key segment, or ``group`` not a group segment.
     """
-    return f"{pool_prefix(family)}{check_segment(group, 'group')}/"
+    return f"{pool_prefix(family)}{check_group_segment(group)}/"
 
 
 def pool_part_prefix(family: str, group: str, ingest_id: str) -> str:
     """Return ``pool/<family>/<group>/<ingest_id>/``, the key prefix of one part.
 
     Raises:
-        ValueError: ``family`` or ``group`` is not a lowercase key segment.
+        ValueError: ``family`` is not a lowercase key segment, or ``group`` not a group segment.
     """
     return f"{pool_group_prefix(family, group)}{ingest_id}/"
 
@@ -91,6 +93,19 @@ def check_segment(value: str, what: str) -> str:
     """
     if not _SEGMENT.fullmatch(value) or ".." in value:
         raise ValueError(f"{what} {value!r} is not a valid key segment ([a-z0-9][a-z0-9._-]*)")
+    return value
+
+
+def check_group_segment(value: str) -> str:
+    """Return ``value`` when it is a pool group segment (``[A-Za-z0-9][A-Za-z0-9._-]*``, no ``..``).
+
+    Raises:
+        ValueError: ``value`` is not a group segment; the message names it as a group.
+    """
+    if not _GROUP_SEGMENT.fullmatch(value) or ".." in value:
+        raise ValueError(
+            f"group {value!r} is not a valid group key segment ([A-Za-z0-9][A-Za-z0-9._-]*)"
+        )
     return value
 
 

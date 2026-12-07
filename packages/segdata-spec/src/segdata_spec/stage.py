@@ -555,7 +555,7 @@ def stage_part(
         The part's ``ingest.json`` model and the ref that pins it.
 
     Raises:
-        ValueError: ``family`` or ``group`` is not a lowercase key segment.
+        ValueError: ``family`` is not a lowercase key segment, or ``group`` not a group segment.
         SchemaValidationError: A table fails its schema, the table set does not match ``kind``, a
             row's ``group`` is not ``group``, an ``image_id`` repeats, or a point or label count
             names an image outside the part.

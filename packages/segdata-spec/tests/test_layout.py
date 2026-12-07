@@ -70,14 +70,23 @@ def test_pool_keys_nest_parts_by_group_and_registries_under_labels():
     )
 
 
+@pytest.mark.parametrize("group", ["ATL", "PAC_USA", "CR_DoubleWreck"])
+def test_pool_part_prefix_keeps_a_group_with_uppercase_letters(group):
+    assert pool_part_prefix("catlin", group, "20261206-abcdef0") == (
+        f"pool/catlin/{group}/20261206-abcdef0/"
+    )
+
+
 @pytest.mark.parametrize(
     ("family", "group"),
     [
-        ("coralnet", "S123"),
+        ("coralnet", "-a"),
+        ("coralnet", "/x"),
         ("coralnet", "_labels"),
         ("coralnet", "a/b"),
         ("coralnet", ".."),
         ("CoralNet", "s123"),
+        ("ATL", "s123"),
         ("_labels", "s123"),
     ],
 )
