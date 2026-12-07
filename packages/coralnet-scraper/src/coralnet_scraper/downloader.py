@@ -336,7 +336,7 @@ class CoralNetDownloader:
     ) -> DownloadResult:
         """Download one source's artifacts to S3, resuming the stages a previous run finished.
 
-        Logs in when needed, then runs metadata, labelset, the browse walk (and
+        The caller must log in first. Runs metadata, labelset, the browse walk (and
         ``image_list.csv``), the annotation export and the images, recording each finished
         stage in ``_partial/state.json``. Then the source is verified; only when every step
         succeeded and verification passes is ``_complete.json`` written and ``_partial/``

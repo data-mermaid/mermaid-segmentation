@@ -87,7 +87,7 @@ def _check_annotation_names(annotations: pd.DataFrame, list_names: set[str]) -> 
     failures = []
     if annotations["Name"].isna().any():
         failures.append(Failure(FailureCode.ANNOTATIONS_NULL_NAME))
-    foreign = set(annotations["Name"].astype(str)) - list_names
+    foreign = set(annotations["Name"].dropna().astype(str)) - list_names
     if foreign:
         failures.append(Failure(FailureCode.ANNOTATIONS_NAME_NOT_IN_LIST, str(len(foreign))))
     return failures
@@ -163,7 +163,7 @@ def verify_source(
         return v
     list_names = {strip_status(n) for n in image_list["Name"].dropna()}
     v.failures += _check_annotation_names(annotations, list_names)
-    annotated = set(annotations["Name"].astype(str))
+    annotated = set(annotations["Name"].dropna().astype(str))
     v.warnings += _list_warnings(image_list, annotated)
 
     image_sizes = _image_object_sizes(objects, s3_io.images_prefix(prefix, source_id))
