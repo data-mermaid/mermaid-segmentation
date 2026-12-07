@@ -56,7 +56,7 @@ def _fetch_attributes(session: requests.Session, base_url: str) -> list[dict[str
         ]
         if len(rows) > count:
             raise ValueError(f"benthic attributes: {len(rows)} rows fetched, API count is {count}")
-        url = page.get("next")
+        url = page["next"]
     if not rows or len(rows) != count:
         raise ValueError(f"benthic attributes: {len(rows)} rows fetched, API count is {count}")
     return rows
@@ -64,7 +64,7 @@ def _fetch_attributes(session: requests.Session, base_url: str) -> list[dict[str
 
 def _fetch_growth_forms(session: requests.Session, base_url: str) -> list[dict[str, Any]]:
     for choice in _get_json(session, f"{base_url}/choices/"):
-        if choice.get("name") == "growthforms":
+        if choice["name"] == "growthforms":
             if not choice["data"]:
                 raise ValueError(f"{base_url}/choices/ 'growthforms' entry is empty")
             return [{"id": r["id"], "name": r["name"]} for r in choice["data"]]
@@ -75,7 +75,7 @@ def _table(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
     return conform(pa.Table.from_pylist(rows, schema=schema), schema).sort_by("id")
 
 
-def fetch_taxonomy(session: requests.Session, base_url: str = DEFAULT_BASE_URL) -> TaxonomyTables:
+def fetch_taxonomy(session: requests.Session, base_url: str) -> TaxonomyTables:
     """Fetch the benthic attributes and growth forms, sorted by id.
 
     Raises:
@@ -96,12 +96,6 @@ def _command_line(args: argparse.Namespace) -> str:
     return shlex.join(parts)
 
 
-def _fetch_source(session: requests.Session, base_url: str) -> tuple[TaxonomyTables, SourceInfo]:
-    fetched_at = datetime.now(UTC).isoformat()
-    tables = fetch_taxonomy(session, base_url)
-    return tables, SourceInfo(type="mermaid-api", uri=base_url, revision=fetched_at)
-
-
 def run_taxonomy(
     args: argparse.Namespace, *, source_client: Any, session: requests.Session | None = None
 ) -> int:
@@ -116,7 +110,9 @@ def run_taxonomy(
         ValueError: The API data fails its checks.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
-    tables, source = _fetch_source(session or requests.Session(), args.base_url)
+    fetched_at = datetime.now(UTC).isoformat()
+    tables = fetch_taxonomy(session or requests.Session(), args.base_url)
+    source = SourceInfo(type="mermaid-api", uri=args.base_url, revision=fetched_at)
     stage_taxonomy_version(
         args.stage_dir,
         repo=repo,

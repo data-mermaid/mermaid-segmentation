@@ -67,10 +67,9 @@ def shared_image_edges(keys: pd.DataFrame, sources: Iterable[int]) -> tuple[set[
         sources: The universe; images of other sources are ignored.
 
     Returns:
-        The edges, and the sources that share at least one image with another source. Images
-        without a CRC64NVME are not compared.
+        The edges, and the sources that share at least one image with another source.
     """
-    keys = keys[keys["source_id"].isin(set(sources)) & keys["crc64nvme"].notna()]
+    keys = keys[keys["source_id"].isin(set(sources))]
     keys = keys[["source_id", *IMAGE_KEY]].drop_duplicates()
     shared = keys[keys.duplicated(IMAGE_KEY, keep=False)]
     by_key = shared.groupby(IMAGE_KEY)["source_id"]

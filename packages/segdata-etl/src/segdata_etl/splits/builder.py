@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 from dataclasses import asdict, dataclass
@@ -36,10 +37,8 @@ from segdata_etl.splits.grouping import (
 )
 from segdata_etl.splits.inputs import (
     class_counts,
-    file_sha256,
     image_keys,
     images_per_source,
-    read_class_subset,
     read_source_list,
     require_crc64nvme,
 )
@@ -241,7 +240,7 @@ def build_split(
     unknown = sorted(test_sources - set(sources))
     if unknown:
         raise ValueError(f"test sources not in the universe: {unknown}")
-    n_img = n_images.reindex(sources, fill_value=0)
+    n_img = n_images.loc[sources]
     counts = counts.reindex(sources, fill_value=0)
     logger.info(
         "%d sources, %d images, %d of %d training classes present",
@@ -377,7 +376,10 @@ def _meta(
             for name, pin in pins.items()
         },
         "inputs": {
-            name: {"path": str(getattr(args, name)), "sha256": file_sha256(getattr(args, name))}
+            name: {
+                "path": str(getattr(args, name)),
+                "sha256": hashlib.sha256(getattr(args, name).read_bytes()).hexdigest(),
+            }
             for name in INPUT_FILES
         },
         "excluded_sources": sorted(excluded),
@@ -385,11 +387,6 @@ def _meta(
         "git": {"sha": git.sha},
         "summary": summary,
     }
-
-
-def params_from_args(args: argparse.Namespace) -> SplitParams:
-    """Collect the ``SplitParams`` fields from parsed arguments."""
-    return SplitParams(**{name: getattr(args, name) for name in SplitParams.__dataclass_fields__})
 
 
 def _require_declared_parent(manifest: Manifest, raw: Pin) -> None:
@@ -477,8 +474,9 @@ def run(args: argparse.Namespace, client: Any) -> int:
     raw_keys = image_keys(versions[CORALNET_RAW_DATASET].images)
     universe_keys = raw_keys[raw_keys["source_id"].isin(sources)]
     require_crc64nvme(universe_keys["source_id"], universe_keys["crc64nvme"])
-    subset = read_class_subset(args.training_config)
-    params = params_from_args(args)
+    config: dict[str, Any] = yaml.safe_load(args.training_config.read_text())
+    subset = {c.lower() for c in config["training"]["class_subset"]}
+    params = SplitParams(**{name: getattr(args, name) for name in SplitParams.__dataclass_fields__})
     split_table, summary, dist = build_split(
         sources=sources,
         n_images=n_images,
