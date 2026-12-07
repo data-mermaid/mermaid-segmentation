@@ -25,7 +25,7 @@ from segdata_etl.common.s3_objects import (
     sniff_media_type,
 )
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.layout import cache_path, dataset_prefix
+from segdata_spec.layout import cache_path
 from segdata_spec.s3 import crc64nvme_b64, is_precondition_failed, norm_etag
 
 logger = logging.getLogger(__name__)
@@ -262,9 +262,3 @@ def upload_entries(files: Sequence[StagedFile]) -> list[dict[str, Any]]:
         }
         for f in sorted(files, key=lambda f: f.key)
     ]
-
-
-def write_uploads(stage_dir: Path, dataset: str, version: str, files: Sequence[StagedFile]) -> None:
-    """Write ``uploads.jsonl`` for the staged version, one sorted-key JSON object per line."""
-    path = cache_path(stage_dir, DATASET_BUCKET, dataset_prefix(dataset, version) + UPLOADS_NAME)
-    path.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in upload_entries(files)))

@@ -1,8 +1,8 @@
-"""Shared build for dense datasets staged from a pinned Hugging Face revision.
+"""Shared pool ingest for dense datasets staged from a pinned Hugging Face revision.
 
-The build streams parquet shards in small batches, writes each image and mask to the stage unchanged,
-and stages the version with ``stage_dataset``. Nothing is written to S3; ``uploads.jsonl`` lists
-the staged files a later promote step uploads.
+The ingest streams parquet shards in small batches, writes each image and mask to the stage
+unchanged, and stages one dense pool part per group with ``stage_ingest``. Nothing is written to
+S3; each part's ``uploads.jsonl`` lists its staged files for ``segdata promote --pool``.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import shlex
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -41,19 +42,15 @@ from segdata_etl.common.s3_objects import (
     md5_hex,
     sniff_media_type,
 )
-from segdata_etl.common.stage import DEFAULT_CACHE_DIR, stage_version
+from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_etl.label_maps.curated import curated_source, load_curated
+from segdata_etl.pool.ingest import stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import ImageStore, SourceInfo
 from segdata_spec.s3 import crc64nvme_b64
-from segdata_spec.schema import (
-    IMAGES_SCHEMA,
-    LABEL_COUNTS_SCHEMA,
-    LABELS_SCHEMA,
-    DatasetTables,
-)
+from segdata_spec.schema import IMAGES_SCHEMA, LABEL_COUNTS_SCHEMA, LABELS_SCHEMA
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +100,7 @@ class DenseSource:
 
 
 def add_build_arguments(parser: argparse.ArgumentParser, source: DenseSource) -> None:
-    """Add ``--revision``, the required taxonomy pin and ``--cache-dir`` every dense build shares."""
+    """Add ``--revision``, the required taxonomy pin and ``--cache-dir`` every dense ingest shares."""
     parser.add_argument(
         "--revision",
         default=source.revision,
@@ -114,7 +111,8 @@ def add_build_arguments(parser: argparse.ArgumentParser, source: DenseSource) ->
         "--cache-dir",
         type=Path,
         default=DEFAULT_CACHE_DIR,
-        help="Where the taxonomy is synced (default: %(default)s)",
+        help="Local cache for the taxonomy and the fetched pool parts and registry; the stage "
+        "dir is read first (default: %(default)s)",
     )
 
 
@@ -306,7 +304,8 @@ def label_counts_table(counts: Sequence[tuple[str, int, int]]) -> pa.Table:
 def _command_line(source: DenseSource, args: argparse.Namespace) -> str:
     parts = [
         "segdata",
-        "build",
+        "pool",
+        "ingest",
         source.dataset,
         "--stage-dir",
         str(args.stage_dir),
@@ -322,8 +321,21 @@ class _Staged:
     rows: list[dict[str, Any]] = field(default_factory=list)
     counts: list[tuple[str, int, int]] = field(default_factory=list)
     files: list[StagedFile] = field(default_factory=list)
-    unreadable: int = 0
-    mask_invalid: int = 0
+    unreadable: Counter[str] = field(default_factory=Counter)
+    mask_invalid: Counter[str] = field(default_factory=Counter)
+
+    def dropped_by_group(self) -> dict[str, dict[str, int]]:
+        """Return each group seen in the shards with its dropped counts, 0 when none were dropped."""
+        groups = sorted(
+            {row["group"] for row in self.rows} | {*self.unreadable, *self.mask_invalid}
+        )
+        return {
+            group: {
+                "image_unreadable_header": self.unreadable[group],
+                "mask_invalid": self.mask_invalid[group],
+            }
+            for group in groups
+        }
 
 
 def _stage_shard(
@@ -344,13 +356,13 @@ def _stage_shard(
             header = read_header(image, mask)
             if header is None:
                 logger.warning("dropping image %s: unreadable image or mask header", image_id)
-                out.unreadable += 1
+                out.unreadable[info.group] += 1
                 continue
             try:
                 label_counts = label_pixel_counts(mask, (header.width, header.height), vocab_ids)
             except MaskInvalid as exc:
                 logger.warning("dropping image %s: invalid mask: %s", image_id, exc)
-                out.mask_invalid += 1
+                out.mask_invalid[info.group] += 1
                 continue
             record = image_row(image_id, info, image, mask, header)
             stage_bytes(stage_dir, source.image_prefix + record["key"], image)
@@ -370,19 +382,24 @@ def _stage_shard(
             )
 
 
-def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int:
-    """Stage a dense dataset version from ``args.revision`` under ``args.stage_dir``.
+def run_ingest(source: DenseSource, args: argparse.Namespace, client: Any) -> int:
+    """Stage a dense pool part per group of ``args.revision`` and the label registry.
 
-    ``client`` is the real S3 client; it is only read, to keep the version clear of the bucket and
-    to check and sync the pinned taxonomy.
+    ``client`` is the real S3 client; it is only read, to check and sync the pinned taxonomy and
+    to find the family's published parts and registry to reuse or extend.
+
+    Returns:
+        0 when every group's part is staged or reused, 1 when some group lost every image.
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
         ValueError: No shard matches, a stray parquet sits in the shard directory, image ids
-            collide, or the curated map disagrees with the vocabulary.
+            collide, the curated map disagrees with the vocabulary, or two groups differ only by
+            case.
         AmbiguousTaxonomyName: A curated target matches two taxonomy names that differ only in case.
         ObjectConflict: A staged file exists with other bytes.
         PublishRefused: The git tree is dirty or unpushed, or the pinned taxonomy is not published.
+        SchemaValidationError: The labels do not extend the family's newest label registry.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
     pin = taxonomy_pin_from_args(args)
@@ -403,20 +420,22 @@ def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int
         local = hf_hub_download(source.repo, name, repo_type="dataset", revision=args.revision)
         _stage_shard(source, args.stage_dir, local, split, ids, vocab.keys(), out)
     mapping_file = curated_source(source.dataset, root=CURATED_ROOT)
-    dropped = {"image_unreadable_header": out.unreadable, "mask_invalid": out.mask_invalid}
-    stage_version(
+    staged = stage_ingest(
+        client,
         args.stage_dir,
-        repo=repo,
-        client=client,
-        dataset=source.dataset,
+        args.cache_dir,
+        family=source.dataset,
         kind="dense",
-        tables=DatasetTables(
-            images=pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
-            labels=labels,
-            label_counts=label_counts_table(out.counts),
+        images=pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
+        points=None,
+        label_counts=label_counts_table(out.counts),
+        labels=labels,
+        label_mapping=label_mapping_record(
+            labels, sha256=mapping_file.sha256, path=mapping_file.path, git_sha=repo.git.sha
         ),
+        taxonomy=pin,
+        external_ids=True,
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix=source.image_prefix, owner="segdata"),
-        etl_command=_command_line(source, args),
         source=SourceInfo(
             type="huggingface",
             uri=f"hf://datasets/{source.repo}",
@@ -424,14 +443,14 @@ def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int
             citation=source.citation,
             license=source.license,
         ),
-        label_mapping=label_mapping_record(
-            labels, sha256=mapping_file.sha256, path=mapping_file.path, git_sha=repo.git.sha
-        ),
-        taxonomy=pin,
-        dropped=dropped,
+        dropped_by_group=out.dropped_by_group(),
         uploads=out.files,
+        command=_command_line(source, args),
+        repo=repo,
     )
-    return 0
+    for group, counts in staged.emptied.items():
+        logger.error("group %s: every image was dropped, no part staged: %s", group, counts)
+    return 1 if staged.emptied else 0
 
 
 def stem_of(filename: str) -> str:

@@ -1,14 +1,14 @@
 """``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``promote``, ``features``, ``pool`` and ``version``.
 
-``build`` stages a dataset version: ``build coralnet`` for CoralNet, and ``build <name>`` for
-``coralscapes_v2`` and ``ucsd_mosaics``. ``taxonomy`` stages the MERMAID benthic taxonomy.
+``build coralnet`` stages a CoralNet dataset version. ``taxonomy`` stages the MERMAID benthic taxonomy.
 ``promote`` publishes what ``build``, ``version build`` and ``taxonomy`` staged, and with
 ``--pool`` a family's staged pool parts. ``pool seed`` splits a dataset version into per-group
 pool parts and a label registry, ``pool ingest coralnet`` stages a part for each changed CoralNet
 source, ``pool ingest mermaid`` stages the part of MERMAID's confirmed annotations,
 ``pool ingest <name>`` stages a part per group of the ``catlin_seaview``,
 ``moorea_labeled_corals``, ``pacific_labeled_corals`` or ``benthos_yuval`` prefix that ``ingest``
-published, ``pool verify-republish``
+published, ``pool ingest coralscapes_v2`` and ``pool ingest ucsd_mosaics`` stage a dense part per
+group of a pinned Hugging Face revision, ``pool verify-republish``
 compares an old version's tables with its republished version, ``pool snapshot-mappings coralnet``
 writes a snapshot of the live CoralNet label mappings, and ``version build`` stages a version
 resolved from pool parts by a committed selection.
@@ -64,10 +64,6 @@ DATASET_MODULES: tuple[ModuleType, ...] = (
     benthos_yuval,
 )
 
-# Uniform-format builds stage a version under ``--stage-dir``; each module has the same contract as
-# DATASET_MODULES, and its module name is the ``segdata build`` subcommand. Adding one is one entry here.
-UNIFORM_MODULES: tuple[ModuleType, ...] = (coralscapes_v2, ucsd_mosaics)
-
 
 def default_workdir(dataset: str) -> Path:
     """Return the default local working directory for ``dataset``."""
@@ -93,10 +89,10 @@ def _shared_parser(dataset: str) -> argparse.ArgumentParser:
     return parent
 
 
-def _uniform_parser() -> argparse.ArgumentParser:
+def _pool_ingest_parser() -> argparse.ArgumentParser:
     parent = argparse.ArgumentParser(add_help=False)
     parent.add_argument(
-        "--stage-dir", type=Path, required=True, help="Local directory the version is staged in"
+        "--stage-dir", type=Path, required=True, help="Local directory the pool parts are staged in"
     )
     parent.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parent.add_argument("-v", "--verbose", action="store_true")
@@ -168,13 +164,15 @@ _EXTERNAL_POOL_INGESTS: tuple[tuple[ModuleType, str], ...] = (
     (moorea_labeled_corals_build, "Stage a part per year of the ingested Moorea prefix"),
     (pacific_labeled_corals_build, "Stage a part per site of the ingested Pacific prefix"),
     (benthos_yuval_build, "Stage a dense part per site of the ingested Benthos tiles and masks"),
+    (coralscapes_v2, "Stage a dense part per split of a Coralscapes V2 Hugging Face revision"),
+    (ucsd_mosaics, "Stage a dense part per site of a UCSD mosaics Hugging Face revision"),
 )
 
 
 def _add_external_pool_ingests(ingest_sub: Any) -> None:
     for module, help_text in _EXTERNAL_POOL_INGESTS:
         parser = ingest_sub.add_parser(
-            module.DATASET, help=f"{help_text}, and the labels", parents=[_uniform_parser()]
+            module.DATASET, help=f"{help_text}, and the labels", parents=[_pool_ingest_parser()]
         )
         module.add_arguments(parser, workdir=default_workdir(module.DATASET))
         parser.set_defaults(run=module.run)
@@ -320,14 +318,10 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
     return 0
 
 
-def build_parser(
-    modules: Sequence[ModuleType] = DATASET_MODULES,
-    uniform_modules: Sequence[ModuleType] = UNIFORM_MODULES,
-) -> argparse.ArgumentParser:
+def build_parser(modules: Sequence[ModuleType] = DATASET_MODULES) -> argparse.ArgumentParser:
     """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``promote``, ``features``, ``pool`` and ``version``.
 
-    ``build`` holds the CoralNet stages and one entry per ``uniform_modules`` dataset; an external
-    dataset that ``ingest`` publishes is staged with ``pool ingest <name>``.
+    ``build`` holds the CoralNet stages; every other dataset is staged with ``pool ingest <name>``.
     """
     parser = argparse.ArgumentParser(prog="segdata", description=__doc__)
     top = parser.add_subparsers(dest="action", required=True)
@@ -345,11 +339,6 @@ def build_parser(
         dataset_parser = ingest_sub.add_parser(name, parents=[_shared_parser(name)])
         module.add_arguments(dataset_parser, workdir=default_workdir(name))
         dataset_parser.set_defaults(run=module.run)
-    for module in uniform_modules:
-        name = module.__name__.rsplit(".", 1)[-1]
-        uniform_parser = build_sub.add_parser(name, parents=[_uniform_parser()])
-        module.add_arguments(uniform_parser, workdir=default_workdir(name))
-        uniform_parser.set_defaults(run=module.run)
     _add_split_subcommands(top)
     _add_taxonomy_subcommand(top)
     _add_promote_subcommand(top)

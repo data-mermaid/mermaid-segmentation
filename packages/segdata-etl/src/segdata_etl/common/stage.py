@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
-from segdata_etl.common.copy_plan import StagedFile, write_copies, write_uploads
+from segdata_etl.common.copy_plan import write_copies
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable
 from segdata_spec.layout import cache_path, dataset_prefix, taxonomy_prefix
@@ -126,13 +126,12 @@ def stage_version(
     dropped: Mapping[str, int] | None = None,
     taxonomy: Pin | None = None,
     copies: Sequence[Mapping[str, Any]] = (),
-    uploads: Sequence[StagedFile] = (),
     pool: str | None = None,
     ingests: Sequence[IngestRef] = (),
     labels_ingest: str | None = None,
     selection: Selection | None = None,
 ) -> StagedVersion:
-    """Name, stage and report a dataset version; write its copy and upload plans when given.
+    """Name, stage and report a dataset version; write its copy plan when given.
 
     The version is the first free name against ``stage_dir`` and the bucket (``client``). Prints
     ``version:`` and ``manifest_sha256:``.
@@ -143,7 +142,6 @@ def stage_version(
         SchemaValidationError: A table fails its schema or the cross-table rules.
         PublishRefused: The tree is dirty or unpushed, or the version is already staged.
         ObjectExists: A staged table exists with other bytes.
-        ObjectConflict: A staged upload plan file exists with other bytes.
         pydantic.ValidationError: Some pool fields are given but not all four.
     """
     version = next_version(stage_dir, DATASET_BUCKET, dataset, git_sha=repo.git.sha, client=client)
@@ -170,13 +168,10 @@ def stage_version(
     )
     if copies:
         write_copies(stage_dir, dataset_prefix(dataset, version), copies)
-    if uploads:
-        write_uploads(stage_dir, dataset, version, uploads)
     staged = StagedVersion(dataset=dataset, version=version, manifest=manifest, sha256=sha)
     _report(
         staged,
-        f": {manifest.stats.n_images} images, {len(copies)} copies, {len(uploads)} uploads"
-        f", dropped {dict(dropped or {})}",
+        f": {manifest.stats.n_images} images, {len(copies)} copies, dropped {dict(dropped or {})}",
     )
     return staged
 

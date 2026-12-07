@@ -1,7 +1,8 @@
-"""``segdata build ucsd_mosaics``: stage the UCSD mosaics mirror as a dense dataset.
+"""``segdata pool ingest ucsd_mosaics``: stage the UCSD mosaics mirror as pool parts.
 
-The build reads image and label from the pinned Hugging Face revision, never writes to S3, and leaves
-a version under ``--stage-dir`` plus ``uploads.jsonl``.
+The ingest reads image and label from the pinned Hugging Face revision, never writes to S3, and
+leaves a dense part per site under ``--stage-dir``, each with its ``uploads.jsonl``, and the label
+registry.
 """
 
 from __future__ import annotations
@@ -73,11 +74,11 @@ SOURCE = DenseSource(
 
 
 def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Add ``--revision``, the taxonomy pin and ``--cache-dir``; ``workdir`` is unused because the build stages under ``--stage-dir``."""
+    """Add ``--revision``, the taxonomy pin and ``--cache-dir``; ``workdir`` is unused because the ingest stages under ``--stage-dir``."""
     del workdir
     hf_dense.add_build_arguments(parser, SOURCE)
 
 
 def run(args: argparse.Namespace, client: Any) -> int:
-    """Stage a UCSD mosaics version; ``client`` only checks the bucket for version clashes."""
-    return hf_dense.run_build(SOURCE, args, client)
+    """Stage a UCSD mosaics pool part per site and the label registry; ``client`` is only read."""
+    return hf_dense.run_ingest(SOURCE, args, client)

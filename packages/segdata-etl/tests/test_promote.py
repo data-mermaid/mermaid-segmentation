@@ -20,6 +20,7 @@ from pool.test_stage import REPO as POOL_REPO
 from pool.test_stage import SOURCE as POOL_SOURCE
 from pool.test_stage import image_bytes, labels_table, part_tables, stage_spec_part
 from s3_fake import FakeS3, client_error, crc64nvme, quoted_etag
+from uniform.conftest import jpeg_bytes, png_bytes
 
 from segdata_etl import cli, promote
 from segdata_etl.common.copy_plan import StagedFile, copy_plan, stage_bytes
@@ -40,13 +41,15 @@ from segdata_spec.manifest import (
     SourceInfo,
     dump_manifest,
 )
-from segdata_spec.schema import IMAGES_SCHEMA, DatasetTables, count_labels
+from segdata_spec.schema import (
+    IMAGES_SCHEMA,
+    LABEL_COUNTS_SCHEMA,
+    LABELS_SCHEMA,
+    POINTS_SCHEMA,
+    DatasetTables,
+    count_labels,
+)
 from segdata_spec.stage import stage_registry as spec_stage_registry
-
-from .conftest import jpeg_bytes, png_bytes
-from .test_coralscapes_v2 import IMG_A, IMG_B, MASK, MASK_B
-from .test_coralscapes_v2 import build as build_coralscapes
-from .test_coralscapes_v2 import shard as coralscapes_shard
 
 SRC_BUCKET = "coral-reef-training"
 BEFORE = datetime(2026, 8, 1, tzinfo=UTC)
@@ -237,6 +240,7 @@ def test_images_precede_tables_and_the_manifest_is_the_last_put(repo, tmp_path):
     assert {k for _, _, k, _ in log[3:-1]} == {prefix + t for t in _TABLES}
     assert all(kwargs["IfNoneMatch"] == "*" for _, _, _, kwargs in log)
     assert all(b == DATASET_BUCKET for _, b, _, _ in log)
+    assert {kw["StorageClass"] for op, _, _, kw in log if op == "copy"} == {"INTELLIGENT_TIERING"}
     published = fake.objects[(DATASET_BUCKET, prefix + "manifest.json")]
     assert published == (version_dir(stage, "mermaid", version) / "manifest.json").read_bytes()
     assert (DATASET_BUCKET, prefix + "copies.jsonl") not in fake.objects
@@ -497,43 +501,6 @@ def test_rerun_after_a_crash_finds_the_images_present_and_writes_the_manifest(re
     assert flaky.ops("put")[-1][2] == manifest_key[1]
 
 
-def test_hf_uploads_land_byte_identical_with_the_planned_crc(monkeypatch, tmp_path):
-    fake = FakeS3()
-    version_path = build_coralscapes(monkeypatch, tmp_path, s3=fake)
-    stage = tmp_path / "stage"
-
-    run_promote(fake, stage, version_path.name, dataset="coralscapes_v2")
-
-    expected = {
-        "images/coralscapes_v2/train/a1.jpg": IMG_A,
-        "images/coralscapes_v2/train/a1_label.png": MASK,
-        "images/coralscapes_v2/validation/b1.png": IMG_B,
-        "images/coralscapes_v2/validation/b1_label.png": MASK_B,
-    }
-    for key, data in expected.items():
-        assert fake.objects[(DATASET_BUCKET, key)] == data
-        assert fake.crcs[(DATASET_BUCKET, key)] == crc64nvme(data)
-    log = writes(fake)
-    assert [op for op, *_ in log] == ["put"] * len(log)
-    assert log[-1][2].endswith("/manifest.json")
-    assert not any(k.endswith(("uploads.jsonl", "copies.jsonl")) for _, k in fake.objects)
-
-
-def test_hf_upload_whose_local_bytes_differ_from_the_plan_refuses_at_preflight(
-    monkeypatch, tmp_path
-):
-    fake = FakeS3()
-    version_path = build_coralscapes(monkeypatch, tmp_path, s3=fake)
-    stage = tmp_path / "stage"
-    local = stage / DATASET_BUCKET / "images/coralscapes_v2/train/a1.jpg"
-    local.write_bytes(jpeg_bytes(4, 3) + b"\x00")
-
-    with pytest.raises(PublishRefused, match="a1.jpg"):
-        run_promote(fake, stage, version_path.name, dataset="coralscapes_v2")
-
-    assert fake.calls == []
-
-
 def test_cli_dispatches_to_promote_with_its_flags(monkeypatch, tmp_path):
     seen: dict[str, Any] = {}
 
@@ -593,20 +560,6 @@ def test_planned_copy_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_
     assert all(c[3].get("ChecksumMode") == "ENABLED" for c in fake.ops("head")[1:])
 
 
-def test_planned_upload_key_holding_other_bytes_refuses_with_only_heads(monkeypatch, tmp_path):
-    fake = FakeS3()
-    version_path = build_coralscapes(monkeypatch, tmp_path, s3=fake)
-    taken = "images/coralscapes_v2/train/a1.jpg"
-    fake.put(DATASET_BUCKET, taken, IMG_A + b"x")
-
-    with pytest.raises(PublishRefused, match=taken):
-        run_promote(fake, tmp_path / "stage", version_path.name, dataset="coralscapes_v2")
-
-    # The promote also reads the pinned taxonomy manifest; it writes nothing.
-    assert {op for op, *_ in fake.calls} == {"head", "get"}
-    assert writes(fake) == []
-
-
 def plant_same_length(fake: FakeS3, key: str, data: bytes, differs: str) -> None:
     """Seed ``key`` with ``data`` minus a flipped byte, so the size matches the plan.
 
@@ -652,17 +605,6 @@ def test_table_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path): 
     assert all(c[3].get("ChecksumMode") == "ENABLED" for c in fake.ops("head")[1:])
 
 
-def test_planned_upload_key_holding_identical_bytes_still_promotes(monkeypatch, tmp_path):
-    fake = FakeS3()
-    version_path = build_coralscapes(monkeypatch, tmp_path, s3=fake)
-    fake.put(DATASET_BUCKET, "images/coralscapes_v2/train/a1.jpg", IMG_A)
-
-    run_promote(fake, tmp_path / "stage", version_path.name, dataset="coralscapes_v2")
-
-    manifest_key = f"datasets/coralscapes_v2/{version_path.name}/manifest.json"
-    assert (DATASET_BUCKET, manifest_key) in fake.objects
-
-
 def test_half_uploaded_version_counts_as_taken_yet_promote_resumes_it(repo, tmp_path):  # noqa: F811
     fake, stage, version = stage_mermaid(tmp_path)
     prefix = f"datasets/mermaid/{version}/"
@@ -684,20 +626,31 @@ def test_half_uploaded_version_counts_as_taken_yet_promote_resumes_it(repo, tmp_
     assert (DATASET_BUCKET, prefix + "manifest.json") in fake.objects
 
 
-def test_zero_image_version_refuses_with_no_writes(monkeypatch, tmp_path):
-    bad = shard_with_only_unreadable_images()
-    version_path = build_coralscapes(monkeypatch, tmp_path, shards=bad)
+def test_zero_image_version_refuses_with_no_writes(tmp_path):
     fake = FakeS3()
+    stage = tmp_path / "stage"
+    staged = stage_version(
+        stage,
+        repo=POOL_REPO,
+        client=fake,
+        dataset="empty",
+        kind="points",
+        tables=DatasetTables(
+            images=IMAGES_SCHEMA.empty_table(),
+            points=POINTS_SCHEMA.empty_table(),
+            labels=LABELS_SCHEMA.empty_table(),
+            label_counts=LABEL_COUNTS_SCHEMA.empty_table(),
+        ),
+        image_store=ImageStore(bucket=DATASET_BUCKET, prefix="images/empty/", owner="segdata"),
+        etl_command="test",
+        source=POOL_SOURCE,
+    )
+    fake.calls.clear()
 
     with pytest.raises(PublishRefused, match="no images"):
-        run_promote(fake, tmp_path / "stage", version_path.name, dataset="coralscapes_v2")
+        run_promote(fake, stage, staged.version, dataset="empty")
 
     assert writes(fake) == []
-
-
-def shard_with_only_unreadable_images() -> dict[str, Any]:
-    gif = b"GIF89a-not-supported"
-    return {"instances/train-00000-of-00001.parquet": coralscapes_shard(["g1"], [gif], [MASK])}
 
 
 PARENT_VERSION = "20261101-1234567"
@@ -758,82 +711,6 @@ def test_parent_manifest_read_denied_propagates_and_writes_nothing(repo, tmp_pat
 
     with pytest.raises(ClientError):
         run_promote(fake, stage, version)
-
-    assert writes(fake) == []
-
-
-SOURCE_BUCKET = "dense-source"
-DENSE = "coralscapes_v2"
-
-
-def stage_dense(monkeypatch, tmp_path: Path) -> tuple[FakeS3, Path, str]:
-    """Stage coralscapes, then move its image uploads into copies.jsonl; masks stay uploads."""
-    fake = FakeS3()
-    version_path = build_coralscapes(monkeypatch, tmp_path, s3=fake)
-    stage = tmp_path / "stage"
-    lines = [json.loads(x) for x in (version_path / "uploads.jsonl").read_text().splitlines()]
-    copies = []
-    for line in lines:
-        if line["dst_key"].endswith("_label.png"):
-            continue
-        data = (stage / line["local_path"]).read_bytes()
-        src_key = "src/" + line["dst_key"]
-        fake.put(SOURCE_BUCKET, src_key, data)
-        copies.append(
-            {
-                "src_bucket": SOURCE_BUCKET,
-                "src_key": src_key,
-                "src_etag": quoted_etag(data),
-                "dst_bucket": DATASET_BUCKET,
-                "dst_key": line["dst_key"],
-                "size": len(data),
-                "crc64nvme": crc64nvme(data),
-                "etag": quoted_etag(data),
-            }
-        )
-    masks = [x for x in lines if x["dst_key"].endswith("_label.png")]
-    (version_path / "copies.jsonl").write_text("".join(json.dumps(x) + "\n" for x in copies))
-    (version_path / "uploads.jsonl").write_text("".join(json.dumps(x) + "\n" for x in masks))
-    fake.calls.clear()
-    return fake, stage, version_path.name
-
-
-def test_dense_version_copies_images_uploads_masks_and_writes_the_manifest_last(
-    monkeypatch, tmp_path
-):
-    fake, stage, version = stage_dense(monkeypatch, tmp_path)
-
-    run_promote(fake, stage, version, dataset=DENSE)
-
-    log = writes(fake)
-    image_keys = {f"images/{DENSE}/train/a1.jpg", f"images/{DENSE}/validation/b1.png"}
-    mask_keys = {f"images/{DENSE}/train/a1_label.png", f"images/{DENSE}/validation/b1_label.png"}
-    assert {k for op, _, k, _ in log if op == "copy"} == image_keys
-    assert {k for op, _, k, _ in log[:4] if op == "put"} == mask_keys
-    matches = {kw["CopySourceIfMatch"] for op, _, _, kw in log if op == "copy"}
-    assert matches == {quoted_etag(IMG_A), quoted_etag(IMG_B)}
-    assert fake.objects[(DATASET_BUCKET, f"images/{DENSE}/train/a1.jpg")] == IMG_A
-    assert fake.objects[(DATASET_BUCKET, f"images/{DENSE}/train/a1_label.png")] == MASK
-    assert log[-1][2] == f"datasets/{DENSE}/{version}/manifest.json"
-
-
-def test_key_listed_in_both_plan_files_refuses_before_any_write(monkeypatch, tmp_path):
-    fake, stage, version = stage_dense(monkeypatch, tmp_path)
-    directory = version_dir(stage, DENSE, version)
-    copied = json.loads((directory / "copies.jsonl").read_text().splitlines()[0])
-    upload = {
-        "local_path": f"{DATASET_BUCKET}/{copied['dst_key']}",
-        "dst_bucket": DATASET_BUCKET,
-        "dst_key": copied["dst_key"],
-        "size": copied["size"],
-        "crc64nvme": copied["crc64nvme"],
-        "content_type": "image/jpeg",
-    }
-    with (directory / "uploads.jsonl").open("a") as handle:
-        handle.write(json.dumps(upload) + "\n")
-
-    with pytest.raises(PublishRefused, match="1 duplicated"):
-        run_promote(fake, stage, version, dataset=DENSE)
 
     assert writes(fake) == []
 
@@ -902,20 +779,6 @@ def test_tables_only_version_whose_parent_has_another_image_store_refuses_with_n
         run_promote(fake, stage, version)
 
     assert writes(fake) == []
-
-
-def test_images_and_masks_land_in_intelligent_tiering_and_tables_keep_the_default(
-    monkeypatch, tmp_path
-):
-    fake, stage, version = stage_dense(monkeypatch, tmp_path)
-
-    run_promote(fake, stage, version, dataset=DENSE)
-
-    classes = {key: kw.get("StorageClass") for _, _, key, kw in writes(fake)}
-    images = {k for k in classes if k.startswith("images/")}
-    assert len(images) == 4
-    assert {classes[k] for k in images} == {"INTELLIGENT_TIERING"}
-    assert {classes[k] for k in classes.keys() - images} == {None}
 
 
 TAXONOMY_KEY = "taxonomy/mermaid-benthic/20261124-e6abfad/manifest.json"
@@ -1482,6 +1345,110 @@ def test_pool_promote_refuses_a_dense_parts_carried_mask_absent_or_changed_befor
         run_promote_pool(fake, stage)
 
     assert writes(fake) == []
+
+
+DENSE_IMAGE = f"{POOL_STORE_PREFIX}a.jpg"
+DENSE_MASK = f"{POOL_STORE_PREFIX}a_mask.png"
+
+
+def test_pool_promote_refuses_an_upload_whose_local_bytes_differ_from_the_plan_at_preflight(
+    tmp_path,
+):
+    stage = tmp_path / "stage"
+    stage_dense_part(stage, upload_mask=True)
+    (stage / DATASET_BUCKET / DENSE_IMAGE).write_bytes(image_bytes("a") + b"\x00")
+    fake = FakeS3()
+
+    with pytest.raises(PublishRefused, match="a.jpg"):
+        run_promote_pool(fake, stage)
+
+    assert fake.calls == []
+
+
+def test_pool_promote_refuses_a_planned_upload_key_holding_other_bytes_with_only_heads(tmp_path):
+    stage = tmp_path / "stage"
+    stage_dense_part(stage, upload_mask=True)
+    fake = FakeS3()
+    fake.put(DATASET_BUCKET, DENSE_IMAGE, image_bytes("a") + b"x")
+    fake.calls.clear()
+
+    with pytest.raises(PublishRefused, match=DENSE_IMAGE):
+        run_promote_pool(fake, stage)
+
+    assert {op for op, *_ in fake.calls} == {"head"}
+    assert writes(fake) == []
+
+
+def test_pool_promote_of_a_planned_upload_key_holding_identical_bytes_still_promotes(tmp_path):
+    stage = tmp_path / "stage"
+    ref = stage_dense_part(stage, upload_mask=True)
+    fake = FakeS3()
+    fake.put(DATASET_BUCKET, DENSE_IMAGE, image_bytes("a"))
+
+    run_promote_pool(fake, stage)
+
+    assert (DATASET_BUCKET, part_key(ref, "ingest.json")) in fake.objects
+
+
+def test_pool_promote_refuses_a_key_listed_in_both_plan_files_of_a_part_before_any_write(
+    tmp_path,
+):
+    stage = tmp_path / "stage"
+    ref = stage_dense_part(stage, upload_mask=True)
+    data = image_bytes("a")
+    fake = FakeS3()
+    fake.put("src", "raw/a.jpg", data)
+    line = {
+        "src_bucket": "src",
+        "src_key": "raw/a.jpg",
+        "src_etag": quoted_etag(data),
+        "dst_bucket": DATASET_BUCKET,
+        "dst_key": DENSE_IMAGE,
+        "etag": quoted_etag(data),
+        "size": len(data),
+        "crc64nvme": crc64nvme(data),
+    }
+    (stage / DATASET_BUCKET / part_key(ref, "copies.jsonl")).write_text(json.dumps(line) + "\n")
+
+    with pytest.raises(PublishRefused, match="1 duplicated"):
+        run_promote_pool(fake, stage)
+
+    assert writes(fake) == []
+
+
+def test_pool_promote_puts_copied_images_and_uploaded_masks_in_intelligent_tiering(tmp_path):
+    stage = tmp_path / "stage"
+    ref = stage_dense_part(stage, upload_mask=True)
+    data = image_bytes("a")
+    fake = FakeS3()
+    fake.put("src", "raw/a.jpg", data)
+    line = {
+        "src_bucket": "src",
+        "src_key": "raw/a.jpg",
+        "src_etag": quoted_etag(data),
+        "dst_bucket": DATASET_BUCKET,
+        "dst_key": DENSE_IMAGE,
+        "etag": quoted_etag(data),
+        "size": len(data),
+        "crc64nvme": crc64nvme(data),
+    }
+    part_dir = stage / DATASET_BUCKET / part_key(ref, "")
+    (part_dir / "copies.jsonl").write_text(json.dumps(line) + "\n")
+    uploads = (part_dir / "uploads.jsonl").read_text().splitlines()
+    mask_only = [u for u in uploads if json.loads(u)["dst_key"] == DENSE_MASK]
+    (part_dir / "uploads.jsonl").write_text("".join(u + "\n" for u in mask_only))
+    fake.calls.clear()
+
+    run_promote_pool(fake, stage)
+
+    log = writes(fake)
+    classes = {key: kw.get("StorageClass") for _, _, key, kw in log}
+    assert {(op, key) for op, _, key, _ in log if key.startswith("images/")} == {
+        ("copy", DENSE_IMAGE),
+        ("put", DENSE_MASK),
+    }
+    assert classes[DENSE_IMAGE] == classes[DENSE_MASK] == "INTELLIGENT_TIERING"
+    assert {classes[k] for k in classes.keys() - {DENSE_IMAGE, DENSE_MASK}} == {None}
 
 
 @pytest.mark.parametrize(

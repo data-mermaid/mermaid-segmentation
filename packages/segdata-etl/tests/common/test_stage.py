@@ -11,7 +11,6 @@ import pytest
 from s3_fake import FakeS3
 
 from segdata_etl.common import stage
-from segdata_etl.common.copy_plan import StagedFile
 from segdata_etl.common.stage import (
     next_version,
     stage_version,
@@ -120,9 +119,8 @@ def test_stage_version_stages_names_plans_and_prints(
     monkeypatch.setattr(stage, "datetime", _Clock)
     stage_dir = tmp_path / "stage"
     copies = [{"src_bucket": "src", "src_key": "a.jpg", "dst_key": "images/ds/a.jpg"}]
-    uploads = [StagedFile("images/ds/m.png", 3, "crc", "image/png")]
 
-    staged = _stage(stage_dir, repo_root, copies=copies, uploads=uploads)
+    staged = _stage(stage_dir, repo_root, copies=copies)
 
     assert staged.version == "20261124-abcdef1"
     version_dir = stage_dir / DATASET_BUCKET / "datasets" / "ds" / staged.version
@@ -130,8 +128,6 @@ def test_stage_version_stages_names_plans_and_prints(
     assert staged.sha256 == hashlib.sha256(manifest_bytes).hexdigest()
     plan = [json.loads(line) for line in (version_dir / "copies.jsonl").read_text().splitlines()]
     assert [(p["src_key"], p["src_bucket"]) for p in plan] == [("a.jpg", "src")]
-    (upload,) = (json.loads(x) for x in (version_dir / "uploads.jsonl").read_text().splitlines())
-    assert upload["dst_key"] == "images/ds/m.png"
     assert capsys.readouterr().out == (
         f"version: {staged.version}\nmanifest_sha256: {staged.sha256}\n"
     )
