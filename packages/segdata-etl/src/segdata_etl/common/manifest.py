@@ -66,7 +66,7 @@ def build_manifest(
     parquet_columns: dict[str, str],
     dropped: dict[str, int],
     images_uploaded: int,
-    details: dict[str, Any] | None = None,
+    details: dict[str, Any],
 ) -> IngestManifest:
     """Return the ``manifest.json`` content describing an ingested dataset."""
     return IngestManifest(
@@ -80,12 +80,5 @@ def build_manifest(
             image_key_template=image_key_template,
         ),
         schema=IngestSchema(parquet_columns=parquet_columns),
-        ingestion=Ingestion(
-            dropped=dropped, images_uploaded=images_uploaded, details=details or {}
-        ),
+        ingestion=Ingestion(dropped=dropped, images_uploaded=images_uploaded, details=details),
     )
-
-
-def read_ingest_manifest(data: bytes) -> IngestManifest:
-    """Parse ``manifest.json`` bytes; raises ``ValidationError`` on any other shape."""
-    return IngestManifest.model_validate_json(data)

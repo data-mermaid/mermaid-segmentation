@@ -119,19 +119,6 @@ def read_full(client: Any, bucket: str, key: str, etag: str) -> bytes:
     return data
 
 
-def read_whole_object(
-    client: Any, bucket: str, key: str, head: Mapping[str, Any]
-) -> tuple[ImageHeader, ObjectFacts] | None:
-    """Download the object and derive the header and the values a single-part copy will carry."""
-    data = read_full(client, bucket, key, head["ETag"])
-    media_type = sniff_media_type(data)
-    dims = image_size(data)
-    if media_type is None or dims is None:
-        return None
-    facts = ObjectFacts(md5_hex(data), len(data), crc64nvme_b64(data), norm_etag(head["ETag"]))
-    return ImageHeader(media_type, dims[0], dims[1]), facts
-
-
 def probe_image(
     client: Any,
     bucket: str,
@@ -156,14 +143,16 @@ def probe_image(
     if pooled is not None and pooled["source_fingerprint"] == source_etag:
         return ImageOutcome(image_id, row=pooled, reused=True, found_as_jpg=found_as_jpg)
     if needs_full_read(head):
-        whole = read_whole_object(client, bucket, source_key, head)
-        header, facts = whole if whole is not None else (None, None)
+        data = read_full(client, bucket, source_key, head["ETag"])
+        media_type, dims = sniff_media_type(data), image_size(data)
+        header = None if media_type is None or dims is None else ImageHeader(media_type, *dims)
+        facts = ObjectFacts(md5_hex(data), len(data), crc64nvme_b64(data), source_etag)
     else:
         header = read_image_header(client, bucket, source_key, head["ETag"], head["ContentLength"])
         facts = ObjectFacts(
             source_etag, head["ContentLength"], head["ChecksumCRC64NVME"], source_etag
         )
-    if header is None or facts is None:
+    if header is None:
         logger.warning("dropping image %s: unreadable header in %s", image_id, source_key)
         return ImageOutcome(image_id, dropped="image_unreadable_header")
     return ImageOutcome(image_id, row=build_row(facts, header), found_as_jpg=found_as_jpg)
@@ -245,13 +234,7 @@ def write_plan_uploads(stage_dir: Path, prefix: str, files: Sequence[StagedFile]
     path = cache_path(stage_dir, DATASET_BUCKET, prefix + UPLOADS_NAME)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in upload_entries(files)))
-    os.replace(tmp, path)
-
-
-def upload_entries(files: Sequence[StagedFile]) -> list[dict[str, Any]]:
-    """Describe the upload of each staged file, in destination-key order."""
-    return [
+    entries = [
         {
             "local_path": f"{DATASET_BUCKET}/{f.key}",
             "dst_bucket": DATASET_BUCKET,
@@ -262,3 +245,5 @@ def upload_entries(files: Sequence[StagedFile]) -> list[dict[str, Any]]:
         }
         for f in sorted(files, key=lambda f: f.key)
     ]
+    tmp.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in entries))
+    os.replace(tmp, path)

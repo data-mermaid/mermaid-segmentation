@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 
-from segdata_etl.common.manifest import IngestSource, build_manifest, read_ingest_manifest
+from segdata_etl.common.manifest import IngestManifest, IngestSource, build_manifest
 from segdata_etl.common.release import S3Target
 
 SOURCE = IngestSource(citation="Doe 2020", raw_data_url="https://x/y", license="CC-BY")
@@ -42,7 +42,7 @@ def _built():
 def test_manifest_round_trips_through_json_with_every_field():
     manifest = _built()
 
-    read = read_ingest_manifest(manifest.model_dump_json().encode())
+    read = IngestManifest.model_validate_json(manifest.model_dump_json().encode())
 
     assert read == manifest
     assert datetime.fromisoformat(read.created_at_utc).utcoffset() == timedelta(0)

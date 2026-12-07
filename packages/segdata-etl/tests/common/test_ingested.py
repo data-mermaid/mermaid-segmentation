@@ -85,6 +85,7 @@ MANIFEST = build_manifest(
     parquet_columns={"image_id": "string"},
     dropped={"damaged_images": 4},
     images_uploaded=2,
+    details={},
 )
 MANIFEST_BYTES = MANIFEST.model_dump_json().encode()
 CLASSES = {"unlabeled": 0, "coral": 1}
@@ -105,7 +106,7 @@ def test_read_ingested_returns_tables_manifest_and_stripped_etag_objects() -> No
     objects = _ingested_objects()
     client = ListingS3(objects)
 
-    ds = read_ingested(client, "demo")
+    ds = read_ingested(client, "demo", bucket=INGEST_BUCKET)
 
     jpeg = objects[(BUCKET, "external_validation_datasets/demo/images/g1/a.jpg")]
     assert ds.bucket == "dev-datamermaid-sm-sources"
@@ -125,13 +126,13 @@ def test_read_ingested_returns_tables_manifest_and_stripped_etag_objects() -> No
 
 def test_source_revision_ignores_listing_order_and_tracks_every_etag() -> None:
     objects = _ingested_objects()
-    forward = read_ingested(ListingS3(objects), "demo")
-    backward = read_ingested(ListingS3(objects, reverse_listing=True), "demo")
+    forward = read_ingested(ListingS3(objects), "demo", bucket=INGEST_BUCKET)
+    backward = read_ingested(ListingS3(objects, reverse_listing=True), "demo", bucket=INGEST_BUCKET)
     changed_objects = dict(objects)
     changed_objects[(BUCKET, "external_validation_datasets/demo/images/g2/b.jpg")] = _image_bytes(
         "JPEG", (7, 5), quality=10
     )
-    changed = read_ingested(ListingS3(changed_objects), "demo")
+    changed = read_ingested(ListingS3(changed_objects), "demo", bucket=INGEST_BUCKET)
 
     lines = "".join(
         f"{o.key}\t{o.etag}\n" for o in sorted(forward.objects.values(), key=lambda o: o.key)
@@ -146,7 +147,7 @@ def test_source_revision_ignores_listing_order_and_tracks_every_etag() -> None:
 
 
 def test_source_info_takes_citation_and_license_from_the_manifest() -> None:
-    ds = read_ingested(ListingS3(_ingested_objects()), "demo")
+    ds = read_ingested(ListingS3(_ingested_objects()), "demo", bucket=INGEST_BUCKET)
 
     info = source_info(ds)
 
@@ -172,6 +173,7 @@ def _manifest_bytes(dataset_name: str = "demo", prefix: str = "external_validati
         parquet_columns={"image_id": "string"},
         dropped={},
         images_uploaded=2,
+        details={},
     )
     return manifest.model_dump_json().encode()
 
@@ -180,7 +182,7 @@ def test_read_ingested_refuses_a_manifest_with_another_prefix() -> None:
     client = _with_manifest(_manifest_bytes(prefix="elsewhere/demo"))
 
     with pytest.raises(ValueError) as exc_info:
-        read_ingested(client, "demo")
+        read_ingested(client, "demo", bucket=INGEST_BUCKET)
 
     assert "elsewhere/demo" in str(exc_info.value)
     assert "external_validation_datasets/demo" in str(exc_info.value)
@@ -190,7 +192,7 @@ def test_read_ingested_refuses_an_old_shape_manifest_with_the_reingest_command()
     client = _with_manifest(json.dumps(OLD_CATLIN_MANIFEST).encode())
 
     with pytest.raises(ValueError) as exc_info:
-        read_ingested(client, "demo")
+        read_ingested(client, "demo", bucket=INGEST_BUCKET)
 
     message = str(exc_info.value)
     assert f"s3://{BUCKET}/external_validation_datasets/demo/manifest.json" in message
