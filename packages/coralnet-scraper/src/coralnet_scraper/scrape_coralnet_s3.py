@@ -25,7 +25,6 @@ import botocore.exceptions
 
 from coralnet_scraper import s3_io
 from coralnet_scraper.batch_download import (
-    BatchOutcome,
     discover_public_source_ids,
     load_coralnet_credentials,
     run_batch_download,
@@ -88,58 +87,15 @@ def _skip_image_map(text: str) -> dict[int, frozenset[int]]:
     """Parse ``SID:IMAGE_ID[,SID:IMAGE_ID...]`` into image ids per source id.
 
     Raises:
-        argparse.ArgumentTypeError: An entry is not two non-negative integers joined by ``:``,
-            or the text names no image.
+        argparse.ArgumentTypeError: An entry is not two non-negative integers joined by ``:``.
     """
     skip: dict[int, set[int]] = {}
     for entry in (e.strip() for e in text.split(",")):
-        if not entry:
-            continue
         sid, sep, image_id = entry.partition(":")
         if not (sep and sid.strip().isdigit() and image_id.strip().isdigit()):
             raise argparse.ArgumentTypeError(f"expected SID:IMAGE_ID, got {entry!r}")
         skip.setdefault(int(sid), set()).add(int(image_id))
-    if not skip:
-        raise argparse.ArgumentTypeError("--skip-images names no image")
     return {sid: frozenset(ids) for sid, ids in skip.items()}
-
-
-def _build_run_report(
-    *,
-    settings: dict[str, Any],
-    started_at: datetime,
-    finished_at: datetime,
-    transport: dict[str, Any],
-    outcome: BatchOutcome,
-) -> dict[str, Any]:
-    """Return the JSON-ready run report of one batch run."""
-    return {
-        "settings": settings,
-        "started_at": started_at.isoformat(),
-        "finished_at": finished_at.isoformat(),
-        "duration_s": round((finished_at - started_at).total_seconds(), 3),
-        "transport": transport,
-        "sources": {
-            str(sid): {"ok": res.ok, "errors": [str(f) for f in res.errors]}
-            for sid, res in outcome.results.items()
-        },
-        "skipped": {
-            "complete": outcome.skipped_complete,
-            "no_confirmed": sorted(
-                sid for sid, res in outcome.results.items() if res.skipped_no_confirmed
-            ),
-            "no_images": sorted(
-                sid for sid, res in outcome.results.items() if res.skipped_no_images
-            ),
-        },
-        "stopped": outcome.stopped,
-    }
-
-
-def _summary_lines(outcome: BatchOutcome) -> list[str]:
-    """Return the end-of-run error lines: the early-stop reason, if any, then the failures."""
-    stop = [f"Run stopped early: {outcome.stopped}"] if outcome.stopped else []
-    return stop + _summarize_failures(outcome.results)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -279,11 +235,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
-def _listing_shrank(previous: list[int] | None, current: list[int]) -> bool:
-    """Return whether ``current`` lists under :data:`_MIN_LISTING_RATIO` of ``previous``."""
-    return previous is not None and len(current) < _MIN_LISTING_RATIO * len(previous)
-
-
 def _guard_discovery(
     s3: Any, bucket: str, prefix: str, discovered: list[int], *, allow_drop: bool
 ) -> bool:
@@ -297,7 +248,8 @@ def _guard_discovery(
         return False
     key = s3_io.discovered_source_ids_key(prefix)
     previous = s3_io.read_json_s3(s3, bucket, key)
-    if _listing_shrank(previous, discovered) and not allow_drop:
+    shrank = previous is not None and len(discovered) < _MIN_LISTING_RATIO * len(previous)
+    if shrank and not allow_drop:
         logger.error(
             "CoralNet lists %d sources, %d last run; stopping (--allow-source-drop to run)",
             len(discovered),
@@ -477,21 +429,22 @@ def main(argv: list[str] | None = None) -> int:
         bucket=bucket,
         s3_prefix=prefix,
         s3_client=s3,
-        prune=bool(args.prune),
-        dry_run=bool(args.dry_run),
-        delay_seconds=float(args.delay_seconds),
+        prune=args.prune,
+        dry_run=args.dry_run,
+        delay_seconds=args.delay_seconds,
         breaker_cooldown_s=breaker_cooldown_s,
     )
     transport = downloader.transport_stats()
-    report = _build_run_report(
-        settings={
+    finished_at = datetime.now(UTC)
+    report = {
+        "settings": {
             "scraper_workers": downloader.max_workers,
             "export_workers": downloader.export_workers,
             "requests_per_second": downloader.requests_per_second,
             "source_ids": args.source_ids,
-            "prune": bool(args.prune),
-            "dry_run": bool(args.dry_run),
-            "allow_source_drop": bool(args.allow_source_drop),
+            "prune": args.prune,
+            "dry_run": args.dry_run,
+            "allow_source_drop": args.allow_source_drop,
             "breaker_cooldown_s": breaker_cooldown_s,
             "skip_images": (
                 None
@@ -500,14 +453,29 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "skip_reason": args.skip_reason,
         },
-        started_at=started_at,
-        finished_at=datetime.now(UTC),
-        transport=transport,
-        outcome=outcome,
-    )
+        "started_at": started_at.isoformat(),
+        "finished_at": finished_at.isoformat(),
+        "duration_s": round((finished_at - started_at).total_seconds(), 3),
+        "transport": transport,
+        "sources": {
+            str(sid): {"ok": res.ok, "errors": [str(f) for f in res.errors]}
+            for sid, res in outcome.results.items()
+        },
+        "skipped": {
+            "complete": outcome.skipped_complete,
+            "no_confirmed": sorted(
+                sid for sid, res in outcome.results.items() if res.skipped_no_confirmed
+            ),
+            "no_images": sorted(
+                sid for sid, res in outcome.results.items() if res.skipped_no_images
+            ),
+        },
+        "stopped": outcome.stopped,
+    }
     key = s3_io.run_report_key(prefix, started_at, uuid.uuid4().hex[:8])
     logger.info("Transport: %s", json.dumps(transport, sort_keys=True))
-    summary = _summary_lines(outcome)
+    summary = [f"Run stopped early: {outcome.stopped}"] if outcome.stopped else []
+    summary += _summarize_failures(outcome.results)
     for line in summary:
         logger.error("%s", line)
     try:
