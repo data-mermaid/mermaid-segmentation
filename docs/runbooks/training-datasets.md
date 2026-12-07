@@ -14,7 +14,7 @@ CoralNet has its own runbook: [Recreate and update the CoralNet data](coralnet-d
 
 ## How a dataset reaches training
 
-1. An ETL module in `packages/segdata-etl` stages a dataset version and `segdata promote` publishes it to the `mermaid-ic-datasets` bucket. The version has a manifest, parquet tables (`images`, `labels`, `points` for point datasets, `stats/label_counts`) and the image files. Each label is mapped to a MERMAID benthic attribute and growth form in `labels.parquet`. The [segdata-spec README](../../packages/segdata-spec/README.md) defines the layout.
+1. An ETL module in `packages/segdata-etl` stages the dataset as parts of the dataset pool (`segdata pool ingest <dataset>`), and `segdata promote --pool <dataset>` publishes them to the `mermaid-ic-datasets` bucket. `segdata version build` stages a version from the parts that a committed selection names, and `segdata promote --dataset` publishes it. The version has a manifest, parquet tables (`images`, `labels`, `points` for point datasets, `stats/label_counts`) and the image files. Each label is mapped to a MERMAID benthic attribute and growth form in `labels.parquet`. The [segdata-spec README](../../packages/segdata-spec/README.md) defines the layout.
 2. The data config pins the version by `version` and `manifest_sha256`. It also pins the taxonomy snapshot that the label roll-up uses (`segdata taxonomy` stages it and `segdata promote --taxonomy` publishes it), and selects the groups of each split.
 3. `scripts/sync_data.py` downloads each pinned version into the cache and verifies it. For CoralNet it also resizes each image to 2048 px on its longest edge.
 4. The readers in `mermaidseg/data/` open the cache: `PointDataset` for point datasets and `DenseDataset` for mask datasets.
@@ -59,10 +59,19 @@ The launchers sync for you: [Slurm](train-on-slurm.md#fill-the-data-cache) syncs
 A new data source adds an ETL module that publishes a version. `mermaidseg` does not change.
 
 1. Write the ETL module in `packages/segdata-etl/src/segdata_etl/datasets/`, on the pattern of an existing module of the same kind: `catlin_seaview.py` (points), `benthos_yuval.py` or `ucsd_mosaics.py` (masks).
-2. Map its labels to the MERMAID taxonomy. External and dense datasets use a curated CSV in `packages/segdata-etl/src/segdata_etl/label_maps/curated/<name>.csv`. The mapping goes into the published version's `labels.parquet`. The CSV has one key for the whole file, set by the build path rather than by masks versus points: lowercased `name` for a dataset built from an ingest prefix (`benthos_yuval` included), `label_id` for a Hugging Face dense build (`coralscapes_v2`, `ucsd_mosaics`).
-3. Register the module in `packages/segdata-etl/src/segdata_etl/cli.py` so that `segdata build <name>` runs it.
-4. If the taxonomy pin that the dataset maps to is not yet published, stage it with `segdata taxonomy --stage-dir <stage>` and publish it with `segdata promote --stage-dir <stage> --taxonomy mermaid-benthic --version <tax>`. Dataset builds, dense and external, refuse a pin that is only staged. See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
-5. Stage, check and publish the version. Commit and push first, because staging refuses a dirty or unpushed tree. The commands are in the [segdata-etl README](../../packages/segdata-etl/README.md). Record the `version` and `manifest_sha256` that each command prints.
+2. Map its labels to the MERMAID taxonomy. External and dense datasets use a curated CSV in `packages/segdata-etl/src/segdata_etl/label_maps/curated/<name>.csv`. The mapping goes into the published version's `labels.parquet`. The CSV has one key for the whole file, set by the ingest path rather than by masks versus points: lowercased `name` for a dataset ingested from an ingest prefix (`benthos_yuval` included), `label_id` for a Hugging Face dense ingest (`coralscapes_v2`, `ucsd_mosaics`).
+3. Register the module in `_EXTERNAL_POOL_INGESTS` in `packages/segdata-etl/src/segdata_etl/cli.py` so that `segdata pool ingest <name>` runs it. The module exports `DATASET`, `add_arguments` and `run`. A dataset ingested from an ingest prefix also needs an ingest module in `segdata_etl/ingest/`, listed in `DATASET_MODULES`; a Hugging Face dataset does not.
+4. If the taxonomy pin that the dataset maps to is not yet published, stage it with `segdata taxonomy --stage-dir <stage>` and publish it with `segdata promote --stage-dir <stage> --taxonomy mermaid-benthic --version <tax>`. The pool ingests of the external and dense datasets refuse a pin that is only staged. See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
+5. Ingest the dataset into the pool, publish the parts, then build and publish a version. Write the selection YAML that `version build` reads, for example at `configs/datasets/<name>.yaml`. Commit and push first, because staging refuses a dirty or unpushed tree and a selection that git does not track. Record the `version` and `manifest_sha256` that `version build` prints.
+
+   ```bash
+   uv run --package segdata-etl segdata pool ingest <name> --stage-dir <stage> ...
+   uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <name>
+   uv run --package segdata-etl segdata version build --selection <selection.yaml> --stage-dir <stage>
+   uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <name> --version <version>
+   ```
+
+   The flags are in [Ingest a dataset into the pool](../../packages/segdata-etl/README.md#ingest-a-dataset-into-the-pool). `segdata pool ingest` is not `segdata ingest`, which loads a raw external release to S3.
 6. Add the dataset to `configs/data_config.yaml` with that pin and a `train`, `val` or `test` block that selects its groups.
 7. Add a row for each label to `configs/class_to_concepts.csv`, with the dataset in `source_dataset_source` and the label in `source_label_class_name`.
 8. [Regenerate the derived configs](derived-configs.md).
@@ -70,23 +79,43 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
 
 ## Update the MERMAID data
 
-`mermaid_confirmed_annotations.parquet` in `s3://coral-reef-training/mermaid/` grows as MERMAID users confirm annotations. This repository does not write it. A `mermaid` dataset version freezes it at a cutoff date.
+`mermaid_confirmed_annotations.parquet` in `s3://coral-reef-training/mermaid/` grows as MERMAID users confirm annotations. This repository does not write it. A part of the `mermaid` pool family freezes it at a cutoff date, and a `mermaid` version resolves from the published parts.
 
-1. Stage a new version with the new cutoff. Pass the previous version as the parent so that labels keep their ids and unchanged images are reused:
+1. Stage a part with the new cutoff:
 
    ```bash
-   uv run --package segdata-etl segdata build mermaid --stage-dir <stage> \
-     --annotation-date-cutoff YYYY-MM-DD \
-     --parent-version <v> --parent-manifest-sha256 <sha> \
-     --extractor-spec <spec.json>
+   uv run --package segdata-etl segdata pool ingest mermaid --stage-dir <stage> \
+     --annotation-date-cutoff YYYY-MM-DD
    ```
 
-   The parent version must already be in `<stage>`. The build also stages a feature set from the feature vectors next to the images in `coral-reef-training`, and stops when an image has none unless you pass `--allow-missing-features`. See [Stage a version](../../packages/segdata-etl/README.md#stage-a-version) and [MERMAID feature set](../../packages/segdata-etl/README.md#mermaid-feature-set) for the flags.
+   The ingest extends the family's label registry, so labels keep their ids, and reuses the row of an image whose source is unchanged. An image whose bytes changed gets a `~<crc8>` key. See [MERMAID](../../packages/segdata-etl/README.md#mermaid-ingest) for the flags and the keys.
 
-2. Publish it with `segdata promote --stage-dir <stage> --dataset mermaid --version <version>`. Get approval first: a published version cannot be changed. Promote writes the images, the tables and the dataset manifest, then the feature vectors and the feature set. If it stops, run it again: it skips what is already published and writes the rest. See [Promote a version](../../packages/segdata-etl/README.md#promote-a-version).
-3. Replace the `mermaid` pin in `configs/data_config.yaml` with the printed `version` and `manifest_sha256`.
-4. [Regenerate the derived configs](derived-configs.md).
-5. Sync the cache. See [Get the data](#get-the-data).
+2. Publish the part and the registry with `segdata promote --stage-dir <stage> --pool mermaid`. Get approval first: a published part cannot be changed. If promote stops, run it again: it skips what is already published. See [Promote pool parts](../../packages/segdata-etl/README.md#promote-pool-parts).
+3. Commit a selection YAML for the version, with `family: mermaid`, `kind: points` and `label_mode: identity`. The keys are in [Build a version from a selection](../../packages/segdata-etl/README.md#build-a-version-from-a-selection). Then stage the version from the published parts:
+
+   ```bash
+   uv run --package segdata-etl segdata version build \
+     --selection <selection.yaml> --stage-dir <stage>
+   ```
+
+   Record the `version` and `manifest_sha256` that it prints.
+
+4. Publish it with `segdata promote --stage-dir <stage> --dataset mermaid --version <version>`. See [Promote a version](../../packages/segdata-etl/README.md#promote-a-version).
+5. Attach the feature vectors that sit next to the images in `coral-reef-training`, then publish the set:
+
+   ```bash
+   uv run --package segdata-etl segdata features attach mermaid \
+     --version <version> --manifest-sha256 <sha> \
+     --source-template 's3://coral-reef-training/mermaid/{image_id}_featurevector' \
+     --extractor-spec <spec.json> --family <family> --stage-dir <stage>
+   uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset mermaid --version <version>
+   ```
+
+   The attach stops when an image has no vector unless you pass `--allow-missing`. It refuses a version that holds an image under a `~<crc8>` key. See [MERMAID feature set](../../packages/segdata-etl/README.md#mermaid-feature-set) and [Attach a feature set](../../packages/segdata-etl/README.md#attach-a-feature-set).
+
+6. Replace the `mermaid` pin in `configs/data_config.yaml` with the `version` and `manifest_sha256` from step 3.
+7. [Regenerate the derived configs](derived-configs.md).
+8. Sync the cache. See [Get the data](#get-the-data).
 
 ## Versions that cannot be pinned
 
