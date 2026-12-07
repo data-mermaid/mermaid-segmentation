@@ -1,4 +1,4 @@
-"""Argparse registration for ``segdata build coralnet``, free of heavy imports."""
+"""Argparse registration for ``segdata build coralnet`` and ``segdata pool ingest coralnet``, free of heavy imports."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ...common.cli_flags import half_pin_error, pin_flags
 from ...common.stage import DEFAULT_CACHE_DIR
 
 _DEFAULT_OUTPUT_DIR = Path("outputs/coralnet-dataset")
@@ -22,25 +21,6 @@ def _stage(name: str) -> Callable[[argparse.Namespace], int]:
         return int(getattr(build, f"_cmd_{name}")(args))
 
     return run
-
-
-def raw_flag_errors(args: argparse.Namespace) -> list[str]:
-    """Problems with the ``raw`` flags; empty when they are right.
-
-    The parent pin's two flags come together.
-    """
-    pin_error = half_pin_error(args, "parent-")
-    return [] if pin_error is None else [pin_error]
-
-
-def _run_raw(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    """Check the flags, then run ``raw.run_raw``, importing ``raw`` on first call."""
-    errors = raw_flag_errors(args)
-    if errors:
-        parser.error("; ".join(errors))
-    from . import raw
-
-    return raw.run_raw(args)
 
 
 def _parse_source_ids(raw: str) -> list[int]:
@@ -87,8 +67,8 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
 _LEGACY_SOURCE_IDS_HELP = (
     "Comma-separated source ids (default: every s<id>/ folder under the prefix)"
 )
-_RAW_SOURCE_IDS_HELP = (
-    "Comma-separated source ids to stage (default: every source in the build run)"
+_INGEST_SOURCE_IDS_HELP = (
+    "Comma-separated source ids to ingest (default: every source in the build run)"
 )
 
 
@@ -122,31 +102,29 @@ def add_subcommands(sub: Any) -> None:
     _add_source_ids_flag(p_all)
     p_all.set_defaults(func=_stage("all"))
 
-    p_raw = stages.add_parser(
-        "raw", help="Stage a frozen build run as a coralnet-raw dataset version"
-    )
-    p_raw.add_argument(
-        "--stage-dir", type=Path, required=True, help="Local directory the version is staged in"
-    )
-    p_raw.add_argument(
+
+def add_ingest_arguments(p: argparse.ArgumentParser) -> None:
+    """Add the ``segdata pool ingest coralnet`` options."""
+    p.add_argument(
         "--build-run",
         default="20260623_nogit",
-        help="Build run under etl-outputs/coralnet/ to stage (default: %(default)s)",
+        help="Build run under etl-outputs/coralnet/ to ingest (default: %(default)s)",
     )
-    _add_source_ids_flag(p_raw, _RAW_SOURCE_IDS_HELP)
-    pin_flags(p_raw, "parent-", "the coralnet-raw parent to reuse", required=False)
-    p_raw.add_argument(
+    p.add_argument(
+        "--stage-dir", type=Path, required=True, help="Local directory the parts are staged in"
+    )
+    p.add_argument(
         "--cache-dir",
         type=Path,
         default=DEFAULT_CACHE_DIR,
-        help="Local cache a published parent is synced into; the stage dir reads staged parents "
+        help="Local cache for the fetched pool parts and registry; the stage dir is read first "
         "(default: %(default)s)",
     )
-    p_raw.add_argument(
+    _add_source_ids_flag(p, _INGEST_SOURCE_IDS_HELP)
+    p.add_argument(
         "--workers",
         type=int,
         default=None,
         help="Concurrent S3 workers (default: MERMAID_CORALNET_ETL_WORKERS, else 16)",
     )
-    p_raw.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
-    p_raw.set_defaults(func=lambda args: _run_raw(p_raw, args))
+    p.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")

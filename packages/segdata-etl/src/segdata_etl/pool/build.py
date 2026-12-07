@@ -1,8 +1,10 @@
 """``segdata version build``: stage a schema_version 2 dataset version resolved from pool parts.
 
 The committed selection names the parts and the label registry. They are read from the stage dir,
-else fetched into the cache, and resolved into the version's tables. Every image key is pooled, so
-the version stages no copy or upload plan.
+else fetched into the cache, and resolved into the version's tables. A selection with ``curate``
+then applies its annotation overrides and image blacklist, and a ``mapped`` selection maps the
+registry's labels by its label-mapping snapshot onto its pinned taxonomy. Every image key is
+pooled, so the version stages no copy or upload plan.
 """
 
 from __future__ import annotations
@@ -16,16 +18,24 @@ import shlex
 import uuid
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath
 from typing import Any
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR, stage_version
+from segdata_etl.datasets.coralnet.curate.build import curate_frames
+from segdata_etl.label_maps.coralnet_api import (
+    CoralNetLabelMappings,
+    api_labels,
+    load_coralnet_label_mappings,
+)
 from segdata_etl.pool.selection import (
     SelectionConfig,
+    SelectionCurate,
     parse_selection,
     resolve_labels_ingest,
     resolve_selection,
@@ -47,12 +57,15 @@ from segdata_spec.manifest import (
     ImageStore,
     IngestRef,
     LabelMapping,
+    Pin,
     SourceInfo,
     check_file_entry,
 )
 from segdata_spec.pool import IngestPart, read_part, read_registry, resolve_tables
+from segdata_spec.read import open_taxonomy
 from segdata_spec.s3 import get_bytes
 from segdata_spec.schema import LABELS_TABLE, DatasetTables, count_labels
+from segdata_spec.sync import require_published_taxonomy, sync_tables
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -185,6 +198,103 @@ def _resolve(
     )
 
 
+def _check_override_keys(images: pd.DataFrame, overrides: pd.DataFrame) -> None:
+    """Refuse when an overridden image's key carries a ``~<crc8>`` suffix.
+
+    The suffix marks an image whose bytes changed after the overrides were authored, and the
+    overrides record no dimensions to check them against.
+
+    Raises:
+        ValueError: An overridden image has a suffixed key; the message lists those keys.
+    """
+    overridden = images[images["image_id"].isin(set(overrides["image_id"].astype(str)))]
+    suffixed = sorted(k for k in overridden["key"] if "~" in PurePosixPath(k).stem)
+    if suffixed:
+        raise ValueError(f"overrides name images whose bytes changed since: {suffixed}")
+
+
+def _curated(resolved: _Resolved, overrides: pd.DataFrame, blacklist_ids: set[str]) -> _Resolved:
+    """Apply ``overrides`` and drop the ``blacklist_ids`` images, adding the curation drops.
+
+    Raises:
+        ValueError: An overridden image has a suffixed key.
+        SchemaValidationError: The resolved tables hold no points table.
+    """
+    points = resolved.tables.points
+    if points is None:
+        raise SchemaValidationError("a curated selection resolved no points table")
+    images = resolved.tables.images.to_pandas()
+    _check_override_keys(images, overrides)
+    curated = curate_frames(images, points.to_pandas(), overrides, blacklist_ids)
+    dropped = Counter(resolved.dropped)
+    dropped.update(curated.dropped)
+    return replace(
+        resolved,
+        tables=replace(
+            resolved.tables,
+            images=curated.images,
+            points=curated.points,
+            label_counts=curated.label_counts,
+        ),
+        dropped=dict(sorted(dropped.items())),
+    )
+
+
+def _read_curate(root: Path, curate: SelectionCurate) -> tuple[pd.DataFrame, set[str]]:
+    """Return the overrides and the blacklisted image ids at the repo-relative ``curate`` paths."""
+    blacklist = pd.read_parquet(root / curate.blacklist, columns=["image_id"])
+    return pd.read_parquet(root / curate.overrides), set(blacklist["image_id"].astype(str))
+
+
+def _id_to_name(labels: pa.Table) -> dict[int, str | None]:
+    """``label_id -> name`` of a ``labels.parquet``, with the empty-string name read as None."""
+    ids = labels.column("label_id").to_pylist()
+    names = labels.column("name").to_pylist()
+    return {int(i): (n or None) for i, n in zip(ids, names, strict=True)}
+
+
+def _mapped(
+    resolved: _Resolved,
+    mappings: CoralNetLabelMappings,
+    taxonomy_ids: tuple[set[str], set[str]],
+    path: str,
+    git_ref: str,
+) -> _Resolved:
+    """Map the resolved labels by ``mappings``, recording the snapshot's path and commit.
+
+    Args:
+        resolved: The resolved tables, whose labels are the registry's.
+        mappings: The label-mapping snapshot's rows.
+        taxonomy_ids: The pinned taxonomy's benthic attribute ids and growth form ids.
+        path: The snapshot's repo-relative path.
+        git_ref: The commit the snapshot is read at.
+
+    Raises:
+        ValueError: A mapped benthic attribute or growth form is absent from the taxonomy.
+    """
+    labels, mapping = api_labels(_id_to_name(resolved.tables.labels), mappings, *taxonomy_ids)
+    return replace(
+        resolved,
+        tables=replace(resolved.tables, labels=labels),
+        label_mapping=mapping.model_copy(update={"path": path, "git_ref": git_ref}),
+    )
+
+
+def _taxonomy_ids(client: Any, cache_dir: Path, pin: Pin) -> tuple[set[str], set[str]]:
+    """Sync the pinned taxonomy into ``cache_dir``; return its benthic attribute and growth form ids.
+
+    Raises:
+        PublishRefused: The taxonomy pin is not published.
+    """
+    require_published_taxonomy(client, DATASET_BUCKET, pin)
+    sync_tables(client, {}, cache_dir, bucket=DATASET_BUCKET, taxonomy=pin)
+    taxonomy = open_taxonomy(cache_dir, DATASET_BUCKET, pin)
+    return (
+        set(taxonomy.benthic_attributes.column("id").to_pylist()),
+        set(taxonomy.growth_forms.column("id").to_pylist()),
+    )
+
+
 def _command_line(args: argparse.Namespace) -> str:
     return shlex.join(
         [
@@ -204,25 +314,38 @@ def run(args: argparse.Namespace, client: Any) -> int:
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed, or the selection file is not committed;
-            nothing is staged.
+        PublishRefused: The git tree is dirty or unpushed, the selection file or a file it names
+            is not committed, or the taxonomy pin is not published; nothing is staged.
         pydantic.ValidationError: The selection YAML has an unknown, missing or invalid key.
         ManifestNotFound: A selected part or the label registry is not published.
-        PinMismatch: A part's or the registry's ``ingest.json`` differs from its ref.
+        PinMismatch: A part's or the registry's ``ingest.json`` differs from its ref, or the
+            label-mapping snapshot's bytes differ from the selection's sha256.
         ChecksumMismatch: A part or registry file differs from its ``ingest.json`` entry.
         SchemaValidationError: The selection resolves no part, the parts disagree, or the tables
             fail their schema.
-        ValueError: The selection is not of kind points.
+        ValueError: The selection is not of kind points, a pinned group is excluded, an
+            overridden image has a suffixed key, the label-mapping snapshot's records differ from
+            its sha256, or a mapped label is absent from the pinned taxonomy; nothing is staged.
     """
     here = Path(__file__).resolve().parent
     repo = publishable_repo(here)
     root = spec_git.find_repo_root(here)
     data = args.selection.read_bytes()
     cfg = parse_selection(data)
-    selection = selection_record(root, repo.git, args.selection, data, cfg.policy)
-    refs = resolve_selection(cfg, client)
+    selection = selection_record(root, repo.git, args.selection, data, cfg)
+    refs = resolve_selection(cfg, client, root)
     labels_ref = resolve_labels_ingest(cfg, client)
     resolved = _resolve(client, args.stage_dir, args.cache_dir, cfg, refs, labels_ref)
+    if cfg.curate is not None:
+        resolved = _curated(resolved, *_read_curate(root, cfg.curate))
+    if cfg.label_mapping is not None and cfg.taxonomy is not None:
+        resolved = _mapped(
+            resolved,
+            load_coralnet_label_mappings(root / cfg.label_mapping.path),
+            _taxonomy_ids(client, args.cache_dir, cfg.taxonomy),
+            cfg.label_mapping.path,
+            selection.git_sha,
+        )
     stage_version(
         args.stage_dir,
         repo=repo,

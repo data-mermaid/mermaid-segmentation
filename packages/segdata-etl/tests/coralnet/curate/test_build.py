@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pandas as pd
 import pyarrow as pa
 import pytest
 
-from segdata_etl.datasets.coralnet.curate.build import curate
+from segdata_etl.datasets.coralnet.curate.build import curate_frames
 from segdata_etl.datasets.coralnet.curate.overrides import OverrideStats
 from segdata_spec.schema import IMAGES_SCHEMA, LABEL_COUNTS_SCHEMA, POINTS_SCHEMA
 
@@ -40,7 +38,7 @@ def _image_row(image_id: str, width: int, height: int) -> dict[str, object]:
 
 
 @pytest.fixture
-def raw(tmp_path):
+def raw() -> tuple[pa.Table, pa.Table, pd.DataFrame]:
     images = pa.Table.from_pylist(
         [_image_row(BIG, 3486, 3469), _image_row(SMALL, 640, 480), _image_row(BLACK, 640, 480)],
         schema=IMAGES_SCHEMA,
@@ -65,21 +63,15 @@ def raw(tmp_path):
             "extra": ["x", "y", "z"],
         }
     )
-    blacklist = pd.DataFrame({"image_id": [int(BLACK), 12345], "reason": ["a", "b"]})
-    overrides.to_parquet(tmp_path / "overrides.parquet")
-    blacklist.to_parquet(tmp_path / "blacklist.parquet")
-    version = SimpleNamespace(images=images, points=points)
-    return version, tmp_path / "blacklist.parquet", tmp_path / "overrides.parquet"
+    return images, points, overrides
 
 
 def test_curate_applies_overrides_then_blacklist_and_derives_label_counts(raw) -> None:
-    version, blacklist, overrides = raw
-    out = curate(version, image_blacklist=blacklist, annotation_overrides=overrides)
+    images, points, overrides = raw
+    out = curate_frames(images.to_pandas(), points.to_pandas(), overrides, {BLACK, "12345"})
 
     assert out.images.schema == IMAGES_SCHEMA
-    assert out.images.to_pylist() == [
-        r for r in version.images.to_pylist() if r["image_id"] != BLACK
-    ]
+    assert out.images.to_pylist() == [r for r in images.to_pylist() if r["image_id"] != BLACK]
     assert out.points.schema == POINTS_SCHEMA
     assert sorted(
         (r["image_id"], r["row"], r["col"], r["label_id"]) for r in out.points.to_pylist()

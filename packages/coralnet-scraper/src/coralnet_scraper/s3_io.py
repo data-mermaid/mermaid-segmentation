@@ -5,34 +5,25 @@ from __future__ import annotations
 import io
 import json
 import re
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
 from botocore.exceptions import ClientError
 
+from segdata_spec import DATASET_BUCKET
+from segdata_spec.layout import image_prefix
+
 _MISSING_KEY_CODES = ("404", "NoSuchKey", "NotFound")
 _DELETE_BATCH_SIZE = 1000  # the DeleteObjects API limit
 _CHUNK_KEY = re.compile(r"/page-(\d+)\.csv$")
 _SOURCE_FOLDER = re.compile(r"/s(\d+)/$")
+_POOLED_IMAGE_NAME = re.compile(r"(\d+)(?:~[^/.]*)?\.[^/.]+")
 
-MARKER_PARENT_KEY = "parent"
 MARKER_TOTAL_IMAGES_KEY = "total_images"
 MARKER_SKIPPED_IDS_KEY = "skipped_image_ids"
 MARKER_SKIP_REASON_KEY = "skip_reason"
-
-
-@dataclass(frozen=True)
-class MarkerParent:
-    """The published ``coralnet-raw`` version a pinned source's marker names."""
-
-    dataset: str
-    version: str
-    manifest_sha256: str
-
-
-MARKER_PARENT_FIELDS = tuple(f.name for f in fields(MarkerParent))
 
 
 @dataclass
@@ -45,12 +36,11 @@ class CompleteMarker:
     total_images: int
     stats: dict[str, int]
     warnings: list[str]
-    parent: MarkerParent | None = None
     skipped_image_ids: list[int] = field(default_factory=list)
     skip_reason: str = ""
 
     def to_json(self) -> dict[str, Any]:
-        """Return the marker document; ``parent`` appears only when set.
+        """Return the marker document.
 
         ``stats`` holds the counts other than ``total_images``. ``skipped_image_ids`` (sorted)
         and ``skip_reason`` appear only when an image was skipped.
@@ -63,8 +53,6 @@ class CompleteMarker:
             **self.stats,
             "warnings": self.warnings,
         }
-        if self.parent is not None:
-            document[MARKER_PARENT_KEY] = {f: getattr(self.parent, f) for f in MARKER_PARENT_FIELDS}
         if self.skipped_image_ids:
             document[MARKER_SKIPPED_IDS_KEY] = sorted(self.skipped_image_ids)
             document[MARKER_SKIP_REASON_KEY] = self.skip_reason
@@ -202,6 +190,18 @@ def object_sizes(client: Any, bucket: str, prefix: str) -> dict[str, int]:
         for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
         for obj in page.get("Contents", [])
     }
+
+
+def pooled_image_ids(client: Any, sid: int) -> frozenset[int]:
+    """Return the ids of source ``sid``'s images in the dataset pool's ``coralnet`` image store.
+
+    The id is the key's file name without a ``~<suffix>`` and the extension, so
+    ``images/coralnet/s7/12~0a1b2c3d.png`` yields 12. Keys that do not parse are ignored.
+    """
+    prefix = f"{image_prefix('coralnet')}s{sid}/"
+    keys = object_sizes(client, DATASET_BUCKET, prefix)
+    matches = (_POOLED_IMAGE_NAME.fullmatch(k[len(prefix) :]) for k in keys)
+    return frozenset(int(m.group(1)) for m in matches if m)
 
 
 def delete_keys(client: Any, bucket: str, keys: list[str]) -> None:

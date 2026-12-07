@@ -298,13 +298,13 @@ class ImageFetcher:
         bucket_name: str,
         s3_prefix: str,
         *,
-        pinned: frozenset[int] = frozenset(),
+        pooled: frozenset[int] = frozenset(),
         skipped: frozenset[int] = frozenset(),
     ) -> ImageFailures:
         """Download every image of ``refs`` that has no non-empty object on S3 yet.
 
-        An image whose id is in ``pinned`` and that has no object at all is not attempted: a
-        published version holds it. An image whose id is in ``skipped`` (named as unfetchable)
+        An image whose id is in ``pooled`` and that has no object at all is not attempted: the
+        dataset pool holds it. An image whose id is in ``skipped`` (named as unfetchable)
         and that has no object at all is not attempted either. A zero-byte object is downloaded
         again in both cases.
 
@@ -317,16 +317,16 @@ class ImageFetcher:
         def key_of(r: ImageRef) -> str:
             return s3_io.object_key_image(s3_prefix, source_id, str(r.id))
 
-        unpinned = [r for r in refs if not (r.id in pinned and key_of(r) not in sizes)]
-        wanted = [r for r in unpinned if not (r.id in skipped and key_of(r) not in sizes)]
+        unpooled = [r for r in refs if not (r.id in pooled and key_of(r) not in sizes)]
+        wanted = [r for r in unpooled if not (r.id in skipped and key_of(r) not in sizes)]
         todo = [r for r in wanted if key_of(r) not in stored]
         logger.info(
-            "Source %s: %d of %d images already on S3, %d pinned, %d skipped",
+            "Source %s: %d of %d images already on S3, %d pooled, %d skipped",
             source_id,
             len(wanted) - len(todo),
             len(refs),
-            len(refs) - len(unpinned),
-            len(unpinned) - len(wanted),
+            len(refs) - len(unpooled),
+            len(unpooled) - len(wanted),
         )
         failures = self.download_images(todo, source_id, bucket_name, s3_prefix)
         if failures != ImageFailures():

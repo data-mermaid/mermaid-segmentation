@@ -2,8 +2,7 @@
 
 ``data/known_exclusions.csv`` lists one source per row: ``source_id``, ``kind`` (one of
 :data:`KINDS`) and ``reason``, sorted by ``source_id``. ``build-annotations`` treats the exclusion
-of a listed source as expected, and ``build coralnet raw`` lets a new version drop a listed
-source that its parent holds. A source of kind ``rejected`` is complete but kept out of the build
+of a listed source as expected. A source of kind ``rejected`` is complete but kept out of the build
 until someone checks its data; ``build-annotations`` drops it without reading it. People edit the
 file by hand; the build prints rows to paste for any source it excludes that the file does not
 list.

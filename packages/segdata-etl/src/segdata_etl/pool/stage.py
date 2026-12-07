@@ -1,13 +1,16 @@
 """Stage pool parts and label registries once per content, and find the latest published ingests.
 
-A part whose tables, or a registry whose labels, label mapping and seed, match an ingest already
-staged or published reuses that ingest: identical content never gets a second ingest_id.
+A part whose tables match its group's newest part, staged or published, reuses that part; any
+other part is staged, even when an older part holds the same tables, so the group's
+latest part is always its current content. A registry whose labels, label mapping and seed match
+a registry already staged or published reuses it.
 """
 
 from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -16,12 +19,14 @@ import pyarrow as pa
 
 from segdata_etl.common.release import list_keys
 from segdata_spec import stage as spec_stage
+from segdata_spec.errors import ObjectExists
 from segdata_spec.git import Publishable
 from segdata_spec.layout import (
     INGEST_NAME,
     LABELS_DIR,
     cache_path,
     pool_group_prefix,
+    pool_part_prefix,
     pool_prefix,
 )
 from segdata_spec.manifest import (
@@ -37,9 +42,10 @@ from segdata_spec.pool import (
     LabelRegistry,
     SeedInfo,
     content_sha256,
+    ingest_id,
     registry_content_sha256,
 )
-from segdata_spec.s3 import get_bytes
+from segdata_spec.s3 import exists, get_bytes
 from segdata_spec.schema import DATASET_TABLES, LABELS_SCHEMA, LABELS_TABLE, conform
 
 _Ingest = TypeVar("_Ingest", IngestPart, LabelRegistry)
@@ -90,21 +96,45 @@ def _find_by_content(
     return None
 
 
-def find_ingest(
-    client: Any, stage_dir: Path, bucket: str, family: str, group: str, content_sha: str
-) -> IngestRef | None:
-    """Return the ref of the part of ``group`` staged or published with ``content_sha``, else None.
+def _newest(parts: list[tuple[IngestPart, str]]) -> tuple[IngestPart, str] | None:
+    return max(parts, key=lambda item: item[0].created_at, default=None)
+
+
+def _parsed(data: bytes) -> tuple[IngestPart, str]:
+    return IngestPart.model_validate_json(data), manifest_sha256(data)
+
+
+def _newest_staged_part(
+    stage_dir: Path, bucket: str, family: str, group: str
+) -> tuple[IngestPart, str] | None:
+    """Return the group's staged part with the latest ``created_at`` and its sha256, else None."""
+    root = cache_path(stage_dir, bucket, pool_group_prefix(family, group))
+    return _newest([_parsed(p.read_bytes()) for p in sorted(root.glob(f"*/{INGEST_NAME}"))])
+
+
+def _latest_published_part(
+    client: Any, bucket: str, family: str, group: str
+) -> tuple[IngestPart, str] | None:
+    """Return the group's published part with the latest ``created_at`` and its sha256, else None."""
+    prefix = pool_group_prefix(family, group)
+    keys = _ingest_keys(client, bucket, prefix)
+    return _newest([_parsed(get_bytes(client, bucket, key)) for key in keys])
+
+
+def _refuse_taken_id(
+    client: Any, stage_dir: Path, bucket: str, family: str, group: str, ingest: str
+) -> None:
+    """Refuse a new part whose ``ingest`` id another staged or published part of ``group`` holds.
 
     Raises:
-        ValueError: ``family`` or ``group`` is not a lowercase key segment.
+        ObjectExists: ``ingest`` is staged or published for ``group``.
     """
-    found = _find_by_content(
-        client, stage_dir, bucket, pool_group_prefix(family, group), IngestPart, content_sha
-    )
-    if found is None:
-        return None
-    part, sha = found
-    return IngestRef(group=group, ingest_id=part.ingest_id, sha256=sha)
+    key = pool_part_prefix(family, group, ingest) + INGEST_NAME
+    if cache_path(stage_dir, bucket, key).is_file() or exists(client, bucket, key):
+        raise ObjectExists(
+            f"group {group}: ingest_id {ingest} is already held by an older part with the same "
+            "content created the same day; stage this part on another day"
+        )
 
 
 def stage_group_part(
@@ -122,25 +152,34 @@ def stage_group_part(
     etl_command: str,
     dropped: Mapping[str, int] | None = None,
     repo: Publishable,
-) -> IngestRef:
-    """Stage one group's part, or return the ref of the part already staged or published with its content.
+) -> tuple[IngestRef, bool]:
+    """Stage one group's part, or return the group's newest part when it has the same content.
+
+    The newest part is the one with the latest ``created_at`` among the staged and the published
+    parts. Only it is compared: an older part with the same content does not stop a new part, so
+    the group's newest part is always ``part_tables``.
+
+    Returns:
+        The part's ref, and True when this call staged it, False when it reused a part.
 
     Raises:
         ValueError: ``family`` or ``group`` is not a lowercase key segment.
         SchemaValidationError: A table fails its schema.
         PublishRefused: ``repo`` is dirty or unpushed.
-        ObjectExists: A staged file already exists with different bytes.
+        ObjectExists: A staged file already exists with different bytes, or the new part's
+            ingest_id is already held by an older part of ``group`` created the same day.
     """
-    existing = find_ingest(
-        client,
-        stage_dir,
-        bucket,
-        family,
-        group,
-        content_sha256(_file_entries(part_tables, DATASET_TABLES)),
+    content = content_sha256(_file_entries(part_tables, DATASET_TABLES))
+    candidates = (
+        _newest_staged_part(stage_dir, bucket, family, group),
+        _latest_published_part(client, bucket, family, group),
     )
-    if existing is not None:
-        return existing
+    newest = _newest([found for found in candidates if found is not None])
+    if newest is not None and newest[0].content_sha256 == content:
+        return IngestRef(group=group, ingest_id=newest[0].ingest_id, sha256=newest[1]), False
+    _refuse_taken_id(
+        client, stage_dir, bucket, family, group, ingest_id(datetime.now(UTC), content)
+    )
     _, ref = spec_stage.stage_part(
         stage_dir,
         bucket=bucket,
@@ -155,7 +194,7 @@ def stage_group_part(
         dropped=dropped,
         repo=repo,
     )
-    return ref
+    return ref, True
 
 
 def stage_registry(

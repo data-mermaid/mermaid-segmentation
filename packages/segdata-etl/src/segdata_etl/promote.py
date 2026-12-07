@@ -497,8 +497,16 @@ def _published_ingest(client: Any, key: str) -> bytes:
 
 
 def _check_registry(client: Any, key: str, manifest: Manifest) -> None:
-    """Refuse unless the registry at ``key`` is published with the version's ``labels.parquet``."""
+    """Refuse unless the registry at ``key`` is published, and lists an identity version's labels.
+
+    A version whose label mapping has source ``mermaid_api`` is a mapped version: its labels are
+    the registry's mapped onto MERMAID, so only the registry's publication is checked. Any other
+    version must share the registry's ``labels.parquet``.
+    """
     registry = LabelRegistry.model_validate_json(_published_ingest(client, key))
+    mapping = manifest.label_mapping
+    if mapping is not None and mapping.source == "mermaid_api":
+        return
     published, staged = registry.files.get(LABELS_TABLE), manifest.files.get(LABELS_TABLE)
     if published is None or staged is None or published.sha256 != staged.sha256:
         raise PublishRefused(
@@ -510,7 +518,8 @@ def _check_ingests(client: Any, manifest: Manifest) -> None:
     """Refuse unless every part the manifest resolves from, and its label registry, is published.
 
     Each part's ``ingest.json`` must hold the bytes its ``IngestRef`` pins. The manifest records
-    no sha256 for the registry, so its ``labels.parquet`` must match the version's instead.
+    no sha256 for the registry, so for an identity version its ``labels.parquet`` must match the
+    version's instead; a mapped version requires only that the registry is published.
     """
     pool, labels_ingest = manifest.pool, manifest.labels_ingest
     if pool is None or labels_ingest is None:

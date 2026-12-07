@@ -1,13 +1,15 @@
-"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``curate``, ``promote``, ``features``, ``pool`` and ``version``.
+"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``promote``, ``features``, ``pool`` and ``version``.
 
 ``build`` stages a dataset version: ``build coralnet`` for CoralNet, ``build <name>`` for ``mermaid``,
 ``coralscapes_v2`` and ``ucsd_mosaics``, and the external builders ``catlin_seaview``,
 ``moorea_labeled_corals``, ``pacific_labeled_corals`` and ``benthos_yuval``, which stage a prefix
 that ``ingest`` published. ``taxonomy`` stages the MERMAID benthic taxonomy. ``promote`` publishes
-what ``build``, ``curate`` and ``taxonomy`` staged, and with ``--pool`` a family's staged pool parts.
-``pool seed`` splits a dataset version into per-group pool parts and a label registry, ``pool
-verify-republish`` compares an old version's tables with its republished version, and ``version
-build`` stages a version resolved from pool parts by a committed selection.
+what ``build``, ``version build`` and ``taxonomy`` staged, and with ``--pool`` a family's staged
+pool parts. ``pool seed`` splits a dataset version into per-group pool parts and a label registry,
+``pool ingest coralnet`` stages a part for each changed CoralNet source, ``pool verify-republish``
+compares an old version's tables with its republished version, ``pool snapshot-mappings coralnet``
+writes a snapshot of the live CoralNet label mappings, and ``version build`` stages a version
+resolved from pool parts by a committed selection.
 """
 
 from __future__ import annotations
@@ -28,7 +30,6 @@ from . import promote as promote_module
 from .common.cli_flags import pin_flags
 from .common.release import INGEST_BUCKET, ingest_prefix
 from .common.s3_objects import make_s3_client
-from .common.stage import DEFAULT_CACHE_DIR
 from .datasets import benthos_yuval as benthos_yuval_build
 from .datasets import catlin_seaview as catlin_seaview_build
 from .datasets import coralscapes_v2, mermaid, ucsd_mosaics
@@ -108,7 +109,7 @@ def _split_cache_flags(parser: argparse.ArgumentParser) -> None:
 
 def _split_build_flags(parser: argparse.ArgumentParser) -> None:
     pin_flags(parser, "", "the curated coralnet dataset")
-    pin_flags(parser, "raw-", "the coralnet-raw parent")
+    pin_flags(parser, "raw-", "the coralnet-raw version the curated version was built from")
     pin_flags(parser, "taxonomy-", "the mermaid-benthic taxonomy")
     _split_cache_flags(parser)
     inputs = {
@@ -197,32 +198,6 @@ def _add_taxonomy_subcommand(top: Any) -> None:
     )
 
 
-def _run_curate(args: argparse.Namespace) -> int:
-    from .datasets.coralnet.curate import versions
-
-    return versions.run(args, source_client=_client_for(args))
-
-
-def _add_curate_subcommand(top: Any) -> None:
-    curate = top.add_parser("curate", help="Stage a curated dataset version from its parents")
-    curate_sub = curate.add_subparsers(dest="dataset", required=True)
-    parser = curate_sub.add_parser("coralnet", help="Stage a curated coralnet version")
-    pin_flags(parser, "raw-", "the coralnet-raw parent")
-    pin_flags(parser, "taxonomy-", "the mermaid-benthic taxonomy")
-    parser.add_argument(
-        "--stage-dir", type=Path, required=True, help="Local directory the version is staged in"
-    )
-    parser.add_argument(
-        "--cache-dir",
-        type=Path,
-        default=DEFAULT_CACHE_DIR,
-        help="Local cache for the synced parent tables and taxonomy; the stage dir reads "
-        "staged parents (default: %(default)s)",
-    )
-    parser.add_argument("-v", "--verbose", action="store_true")
-    parser.set_defaults(func=_run_curate)
-
-
 def _add_promote_subcommand(top: Any) -> None:
     promote = top.add_parser(
         "promote",
@@ -265,6 +240,43 @@ def _add_pool_subcommands(top: Any) -> None:
     )
     pool_verify.add_arguments(verify)
     verify.set_defaults(run=pool_verify.run)
+    ingest = pool_sub.add_parser("ingest", help="Stage pool parts from a scraped source")
+    ingest_sub = ingest.add_subparsers(dest="ingest_source", required=True)
+    coralnet = ingest_sub.add_parser(
+        "coralnet",
+        help="Stage a part for each CoralNet source of a build run that changed, and the labels",
+    )
+    coralnet_commands.add_ingest_arguments(coralnet)
+    coralnet.set_defaults(run=_run_coralnet_ingest)
+    snapshot = pool_sub.add_parser(
+        "snapshot-mappings", help="Write a snapshot of a provider's live MERMAID label mappings"
+    )
+    snapshot_sub = snapshot.add_subparsers(dest="mapping_provider", required=True)
+    snapshot_coralnet = snapshot_sub.add_parser(
+        "coralnet", help="Fetch the CoralNet label mappings and write their snapshot JSON"
+    )
+    snapshot_coralnet.add_argument(
+        "--out", type=Path, required=True, help="Path the snapshot JSON is written to"
+    )
+    snapshot_coralnet.add_argument("-v", "--verbose", action="store_true")
+    snapshot_coralnet.set_defaults(func=_run_snapshot_coralnet_mappings)
+
+
+def _run_snapshot_coralnet_mappings(args: argparse.Namespace) -> int:
+    """Fetch the live CoralNet label mappings and write them to ``args.out``."""
+    from .label_maps import coralnet_api
+
+    coralnet_api.write_coralnet_label_mappings(
+        coralnet_api.fetch_coralnet_label_mappings(), args.out
+    )
+    return 0
+
+
+def _run_coralnet_ingest(args: argparse.Namespace, client: Any) -> int:
+    """Run ``ingest.run_ingest``, importing the CoralNet ingest on first call."""
+    from .datasets.coralnet import ingest
+
+    return ingest.run_ingest(args, client=client)
 
 
 def _add_version_subcommands(top: Any) -> None:
@@ -315,7 +327,7 @@ def build_parser(
     modules: Sequence[ModuleType] = DATASET_MODULES,
     uniform_modules: Sequence[ModuleType] = UNIFORM_MODULES,
 ) -> argparse.ArgumentParser:
-    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``curate``, ``promote``, ``features``, ``pool`` and ``version``."""
+    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``promote``, ``features``, ``pool`` and ``version``."""
     parser = argparse.ArgumentParser(prog="segdata", description=__doc__)
     top = parser.add_subparsers(dest="action", required=True)
     build = top.add_parser(
@@ -340,7 +352,6 @@ def build_parser(
         uniform_parser.set_defaults(run=module.run)
     _add_split_subcommands(top)
     _add_taxonomy_subcommand(top)
-    _add_curate_subcommand(top)
     _add_promote_subcommand(top)
     _add_features_subcommand(top)
     _add_pool_subcommands(top)

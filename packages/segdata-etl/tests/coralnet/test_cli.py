@@ -17,6 +17,7 @@ from segdata_etl.datasets.coralnet import build
 from segdata_etl.datasets.coralnet.io import make_csv_reader_s3
 from segdata_etl.datasets.coralnet.known_exclusions import KnownExclusion
 from segdata_etl.datasets.coralnet.schemas import ANNOTATIONS_SCHEMA
+from segdata_spec import DATASET_BUCKET
 
 _BUCKET = "b"
 _PREFIX = "coralnet-public-images"
@@ -107,9 +108,8 @@ def test_build_images_exits_1_on_missing_object_and_still_writes(
     assert images["image_id"].tolist() == ["10", "11"]
 
 
-def _pin_source_1(fake_s3) -> None:
-    pin = {"dataset": "coralnet-raw", "version": "v", "manifest_sha256": "sha"}
-    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/_complete.json", json.dumps({"parent": pin}).encode())
+def _pool_image(fake_s3, source_id: int, image_id: int) -> None:
+    fake_s3.put(DATASET_BUCKET, f"images/coralnet/s{source_id}/{image_id}~0a1b2c3d.jpg", b"x")
 
 
 def _build_images_rc(tmp_path: Path, ann_path: Path) -> int:
@@ -117,32 +117,56 @@ def _build_images_rc(tmp_path: Path, ann_path: Path) -> int:
     return cli.main([*argv, *_common(tmp_path)])
 
 
-def test_build_images_exits_0_when_only_a_pinned_source_lacks_objects(
+def test_build_images_exits_0_when_a_not_found_image_is_in_the_pool(
     monkeypatch, fake_s3, make_jpeg, tmp_path, caplog
 ):
     ann_path = tmp_path / "ann.parquet"
     _write_annotations(ann_path, ["10", "11"])
     fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
-    _pin_source_1(fake_s3)
+    _pool_image(fake_s3, 1, 11)
     _patch_to_fake_s3(monkeypatch, fake_s3)
     caplog.set_level("INFO", logger="segdata_etl.datasets.coralnet")
 
     rc = _build_images_rc(tmp_path, ann_path)
 
     assert rc == 0
-    assert "not_found in pinned sources: 1" in caplog.text
+    assert "not_found in the scrape bucket but pooled: 1" in caplog.text
     images = pd.read_parquet(tmp_path / "v1" / "coralnet_images_v1.parquet")
     assert images["header_status"].tolist() == ["ok", "not_found"]
 
 
-def test_build_images_exits_1_on_a_corrupt_image_in_a_pinned_source(
+def test_build_images_exits_1_when_a_not_found_image_is_neither_pooled_nor_skipped(
+    monkeypatch, fake_s3, make_jpeg, tmp_path
+):
+    ann_path = tmp_path / "ann.parquet"
+    _write_annotations(ann_path, ["10", "11", "12"])
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
+    _pool_image(fake_s3, 1, 11)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    assert _build_images_rc(tmp_path, ann_path) == 1
+
+
+def test_build_images_lists_the_pool_only_for_sources_with_not_found_images(
+    monkeypatch, fake_s3, make_jpeg, tmp_path
+):
+    ann_path = tmp_path / "ann.parquet"
+    _write_annotations(ann_path, ["10"])
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    assert _build_images_rc(tmp_path, ann_path) == 0
+    assert not [c for c in fake_s3.ops("list") if c[1] == DATASET_BUCKET]
+
+
+def test_build_images_exits_1_on_a_corrupt_image_that_is_also_pooled(
     monkeypatch, fake_s3, make_jpeg, tmp_path
 ):
     ann_path = tmp_path / "ann.parquet"
     _write_annotations(ann_path, ["10", "11"])
     fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
     fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/11.jpg", b"not an image at all")
-    _pin_source_1(fake_s3)
+    _pool_image(fake_s3, 1, 11)
     _patch_to_fake_s3(monkeypatch, fake_s3)
 
     assert _build_images_rc(tmp_path, ann_path) == 1

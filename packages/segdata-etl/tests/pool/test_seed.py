@@ -13,11 +13,11 @@ import pytest
 import yaml
 from s3_fake import FakeS3
 
-from pool.test_stage import FAMILY, REPO, STORE, labels_table, part_tables
+from pool.test_stage import FAMILY, REPO, STORE, labels_table, part_tables, stage_spec_part
 from segdata_etl import cli
 from segdata_etl.pool.selection import SelectionConfig, resolve_selection
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import SchemaValidationError
+from segdata_spec.errors import PublishRefused, SchemaValidationError
 from segdata_spec.manifest import ImageStore, IngestRef, LabelMapping, Pin, SourceInfo
 from segdata_spec.schema import DatasetTables, count_labels
 from segdata_spec.stage import stage_dataset
@@ -230,6 +230,25 @@ def test_seeding_a_version_that_changes_one_group_adds_only_that_groups_part(rep
     assert pinned == {"s1": s1_first.name, "s2": s2_second.name}
 
 
+@pytest.mark.parametrize("where", ["staged", "published"])
+def test_seeding_a_family_that_holds_an_ingest_part_is_refused_and_stages_nothing(
+    repo, tmp_path, where
+):
+    stage = tmp_path / "stage"
+    pin = two_group_source(stage)
+    client = FakeS3()
+    elsewhere = tmp_path / "elsewhere"
+    ref = stage_spec_part(stage if where == "staged" else elsewhere, "s9", ["z"])
+    if where == "published":
+        publish_pool(client, elsewhere)
+    files = staged_files(stage)
+
+    with pytest.raises(PublishRefused, match=f"s9/{ref.ingest_id}"):
+        run_seed(client, tmp_path, pin)
+
+    assert staged_files(stage) == files
+
+
 def test_seeding_labels_that_renumber_an_id_refuses_and_stages_nothing(repo, tmp_path):
     stage = tmp_path / "stage"
     assert run_seed(FakeS3(), tmp_path, two_group_source(stage)) == 0
@@ -313,7 +332,7 @@ def test_selection_out_resolves_back_to_the_seeded_refs(repo, tmp_path):
     publish_pool(fake, stage)
     config = SelectionConfig.model_validate(yaml.safe_load(out.read_text()))
     (s1,), (s2,), (labels,) = (ingest_dirs(stage, g) for g in ("s1", "s2", "_labels"))
-    assert resolve_selection(config, fake) == [
+    assert resolve_selection(config, fake, tmp_path) == [
         staged_ref(stage, "s1", s1),
         staged_ref(stage, "s2", s2),
     ]

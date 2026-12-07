@@ -23,7 +23,15 @@ from segdata_etl import cli, promote
 from segdata_etl.common.stage import next_version, stage_version
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ChecksumMismatch, ExtractorMismatch, PublishRefused
-from segdata_spec.manifest import ImageStore, IngestRef, Manifest, Pin, Selection, dump_manifest
+from segdata_spec.manifest import (
+    ImageStore,
+    IngestRef,
+    LabelMapping,
+    Manifest,
+    Pin,
+    Selection,
+    dump_manifest,
+)
 from segdata_spec.schema import DatasetTables, count_labels
 from segdata_spec.stage import stage_registry as spec_stage_registry
 
@@ -1119,8 +1127,13 @@ def test_pool_promote_refuses_an_ingest_json_that_disagrees_with_its_folder(
     assert writes(fake) == []
 
 
-def stage_pooled_version(tmp_path: Path) -> tuple[FakeS3, Path, str, dict[str, IngestRef]]:
+def stage_pooled_version(
+    tmp_path: Path, label_mapping: LabelMapping | None = None
+) -> tuple[FakeS3, Path, str, dict[str, IngestRef]]:
     """Stage a v2 version of groups ``s1`` and ``s2``; publish its parts, registry and images.
+
+    A ``label_mapping`` makes it a mapped version: its labels then carry a MERMAID attribute
+    the registry's lack.
 
     Returns the fake, the version's stage dir, the version and the part refs by group.
     """
@@ -1133,6 +1146,13 @@ def stage_pooled_version(tmp_path: Path) -> tuple[FakeS3, Path, str, dict[str, I
     s1, s2 = part_tables("s1", POOL_IMAGES["s1"]), part_tables("s2", POOL_IMAGES["s2"])
     images = pa.concat_tables([s1["images.parquet"], s2["images.parquet"]])
     points = pa.concat_tables([s1["points.parquet"], s2["points.parquet"]])
+    labels = labels_table()
+    if label_mapping is not None:
+        labels = labels.set_column(
+            labels.schema.get_field_index("mermaid_benthic_attribute"),
+            "mermaid_benthic_attribute",
+            pa.array(["Acropora"]),
+        )
     stage = tmp_path / "stage"
     staged = stage_version(
         stage,
@@ -1141,11 +1161,12 @@ def stage_pooled_version(tmp_path: Path) -> tuple[FakeS3, Path, str, dict[str, I
         dataset="pooled",
         kind="points",
         tables=DatasetTables(
-            images=images, points=points, labels=labels_table(), label_counts=count_labels(points)
+            images=images, points=points, labels=labels, label_counts=count_labels(points)
         ),
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix=POOL_STORE_PREFIX, owner="segdata"),
         etl_command="segdata version build",
         source=POOL_SOURCE,
+        label_mapping=label_mapping,
         pool=POOL,
         ingests=tuple(refs.values()),
         labels_ingest=labels_id,
@@ -1187,6 +1208,36 @@ def test_v2_version_refuses_an_ingest_not_published_with_its_sha(tmp_path, fault
         fake.put(DATASET_BUCKET, registry, json.dumps(published).encode())
 
     with pytest.raises(PublishRefused, match=f"pool/{POOL}/"):
+        run_promote(fake, stage, version, dataset="pooled")
+
+    assert writes(fake) == []
+
+
+MAPPED = LabelMapping(
+    source="mermaid_api",
+    sha256="e" * 64,
+    n_labels=1,
+    n_mapped=1,
+    fetched_at=datetime(2026, 11, 23),
+    git_ref="a" * 40,
+    path="configs/datasets/coralnet/label_mappings.json",
+)
+
+
+def test_mapped_v2_version_promotes_with_its_registry_published_and_other_labels(tmp_path):
+    fake, stage, version, _ = stage_pooled_version(tmp_path, label_mapping=MAPPED)
+
+    run_promote(fake, stage, version, dataset="pooled")
+
+    assert writes(fake)[-1][2] == f"datasets/pooled/{version}/manifest.json"
+
+
+def test_mapped_v2_version_refuses_an_unpublished_registry(tmp_path):
+    fake, stage, version, _ = stage_pooled_version(tmp_path, label_mapping=MAPPED)
+    (registry,) = [k for _, k in fake.objects if k.startswith(f"pool/{POOL}/_labels/")]
+    del fake.objects[(DATASET_BUCKET, registry)]
+
+    with pytest.raises(PublishRefused, match="is not published"):
         run_promote(fake, stage, version, dataset="pooled")
 
     assert writes(fake) == []
