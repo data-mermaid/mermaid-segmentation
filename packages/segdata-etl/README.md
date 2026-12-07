@@ -210,41 +210,13 @@ The curated selection names its curation inputs and a label-mapping snapshot, bo
 
 ## CoralNet split
 
-`segdata split build` assigns the curated CoralNet dataset to train, val and test by source group, and lists excluded sources as `excluded`. `segdata split leakage` checks a split file for images shared across splits. Both run only on demand: when you re-split on purpose, or check a version. Training never runs them. The committed result is `configs/splits/coralnet.csv` with its provenance in `configs/splits/coralnet.meta.yaml`. The committed `coralnet.meta.yaml` records the provenance of the committed split (whitelists, builder commit, manual overrides), not the `pins` and `inputs` layout that `build` writes. The file format and coverage check are in [segdata-spec](../segdata-spec/README.md#splits).
-
-Both commands read pinned versions from `--bucket` (default `mermaid-ic-datasets`) through `--cache-dir`. They sync tables only, never images. Each needs `--version` and `--manifest-sha256` for the `coralnet` dataset.
+The committed result is `configs/splits/coralnet.csv` with its provenance in `configs/splits/coralnet.meta.yaml`. The committed `coralnet.meta.yaml` records the provenance of the committed split (whitelists, builder commit, manual overrides), not the `pins` and `inputs` layout that `build` writes. The file format and coverage check are in [segdata-spec](../segdata-spec/README.md#splits).
 
 ### Build a split
 
-`build` groups sources that must stay together: sources that share a byte-identical image in the raw version, sources with a near-duplicate pair labelled `dup` or `unsure`, and sources of one project (a shared admin, with nearby source IDs or locations). Groups of the `--test-sources` go to test. A group may go to val or test only if none of its sources shares an image with another source and it is small enough: the group's images must not exceed `--max-group-frac` of the image target of the smaller eval split. `--val-frac` and `--test-frac` are shares of images. Simulated annealing assigns the eligible groups, and the best of `--restarts` runs wins.
+Run `segdata split build --help` for the defaults.
 
-Required inputs:
-
-| Flag | Content |
-|---|---|
-| `--version`, `--manifest-sha256` | Pin of the curated `coralnet` dataset. |
-| `--raw-version`, `--raw-manifest-sha256` | Pin of the `coralnet-raw` version. |
-| `--taxonomy-version`, `--taxonomy-manifest-sha256` | Pin of the `mermaid-benthic` taxonomy. |
-| `--cache-dir` | Local segdata cache. |
-| `--near-dup-labels` | Near-duplicate pair labels CSV. |
-| `--metadata` | CSV with `source_id`, `admins`, `latitude`, `longitude`. |
-| `--test-sources` | Source IDs fixed to test, one per line. |
-| `--exclude-sources` | Source IDs kept out of train, val and test, one per line. Each one that is in the curated version is written to the split file as `excluded`. |
-| `--training-config` | Training config. Its `training.class_subset` is the class space. |
-| `--out-dir` | Output directory. |
-
-The tuning flags are `--val-frac`, `--test-frac`, `--max-group-frac`, `--max-id-gap`, `--max-km`, `--min-class-points`, `--min-eval-points`, `--w-coverage`, `--w-size`, `--iters`, `--restarts` and `--seed`. Run `segdata split build --help` for the defaults.
-
-Outputs, all in `--out-dir`:
-
-| File | Content |
-|---|---|
-| `coralnet.csv` | The split file: `group`, `source_id`, `split_group`, `split`. `group` is `s<source_id>`. `split` is `train`, `val`, `test` or `excluded`. An `excluded` row has a blank `split_group`, and a blank `split_group` means none. An id in `--exclude-sources` that is not in the curated version has no row. |
-| `coralnet.meta.yaml` | Pins, input file paths and sha256, excluded sources, parameters, git SHA (`git: {sha}`) and a summary. |
-| `class_distribution.csv` | Points per class in each split. |
-| `summary.json` | Sources, groups, images and points per split, plus classes missing from or thin in val and test. |
-
-`build` refuses a tree where tracked files differ from `HEAD` before it writes anything, and needs no push. It writes its outputs only to `--out-dir` and the synced tables to `--cache-dir`. Point `--out-dir` at a scratch directory, not `configs/splits/`, then copy the reviewed output in by hand. The change is then reviewed in git.
+`build` refuses a tree where tracked files differ from `HEAD` before it writes anything, and needs no push. Point `--out-dir` at a scratch directory, not `configs/splits/`, then copy the reviewed output in by hand.
 
 ```bash
 uv run --package segdata-etl segdata split build \
@@ -258,16 +230,9 @@ uv run --package segdata-etl segdata split build \
   --out-dir <scratch-dir>
 ```
 
-`build` stops with a `ValueError` before it writes any output file when:
-
-The curated and raw versions do not match. Two schema version 2, or two schema version 3, versions match when they list the same ingests. A schema version 1 `coralnet` version must declare the raw pin among its `parents`. Versions of different schema versions never match.
-A raw image of a source in the split universe has no `crc64nvme`, so it cannot be matched as a duplicate. The universe is the curated sources minus `--exclude-sources`. The error gives the count and the sorted source ids.
-A `--test-sources` id is not in the universe (for example, it is also in `--exclude-sources`). The error lists the sorted ids.
-
 ### Check a split for leakage
 
-`leakage` reads a split file and the `images.parquet` of the pinned `coralnet` version. Two images are the same when their `crc64nvme` and `size` match. Groups the split file does not list, and rows with `split` `excluded`, are ignored. The check reports:
-
+The check reports:
 images of val that also appear in train, and images of test that also appear in train or val, per group;
 pairs of groups in different splits that share an image;
 `split_group` values that span more than one split. Blank values are skipped.
@@ -280,8 +245,6 @@ uv run --package segdata-etl segdata split leakage \
   --version <v> --manifest-sha256 <sha> \
   --cache-dir <cache> --out-dir <report-dir>
 ```
-
-`leakage` stops with a `ValueError` before it prints the report when any image of a group that the split file lists has no `crc64nvme`. The error gives the count and the sorted group names.
 
 ## Stage and publish a dataset
 
