@@ -71,7 +71,7 @@ from segdata_spec.sync import sync_tables
 from .annotations import _IMAGE_LIST_NAME, derive_image_id
 from .config import DEFAULT_OUTPUT_S3_PREFIX, get_workers
 from .io import CsvReader, make_csv_reader_s3
-from .known_exclusions import KnownExclusion, load_known_exclusions
+from .known_exclusions import REJECTED, KnownExclusion, load_known_exclusions
 from .markers import pinned_of, read_markers, skipped_mask, skipped_of
 
 logger = logging.getLogger(__name__)
@@ -117,6 +117,10 @@ class ParentMismatch(ValueError):
 
 class ParentSourceDropped(ValueError):
     """The parent holds a source the new version lacks, and known_exclusions.csv does not list it."""
+
+
+class RejectedSourceInBuild(ValueError):
+    """The build run holds a source that known_exclusions.csv lists as ``rejected``."""
 
 
 class PinnedImageLost(ValueError):
@@ -791,6 +795,24 @@ def check_parent_sources(
     return [sid for sid in dropped if sid in known]
 
 
+def check_no_rejected_sources(build: BuildTables, known: Mapping[int, KnownExclusion]) -> None:
+    """Refuse a build run that holds a source ``known`` lists as ``rejected``.
+
+    Raises:
+        RejectedSourceInBuild: The build's images or annotations hold a rejected source. The
+            message names the sources.
+    """
+    present = {
+        int(sid) for frame in (build.images, build.annotations) for sid in frame["source_id"]
+    }
+    rejected = sorted(sid for sid in present if sid in known and known[sid].kind == REJECTED)
+    if rejected:
+        raise RejectedSourceInBuild(
+            f"the build run holds sources that known_exclusions.csv lists as {REJECTED}: "
+            f"{rejected}; rerun build-annotations and build-images, then stage that run"
+        )
+
+
 def _build_key(build_run: str, kind: str, suffix: str) -> str:
     return f"{DEFAULT_OUTPUT_S3_PREFIX}/{build_run}/coralnet_{kind}_{build_run}.{suffix}"
 
@@ -900,6 +922,8 @@ def run_raw(args: argparse.Namespace) -> int:
         RuntimeError: A source's completion marker is unreadable.
         ParentRequired: A source's marker pins a parent version and no parent was given.
         ParentMismatch: The given parent differs from the one a source's marker pins.
+        RejectedSourceInBuild: The build run holds a source that ``known_exclusions.csv`` lists
+            as ``rejected``.
         PinnedImageLost: A pinned source has an image in neither the scrape bucket nor the parent.
         ParentSourceDropped: Without ``--source-ids``, the new version lacks a source that the
             parent holds and ``known_exclusions.csv`` does not list.
@@ -911,6 +935,7 @@ def run_raw(args: argparse.Namespace) -> int:
     source_bucket, prefix = _source_bucket(), get_prefix()
     client = make_s3_client(workers=workers)
     build = read_build(client, source_bucket, args.build_run, args.source_ids)
+    check_no_rejected_sources(build, known)
     markers = read_markers(
         client,
         source_bucket,
