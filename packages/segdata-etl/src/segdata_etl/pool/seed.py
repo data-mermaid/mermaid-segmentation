@@ -27,8 +27,13 @@ from segdata_etl.common.cli_flags import pin_flags
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR, ETL_PACKAGE
 from segdata_etl.pool.index import previous_labels
 from segdata_etl.pool.ingest import split_by_group
-from segdata_etl.pool.selection import SelectionConfig, SelectionSource, dump_selection
-from segdata_etl.pool.stage import _published, stage_group_part, stage_registry
+from segdata_etl.pool.selection import (
+    SEED_SOURCE_TYPE,
+    SelectionConfig,
+    SelectionSource,
+    dump_selection,
+)
+from segdata_etl.pool.stage import published_ingests, stage_group_part, stage_registry
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ManifestNotFound, PublishRefused
 from segdata_spec.git import publishable_repo
@@ -56,7 +61,6 @@ from segdata_spec.sync import sync_tables
 
 logger = logging.getLogger(__name__)
 
-SEED_SOURCE_TYPE = "segdata-seed"
 # The exit code argparse gives a usage error.
 USAGE_ERROR = 2
 
@@ -146,7 +150,7 @@ def _refuse_ingested_family(client: Any, stage_dir: Path, family: str) -> None:
         for path in sorted(root.glob(f"*/*/{INGEST_NAME}"))
         if path.parent.parent.name != LABELS_DIR
     ]
-    published, _ = _published(client, DATASET_BUCKET, family)
+    published, _ = published_ingests(client, DATASET_BUCKET, family)
     ingested = sorted(
         f"{part.group}/{part.ingest_id}"
         for part in [*staged, *(part for part, _ in published)]

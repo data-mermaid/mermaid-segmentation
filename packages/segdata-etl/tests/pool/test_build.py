@@ -147,6 +147,99 @@ def test_built_version_drops_are_the_sum_of_its_parts_drops(repo, tmp_path):  # 
     assert manifest["stats"]["dropped"] == {"a": 3, "b": 3}
 
 
+def _seed_with_drops(repo: Path, tmp_path: Path) -> tuple[FakeS3, Path]:  # noqa: F811
+    stage = tmp_path / "stage"
+    images = images_table([("a", "s1"), ("b", "s2")])
+    points = points_table([("a", 3, 4, 1), ("b", 1, 1, 1)])
+    pin = stage_source(stage, OLD, images, points, dropped={"a": 5, "b": 0})
+    selection = repo / "sel.yaml"
+    assert run_seed(FakeS3(), tmp_path, pin, "--selection-out", str(selection)) == 0
+    return FakeS3(), selection
+
+
+def test_a_build_of_only_seed_parts_carries_the_seeded_versions_drops(repo, tmp_path):  # noqa: F811
+    fake, selection = _seed_with_drops(repo, tmp_path)
+    publish_pool(fake, tmp_path / "stage")
+
+    assert run_build(fake, tmp_path, selection) == 0
+
+    manifest = json.loads(
+        (built_version_dir(tmp_path / "stage", skip=OLD) / "manifest.json").read_bytes()
+    )
+    assert manifest["stats"]["dropped"] == {"a": 5, "b": 0}
+
+
+def test_a_build_with_a_non_seed_part_does_not_carry_the_seeded_versions_drops(repo, tmp_path):  # noqa: F811
+    stage = tmp_path / "stage"
+    fake, selection = _seed_with_drops(repo, tmp_path)
+    (extra,) = stage_group_part(
+        FakeS3(),
+        stage,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        group="s3",
+        kind="points",
+        part_tables=part_tables("s3", ["z"]),
+        image_store=STORE,
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        dropped={"c": 2},
+        repo=REPO,
+    )[:1]
+    publish_pool(fake, stage)
+    cfg = yaml.safe_load(selection.read_text())
+    cfg["pinned"] = {"s1": cfg["pinned"]["s1"], "s3": extra.ingest_id}
+    selection.write_text(yaml.safe_dump(cfg))
+
+    assert run_build(fake, tmp_path, selection) == 0
+
+    manifest = json.loads((built_version_dir(stage, skip=OLD) / "manifest.json").read_bytes())
+    assert manifest["stats"]["dropped"] == {"c": 2}
+
+
+def test_a_build_with_a_seed_part_of_another_revision_does_not_carry_the_seeded_versions_drops(
+    repo,  # noqa: F811
+    tmp_path,
+):
+    stage = tmp_path / "stage"
+    fake, selection = _seed_with_drops(repo, tmp_path)
+    other = stage_source(
+        stage, NEW, images_table([("z", "s3")]), points_table([("z", 1, 1, 1)]), dropped={"c": 7}
+    )
+    assert run_seed(FakeS3(), tmp_path, other) == 0
+    (s3,) = ingest_dirs(stage, "s3")
+    publish_pool(fake, stage)
+    cfg = yaml.safe_load(selection.read_text())
+    cfg["pinned"] = {**cfg["pinned"], "s3": s3.name}
+    selection.write_text(yaml.safe_dump(cfg))
+
+    assert run_build(fake, tmp_path, selection) == 0
+
+    root = stage / DATASET_BUCKET / "datasets" / DATASET
+    (built,) = [p for p in root.iterdir() if p.name not in (OLD, NEW)]
+    manifest = json.loads((built / "manifest.json").read_bytes())
+    assert manifest["stats"]["dropped"] == {}
+
+
+def test_a_build_of_a_subset_of_the_seed_parts_does_not_carry_the_seeded_versions_drops(
+    repo,  # noqa: F811
+    tmp_path,
+):
+    fake, selection = _seed_with_drops(repo, tmp_path)
+    publish_pool(fake, tmp_path / "stage")
+    cfg = yaml.safe_load(selection.read_text())
+    cfg["pinned"] = {"s1": cfg["pinned"]["s1"]}
+    selection.write_text(yaml.safe_dump(cfg))
+
+    assert run_build(fake, tmp_path, selection) == 0
+
+    manifest = json.loads(
+        (built_version_dir(tmp_path / "stage", skip=OLD) / "manifest.json").read_bytes()
+    )
+    assert manifest["stats"]["dropped"] == {}
+
+
 def _seed_dense(repo: Path, tmp_path: Path) -> tuple[FakeS3, Path]:  # noqa: F811
     """Seed the two-group dense source, publish its pool; return the fake and the selection."""
     selection = repo / "sel.yaml"

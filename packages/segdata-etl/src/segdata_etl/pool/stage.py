@@ -249,7 +249,7 @@ def stage_registry(
     return registry.ingest_id, sha
 
 
-def _published(
+def published_ingests(
     client: Any, bucket: str, family: str
 ) -> tuple[list[tuple[IngestPart, str]], list[tuple[LabelRegistry, str]]]:
     """Read every published part and registry of ``family``, each with its ``ingest.json`` sha256."""
@@ -276,7 +276,7 @@ def latest_ingests(client: Any, bucket: str, family: str) -> list[IngestRef]:
     Raises:
         ValueError: ``family`` is not a lowercase key segment.
     """
-    parts, _ = _published(client, bucket, family)
+    parts, _ = published_ingests(client, bucket, family)
     latest: dict[str, tuple[IngestPart, str]] = {}
     for part, sha in parts:
         held = latest.get(part.group)
@@ -296,7 +296,7 @@ def latest_registry(client: Any, bucket: str, family: str) -> tuple[str, str] | 
     Raises:
         ValueError: ``family`` is not a lowercase key segment.
     """
-    _, registries = _published(client, bucket, family)
+    _, registries = published_ingests(client, bucket, family)
     if not registries:
         return None
     registry, sha = max(registries, key=lambda item: item[0].created_at)

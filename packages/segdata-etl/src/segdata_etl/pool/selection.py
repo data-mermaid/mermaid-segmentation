@@ -24,6 +24,9 @@ from segdata_spec.layout import INGEST_NAME, pool_labels_prefix, pool_part_prefi
 from segdata_spec.manifest import IngestRef, Pin, Selection, manifest_sha256
 from segdata_spec.s3 import get_bytes, is_not_found
 
+# The source type of a part or registry that `pool seed` stages.
+SEED_SOURCE_TYPE = "segdata-seed"
+
 # Known-exclusion kinds whose groups a selection leaves out; the other kinds hold no new data.
 _LEFT_OUT_KINDS: frozenset[str] = frozenset({REJECTED, "content_error"})
 

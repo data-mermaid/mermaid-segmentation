@@ -34,6 +34,7 @@ from segdata_etl.label_maps.coralnet_api import (
     load_coralnet_label_mappings,
 )
 from segdata_etl.pool.selection import (
+    SEED_SOURCE_TYPE,
     SelectionConfig,
     SelectionCurate,
     parse_selection,
@@ -41,6 +42,7 @@ from segdata_etl.pool.selection import (
     resolve_selection,
     selection_record,
 )
+from segdata_etl.pool.stage import published_ingests
 from segdata_spec import DATASET_BUCKET
 from segdata_spec import git as spec_git
 from segdata_spec.errors import PinMismatch, SchemaValidationError
@@ -64,6 +66,7 @@ from segdata_spec.manifest import (
 from segdata_spec.pool import (
     IngestPart,
     LabelRegistry,
+    SeedInfo,
     read_part,
     read_registry,
     resolve_label_counts,
@@ -157,8 +160,30 @@ class _Resolved:
     label_mapping: LabelMapping | None
 
 
-def _sum_dropped(parts: Sequence[IngestPart]) -> dict[str, int]:
-    total: Counter[str] = Counter()
+def _is_seed_part(part: IngestPart, seed: SeedInfo) -> bool:
+    return part.source.type == SEED_SOURCE_TYPE and part.source.revision == seed.pin.manifest_sha256
+
+
+def _seed_drops(
+    client: Any, family: str, parts: Sequence[IngestPart], registry: LabelRegistry
+) -> dict[str, int]:
+    """Return the registry seed's dropped counts when ``parts`` are exactly its seed parts.
+
+    The published parts are read only when the registry has a seed and every selected part is a
+    seed part of the seed's version. The counts are returned when the published seed parts of
+    that version are the selected parts, by group and ingest_id; any other selection gets {}.
+    """
+    seed = registry.seed
+    if seed is None or not all(_is_seed_part(part, seed) for part in parts):
+        return {}
+    published, _ = published_ingests(client, DATASET_BUCKET, family)
+    seed_parts = {(p.group, p.ingest_id) for p, _ in published if _is_seed_part(p, seed)}
+    return seed.dropped if seed_parts == {(p.group, p.ingest_id) for p in parts} else {}
+
+
+def _sum_dropped(parts: Sequence[IngestPart], seed_dropped: dict[str, int]) -> dict[str, int]:
+    """Sum the parts' dropped counts and ``seed_dropped``, sorted by key."""
+    total: Counter[str] = Counter(seed_dropped)
     for part in parts:
         total.update(part.stats.dropped)
     return dict(sorted(total.items()))
@@ -195,6 +220,8 @@ def _resolve(
     """Fetch and read the parts and the registry, and resolve the version's tables.
 
     A points version counts its labels from its points; a dense version takes its parts' counts.
+    The version's dropped counts sum its parts', plus the registry seed's when the selected parts
+    are exactly the pool's published seed parts of the seed's version.
     """
     if not refs:
         raise SchemaValidationError(f"selection for {cfg.dataset} resolves no pool part")
@@ -208,6 +235,7 @@ def _resolve(
     )
     read = [read_part(dirs, DATASET_BUCKET, cfg.family, ref) for ref in refs]
     parts = [(part, {n: _read_parquet(b) for n, b in blobs.items()}) for part, blobs in read]
+    selected = [part for part, _ in parts]
     registry, registry_blobs = read_registry(
         dirs, DATASET_BUCKET, cfg.family, labels_id, labels_sha
     )
@@ -226,7 +254,7 @@ def _resolve(
             images=images, points=points, labels=labels, label_counts=label_counts
         ),
         image_store=parts[0][0].image_store,
-        dropped=_sum_dropped([part for part, _ in parts]),
+        dropped=_sum_dropped(selected, _seed_drops(client, cfg.family, selected, registry)),
         label_mapping=registry.label_mapping,
     )
 
