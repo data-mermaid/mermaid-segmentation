@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 
@@ -12,9 +13,9 @@ import pandas as pd
 import pytest
 from PIL import Image
 
+from coralnet_scraper.s3_io import read_csv_s3
 from segdata_etl import cli
 from segdata_etl.datasets.coralnet import build
-from segdata_etl.datasets.coralnet.io import make_csv_reader_s3
 from segdata_etl.datasets.coralnet.known_exclusions import KnownExclusion
 from segdata_etl.datasets.coralnet.schemas import ANNOTATIONS_SCHEMA
 from segdata_spec import DATASET_BUCKET
@@ -38,7 +39,7 @@ def _patch_to_fake_s3(monkeypatch, fake_s3):
     )
     monkeypatch.setattr(
         "segdata_etl.datasets.coralnet.annotations.make_csv_reader_ibis",
-        lambda _con, _client: make_csv_reader_s3(fake_s3),
+        lambda _con, _client: partial(read_csv_s3, fake_s3),
     )
     monkeypatch.setattr("segdata_etl.datasets.coralnet.images._get_thread_client", lambda: fake_s3)
     monkeypatch.setattr(

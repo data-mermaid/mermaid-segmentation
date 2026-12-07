@@ -24,22 +24,19 @@ RESIZE_THRESHOLD = 2048
 ENV_WORKERS = "MERMAID_CORALNET_ETL_WORKERS"
 
 
-def get_workers(default: int = DEFAULT_WORKERS) -> int:
-    """Return the S3 worker count from the environment, or ``default`` when it is unset.
-
-    Args:
-        default: Worker count used when ``MERMAID_CORALNET_ETL_WORKERS`` is not set.
+def get_workers() -> int:
+    """Return the S3 worker count from the environment, or :data:`DEFAULT_WORKERS` when unset.
 
     Returns:
-        The environment value, validated to be at least 1, or ``default`` when the variable is
-        unset.
+        The environment value, validated to be at least 1, or :data:`DEFAULT_WORKERS` when the
+        variable is unset.
 
     Raises:
         ValueError: If the environment value is not an integer of at least 1.
     """
     raw = os.getenv(ENV_WORKERS)
     if raw is None:
-        return default
+        return DEFAULT_WORKERS
     try:
         workers = int(raw)
     except ValueError:

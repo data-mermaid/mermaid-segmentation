@@ -39,12 +39,6 @@ class MarkerInfo:
     completed_at: str | None
 
 
-def _is_valid_skip_list(value: object) -> bool:
-    return isinstance(value, list) and all(
-        isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in value
-    )
-
-
 def _marker_of(client: Any, bucket: str, prefix: str, source_id: int) -> MarkerInfo | None:
     """The source marker's skipped images and completion time; ``None`` when there is no marker.
 
@@ -63,7 +57,9 @@ def _marker_of(client: Any, bucket: str, prefix: str, source_id: int) -> MarkerI
     if not isinstance(document, dict):
         raise RuntimeError(f"source {source_id}: s3://{bucket}/{key} is not a JSON object")
     skipped = document.get(MARKER_SKIPPED_IDS_KEY, [])
-    if not _is_valid_skip_list(skipped):
+    if not isinstance(skipped, list) or not all(
+        isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in skipped
+    ):
         raise RuntimeError(
             f"source {source_id}: s3://{bucket}/{key} has malformed skipped_image_ids: {skipped!r}"
         )

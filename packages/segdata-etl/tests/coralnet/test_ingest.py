@@ -23,8 +23,7 @@ from s3_fake import FakeS3, crc64nvme, md5_hex, quoted_etag
 
 from segdata_etl import cli
 from segdata_etl.datasets.coralnet import ingest
-from segdata_etl.datasets.coralnet.io import make_csv_reader_s3
-from segdata_etl.pool.index import pool_index
+from segdata_etl.pool.index import pool_index, previous_labels
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState
@@ -191,7 +190,6 @@ def _source(
         workers=1,
         checkpoint=checkpoint_dir / "checkpoint.parquet",
         skipped=frozenset(),
-        csv_reader=make_csv_reader_s3(source),
     )
 
 
@@ -340,21 +338,11 @@ def test_a_whole_read_pil_fallback_jpeg_without_a_sof_is_kept_with_facts_from_it
     assert _key(1, "10") in source.full_reads
 
 
-def test_a_missing_image_list_leaves_source_names_null_and_is_counted(
-    source: RecordingS3, tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_a_missing_image_list_raises(source: RecordingS3, tmp_path: Path) -> None:
     del source.objects[(SRC, f"{PREFIX}/s2/image_list.csv")]
 
-    with caplog.at_level("WARNING", logger=ingest.__name__):
-        part = _source(source, tmp_path, 2)
-
-    assert part.images.column("source_name").to_pylist() == [None]
-    assert part.dropped["source_name_missing"] == 1
-    assert not any(
-        "absent from their image_list" in r.getMessage()
-        for r in caplog.records
-        if r.levelname == "WARNING"
-    )
+    with pytest.raises(RuntimeError, match="image_list.csv is missing"):
+        _source(source, tmp_path, 2)
 
 
 def test_an_image_absent_from_its_image_list_keeps_a_null_name_and_is_counted(
@@ -432,8 +420,9 @@ def test_source_listings_follow_continuation_tokens_across_pages(listed_prefix: 
     source_keys = [_key(1, str(n)) for n in range(5)]
     for key in source_keys:
         s3.put(SRC, key, PNG)
+    s3.put(SRC, f"{PREFIX}/s1/image_list.csv", _image_list([("a.jpg", "0")]))
 
-    etags = ingest._list_source_etags(s3, SRC, listed_prefix, 1)
+    etags = ingest._read_source(s3, ingest._string_csv_reader(s3), SRC, listed_prefix, 1)[0]
 
     assert etags == dict.fromkeys(source_keys, quoted_etag(PNG))
 
@@ -455,7 +444,7 @@ def test_image_list_names_parse_as_exact_strings(source: RecordingS3) -> None:
     image_list = ingest._string_csv_reader(source)(SRC, f"{PREFIX}/s9/image_list.csv")
     assert image_list is not None
 
-    names = ingest._source_names(image_list)
+    names = ingest._source_names(image_list, 9)
 
     assert dict(zip(names["image_id"], names["source_name"], strict=True)) == {
         "1": "a, b.jpg",
@@ -478,12 +467,21 @@ def test_trailing_commas_on_every_row_do_not_shift_the_names_into_the_index(
     image_list = ingest._string_csv_reader(source)(SRC, f"{PREFIX}/s8/image_list.csv")
     assert image_list is not None
 
-    names = ingest._source_names(image_list)
+    names = ingest._source_names(image_list, 8)
 
     assert dict(zip(names["image_id"], names["source_name"], strict=True)) == {
         "1": "x.jpg",
         "2": "y.jpg",
     }
+
+
+def test_an_unparseable_image_page_in_the_image_list_raises() -> None:
+    image_list = pd.DataFrame(
+        {"Name": ["x.jpg", "y.jpg"], "Image Page": ["/image/1/view/", "oops"]}
+    )
+
+    with pytest.raises(ValueError, match="source 7: image_list has unparseable Image Page.*oops"):
+        ingest._source_names(image_list, 7)
 
 
 # --- classification against the pool -----------------------------------------------------------
@@ -780,7 +778,9 @@ def test_a_new_id_between_earlier_ids_joins_the_registry_in_id_order(tmp_path: P
         repo=REPO,
     )
 
-    labels = ingest._registry_labels(FakeS3(), stage, tmp_path / "cache", {"3": "b", "5": "c"})
+    labels = ingest._merge_registry(
+        previous_labels(FakeS3(), stage, tmp_path / "cache", "coralnet"), {"3": "b", "5": "c"}
+    )
 
     assert [(row["label_id"], row["name"]) for row in labels.to_pylist()] == [
         (1, "a"),

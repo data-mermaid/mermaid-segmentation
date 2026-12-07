@@ -1,7 +1,7 @@
 """Low-level I/O helpers for the CoralNet dataset build.
 
-Centralises boto3 client construction (with adaptive retries), S3 CSV reads via either boto3 or
-ibis-on-duckdb-httpfs, deterministic parquet writes, uploads, and version-tag generation, so the
+Centralises boto3 client construction (with adaptive retries), S3 CSV reads via
+ibis-on-duckdb-httpfs, deterministic parquet writes and version-tag generation, so the
 annotations / images / resize / manifest modules stay pure data-flow code.
 """
 
@@ -16,17 +16,11 @@ from typing import Any
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-from botocore.client import BaseClient
 
-from coralnet_scraper.s3_io import read_csv_s3
 from segdata_spec.s3 import exists
 
 # Returns None when the object is missing, and raises on other errors so the caller can record them.
 CsvReader = Callable[[str, str], "pd.DataFrame | None"]
-
-
-# Returns whether the object exists, and raises on errors other than a missing key.
-MarkerCheck = Callable[[str, str], bool]
 
 
 def make_ibis_connection() -> Any:
@@ -82,27 +76,6 @@ def make_csv_reader_ibis(con: Any, client: Any) -> CsvReader:
     return _reader
 
 
-def make_csv_reader_s3(client: Any, **read_csv_kwargs: Any) -> CsvReader:
-    """Build a :data:`CsvReader` closure over a boto3 client.
-
-    Lets tests read from an in-memory fake S3 client without spinning up DuckDB.
-    """
-
-    def _reader(bucket: str, key: str) -> pd.DataFrame | None:
-        return read_csv_s3(client, bucket, key, **read_csv_kwargs)
-
-    return _reader
-
-
-def make_marker_check(client: Any) -> MarkerCheck:
-    """Build a :data:`MarkerCheck` that probes object existence with ``head_object``."""
-
-    def _check(bucket: str, key: str) -> bool:
-        return exists(client, bucket, key)
-
-    return _check
-
-
 def write_parquet_deterministic(
     df: pd.DataFrame,
     output_path: str | Path,
@@ -120,7 +93,6 @@ def write_parquet_deterministic(
         schema: Declared output schema.
         primary_key: Columns the rows are sorted by.
     """
-    df = df.copy()
     df = df.sort_values(list(primary_key), kind="mergesort").reset_index(drop=True)
     df = df[[field.name for field in schema]]
     table = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
@@ -138,11 +110,6 @@ def write_parquet_deterministic(
     )
 
 
-def upload_to_s3(client: BaseClient, local_path: str | Path, bucket: str, key: str) -> None:
-    """Upload a local file to ``s3://bucket/key``."""
-    client.upload_file(str(local_path), bucket, key)
-
-
 def _git_short_sha() -> str | None:
     try:
         result = subprocess.run(
@@ -152,10 +119,9 @@ def _git_short_sha() -> str | None:
             text=True,
             timeout=5,
         )
-    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+    except (subprocess.CalledProcessError, FileNotFoundError):
         return None
-    sha = result.stdout.strip()
-    return sha or None
+    return result.stdout.strip()
 
 
 def compute_version_tag(override: str | None = None) -> str:
