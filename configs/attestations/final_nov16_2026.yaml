@@ -62,6 +62,10 @@ differences:
     - >-
       Other datasets: the published groups equal the run's whitelists (Catlin 9 regions,
       Moorea 2008-2010, UCSD 16 sites, Benthos RS24 and CR_DoubleWreck).
+    - >-
+      Pins: the seven non-CoralNet datasets are pinned at 20261207-9b3e1d0, their pool
+      republications, whose tables equal those of the versions the bundle was exported against
+      (20261124-cfc389d, and 20261127-4a6492a for Catlin). CoralNet keeps its v1 pin.
   concepts:
     - >-
       The model has 349 concept channels. The removal list the run used (357 rows) equals
