@@ -399,59 +399,20 @@ It exits 1 when a table differs, else 0. It does not compare the manifests, so `
 
 ## Ingest an external dataset
 
-`segdata ingest <name>` loads the raw release of an external dataset into S3. `<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. The code is in `segdata_etl/ingest/`. It writes the `external_validation_datasets/<name>/` prefix, which training does not read. `segdata pool ingest <name>` reads that prefix and stages the pool parts that a version resolves from; see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool). The [External datasets](#external-datasets) section lists the raw files to download for each release.
-
-### Published files
-
-Every ingest command writes the same set of files under `s3://<bucket>/<prefix>/`:
-
-| Key | Content |
-|---|---|
-| `<name>_annotations.parquet` | The annotations. The columns differ for each dataset; `manifest.json` lists them. |
-| `images/...` | The images. The key layout differs for each dataset; `manifest.json` gives it as `s3.image_key_template`. |
-| `labels/<site>/<image_id>.png` | Benthos only. Dense label masks, with pixel values from `classes.json`. |
-| `classes.json` | Label name to class ID. `unlabeled` is 0. The other names are sorted alphabetically and numbered from 1. |
-| `colors.json` | Label name to an RGB triple. `unlabeled` is `[0, 0, 0]`. The colors come from a generator with seed 1337, so a rerun gives the same colors. |
-| `manifest.json` | A description of the published dataset (below). |
-
-`manifest.json` has these keys:
-
-| Key | Content |
-|---|---|
-| `dataset_name` | The dataset name. |
-| `source.citation`, `source.raw_data_url`, `source.license` | Where the raw release comes from, and its licence. All three are required. |
-| `created_at_utc` | When the run wrote the manifest. |
-| `s3.bucket`, `s3.prefix`, `s3.annotations_parquet`, `s3.image_key_template` | Where the files are. |
-| `schema.parquet_columns` | Each parquet column and what it holds. |
-| `ingestion` | What the run did: `dropped` (drop name to count), `images_uploaded` and `details`, which differ for each dataset (see [Ingestion keys](#ingestion-keys)). |
-
-The manifest is a typed model, `IngestManifest` in `segdata_etl/common/manifest.py`. `segdata pool ingest` validates it with `IngestManifest.model_validate_json`, and raises a `ValueError` in two cases: the manifest is not the shape `segdata ingest` writes (the message names the manifest's S3 path and says to re-run `segdata ingest <name>`), or its `dataset_name` or `s3.prefix` does not match the dataset being ingested. The bucket is not compared. Re-ingest a prefix that holds an older manifest before you run `segdata pool ingest` on it.
-
-The defaults are `--bucket dev-datamermaid-sm-sources` and `--prefix external_validation_datasets/<name>`.
+`segdata ingest <name>` loads the raw release of an external dataset into S3. `<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. The code is in `segdata_etl/ingest/`. It writes the `external_validation_datasets/<name>/` prefix, which training does not read. `segdata pool ingest <name>` reads that prefix and stages the pool parts that a version resolves from; see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
 
 ### Write order and safety
 
 A run writes in this order:
 
 1. Before it reads the raw data, the run checks that the parquet, `classes.json`, `colors.json` and `manifest.json` are not on S3. If one is there, the run stops with `FileExistsError`. Pass `--overwrite` to replace them.
-2. The run reads the raw release and checks that every image decodes. JPEGs are decoded at reduced scale (about 1/8 per edge) to bound memory. The full scan data is still read, so truncated JPEGs are still caught. Other formats are fully decoded. Catlin Seaview and Moorea drop each damaged image and its annotations, and record it in `ingestion.dropped` and `ingestion.details`. An image over Pillow's decompression-bomb limit (about 179 megapixels) stops the run with `DecompressionBombError` before anything is written to S3. Benthos lifts that limit only while it decodes its two mosaics. Pacific stops with an error before it writes to S3.
+2. The run reads the raw release and checks that every image decodes.
 3. The run uploads the images. An image whose key is already on S3 is skipped, whatever its content. Pass `--no-skip-existing-s3` to upload every image again. `--overwrite` does not change how images are uploaded, except for the Benthos `labels/` tiles: with `--overwrite`, Benthos uploads them again even if their keys exist. Label pixel values are the IDs in `classes.json`, so a rewritten `classes.json` must not keep old masks.
 4. The run writes the parquet, then `classes.json`, then `colors.json`, then `manifest.json`.
 
 `manifest.json` is written last, so a prefix without it holds an incomplete run. If a run stops before step 4, run it again: the images already on S3 are skipped. If it stops during step 4, run it again with `--overwrite`.
 
 `--dry-run` writes nothing to S3. It still reads S3 for the step 1 check and for the list of existing images, so it needs credentials and fails where the real run fails. It does not stop local work: Catlin Seaview still downloads its zips, and Benthos still writes its tiles.
-
-### Ingestion keys
-
-Every dataset records `ingestion.images_uploaded`: the number of images this run sent to S3, not counting images skipped because their keys exist. `ingestion.dropped` maps each drop name to a count; `segdata pool ingest` records it on the label registry, not in a part. `ingestion.details` holds the rest.
-
-| Dataset | `dropped` | `details` |
-|---|---|---|
-| `catlin_seaview` | `damaged_images`: the number of dropped images. | `damaged_images`: the dropped images for each region. `case_merged_labels`: raw label to merged label, for labels merged by letter case. |
-| `moorea_labeled_corals` | `damaged_images`: the number of dropped images. `off_annotations`: annotations dropped because their label is `off`. | `damaged_images`: the dropped images. `case_merged_labels`: raw label to merged label, for labels merged by letter case. |
-| `pacific_labeled_corals` | `annotations_unknown_archived`: annotations dropped because their `archived` label ID is not in the label table. `annotations_unmapped_imageid`: annotations dropped because their image ID is not in the image map. The run logs each count as a warning. | `excluded_sites`. |
-| `benthos_yuval` | Empty. | `excluded_sites`, `tile_size`, `label_key_template`, `num_tiles` (a count for each site) and `labels_uploaded`. |
 
 ### Run an ingest
 
@@ -461,34 +422,15 @@ Run from the repository root. `uv run --package segdata-etl` installs the packag
 uv run --package segdata-etl segdata ingest <name> --data-dir <raw dir>
 ```
 
-Flags on every ingest command:
-
-| Flag | Default | Effect |
-|---|---|---|
-| `--bucket` | `dev-datamermaid-sm-sources` | Destination bucket. |
-| `--prefix` | `external_validation_datasets/<name>` | Destination key prefix. |
-| `--workers` | 16 | Threads for decoding and uploading images. |
-| `--dry-run` | off | Write nothing to S3. |
-| `--no-skip-existing-s3` | off | Upload every image, also those already on S3. |
-| `--overwrite` | off | Replace the parquet and the JSON files if they exist. Benthos also uploads the `labels/` tiles again. |
-| `-v`, `--verbose` | off | Debug logging. |
-
-Flags for each ingest command:
-
-| Dataset | Flags |
-|---|---|
-| `catlin_seaview` | `--data-dir`: a raw tree already on disk. Without it, the run downloads the zips into `--workdir` (default `outputs/external-datasets/catlin_seaview/`). `--force-download` downloads and extracts the zips again. |
-| `moorea_labeled_corals` | `--data-dir` (required): the unzipped EDI package. |
-| `pacific_labeled_corals` | `--data-dir` (required): the unzipped Dryad package. |
-| `benthos_yuval` | `--data-dir` (required): the six Dryad files. `--workdir` (default `outputs/external-datasets/benthos_yuval/`): where the tiles are written before upload. |
+Run `uv run --package segdata-etl segdata ingest <name> --help` for the flags; they are defined in `segdata_etl/cli.py` and the dataset's module in `segdata_etl/ingest/`.
 
 The raw files to download and their layout are in [External datasets](#external-datasets).
 
 ## External datasets
 
-The source, citation, licence and rebuild steps of each dataset that training reads. [Stage and publish a dataset](#stage-and-publish-a-dataset) stages the published version. The flags of `segdata ingest` are in [Run an ingest](#run-an-ingest).
+The source, citation, licence and rebuild steps of each dataset that training reads. [Stage and publish a dataset](#stage-and-publish-a-dataset) stages the published version.
 
-The four ingested datasets (Catlin Seaview, Moorea, Pacific, Benthos) go through two steps before a version. `segdata ingest` writes the checked raw release to `s3://dev-datamermaid-sm-sources/external_validation_datasets/<name>/`. `segdata pool ingest <name>` stages pool parts from that prefix, a different command from `segdata ingest`. Run the ingest again only when the prefix is lost or the source publishes a new release. Every ingest accepts `--dry-run`, which writes nothing to S3. If the parquet or a JSON file is already on S3, the run stops; `--overwrite` replaces them. A prefix whose `manifest.json` is not the shape `segdata ingest` writes is refused with a `ValueError`; re-run `segdata ingest <name>` for it.
+Run the ingest again only when the prefix is lost or the source publishes a new release.
 
 ### Catlin Seaview
 
@@ -511,8 +453,6 @@ Point-annotated photo-quadrats from nine reef regions.
 | **Total** | | **11357** | **858370** | **194** | **30** |
 
 The release has 11,387 images. The per-region image counts sum to 11,357.
-
-**Ingest prefix:** `external_validation_datasets/catlin_seaview/` holds `catlin_seaview_annotations.parquet` (columns `region`, `image_id`, `row`, `col`, `source_label_name`), `images/<region>/<image_id>.jpg`, `classes.json`, `colors.json` and `manifest.json`. `manifest.json` lists the damaged images that the run dropped, by region, in `ingestion.details`.
 
 **Rebuild:**
 
@@ -541,8 +481,6 @@ Point-annotated photo-quadrats from the Moorea Coral Reef LTER, 2008 to 2010.
 | 2010 | 689 | 113256 | 120324 | 26 | 53 |
 | **Total** | **2055** | **376628** | **386441** | **29** | **53** |
 
-**Ingest prefix:** `external_validation_datasets/moorea_labeled_corals/` holds `moorea_labeled_corals_annotations.parquet` (columns `year`, `image_id`, `image_ext`, `row`, `col`, `source_label_name`) and `images/<year>/<image_id><image_ext>`. `source_label_name` is the label after case merging: spellings that differ only in case become one label, and the mixed-case spelling is kept. The parquet also has `raw_label_name`, the spelling in the raw file. Points labelled `OFF` (in any case) are not in the parquet. `manifest.json` records the damaged images and the merged spellings in `ingestion.details`, and the number of `OFF` points in `ingestion.dropped`.
-
 **Rebuild:** the EDI package needs a login, so download it by hand from the source link. Unzip it so that the layout is:
 
 ```text
@@ -553,8 +491,6 @@ Point-annotated photo-quadrats from the Moorea Coral Reef LTER, 2008 to 2010.
 ```bash
 uv run --package segdata-etl segdata ingest moorea_labeled_corals --data-dir <data-dir>
 ```
-
-The run drops each damaged image and its annotations.
 
 ### Pacific Labeled Corals
 
@@ -579,8 +515,6 @@ Each site has two subsets:
 
 All images in the Dryad release decode.
 
-**Ingest prefix:** `external_validation_datasets/pacific_labeled_corals/` holds `pacific_labeled_corals_annotations.parquet` and `images/<site>/<subset>/<image_id><image_ext>`. The parquet has the columns `site`, `subset`, `image_id`, `image_ext`, `row`, `col` and `archived`, and the annotator columns `host` and `visitor1` to `visitor5`, which are empty outside the `evaluation` subsets.
-
 **Rebuild:** Dryad has no stable download API, so download the package by hand from the source link. Unzip it so that the layout is:
 
 ```text
@@ -593,8 +527,6 @@ All images in the Dryad release decode.
 ```bash
 uv run --package segdata-etl segdata ingest pacific_labeled_corals --data-dir <data-dir>
 ```
-
-The run stops before it writes to S3 if the three `labelmap.txt` files differ, or if an image does not decode.
 
 ### Benthos
 
@@ -610,8 +542,6 @@ Dense label masks over two reef photomosaics, cut into tiles.
 | `MD_spartan` | Spartan Reef, offshore Haifa, Mediterranean | 20 | — | No |
 
 `MD_spartan` is excluded because it is a rocky Mediterranean site with no scleractinian coral community.
-
-**Ingest prefix:** `external_validation_datasets/benthos_yuval/` holds `benthos_yuval_annotations.parquet` (one row for each class present in a tile; columns include `site`, `image_id`, `source_label_name`, `tile_height` and `tile_width`), `images/<site>/<image_id>.png` (RGB tiles), `labels/<site>/<image_id>.png` (single-channel masks, with pixel values from `classes.json`) and `classes.json`. Each mosaic is cut into 2048x2048 tiles with no overlap. `image_id` is `<y0>_<x0>`, the pixel position of the tile's top-left corner in the mosaic. The tiles on the bottom and right edges are smaller than 2048 and are not padded.
 
 **Rebuild:** the Dryad download needs a login, so download these six files by hand from the source link into one directory:
 
@@ -709,7 +639,7 @@ The ingest reads the Hugging Face dataset [`josauder/UCSD-mosaics-mirror`](https
 
 ### CoralNet sources
 
-Point-annotated images from the public sources on [CoralNet](https://coralnet.ucsd.edu/), an online repository of coral reef images with expert point annotations. A source groups the images of one project, survey, site or contributor. The labels are CoralNet Label IDs, mapped to MERMAID benthic attributes by `segdata version build` from a committed label-mapping snapshot.
+Point-annotated images from the public sources on [CoralNet](https://coralnet.ucsd.edu/), an online repository of coral reef images with expert point annotations. A source groups the images of one project, survey, site or contributor.
 
 **Rebuild:** [`coralnet-scraper`](../coralnet-scraper/README.md) downloads the sources to S3. The [CoralNet](#coralnet) and [CoralNet dataset versions](#coralnet-dataset-versions) sections of this README build and stage them. The order of the steps is in the [CoralNet data runbook](../../docs/runbooks/coralnet-data.md).
 
@@ -717,25 +647,20 @@ Point-annotated images from the public sources on [CoralNet](https://coralnet.uc
 
 Point-annotated images confirmed by users of the [MERMAID platform](https://datamermaid.org/). Users upload images and confirm annotations, so the dataset grows over time. Each image has 25 points on a 5x5 grid. The labels are MERMAID benthic attributes, the target label space of the project.
 
-**Source:** the bucket `coral-reef-training` holds `mermaid/mermaid_confirmed_annotations.parquet` (columns include `image_id`, `row`, `col`, `benthic_attribute_name`, `updated_on`, `region_id` and `region_name`) and `mermaid/<image_id>.png`. Image keys are `mermaid/<image_id>.png`, or `.jpg` for an image that has no `.png` object. Some `.png` objects hold JPEG data. A check on 2026-07-24 found 14,258 JPEG and 2,423 PNG objects among the 16,681 that the parquet references. The parquet changes in place, so `--annotation-date-cutoff` freezes a part: it keeps only annotations with `updated_on` on or before that date, in UTC.
+**Source:** the bucket `coral-reef-training` holds `mermaid/mermaid_confirmed_annotations.parquet` (columns include `image_id`, `row`, `col`, `benthic_attribute_name`, `updated_on`, `region_id` and `region_name`) and `mermaid/<image_id>.png`. Some `.png` objects hold JPEG data. A check on 2026-07-24 found 14,258 JPEG and 2,423 PNG objects among the 16,681 that the parquet references. The parquet changes in place, so `--annotation-date-cutoff` freezes a part: it keeps only annotations with `updated_on` on or before that date, in UTC.
 
 **Rebuild:** this repository does not write the parquet or the images. The MERMAID platform exports them. To stage a version of newer annotations, see [Update the MERMAID data](../../docs/runbooks/training-datasets.md#update-the-mermaid-data).
 
 ## Taxonomy snapshot
 
-`segdata taxonomy` stages the MERMAID benthic hierarchy, from `/v1/benthicattributes/` and the growth forms in `/v1/choices/`, as `taxonomy/mermaid-benthic/<version>/` under `<stage>/mermaid-ic-datasets/`. It writes no S3 object. The version string follows the same `YYYYMMDD-<sha7>[-N]` form, and is named against the stage and the bucket, so the staged name is the name `promote` publishes. The command prints the version and its manifest sha256, which are the taxonomy pin for `segdata pool ingest` of the external and Hugging Face datasets and for a selection of `segdata version build`.
+`segdata taxonomy` stages the MERMAID benthic hierarchy, from `/v1/benthicattributes/` and the growth forms in `/v1/choices/`, as `taxonomy/mermaid-benthic/<version>/` under `<stage>/mermaid-ic-datasets/`. The command prints the version and its manifest sha256, which are the taxonomy pin for `segdata pool ingest` of the external and Hugging Face datasets and for a selection of `segdata version build`.
 
 ```bash
 uv run --package segdata-etl segdata taxonomy --stage-dir <stage>
 uv run --package segdata-etl segdata promote --stage-dir <stage> --taxonomy mermaid-benthic --version <version>
 ```
 
-| Flag | Effect |
-|---|---|
-| `--stage-dir <dir>` | Required. Fetch the API and stage a version in this local directory. |
-| `-v`, `--verbose` | Debug logging. |
-
-`promote --taxonomy` takes the place of `--dataset`; the two flags are mutually exclusive. It checks the staged tables against the staged manifest, refuses a version already in the bucket or a destination key that holds other content, then writes the tables and `manifest.json` last. Publishing is irreversible: get approval first, as for [Promote a version](#promote-a-version).
+Publishing is irreversible: get approval first, as for [Promote a version](#promote-a-version).
 
 A taxonomy pin that is only staged or cached is refused by `segdata pool ingest` of the external and Hugging Face datasets, `segdata version build`, `segdata split build` and `promote` of a dataset that pins it.
 
@@ -745,6 +670,6 @@ A taxonomy pin that is only staged or cached is refused by `segdata pool ingest`
 uv run --package segdata-etl --group tests pytest packages/segdata-etl/tests
 ```
 
-The CoralNet suite is in `packages/segdata-etl/tests/coralnet/`, the raw-release ingest suite in `packages/segdata-etl/tests/ingest/`, the dataset pool ingest suite in `packages/segdata-etl/tests/datasets/`, the pool suite in `packages/segdata-etl/tests/pool/`, the split suite in `packages/segdata-etl/tests/splits/`, the shared helper suite (copy plans, feature vectors, ingested prefixes, labels, staging and versions) in `packages/segdata-etl/tests/common/`, the curated label loader and S3 object suite in `packages/segdata-etl/tests/uniform/` and the label map suite in `packages/segdata-etl/tests/label_maps/`. `test_promote.py`, `test_promote_taxonomy.py`, `test_features_attach.py`, `test_taxonomy.py` and `test_wheel.py` sit directly in `packages/segdata-etl/tests/`. Pass one directory to run one suite.
+Pass one directory to run one suite.
 
-The CoralNet tests are offline and use no network. The ingest and pool ingest tests use an in-memory S3 fake (`FakeS3`, defined in `tests/s3_fake.py`) and synthetic raw trees. `pytest-socket` blocks every host except localhost.
+`pytest-socket` blocks every host except localhost.
