@@ -311,8 +311,11 @@ def test_template_naming_one_source_for_two_images_fails_before_any_source_call(
     assert {bucket for _, bucket, _, _ in fake.calls} == {DATASET_BUCKET}
 
 
-def put_family_file(fake: FakeS3, image_id: str, points: list[tuple[int, int]]) -> bytes:
-    data = featurevector_bytes(points)
+def put_family_file(
+    fake: FakeS3, image_id: str, points: list[tuple[int, int]], *, dim: int = 2
+) -> bytes:
+    """Put a family file at ``image_id`` (a stem, so ``b~0a1b2c3d`` and ``a~pd9606869`` work)."""
+    data = featurevector_bytes(points, dim)
     fake.put(DATASET_BUCKET, f"features/ds/effnet/{image_id}.featurevector", data)
     return data
 
@@ -339,10 +342,11 @@ def test_existing_family_file_is_adopted_and_only_the_template_source_copied(rep
     ]
 
 
-def test_adopted_file_missing_a_point_is_refused_by_its_key(repo, tmp_path):
+def test_adopted_file_of_the_wrong_width_is_refused_by_its_key(repo, tmp_path):
     fake = FakeS3()
     sha = publish_version(fake, repo)
-    put_family_file(fake, "a", [(1, 3)])
+    put_family_file(fake, "a", IMAGES["a"][1], dim=3)
+    seed_vector(fake, "a", IMAGES["a"][1])
     seed_vector(fake, "b", IMAGES["b"][1])
 
     with pytest.raises(
@@ -352,6 +356,75 @@ def test_adopted_file_missing_a_point_is_refused_by_its_key(repo, tmp_path):
 
     assert fake.copy_calls == []
     assert (DATASET_BUCKET, SET_PREFIX + "manifest.json") not in fake.objects
+
+
+@pytest.mark.parametrize(
+    "points", [[(1, 3), (2, 4)], [(2, 4), (1, 3), (2, 4)]], ids=["sorted", "unsorted-duplicate"]
+)
+def test_an_image_that_gained_points_gets_a_point_hashed_copy_beside_its_old_vector(
+    repo, tmp_path, monkeypatch, points
+):
+    monkeypatch.setitem(IMAGES, "a", ("s1", points))
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    old = put_family_file(fake, "a", [(1, 3)])
+    seed_vector(fake, "a", IMAGES["a"][1])
+    seed_vector(fake, "b", IMAGES["b"][1])
+
+    attach_and_promote(fake, tmp_path, sha)
+
+    assert sorted(c["Key"] for c in fake.copy_calls) == [
+        "features/ds/effnet/a~pd9606869.featurevector",
+        "features/ds/effnet/b.featurevector",
+    ]
+    assert fake.objects[(DATASET_BUCKET, "features/ds/effnet/a.featurevector")] == old
+    assert sorted(r["key"] for r in published_index(fake)) == [
+        "features/ds/effnet/a~pd9606869.featurevector",
+        "features/ds/effnet/b.featurevector",
+    ]
+
+
+def test_a_point_hashed_file_that_covers_the_points_is_adopted(repo, tmp_path):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    put_family_file(fake, "a", [(1, 3)])
+    adopted = put_family_file(fake, "a~pd9606869", IMAGES["a"][1])
+    seed_vector(fake, "b", IMAGES["b"][1])
+
+    attach_and_promote(fake, tmp_path, sha)
+
+    assert [c["CopySource"]["Key"] for c in fake.copy_calls] == ["s2/b.featurevector"]
+    index = {r["image_id"]: r for r in published_index(fake)}
+    assert index["a"]["key"] == "features/ds/effnet/a~pd9606869.featurevector"
+    assert index["a"]["etag"] == md5_hex(adopted)
+
+
+def test_a_point_hashed_file_that_lacks_points_is_refused_by_its_key(repo, tmp_path):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    put_family_file(fake, "a", [(1, 3)])
+    put_family_file(fake, "a~pd9606869", [(2, 4)])
+    seed_vector(fake, "a", IMAGES["a"][1])
+    seed_vector(fake, "b", IMAGES["b"][1])
+
+    with pytest.raises(FeatureVectorsInvalid, match="a~pd9606869.featurevector: lacks 1 of 2"):
+        attach_and_promote(fake, tmp_path, sha)
+
+
+def test_a_crc_suffixed_image_that_gained_points_gets_both_suffixes(repo, tmp_path):
+    fake = FakeS3()
+    sha = publish_version(fake, repo, keys={"b": "b~0a1b2c3d.jpg"})
+    seed_vector(fake, "a", IMAGES["a"][1])
+    put_family_file(fake, "a", IMAGES["a"][1])
+    put_family_file(fake, "b~0a1b2c3d", [(9, 9)])
+    seed_vector(fake, "b", IMAGES["b"][1])
+
+    attach_and_promote(fake, tmp_path, sha)
+
+    assert sorted(r["key"] for r in published_index(fake)) == [
+        "features/ds/effnet/a.featurevector",
+        "features/ds/effnet/b~0a1b2c3d~p3b2ecf95.featurevector",
+    ]
 
 
 def test_family_claimed_by_another_extractor_refuses_before_any_source_call(repo, tmp_path):
@@ -388,6 +461,22 @@ def test_adopted_file_whose_metadata_disagrees_with_its_bytes_is_refused(
 
     assert fake.copy_calls == []
     assert (DATASET_BUCKET, SET_PREFIX + "manifest.json") not in fake.objects
+
+
+def test_a_base_file_lacking_points_with_a_crc_mismatch_is_refused_naming_the_mismatch(
+    repo, tmp_path
+):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    put_family_file(fake, "a", [(1, 3)])
+    fake.crcs[(DATASET_BUCKET, "features/ds/effnet/a.featurevector")] = "AAAAAAAAAAA="
+    seed_vector(fake, "a", IMAGES["a"][1])
+    seed_vector(fake, "b", IMAGES["b"][1])
+
+    with pytest.raises(FeatureVectorsInvalid, match="a.featurevector: lacks 1 of 2.*not the"):
+        attach_and_promote(fake, tmp_path, sha)
+
+    assert fake.copy_calls == []
 
 
 def test_promote_rerun_after_a_copy_stop_completes_the_set(repo, tmp_path):

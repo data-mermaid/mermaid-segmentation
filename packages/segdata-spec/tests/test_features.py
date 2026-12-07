@@ -29,6 +29,7 @@ from segdata_spec.errors import (
 from segdata_spec.features import (
     check_claimed_extractor,
     claim_extractor,
+    feature_file_key,
     feature_store_name,
 )
 from segdata_spec.manifest import FeatureSetManifest, FeatureSetPin, ImageStore, Pin
@@ -163,7 +164,10 @@ def test_stage_refuses_an_index_missing_a_column(tmp_path, stage, pin):
 
 
 def test_stage_accepts_a_key_with_a_suffix(tmp_path, stage, pin):
-    keys = ["features/ds/effnet/a~p2.featurevector", "features/ds/effnet/b.featurevector"]
+    keys = [
+        "features/ds/effnet/a~p2.featurevector",
+        "features/ds/effnet/b~0a1b2c3d~p9f8e7d6c.featurevector",
+    ]
 
     stage_features(stage, tmp_path, pin, feature_index(["a", "b"], keys))
 
@@ -247,3 +251,14 @@ def test_feature_store_name_refuses_a_store_outside_images_segment_in_the_bucket
 
     with pytest.raises(ValueError, match="image store"):
         feature_store_name(store, BUCKET)
+
+
+def test_feature_file_key_joins_suffix_parts_with_a_tilde():
+    key = feature_file_key(FEATURE_STORE, BUCKET, "effnet", "7", "0a1b2c3d~p9f8e7d6c")
+
+    assert key == "features/ds/effnet/7~0a1b2c3d~p9f8e7d6c.featurevector"
+
+
+def test_feature_file_key_refuses_a_suffix_part_that_is_not_a_key_segment():
+    with pytest.raises(ValueError, match="suffix"):
+        feature_file_key(FEATURE_STORE, BUCKET, "effnet", "7", "0a1b2c3d~P/x")
