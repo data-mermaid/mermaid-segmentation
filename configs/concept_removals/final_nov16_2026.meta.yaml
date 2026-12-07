@@ -7,12 +7,12 @@ rule:
 rule_description: remove if (images < 100 and non-CoralNet images < 50) or annotations
   < 500 (dense mask = 50) or (no non-CoralNet dataset and CoralNet sources < 3)
 dataset_versions:
-  catlin_seaview: 20261127-4a6492a
+  catlin_seaview: 20261207-9b3e1d0
   coralnet: 20261124-cfc389d
-  coralscapes_v2: 20261124-cfc389d
-  mermaid: 20261124-cfc389d
-  moorea_labeled_corals: 20261124-cfc389d
-  ucsd_mosaics: 20261124-cfc389d
+  coralscapes_v2: 20261207-9b3e1d0
+  mermaid: 20261207-9b3e1d0
+  moorea_labeled_corals: 20261207-9b3e1d0
+  ucsd_mosaics: 20261207-9b3e1d0
 datasets_counted:
 - catlin_seaview
 - coralnet
@@ -39,16 +39,15 @@ channels_by_kind:
   order: 72
   phylum: 17
 data_config: configs/data_config.yaml
-data_config_sha1: 135206db4183c17b3e0ef2c70365e0c4139c4331
 concepts_csv: configs/class_to_concepts.csv
 concepts_csv_sha1: b55540ec6b964a08fbd280dc6f9639a95d3394b9
 schema_config: configs/data_config.yaml
-created: '2026-11-27T18:22:56'
-git_sha: 941edd03a3bf7d516184d75397ffee7fde7b3071
-git_dirty: false
+created: '2026-12-07T16:12:52'
+git_sha: 0285a16dd64d4e20ab43f5610f3a6c9b2527dca3
 attested: final_nov16_2026
 derivation: configs/concept_removals/min_coverage_trainval.csv (sha1 7dfea22ebdc28888259e97770537d6b7c6f9da94)
   plus the rows of cleaned_up_rerun@e0d38768:configs/concept_removals/min_coverage_trainval.csv
   that it does not list (family__tubiporidae, genus__chondria, genus__tubipora); equals
   the removal list the attested model trained with. Rows from main keep main's counts;
-  the added rows keep the counts of the trained list. See configs/attestations/final_nov16_2026.yaml.
+  the added rows keep the counts of the trained list. The rebuild against the 20261207-9b3e1d0
+  republications gave the same rows; the provenance fields above are its sidecar's. See configs/attestations/final_nov16_2026.yaml.
