@@ -17,9 +17,8 @@ from segdata_etl.common.stage import (
     stage_version,
 )
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import ManifestNotFound
 from segdata_spec.git import GitState, Publishable
-from segdata_spec.manifest import ImageStore, ParentRef, SourceInfo
+from segdata_spec.manifest import ImageStore, SourceInfo
 from segdata_spec.schema import DatasetTables
 
 GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
@@ -136,18 +135,6 @@ def test_stage_version_stages_names_plans_and_prints(
     assert capsys.readouterr().out == (
         f"version: {staged.version}\nmanifest_sha256: {staged.sha256}\n"
     )
-
-
-def test_stage_version_reads_a_parent_from_the_extra_parent_dirs(tmp_path: Path, repo_root: Path):
-    extra = tmp_path / "cache"
-    parent = _stage(extra, repo_root)
-    ref = ParentRef(dataset="ds", version=parent.version, manifest_sha256=parent.sha256)
-
-    child = _stage(tmp_path / "stage", repo_root, parents=(ref,), extra_parent_dirs=(extra,))
-
-    assert child.manifest.diff_from_parent is not None
-    with pytest.raises(ManifestNotFound):
-        _stage(tmp_path / "other", repo_root, parents=(ref,))
 
 
 def test_next_version_appends_first_free_counter(tmp_path: Path):

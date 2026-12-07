@@ -1,12 +1,13 @@
 """``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``promote``, ``features``, ``pool`` and ``version``.
 
-``build`` stages a dataset version: ``build coralnet`` for CoralNet, ``build <name>`` for ``mermaid``,
+``build`` stages a dataset version: ``build coralnet`` for CoralNet, ``build <name>`` for
 ``coralscapes_v2`` and ``ucsd_mosaics``, and the external builders ``catlin_seaview``,
 ``moorea_labeled_corals``, ``pacific_labeled_corals`` and ``benthos_yuval``, which stage a prefix
 that ``ingest`` published. ``taxonomy`` stages the MERMAID benthic taxonomy. ``promote`` publishes
 what ``build``, ``version build`` and ``taxonomy`` staged, and with ``--pool`` a family's staged
 pool parts. ``pool seed`` splits a dataset version into per-group pool parts and a label registry,
-``pool ingest coralnet`` stages a part for each changed CoralNet source, ``pool verify-republish``
+``pool ingest coralnet`` stages a part for each changed CoralNet source, ``pool ingest mermaid``
+stages the part of MERMAID's confirmed annotations, ``pool verify-republish``
 compares an old version's tables with its republished version, ``pool snapshot-mappings coralnet``
 writes a snapshot of the live CoralNet label mappings, and ``version build`` stages a version
 resolved from pool parts by a committed selection.
@@ -64,7 +65,7 @@ DATASET_MODULES: tuple[ModuleType, ...] = (
 
 # Uniform-format builds stage a version under ``--stage-dir``; each module has the same contract as
 # DATASET_MODULES, and its module name is the ``segdata build`` subcommand. Adding one is one entry here.
-UNIFORM_MODULES: tuple[ModuleType, ...] = (mermaid, coralscapes_v2, ucsd_mosaics)
+UNIFORM_MODULES: tuple[ModuleType, ...] = (coralscapes_v2, ucsd_mosaics)
 
 
 def default_workdir(dataset: str) -> Path:
@@ -248,6 +249,11 @@ def _add_pool_subcommands(top: Any) -> None:
     )
     coralnet_commands.add_ingest_arguments(coralnet)
     coralnet.set_defaults(run=_run_coralnet_ingest)
+    mermaid_ingest = ingest_sub.add_parser(
+        "mermaid", help="Stage the part of MERMAID's confirmed annotations, and the labels"
+    )
+    mermaid.add_arguments(mermaid_ingest)
+    mermaid_ingest.set_defaults(run=mermaid.run)
     snapshot = pool_sub.add_parser(
         "snapshot-mappings", help="Write a snapshot of a provider's live MERMAID label mappings"
     )

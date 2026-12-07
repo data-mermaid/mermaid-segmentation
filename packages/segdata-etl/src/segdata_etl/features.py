@@ -11,8 +11,10 @@ import argparse
 import logging
 import shlex
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+
+import pyarrow as pa
 
 from segdata_etl.common.cli_flags import pin_flags
 from segdata_etl.common.featurevector import gather_features, read_extractor_spec, stage_features
@@ -29,6 +31,26 @@ from segdata_spec.stage import refuse_if_staged
 from segdata_spec.sync import sync_tables
 
 logger = logging.getLogger(__name__)
+
+_MAX_LISTED_IDS = 10
+
+
+def _refuse_suffixed_keys(images: pa.Table) -> None:
+    """Refuse images stored under a CRC-suffixed key, whose feature-vector key is undefined.
+
+    Raises:
+        PublishRefused: An image key's stem holds ``~``; the first image ids are named.
+    """
+    suffixed = [
+        row["image_id"]
+        for row in images.select(["image_id", "key"]).to_pylist()
+        if "~" in PurePosixPath(row["key"]).stem
+    ]
+    if suffixed:
+        raise PublishRefused(
+            f"{len(suffixed)} images have CRC-suffixed keys, which feature sets do not support: "
+            f"{sorted(suffixed)[:_MAX_LISTED_IDS]}"
+        )
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -86,7 +108,8 @@ def attach(
 
     Raises:
         PinMismatch: The published manifest differs from ``pin``.
-        PublishRefused: The feature set is already published, or already staged.
+        PublishRefused: The feature set is already published, or already staged, or an image key
+            carries a CRC suffix (``~`` in its stem); raised before anything is staged.
         ExtractorMismatch: The family's stored extractor spec has another identity.
         ValueError: The version has no points, the image store or ``family`` is not a valid
             feature store, or the template does not resolve for a row that adopts no file;
@@ -107,6 +130,7 @@ def attach(
         cache_path(stage_dir, DATASET_BUCKET, feature_set_prefix(pin.name, pin.version, family))
     )
     tables = open_tables(cache_dir, DATASET_BUCKET, pin)
+    _refuse_suffixed_keys(tables.images)
     if tables.points is None:
         raise ValueError(f"{pin.name} {pin.version} has no points.parquet to check coverage on")
     image_store = tables.manifest.image_store

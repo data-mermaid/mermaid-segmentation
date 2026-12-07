@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 from botocore.exceptions import ClientError
+from common.test_featurevector import featurevector_bytes
 from pool.test_seed import dense_images_table, label_counts_table, mask_bytes
 from pool.test_stage import REPO as POOL_REPO
 from pool.test_stage import SOURCE as POOL_SOURCE
@@ -21,11 +22,14 @@ from pool.test_stage import image_bytes, labels_table, part_tables, stage_spec_p
 from s3_fake import FakeS3, client_error, crc64nvme, quoted_etag
 
 from segdata_etl import cli, promote
-from segdata_etl.common.copy_plan import StagedFile, stage_bytes
-from segdata_etl.common.stage import next_version, stage_version
+from segdata_etl.common.copy_plan import StagedFile, copy_plan, stage_bytes
+from segdata_etl.common.featurevector import gather_features, stage_features
+from segdata_etl.common.stage import StagedVersion, next_version, stage_version
+from segdata_etl.datasets import mermaid
 from segdata_etl.pool.ingest import stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ChecksumMismatch, ExtractorMismatch, PublishRefused
+from segdata_spec.git import GitState, publishable_repo
 from segdata_spec.manifest import (
     ImageStore,
     IngestRef,
@@ -33,37 +37,161 @@ from segdata_spec.manifest import (
     Manifest,
     Pin,
     Selection,
+    SourceInfo,
     dump_manifest,
 )
-from segdata_spec.schema import DatasetTables, count_labels
+from segdata_spec.schema import IMAGES_SCHEMA, DatasetTables, count_labels
 from segdata_spec.stage import stage_registry as spec_stage_registry
 
 from .conftest import jpeg_bytes, png_bytes
 from .test_coralscapes_v2 import IMG_A, IMG_B, MASK, MASK_B
 from .test_coralscapes_v2 import build as build_coralscapes
 from .test_coralscapes_v2 import shard as coralscapes_shard
-from .test_mermaid import (  # noqa: F401
-    ENCRUSTING,
-    RUBBLE,
-    SRC_BUCKET,
-    ann,
-    only_version,
-    repo,
-    seed,
-)
-from .test_mermaid import build as build_mermaid
 
+SRC_BUCKET = "coral-reef-training"
+BEFORE = datetime(2026, 8, 1, tzinfo=UTC)
+FEATURE_TEMPLATE = f"s3://{SRC_BUCKET}/mermaid/{{image_id}}_featurevector"
+FEATURE_FAMILY = "efficientnet-v1"
+EXTRACTOR = {
+    "class_path": "spacer.EfficientNet",
+    "crop_size": 224,
+    "feature_dim": 2,
+    "weights_uri": "s3://w/effnet.pt",
+    "weights_sha256": "0" * 64,
+}
+RUBBLE = ("aaa", "Rubble", None, None)
+ENCRUSTING = ("bbb", "Hard coral", "g2", "Encrusting")
 BLOBS = {"i1": png_bytes(8, 6), "i2": png_bytes(12, 9), "i3": jpeg_bytes(5, 5)}
 _TABLES = ("images.parquet", "points.parquet", "labels.parquet", "stats/label_counts.parquet")
 
 
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "uv.lock").write_bytes(b"lock")
+    monkeypatch.setattr("segdata_spec.git.find_repo_root", lambda _start: root)
+    git = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+    monkeypatch.setattr("segdata_spec.git.probe_git", lambda _: git)
+    return root
+
+
+def ann(
+    image_id: str,
+    point_id: str,
+    row: int,
+    col: int,
+    label: tuple[str, str, str | None, str | None],
+) -> dict[str, Any]:
+    ba_id, ba_name, gf_id, gf_name = label
+    return {
+        "id": f"ann-{point_id}",
+        "image_id": image_id,
+        "point_id": point_id,
+        "row": row,
+        "col": col,
+        "benthic_attribute_id": ba_id,
+        "benthic_attribute_name": ba_name,
+        "growth_form_id": gf_id,
+        "growth_form_name": gf_name,
+        "updated_on": BEFORE,
+        "region_id": "r1",
+        "region_name": "Caribbean",
+    }
+
+
+def seed(fake: FakeS3, rows: list[dict[str, Any]], images: dict[str, bytes]) -> None:
+    """Seed the source images and a vector covering every annotated image's points."""
+    for image_id, data in images.items():
+        fake.put(SRC_BUCKET, f"mermaid/{image_id}.png", data)
+    points: dict[str, list[tuple[int, int]]] = {}
+    for row in rows:
+        points.setdefault(row["image_id"], []).append((row["row"], row["col"]))
+    for image_id, image_points in points.items():
+        fake.put(SRC_BUCKET, f"mermaid/{image_id}_featurevector", featurevector_bytes(image_points))
+
+
+def _mermaid_tables(fake: FakeS3, rows: list[dict[str, Any]]) -> DatasetTables:
+    """Return the points version tables of ``rows`` over the seeded images."""
+    annotations = pd.DataFrame(rows)
+    outcomes = mermaid._probe_all(fake, mermaid.first_regions(annotations), {}, 2)
+    images = pa.Table.from_pylist([o.row for o in outcomes], schema=IMAGES_SCHEMA)
+    labelled, pairs = mermaid.with_label_ids(annotations)
+    points = mermaid.points_table(labelled)
+    labels = mermaid.registry_labels(None, pairs)
+    return DatasetTables(
+        images=images, points=points, labels=labels, label_counts=count_labels(points)
+    )
+
+
+def _stage_mermaid_version(fake: FakeS3, stage: Path, tables: DatasetTables) -> StagedVersion:
+    """Stage ``tables`` as a MERMAID points version, with the copy plan of its images."""
+    labels = tables.labels
+    return stage_version(
+        stage,
+        repo=publishable_repo(Path(mermaid.__file__).resolve().parent),
+        client=fake,
+        dataset="mermaid",
+        kind="points",
+        tables=tables,
+        image_store=mermaid.IMAGE_STORE,
+        etl_command="stage_mermaid",
+        source=SourceInfo(type="mermaid-confirmed-annotations", uri="s3://src/a", revision="r1"),
+        label_mapping=LabelMapping(
+            source="identity",
+            sha256=mermaid.registry_sha256(labels),
+            n_labels=labels.num_rows,
+            n_mapped=labels.num_rows,
+        ),
+        copies=copy_plan(
+            tables.images.to_pylist(),
+            src_bucket=SRC_BUCKET,
+            src_key=mermaid._source_key,
+            dst_prefix=mermaid.IMAGE_PREFIX,
+        ),
+    )
+
+
+def _stage_mermaid_features(
+    fake: FakeS3, stage: Path, pin: Pin, tables: DatasetTables, *, allow_missing: bool
+) -> None:
+    """Stage feature set ``FEATURE_FAMILY`` of ``pin``, holding ``tables``, from the seeded vectors."""
+    assert tables.points is not None
+    gathered = gather_features(
+        fake,
+        tables.images,
+        tables.points,
+        FEATURE_TEMPLATE,
+        image_store=mermaid.IMAGE_STORE,
+        family=FEATURE_FAMILY,
+        feature_dim=2,
+        workers=2,
+        allow_missing=allow_missing,
+    )
+    stage_features(
+        stage,
+        gathered,
+        dataset_dirs=(stage,),
+        dataset=pin,
+        family=FEATURE_FAMILY,
+        extractor=EXTRACTOR,
+        allow_missing=allow_missing,
+        command="stage_mermaid",
+        repo=publishable_repo(Path(mermaid.__file__).resolve().parent),
+    )
+
+
 def stage_mermaid(
-    tmp_path: Path, *extra: str, features: bool = False, drop_vector: str | None = None
+    tmp_path: Path,
+    *,
+    features: bool = False,
+    allow_missing: bool = False,
+    drop_vector: str | None = None,
 ) -> tuple[FakeS3, Path, str]:
     """Stage a mermaid version; the returned fake holds the sources and nothing else.
 
-    Without ``features`` the staged feature plan, index and spec are removed. ``drop_vector``
-    names an image whose source vector is deleted before the build; ``extra`` goes to the build.
+    With ``features`` a feature set is staged with it. ``drop_vector`` names an image whose source
+    vector is deleted first; ``allow_missing`` lets the set leave that image out.
     """
     fake = FakeS3()
     rows = [
@@ -75,12 +203,13 @@ def stage_mermaid(
     if drop_vector is not None:
         del fake.objects[(SRC_BUCKET, f"mermaid/{drop_vector}_featurevector")]
     stage = tmp_path / "stage"
-    assert build_mermaid(fake, stage, *extra) == 0
+    tables = _mermaid_tables(fake, rows)
+    staged = _stage_mermaid_version(fake, stage, tables)
+    if features:
+        pin = Pin(name="mermaid", version=staged.version, manifest_sha256=staged.sha256)
+        _stage_mermaid_features(fake, stage, pin, tables, allow_missing=allow_missing)
     fake.calls.clear()
-    version = only_version(stage)
-    if not features:
-        shutil.rmtree(version / "features")
-    return fake, stage, version.name
+    return fake, stage, staged.version
 
 
 def version_dir(stage: Path, dataset: str, version: str) -> Path:
@@ -237,7 +366,7 @@ def test_family_folder_without_its_manifest_refuses_before_any_s3_call(repo, tmp
 
 def test_allow_missing_build_promotes_a_set_recording_the_missing_image(repo, tmp_path):  # noqa: F811
     fake, stage, version = stage_mermaid(
-        tmp_path, "--allow-missing-features", features=True, drop_vector="i2"
+        tmp_path, allow_missing=True, features=True, drop_vector="i2"
     )
 
     run_promote(fake, stage, version)

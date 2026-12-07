@@ -22,7 +22,6 @@ from segdata_spec.manifest import (
     IngestRef,
     LabelMapping,
     Manifest,
-    ParentRef,
     Pin,
     Selection,
     SourceInfo,
@@ -123,8 +122,6 @@ def stage_version(
     image_store: ImageStore,
     etl_command: str,
     source: SourceInfo,
-    parents: Sequence[ParentRef] = (),
-    extra_parent_dirs: Sequence[Path] = (),
     label_mapping: LabelMapping | None = None,
     dropped: Mapping[str, int] | None = None,
     taxonomy: Pin | None = None,
@@ -137,8 +134,8 @@ def stage_version(
 ) -> StagedVersion:
     """Name, stage and report a dataset version; write its copy and upload plans when given.
 
-    The version is the first free name against ``stage_dir`` and the bucket (``client``). Parents are read
-    from ``stage_dir`` first, then ``extra_parent_dirs``. Prints ``version:`` and ``manifest_sha256:``.
+    The version is the first free name against ``stage_dir`` and the bucket (``client``). Prints
+    ``version:`` and ``manifest_sha256:``.
     ``pool``, ``ingests``, ``labels_ingest`` and ``selection`` go to ``stage_dataset``: given any, the
     manifest is schema version 2 and needs all four.
 
@@ -147,13 +144,12 @@ def stage_version(
         PublishRefused: The tree is dirty or unpushed, or the version is already staged.
         ObjectExists: A staged table exists with other bytes.
         ObjectConflict: A staged upload plan file exists with other bytes.
-        ValueError: ``parents`` is given with a pool field.
         pydantic.ValidationError: Some pool fields are given but not all four.
     """
     version = next_version(stage_dir, DATASET_BUCKET, dataset, git_sha=repo.git.sha, client=client)
     manifest, sha = stage_dataset(
         stage_dir,
-        parent_dirs=(stage_dir, *extra_parent_dirs),
+        parent_dirs=(stage_dir,),
         bucket=DATASET_BUCKET,
         dataset=dataset,
         version=version,
@@ -163,7 +159,6 @@ def stage_version(
         etl_package=ETL_PACKAGE,
         etl_command=etl_command,
         source=source,
-        parents=parents,
         label_mapping=label_mapping,
         dropped=dropped,
         taxonomy=taxonomy,

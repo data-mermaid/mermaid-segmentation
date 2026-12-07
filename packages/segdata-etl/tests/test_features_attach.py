@@ -52,18 +52,25 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def publish_version(fake: FakeS3, repo: Path, groups: dict[str, str] | None = None) -> str:
+def publish_version(
+    fake: FakeS3,
+    repo: Path,
+    groups: dict[str, str] | None = None,
+    keys: dict[str, str] | None = None,
+) -> str:
     """Publish dataset ``ds`` with IMAGES and their points; return its manifest sha; clear calls.
 
-    ``groups`` maps image ids to their group (default ``g``).
+    ``groups`` maps image ids to their group (default ``g``); ``keys`` to their key (default
+    ``<id>.jpg``).
     """
     groups = groups or {}
+    keys = keys or {}
     ids = list(IMAGES)
     points = [(i, r, c) for i, (_, pts) in IMAGES.items() for r, c in pts]
     images = pa.table(
         {
             "image_id": ids,
-            "key": [f"{i}.jpg" for i in ids],
+            "key": [keys.get(i, f"{i}.jpg") for i in ids],
             "etag": ["e"] * len(ids),
             "size": [1] * len(ids),
             "crc64nvme": pa.nulls(len(ids), pa.string()),
@@ -229,6 +236,21 @@ def test_covering_vectors_are_copied_conditionally_and_published_as_a_set(repo, 
     ]
     manifest = json.loads(fake.objects[(DATASET_BUCKET, SET_PREFIX + "manifest.json")])
     assert manifest["stats"] == {"n_images": 2, "n_missing": 0}
+
+
+def test_a_version_holding_a_crc_suffixed_image_key_is_refused_before_anything_is_staged(
+    repo, tmp_path
+):
+    fake = FakeS3()
+    sha = publish_version(fake, repo, keys={"b": "b~0a1b2c3d.jpg"})
+    for i, (_, pts) in IMAGES.items():
+        seed_vector(fake, i, pts)
+
+    with pytest.raises(PublishRefused, match=r"\['b'\]"):
+        attach(fake, tmp_path, sha)
+
+    assert not (tmp_path / "stage").exists()
+    assert {bucket for _, bucket, _, _ in fake.calls} == {DATASET_BUCKET}
 
 
 def test_absent_source_fails_with_no_copy_and_no_set(repo, tmp_path):
