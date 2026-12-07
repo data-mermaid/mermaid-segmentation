@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Any
 
 import requests
 
@@ -55,21 +54,13 @@ class CoralNetSession:
         self._thread_local = threading.local()
         self._export_thread_local = threading.local()
 
-    def transport_stats(self) -> dict[str, Any]:
-        """Return the request accounting of every session of this client."""
-        return self.sessions.stats()
-
-    def _source_main_url(self, source_id: int) -> str:
-        """Return the URL of a source's overview page."""
-        return f"{self.CORALNET_URL}/source/{source_id}/"
-
     def source_overview_html(self, source_id: int) -> str:
         """Return the HTML of a source's overview page, fetched with the main session.
 
         Raises:
             requests.HTTPError: On any non-2xx response, including 403 and 404.
         """
-        url = self._source_main_url(source_id)
+        url = f"{self.CORALNET_URL}/source/{source_id}/"
         response = self.session.get(url, timeout=_PAGE_GET_TIMEOUT)
         response.raise_for_status()
         return response.text

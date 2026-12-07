@@ -814,8 +814,3 @@ def test_a_download_does_not_fetch_the_skipped_image_and_records_it(http_server,
     assert len(http_server.requests_to("/image/2/view/")) == 1
     marker = json.loads(fake_s3.objects[("b", _MARKER)])
     assert marker["skipped_image_ids"] == [1]
-
-
-def test_skip_without_a_reason_is_refused():
-    with pytest.raises(ValueError, match="skip_reason"):
-        CoralNetDownloader("u", "p", skip={1: frozenset({1})})

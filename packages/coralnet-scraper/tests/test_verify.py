@@ -82,7 +82,11 @@ def test_an_image_page_with_a_query_string_still_yields_its_id(fake_s3):
         ),
         ({"ann": "Row,Column,Label ID\n1,1,7\n"}, 3, ["annotations_bad_columns"]),
         ({"ann": "Name,<html>,Label ID\na.jpg,1,7\n"}, 3, ["annotations_bad_columns"]),
-        ({"ann": "Name,Row,Column,Label ID\n,1,1,7\n"}, 3, ["annotations_null_name"]),
+        (
+            {"ann": "Name,Row,Column,Label ID\n,1,1,7\n"},
+            3,
+            ["annotations_null_name", "annotations_name_not_in_list:1"],
+        ),
         (
             {"ann": "Name,Row,Column,Label ID\na.jpg,1,1,7\nz.jpg,1,1,7\n"},
             3,
