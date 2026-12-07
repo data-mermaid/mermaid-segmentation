@@ -19,15 +19,19 @@ from pool.test_seed import publish_pool
 from pool.test_stage import REPO as POOL_REPO
 from pool.test_stage import SOURCE as POOL_SOURCE
 from s3_fake import FakeS3, crc64nvme, quoted_etag
+from taxonomy_fixtures import TAXONOMY_VERSION, publish_fixture_taxonomy
 
 from segdata_etl import cli
 from segdata_etl.datasets import mermaid
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState
+from segdata_spec.layout import MANIFEST_NAME, taxonomy_prefix
+from segdata_spec.manifest import Pin, manifest_sha256
 from segdata_spec.pool import IngestPart, LabelRegistry
-from segdata_spec.schema import LABELS_SCHEMA
+from segdata_spec.schema import LABELS_SCHEMA, TaxonomyTables
 from segdata_spec.stage import stage_part
+from segdata_spec.taxonomy import TAXONOMY_NAME
 
 from .conftest import jpeg as jpeg_bytes
 from .conftest import make_repo
@@ -108,9 +112,36 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return make_repo(tmp_path, monkeypatch)
 
 
+MERMAID_TAXONOMY = TaxonomyTables(
+    benthic_attributes=pa.table(
+        {
+            "id": ["aaa", "bbb", "a", "b", "c", "d"],
+            "name": ["Rubble", "Hard coral", "A", "B", "C", "D"],
+            "parent_id": [None] * 6,
+        }
+    ),
+    growth_forms=pa.table(
+        {
+            "id": ["g2", "g3", "g5", "g9"],
+            "name": ["Encrusting", "Massive", "Massive", "Branching"],
+        }
+    ),
+)
+
+
+def taxonomy_sha(fake: FakeS3, base: Path) -> str:
+    """Publish ``MERMAID_TAXONOMY`` into ``fake`` unless it is there; return its manifest sha256."""
+    key = taxonomy_prefix(TAXONOMY_NAME, TAXONOMY_VERSION) + MANIFEST_NAME
+    if (DATASET_BUCKET, key) not in fake.objects:
+        publish_fixture_taxonomy(fake, base / "repo", MERMAID_TAXONOMY)
+    return manifest_sha256(fake.objects[(DATASET_BUCKET, key)])
+
+
 def ingest(fake: FakeS3, stage: Path, *, cutoff: str = CUTOFF, workers: str = "2") -> int:
     argv = ["pool", "ingest", "mermaid", "--stage-dir", str(stage)]
     argv += ["--cache-dir", str(stage.parent / "cache"), "--annotation-date-cutoff", cutoff]
+    argv += ["--taxonomy-version", TAXONOMY_VERSION]
+    argv += ["--taxonomy-manifest-sha256", taxonomy_sha(fake, stage.parent)]
     args = cli.build_parser().parse_args([*argv, "--workers", workers])
     return int(args.run(args, fake))
 
@@ -525,6 +556,41 @@ def test_an_unpooled_image_whose_stored_key_holds_its_bytes_keeps_the_key_and_is
     keys = {r["image_id"]: r["key"] for r in table(part, "images.parquet")}
     assert keys == {"a": "a.png", "b": "b.png"}
     assert [c["dst_key"] for c in copies(part)] == ["images/mermaid/b.png"]
+
+
+def test_the_registry_records_the_taxonomy_pin_its_labels_are_checked_against(repo, tmp_path):
+    fake = FakeS3()
+    seed(fake, [ann("a", "p1", 1, 1, MASSIVE)], {"a": png_bytes(4, 4)})
+    stage = tmp_path / "stage"
+
+    assert ingest(fake, stage) == 0
+
+    (registry,) = registry_dirs(stage)
+    recorded = LabelRegistry.model_validate_json((registry / "ingest.json").read_bytes())
+    assert recorded.taxonomy == Pin(
+        name="mermaid-benthic",
+        version=TAXONOMY_VERSION,
+        manifest_sha256=taxonomy_sha(fake, tmp_path),
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "message"),
+    [
+        pytest.param(("zzz", "Unknown", None, None), r"benthic attribute ids.*\['zzz'\]", id="ba"),
+        pytest.param(("bbb", "Hard coral", "g7", "Tabular"), r"growth form ids.*\['g7'\]", id="gf"),
+    ],
+)
+def test_a_label_id_the_taxonomy_lacks_is_refused_before_staging(repo, tmp_path, label, message):
+    fake = FakeS3()
+    rows = [ann("a", "p1", 1, 1, label), ann("b", "p2", 1, 1)]
+    seed(fake, rows, {"a": png_bytes(4, 4), "b": png_bytes(4, 4)})
+    stage = tmp_path / "stage"
+
+    with pytest.raises(ValueError, match=message):
+        ingest(fake, stage)
+
+    assert not (stage / POOL).exists()
 
 
 def test_every_image_dropped_stages_the_registry_and_no_part_and_exits_one(repo, tmp_path, caplog):

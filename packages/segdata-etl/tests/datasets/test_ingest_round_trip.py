@@ -1,13 +1,12 @@
 """``segdata ingest <name>`` followed by ``segdata pool ingest <name>`` on the same prefix.
 
 The pool ingest reads the manifest the ingest wrote, so every staged part's licence and citation are
-the ingest's, and the drop counts it logs are the ones the ingest recorded for the planted damaged or
-dropped items.
+the ingest's, and the release drops its registry records are the ones the ingest recorded for the
+planted damaged or dropped items.
 """
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +26,7 @@ from s3_fake import FakeS3
 
 from segdata_etl import cli
 
-from .conftest import make_repo, stage_pool
+from .conftest import Staged, make_repo, stage_pool
 
 
 def _ingest_then_pool(
@@ -35,28 +34,28 @@ def _ingest_then_pool(
     raw: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
     *workdir_flags: str,
-) -> None:
+) -> Staged:
     """Ingest ``raw`` through the CLI parser's defaults, then pool-ingest that prefix.
 
-    Asserts every staged part carries the ingest's licence and citation and no drop.
+    Asserts every staged part carries the ingest's licence and citation and no drop; returns
+    what the pool ingest staged.
     """
     s3 = FakeS3()
     argv = ["ingest", name, "--data-dir", str(raw), "--workers", "2", *workdir_flags]
     args = cli.build_parser().parse_args(argv)
     assert args.run(args, s3) == 0
     repo = make_repo(tmp_path, monkeypatch)
-    with caplog.at_level(logging.INFO):
-        staged = stage_pool(name, s3, repo, tmp_path)
+    staged = stage_pool(name, s3, repo, tmp_path)
     for part in staged.parts.values():
         assert part.ingest.stats.dropped == {"image_unreadable_header": 0}
         assert part.ingest.source.license
         assert part.ingest.source.citation
+    return staged
 
 
 def test_catlin_pool_ingest_records_the_ingest_source_and_damaged_image_count(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     jpg = jpg_bytes(64)
     raw = write_catlin_tree(
@@ -69,34 +68,28 @@ def test_catlin_pool_ingest_records_the_ingest_source_and_damaged_image_count(
         {"ATL/1": jpg, "ATL/2": jpg[: len(jpg) // 2], "PAC_AUS/7": jpg},
     )
 
-    _ingest_then_pool(
-        "catlin_seaview",
-        raw,
-        tmp_path,
-        monkeypatch,
-        caplog,
-        "--workdir",
-        str(tmp_path / "work"),
+    staged = _ingest_then_pool(
+        "catlin_seaview", raw, tmp_path, monkeypatch, "--workdir", str(tmp_path / "work")
     )
 
-    assert "'damaged_images': 2" in caplog.text
+    assert staged.registry.ingest.dropped == {"damaged_images": 2}
 
 
 def test_moorea_pool_ingest_records_the_ingest_source_damaged_images_and_off_points(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raw = tmp_path / "raw"
     add_moorea_image(raw, "2008", "good.jpg", ["1;1;Sand", "2;2;OFF", "3;3;Off"])
     bad = jpg_bytes()
     add_moorea_image(raw, "2008", "bad.jpg", ["2;2;Coral"], bad[: len(bad) // 2])
 
-    _ingest_then_pool("moorea_labeled_corals", raw, tmp_path, monkeypatch, caplog)
+    staged = _ingest_then_pool("moorea_labeled_corals", raw, tmp_path, monkeypatch)
 
-    assert "{'damaged_images': 1, 'off_annotations': 2}" in caplog.text
+    assert staged.registry.ingest.dropped == {"damaged_images": 1, "off_annotations": 2}
 
 
 def test_pacific_pool_ingest_records_the_ingest_source_and_both_annotation_drop_counts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raw = tmp_path / "raw"
     # One heron_reef evaluation row has labelid 99 (in no labelmap), another imageid 5 (in no
@@ -114,24 +107,21 @@ def test_pacific_pool_ingest_records_the_ingest_source_and_both_annotation_drop_
                 annotations=planted if (site, subset) == ("heron_reef", "evaluation") else None,
             )
 
-    _ingest_then_pool("pacific_labeled_corals", raw, tmp_path, monkeypatch, caplog)
+    staged = _ingest_then_pool("pacific_labeled_corals", raw, tmp_path, monkeypatch)
 
-    assert "{'annotations_unknown_archived': 1, 'annotations_unmapped_imageid': 1}" in caplog.text
+    assert staged.registry.ingest.dropped == {
+        "annotations_unknown_archived": 1,
+        "annotations_unmapped_imageid": 1,
+    }
 
 
 def test_benthos_pool_ingest_records_the_ingest_source_and_no_drops(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raw = write_benthos_raw(
         tmp_path / "raw", rs24_mask=np.array([[1, 2, 2, 1], [1, 1, 2, 2]], dtype=np.uint8)
     )
 
     _ingest_then_pool(
-        "benthos_yuval",
-        raw,
-        tmp_path,
-        monkeypatch,
-        caplog,
-        "--workdir",
-        str(tmp_path / "work"),
+        "benthos_yuval", raw, tmp_path, monkeypatch, "--workdir", str(tmp_path / "work")
     )

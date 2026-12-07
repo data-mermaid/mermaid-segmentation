@@ -26,6 +26,7 @@ from .conftest import (
     TAXONOMY_VERSION,
     Part,
     Staged,
+    crc8,
     ingest_args,
     jpeg,
     make_repo,
@@ -282,6 +283,34 @@ def test_reingesting_the_published_revision_stages_no_part_and_no_registry(monke
     assert args.run(args, s3) == 0
 
     assert not (again / DATASET_BUCKET / "pool").exists()
+
+
+def test_reingesting_changed_mask_bytes_stages_them_at_a_crc_suffixed_mask_key_only(
+    monkeypatch, tmp_path
+):
+    s3 = FakeS3()
+    first = ingest(monkeypatch, tmp_path, s3=s3)
+    publish_pool(s3, first.stage)
+    changed = mask_png([2] * 12, 4, 3)
+    install_hub(
+        monkeypatch,
+        tmp_path / "second",
+        vocabulary=("id2label.json", ID2LABEL),
+        curated_csv=(DATASET, CSV),
+        shards=with_train(["a1"], [IMG_A], [changed]),
+    )
+    again = tmp_path / "again"
+    args = ingest_args(DATASET, again, first.taxonomy_sha)
+
+    assert args.run(args, s3) == 0
+
+    (part,) = open_staged(again, DATASET, first.taxonomy_sha).parts.values()
+    suffixed = f"train/a1~{crc8(changed)}_label.png"
+    assert (rows(part)["a1"]["key"], rows(part)["a1"]["mask_key"]) == ("train/a1.jpg", suffixed)
+    assert [u["dst_key"] for u in part.uploads] == [f"images/{DATASET}/{suffixed}"]
+    staged_images = again / DATASET_BUCKET / "images" / DATASET
+    assert [p for p in staged_images.rglob("*") if p.is_file()] == [staged_images / suffixed]
+    assert (staged_images / suffixed).read_bytes() == changed
 
 
 def test_a_taxonomy_pin_cached_but_not_published_refuses_the_ingest(monkeypatch, tmp_path):

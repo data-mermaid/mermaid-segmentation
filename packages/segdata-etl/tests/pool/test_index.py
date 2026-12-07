@@ -22,8 +22,10 @@ from pool.test_stage import (
     part_tables,
 )
 from segdata_etl.pool.index import (
+    MASK_COLUMNS,
     assign_pool_keys,
     group_index,
+    pool_keys,
     previous_labels,
     stored_ids,
     stored_matches,
@@ -68,6 +70,79 @@ def test_assign_pool_keys_never_points_a_new_byte_string_at_a_published_key(
     keys = assign_pool_keys([row], POOLED, frozenset(stored), frozenset(matches), _suffixed)
 
     assert keys == [expected]
+
+
+@pytest.mark.parametrize(
+    ("mask_size", "mask_crc", "expected"),
+    [
+        pytest.param(5, POOLED_CRC, "s1/a_mask.png", id="pooled-mask-bytes-other-image-bytes"),
+        pytest.param(5, NEW_CRC, "s1/a~0a1b2c3d_mask.png", id="other-mask-bytes-pooled-image"),
+    ],
+)
+def test_assign_pool_keys_keys_masks_by_the_mask_columns(mask_size, mask_crc, expected):
+    row = {
+        "image_id": "a",
+        "key": "s1/a.jpg",
+        "size": 10,
+        "crc64nvme": NEW_CRC if mask_crc == POOLED_CRC else POOLED_CRC,
+        "mask_key": "s1/a_mask.png",
+        "mask_size": mask_size,
+        "mask_crc64nvme": mask_crc,
+    }
+    masks = {"a": ("s1/a_mask.png", 5, POOLED_CRC)}
+
+    keys = assign_pool_keys(
+        [row],
+        masks,
+        frozenset({"a"}),
+        frozenset(),
+        lambda r, suffix: f"s1/{r['image_id']}~{suffix}_mask.png",
+        columns=MASK_COLUMNS,
+    )
+
+    assert keys == [expected]
+
+
+def test_stored_matches_compares_the_mask_columns_at_the_mask_key():
+    client = FakeS3()
+    client.put(DATASET_BUCKET, "images/d/g/n_mask.png", b"mask")
+    row = {
+        "image_id": "n",
+        "key": "g/n.jpg",
+        "size": 99,
+        "crc64nvme": crc64nvme(b"image"),
+        "mask_key": "g/n_mask.png",
+        "mask_size": 4,
+        "mask_crc64nvme": crc64nvme(b"mask"),
+    }
+
+    matches = stored_matches(client, [row], {}, frozenset({"n"}), "images/d/", columns=MASK_COLUMNS)
+
+    assert matches == {"n"}
+
+
+def test_pool_keys_pools_a_published_key_and_stored_bytes_but_not_a_suffixed_key():
+    client = FakeS3()
+    client.put(DATASET_BUCKET, "images/d/s1/m.jpg", b"same")
+    client.put(DATASET_BUCKET, "images/d/s1/x.jpg", b"stored")
+    rows = [
+        {"image_id": "a", "key": "s1/a.jpg", "size": 10, "crc64nvme": POOLED_CRC},
+        {"image_id": "m", "key": "s1/m.jpg", "size": 4, "crc64nvme": crc64nvme(b"same")},
+        {"image_id": "x", "key": "s1/x.jpg", "size": 5, "crc64nvme": NEW_CRC},
+    ]
+
+    keys, pooled = pool_keys(
+        client,
+        rows,
+        POOLED,
+        frozenset({"s1/pooled-a.jpg"}),
+        frozenset({"s1/m", "s1/x"}),
+        "images/d/",
+        _suffixed,
+    )
+
+    assert keys == ["s1/pooled-a.jpg", "s1/m.jpg", "s1/x~0a1b2c3d.jpg"]
+    assert pooled == {"s1/pooled-a.jpg", "s1/m.jpg"}
 
 
 @pytest.mark.parametrize(
@@ -148,7 +223,22 @@ def test_group_index_of_a_group_with_no_part_is_empty(tmp_path):
 
 def test_stored_ids_strip_only_a_crc_suffix_and_the_extension():
     fake = FakeS3()
-    for name in ("c~0a1b2c3d.jpg", "x~y.png", "a.b.png"):
+    names = (
+        "c~0a1b2c3d.jpg",
+        "x~y.png",
+        "a.b.png",
+        "g/d_mask.png",
+        "g/e~0a1b2c3d_mask.png",
+        "g/f~0a1b2c3d_label.png",
+    )
+    for name in names:
         fake.put(DATASET_BUCKET, f"images/mermaid/{name}", b"x")
 
-    assert stored_ids(fake, "images/mermaid/") == {"c", "x~y", "a.b"}
+    assert stored_ids(fake, "images/mermaid/") == {
+        "c",
+        "x~y",
+        "a.b",
+        "g/d_mask",
+        "g/e_mask",
+        "g/f_label",
+    }

@@ -85,7 +85,8 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
 
    ```bash
    uv run --package segdata-etl segdata pool ingest mermaid --stage-dir <stage> \
-     --annotation-date-cutoff YYYY-MM-DD
+     --annotation-date-cutoff YYYY-MM-DD \
+     --taxonomy-version <version> --taxonomy-manifest-sha256 <sha256>
    ```
 
    The ingest extends the family's label registry, so labels keep their ids, and reuses the row of an image whose source is unchanged. An image whose bytes changed gets a `~<crc8>` key. See [MERMAID](../../packages/segdata-etl/README.md#mermaid-ingest) for the flags and the keys.

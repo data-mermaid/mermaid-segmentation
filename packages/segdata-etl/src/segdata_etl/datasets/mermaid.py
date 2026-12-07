@@ -27,6 +27,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
 
+from segdata_etl.common.cli_flags import pin_command_parts, pin_flags
 from segdata_etl.common.copy_plan import (
     ImageHeader,
     ImageOutcome,
@@ -34,23 +35,24 @@ from segdata_etl.common.copy_plan import (
     copy_plan,
 )
 from segdata_etl.common.copy_plan import probe_image as probe_source_image
+from segdata_etl.common.labels import load_taxonomy, taxonomy_pin_from_args
 from segdata_etl.common.s3_objects import EXTENSIONS, split_s3_uri
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_etl.common.versions import bare_fingerprints
 from segdata_etl.pool.families import RENAMABLE_COLUMNS
 from segdata_etl.pool.index import (
     PoolIndex,
-    assign_pool_keys,
     group_index,
+    pool_keys,
     previous_labels,
     stored_ids,
-    stored_matches,
 )
 from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import ImageStore, LabelMapping, SourceInfo
+from segdata_spec.read import Taxonomy
 from segdata_spec.s3 import is_not_found, is_precondition_failed, norm_etag
 from segdata_spec.schema import IMAGES_SCHEMA, LABELS_SCHEMA, POINTS_SCHEMA
 
@@ -88,6 +90,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         required=True,
         help="YYYY-MM-DD; keep annotations updated through the end of this day (UTC), inclusive",
     )
+    pin_flags(parser, "taxonomy-", "the mermaid-benthic taxonomy")
     parser.add_argument(
         "--stage-dir", type=Path, required=True, help="Local directory the part is staged in"
     )
@@ -95,8 +98,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--cache-dir",
         type=Path,
         default=DEFAULT_CACHE_DIR,
-        help="Local cache for the fetched pool part and registry; the stage dir is read first "
-        "(default: %(default)s)",
+        help="Local cache for the taxonomy and the fetched pool part and registry; the stage dir "
+        "is read first (default: %(default)s)",
     )
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -286,6 +289,23 @@ def _pair_rows(pairs: pd.DataFrame) -> list[dict[str, Any]]:
     ]
 
 
+def _require_taxonomy_ids(pairs: pd.DataFrame, taxonomy: Taxonomy) -> None:
+    """Refuse pairs whose benthic attribute or growth form id the taxonomy lacks, naming the ids.
+
+    Raises:
+        ValueError: A ``benthic_attribute_id`` is not a taxonomy benthic attribute, or a non-empty
+            growth form id is not a taxonomy growth form.
+    """
+    attributes = set(taxonomy.benthic_attributes.column("id").to_pylist())
+    unknown = sorted(set(pairs["benthic_attribute_id"]) - attributes)
+    if unknown:
+        raise ValueError(f"labels name benthic attribute ids the taxonomy lacks: {unknown}")
+    growth_forms = set(taxonomy.growth_forms.column("id").to_pylist())
+    unknown = sorted({gf for gf in pairs["_gf"] if gf} - growth_forms)
+    if unknown:
+        raise ValueError(f"labels name growth form ids the taxonomy lacks: {unknown}")
+
+
 def registry_labels(prev: pa.Table | None, pairs: pd.DataFrame) -> pa.Table:
     """Return ``prev`` with the pairs' names over its ids and the pairs' new ids, in id order.
 
@@ -332,19 +352,18 @@ def _suffixed_key(row: Mapping[str, Any], suffix: str) -> str:
 
 
 def _key_probed(
-    client: Any, rows: Sequence[dict[str, Any]], index: PoolIndex, stored: frozenset[str]
+    client: Any, rows: Sequence[dict[str, Any]], index: PoolIndex, stems: frozenset[str]
 ) -> tuple[list[dict[str, Any]], frozenset[str]]:
-    """Key the probed rows by ``assign_pool_keys``; return them and the keys already pooled.
+    """Key the probed rows through the pool; return them and the keys already pooled.
 
     A key is pooled when a published part of the group names it or the image store holds the
     probed bytes there.
     """
-    matches = stored_matches(client, rows, index.objects, stored, IMAGE_PREFIX)
-    keys = assign_pool_keys(rows, index.objects, stored, matches, _suffixed_key)
+    keys, pooled = pool_keys(
+        client, rows, index.objects, index.published_keys, stems, IMAGE_PREFIX, _suffixed_key
+    )
     keyed = [{**row, "key": key} for row, key in zip(rows, keys, strict=True)]
-    pooled = set(index.published_keys)
-    pooled.update(row["key"] for row in keyed if row["image_id"] in matches)
-    return keyed, frozenset(pooled)
+    return keyed, frozenset(index.published_keys | pooled)
 
 
 def _part_rows(
@@ -373,6 +392,7 @@ def _command_line(args: argparse.Namespace) -> str:
     parts = ["segdata", "pool", "ingest", "mermaid", "--stage-dir", str(args.stage_dir)]
     parts += ["--annotations-uri", str(args.annotations_uri)]
     parts += ["--annotation-date-cutoff", str(args.annotation_date_cutoff)]
+    parts += pin_command_parts(args, "taxonomy-")
     return shlex.join(parts)
 
 
@@ -420,10 +440,13 @@ def run(args: argparse.Namespace, client: Any) -> int:
         ValueError: A URI is not ``s3://``.
         AnnotationsChanged: The annotations parquet was replaced during the read.
         SourceChanged: A source image was replaced between its HEAD and its read.
-        PublishRefused: The git tree is dirty or unpushed.
+        PublishRefused: The git tree is dirty or unpushed, or the pinned taxonomy is not published.
+        ValueError: A label's benthic attribute or growth form id is not in the pinned taxonomy.
         SchemaValidationError: The labels do not extend the family's newest label registry.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
+    pin = taxonomy_pin_from_args(args)
+    taxonomy = load_taxonomy(client, DATASET_BUCKET, pin, cache_dir=args.cache_dir)
     source = read_annotations(client, args.annotations_uri)
     annotations, n_after_cutoff = apply_cutoff(source.table, args.annotation_date_cutoff)
     index = group_index(client, args.stage_dir, args.cache_dir, FAMILY, GROUP)
@@ -436,6 +459,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         annotations[annotations["image_id"].astype(str).isin(images["image_id"].to_pylist())],
         prev,
     )
+    _require_taxonomy_ids(pairs, taxonomy)
     registry = registry_labels(prev, pairs)
     staged = stage_ingest(
         client,
@@ -456,7 +480,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
             n_labels=registry.num_rows,
             n_mapped=registry.num_rows,
         ),
-        taxonomy=None,
+        taxonomy=pin,
         image_store=IMAGE_STORE,
         source=SourceInfo(
             type="mermaid-confirmed-annotations",

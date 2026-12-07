@@ -12,7 +12,10 @@ import logging
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
+import yaml
+from pool.test_build import run_build
 from pool.test_seed import publish_pool
 from s3_fake import FakeS3
 
@@ -26,6 +29,7 @@ from .conftest import (
     Staged,
     assert_copies_match_sources,
     assert_curated_label_mapping,
+    crc8,
     ingest_args,
     ingest_manifest_bytes,
     ingested_etag,
@@ -183,13 +187,12 @@ def test_ingest_records_the_pool_ingest_command(staged: Staged) -> None:
 
 
 def test_ingest_counts_an_unreadable_header_in_its_own_group_only(
-    repo: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    repo: Path, tmp_path: Path
 ) -> None:
     s3 = FakeS3()
     _ingested(s3, images={**IMAGES, ("2008", "mcr_a", ".jpg"): UNREADABLE})
 
-    with caplog.at_level(logging.INFO):
-        staged = stage_pool(DATASET, s3, repo, tmp_path)
+    staged = stage_pool(DATASET, s3, repo, tmp_path)
 
     dropped = {group: part.ingest.stats.dropped for group, part in staged.parts.items()}
     assert dropped == {
@@ -197,7 +200,65 @@ def test_ingest_counts_an_unreadable_header_in_its_own_group_only(
         "2009": {"image_unreadable_header": 0},
     }
     assert [r["image_id"] for r in staged.rows("points")] == ["mcr_b", "mcr_c", "mcr_c"]
-    assert "'off_annotations': 13" in caplog.text
+
+
+def test_the_release_drops_are_recorded_on_the_registry_and_counted_by_a_latest_build(
+    s3: FakeS3, staged: Staged, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("segdata_spec.git.is_tracked", lambda _root, _path: True)
+    publish_pool(s3, staged.stage)
+    registry = staged.registry.ingest
+    selection = repo / "moorea.yaml"
+    selection.write_text(
+        yaml.safe_dump(
+            {
+                "dataset": DATASET,
+                "family": DATASET,
+                "kind": "points",
+                "policy": "latest",
+                "taxonomy": Pin(
+                    name="mermaid-benthic",
+                    version=TAXONOMY_VERSION,
+                    manifest_sha256=staged.taxonomy_sha,
+                ).model_dump(),
+                "label_mode": "identity",
+                "source": {"type": "ingest-prefix", "citation": None, "license": None},
+            }
+        )
+    )
+
+    assert run_build(s3, tmp_path, selection) == 0
+
+    assert registry.dropped == {"damaged_images": 2, "off_annotations": 13}
+    assert registry.parts == {group: part.path.name for group, part in staged.parts.items()}
+    (version,) = (staged.stage / DATASET_BUCKET / "datasets" / DATASET).iterdir()
+    manifest = json.loads((version / "manifest.json").read_bytes())
+    assert manifest["stats"]["dropped"] == {
+        "damaged_images": 2,
+        "image_unreadable_header": 0,
+        "off_annotations": 13,
+    }
+
+
+def test_reingesting_changed_image_bytes_copies_them_to_a_crc_suffixed_key_only(
+    s3: FakeS3, staged: Staged, tmp_path: Path
+) -> None:
+    publish_pool(s3, staged.stage)
+    changed = jpeg(9, 9)
+    s3.put(INGEST_BUCKET, PREFIX + "images/2008/mcr_a.jpg", changed)
+    again = tmp_path / "again"
+    args = ingest_args(DATASET, again, staged.taxonomy_sha)
+
+    assert args.run(args, s3) == 0
+
+    (part,) = (again / DATASET_BUCKET / "pool" / DATASET / "2008").iterdir()
+    suffixed = f"2008/mcr_a~{crc8(changed)}.jpg"
+    keys = {r["image_id"]: r["key"] for r in pq.read_table(part / "images.parquet").to_pylist()}
+    assert keys == {"mcr_a": suffixed, "mcr_b": "2008/mcr_b.png"}
+    copies = [json.loads(line) for line in (part / "copies.jsonl").read_text().splitlines()]
+    assert [(c["src_key"], c["dst_key"]) for c in copies] == [
+        (PREFIX + "images/2008/mcr_a.jpg", f"images/{DATASET}/{suffixed}")
+    ]
 
 
 def test_ingest_counts_a_point_outside_its_image_in_its_own_group_only(

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
+from pool.test_seed import publish_pool
 from s3_fake import FakeS3
 
 from segdata_etl.datasets import benthos_yuval
@@ -18,6 +20,7 @@ from .conftest import (
     INGEST_BUCKET,
     Staged,
     assert_copies_match_sources,
+    crc8,
     ingest_args,
     ingest_manifest_bytes,
     ingested_etag,
@@ -225,6 +228,38 @@ def test_ingest_drops_a_tile_with_an_unreadable_header_with_its_mask_and_counts(
     assert staged.parts["RS24"].label_counts.to_pylist() == [
         {"image_id": "RS24_0_0", "label_id": 1, "n": 7},
         {"image_id": "RS24_0_0", "label_id": 3, "n": 4},
+    ]
+
+
+def test_reingesting_changed_mask_bytes_stages_them_at_a_crc_suffixed_mask_key_only(
+    repo: Path, tmp_path: Path
+) -> None:
+    s3 = FakeS3()
+    _ingested(s3)
+    first = stage_pool(benthos_yuval.DATASET, s3, repo, tmp_path)
+    publish_pool(s3, first.stage)
+    # The same labels as MASK_RS24_0_0 in other places, so the mask still passes the dense check.
+    changed = mask_png(MASK_RS24_0_0[::-1])
+    s3.put(INGEST_BUCKET, PREFIX + "labels/RS24/0_0.png", changed)
+    again = tmp_path / "again"
+    args = ingest_args(benthos_yuval.DATASET, again, first.taxonomy_sha)
+
+    assert args.run(args, s3) == 0
+
+    (part,) = (again / DATASET_BUCKET / "pool" / benthos_yuval.DATASET / "RS24").iterdir()
+    rows = {r["image_id"]: r for r in pq.read_table(part / "images.parquet").to_pylist()}
+    suffixed = f"RS24/RS24_0_0~{crc8(changed)}_mask.png"
+    assert {i: (r["key"], r["mask_key"]) for i, r in rows.items()} == {
+        "RS24_0_0": ("RS24/RS24_0_0.png", suffixed),
+        "RS24_0_4": ("RS24/RS24_0_4.png", "RS24/RS24_0_4_mask.png"),
+    }
+    assert (again / DATASET_BUCKET / "images/benthos_yuval" / suffixed).read_bytes() == changed
+    uploads = [json.loads(line) for line in (part / "uploads.jsonl").read_text().splitlines()]
+    assert [u["dst_key"] for u in uploads] == [f"images/benthos_yuval/{suffixed}"]
+    assert not (part / "copies.jsonl").exists()
+    staged_images = again / DATASET_BUCKET / "images"
+    assert sorted(p.name for p in staged_images.rglob("*") if p.is_file()) == [
+        PurePosixPath(suffixed).name
     ]
 
 

@@ -57,6 +57,13 @@ from segdata_etl.common.s3_objects import (
 )
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_etl.label_maps.curated import curated_source, load_curated
+from segdata_etl.pool.index import (
+    IMAGE_COLUMNS,
+    MASK_COLUMNS,
+    group_index,
+    pool_keys,
+    stored_ids,
+)
 from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable, publishable_repo
@@ -385,20 +392,82 @@ def _mask_columns(image: IngestedImage, mask: bytes) -> dict[str, Any]:
 
 
 def _stage_masks(
-    stage_dir: Path, dataset: str, images: Sequence[IngestedImage], masks: Mapping[str, bytes]
+    stage_dir: Path,
+    dataset: str,
+    rows: Sequence[Mapping[str, Any]],
+    masks: Mapping[str, bytes],
+    pooled: frozenset[str],
 ) -> list[StagedFile]:
-    """Write each image's mask bytes into the stage; return the uploads that publish them.
+    """Write each row's mask bytes at its mask key unless ``pooled``; return their uploads.
 
     Raises:
         ObjectConflict: A staged mask file exists with other bytes.
     """
     files = []
-    for image in images:
-        mask = masks[image.image_id]
-        key = image_prefix(dataset) + _mask_dest_key(image)
+    for row in rows:
+        if row["mask_key"] in pooled:
+            continue
+        mask = masks[row["image_id"]]
+        key = image_prefix(dataset) + row["mask_key"]
         stage_bytes(stage_dir, key, mask)
         files.append(StagedFile(key, len(mask), crc64nvme_b64(mask), _PNG))
     return files
+
+
+def _suffixed_image_key(row: Mapping[str, Any], suffix: str) -> str:
+    return f"{row['group']}/{row['image_id']}~{suffix}.{EXTENSIONS[row['media_type']]}"
+
+
+def _suffixed_mask_key(row: Mapping[str, Any], suffix: str) -> str:
+    return f"{row['group']}/{row['image_id']}~{suffix}_mask.png"
+
+
+def _pool_keyed_rows(
+    client: Any, args: argparse.Namespace, dataset: str, rows: Sequence[Mapping[str, Any]]
+) -> tuple[list[dict[str, Any]], frozenset[str]]:
+    """Key each row's image, and mask when it has one, through its group's pool index.
+
+    Returns the keyed rows in input order and the keys the image store holds or will hold
+    without this ingest's copy or upload.
+    """
+    prefix = image_prefix(dataset)
+    stems = stored_ids(client, prefix)
+    by_group: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        by_group.setdefault(row["group"], []).append(row)
+    keyed: dict[str, dict[str, Any]] = {}
+    pooled: set[str] = set()
+    for group, group_rows in sorted(by_group.items()):
+        index = group_index(client, args.stage_dir, args.cache_dir, dataset, group)
+        keys, held = pool_keys(
+            client,
+            group_rows,
+            index.objects,
+            index.published_keys,
+            stems,
+            prefix,
+            _suffixed_image_key,
+            IMAGE_COLUMNS,
+        )
+        new_rows = [{**row, "key": key} for row, key in zip(group_rows, keys, strict=True)]
+        pooled |= held
+        masked = [row for row in new_rows if row["mask_key"] is not None]
+        if masked:
+            mask_keys, held = pool_keys(
+                client,
+                masked,
+                index.masks,
+                index.published_keys,
+                stems,
+                prefix,
+                _suffixed_mask_key,
+                MASK_COLUMNS,
+            )
+            for row, key in zip(masked, mask_keys, strict=True):
+                row["mask_key"] = key
+            pooled |= held
+        keyed.update((row["image_id"], row) for row in new_rows)
+    return [keyed[row["image_id"]] for row in rows], frozenset(pooled)
 
 
 def _image_rows(probe: IngestedProbe, masks: Mapping[str, bytes] | None) -> list[dict[str, Any]]:
@@ -458,10 +527,11 @@ def stage_external_ingest(
     """Stage the ``dataset`` family's label registry and one part per group under ``args.stage_dir``.
 
     ``labels``, and ``points`` for a points dataset or ``label_counts`` for a dense one, are the
-    dataset-specific tables; ``images.parquet`` is built from the probe. Each image is planned as
-    a copy from the ingest prefix. ``masks`` holds each kept image's mask bytes by image id; they
-    are staged and planned as uploads. The ingest's own release-level drops are logged, not
-    recorded in a part.
+    dataset-specific tables; ``images.parquet`` is built from the probe. Each image and mask is
+    keyed through its group's pool index, so changed bytes get a ``~<crc8>`` key. Each image whose
+    key is not pooled is planned as a copy from the ingest prefix. ``masks`` holds each kept
+    image's mask bytes by image id; those whose key is not pooled are staged and planned as
+    uploads. The ingest's release-level drops are recorded on the label registry.
 
     The masks are staged before the registry and the parts, so a refusal below can leave mask
     files in the stage that no plan names; ``segdata promote`` uploads only planned files.
@@ -475,11 +545,10 @@ def stage_external_ingest(
         SchemaValidationError: ``labels`` do not extend the family's newest label registry.
         ValueError: A group is not a group key segment, or two groups differ only by case.
     """
-    logger.info("the ingest dropped at release level: %s", ingested.manifest.ingestion.dropped)
-    rows = _image_rows(probe, masks)
+    rows, pooled = _pool_keyed_rows(client, args, dataset, _image_rows(probe, masks))
     uploads: list[StagedFile] = []
     if masks is not None:
-        uploads = _stage_masks(args.stage_dir, dataset, probe.images, masks)
+        uploads = _stage_masks(args.stage_dir, dataset, rows, masks, pooled)
     staged = stage_ingest(
         client,
         args.stage_dir,
@@ -491,7 +560,12 @@ def stage_external_ingest(
             points,
             label_counts,
             dropped_by_group=dropped_by_group,
-            copies=_ingested_copy_plan(rows, probe, ingested=ingested, dataset=dataset),
+            copies=_ingested_copy_plan(
+                [row for row in rows if row["key"] not in pooled],
+                probe,
+                ingested=ingested,
+                dataset=dataset,
+            ),
             uploads=uploads,
         ),
         labels=labels,
@@ -499,6 +573,7 @@ def stage_external_ingest(
         taxonomy=taxonomy_pin_from_args(args),
         image_store=versions.image_store(DATASET_BUCKET, dataset),
         source=source,
+        release_dropped=ingested.manifest.ingestion.dropped,
         command=build_command(dataset, args),
         repo=repo,
     )

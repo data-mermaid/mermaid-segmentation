@@ -1,8 +1,10 @@
 """Shared pool ingest for dense datasets staged from a pinned Hugging Face revision.
 
-The ingest streams parquet shards in small batches, writes each image and mask to the stage
-unchanged, and stages one dense pool part per group with ``stage_ingest``. Nothing is written to
-S3; each part's ``uploads.jsonl`` lists its staged files for ``segdata promote --pool``.
+The ingest streams parquet shards in small batches, keys each image and mask through its group's
+pool index, writes those not yet pooled to the stage unchanged, and stages one dense pool part per
+group with ``stage_ingest``. Changed bytes get a ``~<crc8>`` key, so a published object is never
+replaced. Nothing is written to S3; each part's ``uploads.jsonl`` lists its staged files for
+``segdata promote --pool``.
 """
 
 from __future__ import annotations
@@ -44,6 +46,14 @@ from segdata_etl.common.s3_objects import (
 )
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_etl.label_maps.curated import curated_source, load_curated
+from segdata_etl.pool.index import (
+    IMAGE_COLUMNS,
+    MASK_COLUMNS,
+    PoolIndex,
+    group_index,
+    pool_keys,
+    stored_ids,
+)
 from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
@@ -338,9 +348,79 @@ class _Staged:
         }
 
 
+def _suffixed_image_key(row: Mapping[str, Any], suffix: str) -> str:
+    extension = PurePosixPath(row["key"]).suffix
+    return f"{row['key'].removesuffix(extension)}~{suffix}{extension}"
+
+
+def _suffixed_mask_key(row: Mapping[str, Any], suffix: str) -> str:
+    return f"{row['mask_key'].removesuffix(MASK_SUFFIX)}~{suffix}{MASK_SUFFIX}"
+
+
+@dataclass
+class _PoolKeyer:
+    """Keys each row's image and mask through its group's pool index, built once per group.
+
+    ``stems`` are the image store's keys under ``prefix``, less extension and CRC suffix.
+    """
+
+    client: Any
+    stage_dir: Path
+    cache_dir: Path
+    family: str
+    prefix: str
+    stems: frozenset[str]
+    indexes: dict[str, PoolIndex] = field(default_factory=dict)
+
+    def key(self, record: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
+        """Return ``record`` with its pool image and mask keys, and those of them already pooled."""
+        group = record["group"]
+        if group not in self.indexes:
+            self.indexes[group] = group_index(
+                self.client, self.stage_dir, self.cache_dir, self.family, group
+            )
+        index = self.indexes[group]
+        (image_key,), pooled = pool_keys(
+            self.client,
+            [record],
+            index.objects,
+            index.published_keys,
+            self.stems,
+            self.prefix,
+            _suffixed_image_key,
+            IMAGE_COLUMNS,
+        )
+        (mask_key,), mask_pooled = pool_keys(
+            self.client,
+            [record],
+            index.masks,
+            index.published_keys,
+            self.stems,
+            self.prefix,
+            _suffixed_mask_key,
+            MASK_COLUMNS,
+        )
+        return {**record, "key": image_key, "mask_key": mask_key}, pooled | mask_pooled
+
+
+def _stage_record(
+    keyer: _PoolKeyer, record: dict[str, Any], image: bytes, mask: bytes, out: _Staged
+) -> None:
+    """Key ``record`` through the pool, then stage and plan its image and mask unless pooled."""
+    keyed, pooled = keyer.key(record)
+    for key, size, crc, data, content_type in (
+        (keyed["key"], keyed["size"], keyed["crc64nvme"], image, keyed["media_type"]),
+        (keyed["mask_key"], keyed["mask_size"], keyed["mask_crc64nvme"], mask, _PNG),
+    ):
+        if key not in pooled:
+            stage_bytes(keyer.stage_dir, keyer.prefix + key, data)
+            out.files.append(StagedFile(keyer.prefix + key, size, crc, content_type))
+    out.rows.append(keyed)
+
+
 def _stage_shard(
     source: DenseSource,
-    stage_dir: Path,
+    keyer: _PoolKeyer,
     local: str,
     split: str,
     ids: Mapping[tuple[str, str], str],
@@ -364,29 +444,16 @@ def _stage_shard(
                 logger.warning("dropping image %s: invalid mask: %s", image_id, exc)
                 out.mask_invalid[info.group] += 1
                 continue
-            record = image_row(image_id, info, image, mask, header)
-            stage_bytes(stage_dir, source.image_prefix + record["key"], image)
-            stage_bytes(stage_dir, source.image_prefix + record["mask_key"], mask)
-            out.rows.append(record)
+            _stage_record(keyer, image_row(image_id, info, image, mask, header), image, mask, out)
             out.counts.extend((image_id, label, n) for label, n in sorted(label_counts.items()))
-            prefix = source.image_prefix
-            out.files.append(
-                StagedFile(
-                    prefix + record["key"], record["size"], record["crc64nvme"], header.media_type
-                )
-            )
-            out.files.append(
-                StagedFile(
-                    prefix + record["mask_key"], record["mask_size"], record["mask_crc64nvme"], _PNG
-                )
-            )
 
 
 def run_ingest(source: DenseSource, args: argparse.Namespace, client: Any) -> int:
     """Stage a dense pool part per group of ``args.revision`` and the label registry.
 
-    ``client`` is the real S3 client; it is only read, to check and sync the pinned taxonomy and
-    to find the family's published parts and registry to reuse or extend.
+    ``client`` is the real S3 client; it is only read, to check and sync the pinned taxonomy, to
+    find the family's published parts and registry to reuse or extend, and to list and HEAD the
+    family's image store.
 
     Returns:
         0 when every group's part is staged or reused, 1 when some group lost every image.
@@ -416,9 +483,17 @@ def run_ingest(source: DenseSource, args: argparse.Namespace, client: Any) -> in
     )
     ids = source.assign_ids(read_infos(source, shards, args.revision))
     out = _Staged()
+    keyer = _PoolKeyer(
+        client,
+        args.stage_dir,
+        args.cache_dir,
+        source.dataset,
+        source.image_prefix,
+        stored_ids(client, source.image_prefix),
+    )
     for name, split in shards:
         local = hf_hub_download(source.repo, name, repo_type="dataset", revision=args.revision)
-        _stage_shard(source, args.stage_dir, local, split, ids, vocab.keys(), out)
+        _stage_shard(source, keyer, local, split, ids, vocab.keys(), out)
     mapping_file = curated_source(source.dataset, root=CURATED_ROOT)
     staged = stage_ingest(
         client,

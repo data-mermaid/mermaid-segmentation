@@ -7,6 +7,7 @@ per group and the label registry under a local ``--stage-dir``; plan files are r
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -184,6 +185,11 @@ def probed_columns(data: bytes, prefix: str = "") -> dict[str, Any]:
         f"{prefix}size": len(data),
         f"{prefix}crc64nvme": crc64nvme(data),
     }
+
+
+def crc8(data: bytes) -> str:
+    """Return the first 8 hex digits of the CRC64NVME of ``data``, a changed object's key suffix."""
+    return base64.b64decode(crc64nvme(data)).hex()[:8]
 
 
 def no_mask() -> dict[str, Any]:
