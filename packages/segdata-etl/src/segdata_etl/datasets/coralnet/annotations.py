@@ -11,7 +11,7 @@ For every requested source:
     5. Keep only rows with ``status == "Confirmed"``.
     6. Append a ``source_id`` column.
 
-A source that fails a check is excluded under exactly one kind (see :data:`EXCLUSION_KINDS`).
+A source that fails a check is excluded under exactly one kind.
 The included sources' labelsets are merged into ``id2name``; a source whose labels are not all
 named there is excluded as ``label_unnamed``.
 """
@@ -35,17 +35,10 @@ from coralnet_scraper.s3_io import (
     object_key_image_list_csv,
     object_key_labelset_csv,
 )
+from segdata_spec.s3 import exists
 
 from ...common.s3_objects import make_s3_client
-from .config import DEFAULT_WORKERS
-from .io import (
-    CsvReader,
-    MarkerCheck,
-    make_csv_reader_ibis,
-    make_csv_reader_s3,
-    make_ibis_connection,
-    make_marker_check,
-)
+from .io import CsvReader, make_csv_reader_ibis, make_ibis_connection
 from .schemas import ANNOTATIONS_PRIMARY_KEY, ANNOTATIONS_SCHEMA
 
 logger = logging.getLogger(__name__)
@@ -66,18 +59,6 @@ _SOURCE_CSVS: tuple[tuple[str, Callable[[str, int], str], tuple[str, ...]], ...]
     ("labelset", object_key_labelset_csv, _REQUIRED_LABELSET_COLS),
 )
 
-EXCLUSION_KINDS: tuple[str, ...] = (
-    "not_complete",
-    "annotations_missing",
-    "image_list_missing",
-    "labelset_missing",
-    "csv_read_failed",
-    "columns_missing",
-    "annotations_empty",
-    "image_list_incomplete",
-    "label_unnamed",
-)
-
 
 @dataclass(frozen=True)
 class AnnotationsBuild:
@@ -96,7 +77,7 @@ class AnnotationsBuild:
 
 
 class _SourceExcluded(Exception):
-    """Raised when a source fails a check; ``kind`` is one of :data:`EXCLUSION_KINDS`."""
+    """Raised when a source fails a check; ``kind`` names the failed check."""
 
     def __init__(self, kind: str, detail: str) -> None:
         super().__init__(f"{kind}: {detail}")
@@ -109,13 +90,6 @@ class _SourceResult:
 
     rows: pd.DataFrame
     labels: list[tuple[int, str]]
-
-
-def _get_thread_reader(client: Any) -> CsvReader:
-    """Return an ibis-backed reader on this thread's DuckDB connection and the shared client."""
-    if not hasattr(_thread_local, "ibis_con"):
-        _thread_local.ibis_con = make_ibis_connection()
-    return make_csv_reader_ibis(_thread_local.ibis_con, client)
 
 
 def list_source_folders(client: Any, bucket: str, prefix: str) -> list[int]:
@@ -131,7 +105,7 @@ def list_source_folders(client: Any, bucket: str, prefix: str) -> list[int]:
     Returns:
         Source IDs in ascending order.
     """
-    full_prefix = f"{prefix}/" if not prefix.endswith("/") else prefix
+    full_prefix = f"{prefix}/"
     paginator = client.get_paginator("list_objects_v2")
     source_ids: list[int] = []
     for page in paginator.paginate(Bucket=bucket, Prefix=full_prefix, Delimiter="/"):
@@ -149,8 +123,7 @@ def derive_image_id(image_page: pd.Series) -> pd.Series:
     ``https://coralnet.ucsd.edu/image/<id>/view/``
     (absolute). We extract the
     digits between ``/image/`` and the next ``/`` so both forms produce the
-    same numeric-string ID. Values that don't match become NaN and are dropped
-    downstream.
+    same numeric-string ID. Values that don't match become NaN.
     """
     return image_page.astype(str).str.extract(r"/image/(\d+)/?", expand=False)
 
@@ -205,38 +178,6 @@ def _parse_labelset(df_labelset: pd.DataFrame, source_id: int) -> list[tuple[int
         )
     names = df_labelset["Name"].astype(str)
     return [(int(i), n) for i, n in zip(ids[~bad], names[~bad], strict=True)]
-
-
-def _check_source_complete(
-    marker_check: MarkerCheck, bucket: str, prefix: str, source_id: int
-) -> None:
-    """Check that the scraper's completion marker exists for the source.
-
-    Raises:
-        _SourceExcluded: ``not_complete`` when the marker is absent.
-    """
-    key = object_key_complete_marker(prefix, source_id)
-    if not marker_check(bucket, key):
-        raise _SourceExcluded("not_complete", f"{key} not found")
-
-
-def _load_source(
-    csv_reader: CsvReader,
-    marker_check: MarkerCheck,
-    bucket: str,
-    prefix: str,
-    source_id: int,
-) -> _SourceResult:
-    """Read and check one source, returning its Confirmed rows and its labelset.
-
-    Raises:
-        _SourceExcluded: If the source fails a check, with the kind of the first failed check.
-    """
-    _check_source_complete(marker_check, bucket, prefix, source_id)
-    frames = _read_source_csvs(csv_reader, bucket, prefix, source_id)
-    _check_source_csvs(frames)
-    rows = _merge_source(frames["annotations"], frames["image_list"], source_id)
-    return _SourceResult(rows=rows, labels=_parse_labelset(frames["labelset"], source_id))
 
 
 def _merge_source(
@@ -301,7 +242,7 @@ def _merge_source(
 
     before_confirmed = len(out)
     out = out.loc[out["status"] == "Confirmed"].reset_index(drop=True)
-    if before_confirmed and len(out) < before_confirmed:
+    if len(out) < before_confirmed:
         logger.debug(
             "source %d: kept %d/%d annotation rows with Confirmed status",
             source_id,
@@ -320,22 +261,31 @@ _Outcome = _SourceResult | _SourceExcluded
 
 
 def _load_source_outcome(
-    csv_reader: CsvReader, marker_check: MarkerCheck, bucket: str, prefix: str, source_id: int
+    csv_reader: CsvReader, client: Any, bucket: str, prefix: str, source_id: int
 ) -> _Outcome:
-    """Load one source, returning its exclusion instead of raising it."""
+    """Read and check one source, returning its exclusion instead of raising it.
+
+    A source without the scraper's completion marker is excluded as ``not_complete``.
+    """
+    key = object_key_complete_marker(prefix, source_id)
+    if not exists(client, bucket, key):
+        return _SourceExcluded("not_complete", f"{key} not found")
     try:
-        return _load_source(csv_reader, marker_check, bucket, prefix, source_id)
+        frames = _read_source_csvs(csv_reader, bucket, prefix, source_id)
+        _check_source_csvs(frames)
+        rows = _merge_source(frames["annotations"], frames["image_list"], source_id)
     except _SourceExcluded as e:
         return e
+    return _SourceResult(rows=rows, labels=_parse_labelset(frames["labelset"], source_id))
 
 
-def _load_source_worker(args: tuple[int, Any, MarkerCheck, str, str]) -> tuple[int, _Outcome]:
+def _load_source_worker(args: tuple[int, Any, str, str]) -> tuple[int, _Outcome]:
     """Load one source on a worker thread with that thread's ibis connection."""
-    source_id, client, marker_check, bucket, prefix = args
-    outcome = _load_source_outcome(
-        _get_thread_reader(client), marker_check, bucket, prefix, source_id
-    )
-    return source_id, outcome
+    source_id, client, bucket, prefix = args
+    if not hasattr(_thread_local, "ibis_con"):
+        _thread_local.ibis_con = make_ibis_connection()
+    reader = make_csv_reader_ibis(_thread_local.ibis_con, client)
+    return source_id, _load_source_outcome(reader, client, bucket, prefix, source_id)
 
 
 def _sources_with_unnamed_labels(
@@ -378,13 +328,11 @@ def _load_sources(
     bucket: str,
     prefix: str,
     workers: int,
-    csv_reader: CsvReader | None,
     client: Any,
-    marker_check: MarkerCheck,
 ) -> dict[int, _Outcome]:
-    """Load every source with the shared ``client``, on a thread pool unless a reader is injected."""
-    if workers > 1 and csv_reader is None:
-        work = [(sid, client, marker_check, bucket, prefix) for sid in source_ids]
+    """Load every source with the shared ``client``, on a thread pool when ``workers > 1``."""
+    if workers > 1:
+        work = [(sid, client, bucket, prefix) for sid in source_ids]
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [executor.submit(_load_source_worker, item) for item in work]
             done = tqdm(as_completed(futures), total=len(futures), desc="Reading sources")
@@ -394,9 +342,9 @@ def _load_sources(
                 # Cancel the queued sources so the error surfaces once the running ones finish.
                 executor.shutdown(wait=False, cancel_futures=True)
                 raise
-    reader = csv_reader or make_csv_reader_ibis(make_ibis_connection(), client)
+    reader = make_csv_reader_ibis(make_ibis_connection(), client)
     return {
-        sid: _load_source_outcome(reader, marker_check, bucket, prefix, sid)
+        sid: _load_source_outcome(reader, client, bucket, prefix, sid)
         for sid in tqdm(source_ids, desc="Reading sources")
     }
 
@@ -406,9 +354,7 @@ def build_annotations(
     bucket: str,
     prefix: str,
     *,
-    workers: int = DEFAULT_WORKERS,
-    s3_client: Any | None = None,
-    csv_reader: CsvReader | None = None,
+    workers: int,
 ) -> AnnotationsBuild:
     """Merge the CSVs of ``source_ids`` into one annotations frame and one label-name map.
 
@@ -416,14 +362,7 @@ def build_annotations(
         source_ids: CoralNet source IDs to read.
         bucket: S3 bucket.
         prefix: Key prefix holding the ``s<N>/`` folders.
-        workers: ThreadPoolExecutor size. Forced to 1 when ``s3_client`` or
-            ``csv_reader`` is injected (tests).
-        s3_client: Pre-built boto3 client (tests). Implies a boto3-backed reader, and probes the
-            completion markers; without it a default client probes them.
-        csv_reader: ``CsvReader`` callable. When None and ``s3_client`` is also
-            None, the production ibis path is used (per-thread DuckDB
-            connection); when ``s3_client`` is given, falls back to a
-            boto3-backed reader against it.
+        workers: ThreadPoolExecutor size.
 
     Returns:
         The included sources' annotations and label names, and the excluded sources by kind.
@@ -431,14 +370,9 @@ def build_annotations(
     Raises:
         ValueError: If two included sources give one Label ID different names.
     """
-    if csv_reader is None and s3_client is not None:
-        csv_reader = make_csv_reader_s3(s3_client)
     logger.info("Building annotations from %d sources (workers=%d)", len(source_ids), workers)
-    client = s3_client or make_s3_client(workers=workers)
-    marker_check = make_marker_check(client)
-    outcomes = _load_sources(
-        list(source_ids), bucket, prefix, workers, csv_reader, client, marker_check
-    )
+    client = make_s3_client(workers=workers)
+    outcomes = _load_sources(list(source_ids), bucket, prefix, workers, client)
 
     exclusions: dict[str, list[int]] = defaultdict(list)
     results: dict[int, _SourceResult] = {}
@@ -482,15 +416,3 @@ def _concat_rows(frames: list[pd.DataFrame]) -> pd.DataFrame:
         merged["source_id"].nunique(),
     )
     return merged
-
-
-def derive_unique_images(annotations_df: pd.DataFrame) -> pd.DataFrame:
-    """Return one row per unique ``(source_id, image_id)`` in ``annotations_df``.
-
-    Helper for ``build_images`` so it doesn't need to re-read the parquet just to enumerate keys.
-    """
-    return (
-        annotations_df[["source_id", "image_id"]]
-        .drop_duplicates(subset=["source_id", "image_id"])
-        .reset_index(drop=True)
-    )

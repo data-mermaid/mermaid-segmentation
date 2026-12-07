@@ -47,13 +47,11 @@ def parse_known_exclusions(text: str) -> dict[int, KnownExclusion]:
     """
     reader = csv.reader(io.StringIO(text))
     header = next(reader, None)
-    if tuple(header or ()) != COLUMNS:
+    if header != list(COLUMNS):
         raise ValueError(f"known exclusions: header must be {','.join(COLUMNS)}, got {header}")
     rows: dict[int, KnownExclusion] = {}
     previous = -1
     for line, fields in enumerate(reader, start=2):
-        if not fields:
-            continue
         if len(fields) != len(COLUMNS):
             raise ValueError(f"known exclusions line {line}: expected 3 fields, got {fields}")
         sid_text, kind, reason = (f.strip() for f in fields)

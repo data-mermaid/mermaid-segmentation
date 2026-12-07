@@ -34,6 +34,8 @@ STATUSES_WITH_DIMENSIONS: Final[frozenset[str]] = frozenset(
 _SOF_BYTES: Final[frozenset[int]] = frozenset(
     {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
 )
+_FIRST_CHUNK: Final = 65_536
+_MAX_CHUNK: Final = 1_048_576
 
 
 def _find_sof_dimensions(buf: bytes) -> tuple[int, int] | None:
@@ -74,32 +76,10 @@ def _find_sof_dimensions(buf: bytes) -> tuple[int, int] | None:
     return None
 
 
-def _file_size_from_content_range(response: dict) -> int | None:
-    """Pull the total object size out of a 206 Partial Content's ``Content-Range``.
-
-    Headers look like ``bytes 0-65535/4359133``; we just take the trailing integer. Falls back to
-    ``None`` if the header is missing or malformed (the row's ``file_size`` then ends up null rather
-    than wrong).
-    """
-    cr = response.get("ContentRange") or response.get("contentRange")
-    if not cr or "/" not in cr:
-        return None
-    total = cr.rsplit("/", 1)[-1].strip()
-    if total in ("", "*"):
-        return None
-    try:
-        return int(total)
-    except ValueError:
-        return None
-
-
 def read_jpeg_size_from_s3(
     client: BaseClient,
     bucket: str,
     key: str,
-    *,
-    first_chunk: int = 65_536,
-    max_chunk: int = 1_048_576,
 ) -> tuple[int | None, int | None, int | None, str]:
     """Return ``(width, height, file_size, status)`` for a JPEG on S3.
 
@@ -117,53 +97,49 @@ def read_jpeg_size_from_s3(
     1.2M+ images.
     """
     try:
-        response = client.get_object(Bucket=bucket, Key=key, Range=f"bytes=0-{first_chunk - 1}")
+        response = client.get_object(Bucket=bucket, Key=key, Range=f"bytes=0-{_FIRST_CHUNK - 1}")
         head_bytes = response["Body"].read()
     except ClientError as e:
         if is_not_found(e):
             return None, None, None, "not_found"
         logger.warning(
-            "ranged get failed for s3://%s/%s: %s", bucket, key, e.response["Error"].get("Code", "")
+            "ranged get failed for s3://%s/%s: %s", bucket, key, e.response["Error"]["Code"]
         )
         return None, None, None, "s3_error"
 
-    file_size = _file_size_from_content_range(response)
-    range_end = first_chunk - 1
+    file_size = int(response["ContentRange"].rsplit("/", 1)[1])
 
     dims = _find_sof_dimensions(head_bytes)
     if dims is not None:
         height, width = dims
         return width, height, file_size, "ok"
 
-    # Extended read — pull up to max_chunk in case headers are unusually large.
-    if file_size and file_size > len(head_bytes):
-        ext_end = min(max_chunk, file_size) - 1
-        if ext_end > range_end:
-            try:
-                response = client.get_object(
-                    Bucket=bucket, Key=key, Range=f"bytes={range_end + 1}-{ext_end}"
-                )
-                extra = response["Body"].read()
-            except ClientError as e:
-                logger.warning(
-                    "extended ranged get failed for s3://%s/%s: %s",
-                    bucket,
-                    key,
-                    e.response["Error"].get("Code", ""),
-                )
-                return None, None, file_size, "s3_error"
-            head_bytes = head_bytes + extra
-            dims = _find_sof_dimensions(head_bytes)
-            if dims is not None:
-                height, width = dims
-                return width, height, file_size, "sof_not_found_extended"
+    # Extended read — pull up to _MAX_CHUNK in case headers are unusually large.
+    if file_size > len(head_bytes):
+        try:
+            response = client.get_object(
+                Bucket=bucket,
+                Key=key,
+                Range=f"bytes={_FIRST_CHUNK}-{min(_MAX_CHUNK, file_size) - 1}",
+            )
+            extra = response["Body"].read()
+        except ClientError as e:
+            logger.warning(
+                "extended ranged get failed for s3://%s/%s: %s",
+                bucket,
+                key,
+                e.response["Error"]["Code"],
+            )
+            return None, None, file_size, "s3_error"
+        head_bytes = head_bytes + extra
+        dims = _find_sof_dimensions(head_bytes)
+        if dims is not None:
+            height, width = dims
+            return width, height, file_size, "sof_not_found_extended"
 
     # PIL fallback — never decodes pixels but can recover dimensions from many
     # malformed headers.
-    try:
-        from PIL import Image, UnidentifiedImageError
-    except ImportError:  # pragma: no cover - pillow is a hard dep
-        return None, None, file_size, "corrupt"
+    from PIL import Image, UnidentifiedImageError
 
     try:
         with Image.open(io.BytesIO(head_bytes)) as img:

@@ -9,7 +9,6 @@ from botocore.exceptions import ClientError
 from PIL import Image
 
 from segdata_etl.common.jpeg_header import (
-    _file_size_from_content_range,
     _find_sof_dimensions,
     read_jpeg_size_from_s3,
 )
@@ -50,7 +49,7 @@ def test_read_jpeg_size_from_s3_ok(fake_s3, jpeg_small_bytes):
 
 def test_read_jpeg_size_from_s3_extended(fake_s3, jpeg_extended_bytes):
     fake_s3.put("b", "img.jpg", jpeg_extended_bytes)
-    w, h, _, status = read_jpeg_size_from_s3(fake_s3, "b", "img.jpg", first_chunk=4096)
+    w, h, _, status = read_jpeg_size_from_s3(fake_s3, "b", "img.jpg")
     assert (w, h) == (640, 480)
     assert status == "sof_not_found_extended"
 
@@ -90,23 +89,11 @@ def test_read_jpeg_size_from_s3_non_404_error_is_s3_error(
     fake_s3.put("b", "img.jpg", jpeg_extended_bytes)
     client = _FailsOnCall(fake_s3, fail_on=fail_on, code="500")
 
-    result = read_jpeg_size_from_s3(client, "b", "img.jpg", first_chunk=4096)
+    result = read_jpeg_size_from_s3(client, "b", "img.jpg")
 
     # The extended read runs only after the first read returned the total size.
     size = len(jpeg_extended_bytes) if expect_size else None
     assert result == (None, None, size, "s3_error")
-
-
-@pytest.mark.parametrize(
-    ("response", "expected"),
-    [
-        ({"ContentRange": "bytes 0-65535/4359133"}, 4359133),
-        ({}, None),
-    ],
-    ids=["total", "missing"],
-)
-def test_file_size_from_content_range(response, expected):
-    assert _file_size_from_content_range(response) == expected
 
 
 @pytest.mark.parametrize("marker", [0xC0, 0xC2])

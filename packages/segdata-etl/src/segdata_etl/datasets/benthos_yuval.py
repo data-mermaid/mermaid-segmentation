@@ -6,7 +6,7 @@ import argparse
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from typing import Any
 
 import pandas as pd
@@ -28,9 +28,8 @@ _MASKS_FOLDER = "labels"
 _UNLABELED = 0
 
 
-def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Add the shared external-ingest options; Benthos needs no others and no ``workdir``."""
-    del workdir
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the shared external-ingest options; Benthos needs no others."""
     external.add_build_arguments(parser)
 
 
@@ -49,14 +48,6 @@ def benthos_identity(key: str) -> tuple[str, str] | None:
         raise ValueError(f"ingested image {key!r} is not at images/<site>/<file>")
     site = parts[1]
     return f"{site}_{PurePosixPath(parts[2]).stem}", site
-
-
-def _with_masks(images: Sequence[external.IngestedImage]) -> list[external.IngestedImage]:
-    """Point each tile at its ingested mask ``labels/<site>/<file>``."""
-    return [
-        replace(image, mask_key=f"{_MASKS_FOLDER}/{image.group}/{PurePosixPath(image.key).name}")
-        for image in images
-    ]
 
 
 def _tile_ids(annotations: pd.DataFrame) -> pd.Series:
@@ -113,16 +104,6 @@ def _read_masks(
     return {image.image_id: mask for image, mask in zip(images, masks, strict=True)}
 
 
-def _labels_disagree(counts: Mapping[int, int], listed: set[int]) -> str | None:
-    """Describe how the labels present in a mask differ from the ingested rows' labels."""
-    present = set(counts)
-    if present != listed:
-        return (
-            f"mask labels {sorted(present)} differ from the ingested rows' labels {sorted(listed)}"
-        )
-    return None
-
-
 def _checked_counts(
     images: Sequence[external.IngestedImage],
     sniffed: Mapping[str, external.ImageHeader],
@@ -144,9 +125,12 @@ def _checked_counts(
             counts = label_pixel_counts(masks[image.image_id], size, label_ids)
         except MaskInvalid as exc:
             raise ValueError(f"tile {image.image_id}: {exc}") from exc
-        problem = _labels_disagree(counts, tile_labels.get(image.image_id, set()))
-        if problem is not None:
-            raise ValueError(f"tile {image.image_id}: {problem}")
+        listed = tile_labels[image.image_id]
+        if set(counts) != listed:
+            raise ValueError(
+                f"tile {image.image_id}: mask labels {sorted(counts)} differ from the ingested "
+                f"rows' labels {sorted(listed)}"
+            )
         checked[image.image_id] = counts
     return checked
 
@@ -177,7 +161,10 @@ def run(args: argparse.Namespace, client: Any) -> int:
     repo, ingested, source = inputs.repo, inputs.ingested, inputs.source
     mapping_file = curated_source(DATASET)
     labels = inputs.labels
-    images = _with_masks(external.ingested_images(ingested.objects, benthos_identity))
+    images = [
+        replace(image, mask_key=f"{_MASKS_FOLDER}/{image.group}/{PurePosixPath(image.key).name}")
+        for image in external.ingested_images(ingested.objects, benthos_identity)
+    ]
     external.require_same_ids(
         {image.image_id for image in images},
         set(_tile_ids(ingested.annotations)),

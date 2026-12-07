@@ -62,7 +62,7 @@ def test_catlin_pool_ingest_records_the_ingest_source_and_damaged_image_count(
         tmp_path / "raw",
         {
             "ATL": f"{CATLIN_CSV_HEADER}\n1,10,3,Sand\n2,5,6,Sand\n",
-            "PAC_AUS": f"{CATLIN_CSV_HEADER}\n7,1,2,Coral\n8,4,4,Coral\n",
+            "PAC_AUS": f"{CATLIN_CSV_HEADER}\n7,1,2,Sand\n8,4,4,Sand\n",
         },
         # ATL/2 is truncated and PAC_AUS/8 has no file.
         {"ATL/1": jpg, "ATL/2": jpg[: len(jpg) // 2], "PAC_AUS/7": jpg},

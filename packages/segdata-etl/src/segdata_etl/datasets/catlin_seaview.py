@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 from typing import Any
 
 from segdata_etl.datasets import external
@@ -11,9 +10,8 @@ from segdata_etl.datasets import external
 DATASET = "catlin_seaview"
 
 
-def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Add the shared external-ingest options; Catlin needs no others and no ``workdir``."""
-    del workdir
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the shared external-ingest options; Catlin needs no others."""
     external.add_build_arguments(parser)
 
 

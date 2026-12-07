@@ -24,15 +24,8 @@ def _stage(name: str) -> Callable[[argparse.Namespace], int]:
 
 
 def _parse_source_ids(raw: str) -> list[int]:
-    """Parse ``--source-ids 1,2,3`` into a list of ints.
-
-    Raises:
-        argparse.ArgumentTypeError: If no source id is given.
-    """
-    source_ids = [int(x.strip()) for x in raw.split(",") if x.strip()]
-    if not source_ids:
-        raise argparse.ArgumentTypeError("expected at least one source id")
-    return source_ids
+    """Parse ``--source-ids 1,2,3`` into a list of ints."""
+    return [int(x) for x in raw.split(",")]
 
 
 def _add_common_flags(p: argparse.ArgumentParser) -> None:

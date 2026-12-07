@@ -17,24 +17,20 @@ import argparse
 import io
 import logging
 import shlex
-import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import yaml
 
 from segdata_etl.common.cli_flags import pin_flags
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR, ETL_PACKAGE
 from segdata_etl.pool.families import family_rules
 from segdata_etl.pool.index import previous_labels
 from segdata_etl.pool.ingest import split_by_group
-from segdata_etl.pool.selection import (
-    SelectionConfig,
-    SelectionSource,
-    dump_selection,
-)
+from segdata_etl.pool.selection import SelectionConfig, SelectionSource
 from segdata_etl.pool.stage import (
     held_groups,
     newest_registry,
@@ -73,9 +69,6 @@ logger = logging.getLogger(__name__)
 
 # The source type of a part or registry that `pool seed` stages.
 SEED_SOURCE_TYPE = "segdata-seed"
-
-# The exit code argparse gives a usage error.
-USAGE_ERROR = 2
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -131,16 +124,6 @@ def _read_parquet(data: bytes) -> pa.Table:
     return pq.read_table(io.BytesIO(data))
 
 
-def _family(manifest: Manifest, family: str | None) -> str | None:
-    """Return ``family``, else the segment of the version's ``images/<segment>/`` store, else None."""
-    if family is not None:
-        return family
-    try:
-        return image_store_segment(manifest.image_store.prefix)
-    except ValueError:
-        return None
-
-
 def _invalid_groups(groups: Sequence[str]) -> set[str]:
     invalid = set()
     for group in groups:
@@ -176,11 +159,6 @@ def _refuse_ingested_family(client: Any, stage_dir: Path, family: str) -> None:
         )
 
 
-def _seed_source(pin: Pin) -> SourceInfo:
-    uri = f"s3://{DATASET_BUCKET}/{dataset_prefix(pin.name, pin.version)}"
-    return SourceInfo(type=SEED_SOURCE_TYPE, uri=uri, revision=pin.manifest_sha256)
-
-
 def _selection_config(
     manifest: Manifest, family: str, refs: Sequence[IngestRef], labels_ingest: str
 ) -> SelectionConfig:
@@ -211,11 +189,6 @@ def _command_line(args: argparse.Namespace) -> str:
     return shlex.join(parts)
 
 
-def _report_groups(groups: Sequence[str], invalid: set[str]) -> None:
-    for group in groups:
-        print(f"{group} (invalid key segment)" if group in invalid else group)
-
-
 def _stage_seed(
     client: Any,
     args: argparse.Namespace,
@@ -235,7 +208,12 @@ def _stage_seed(
     held = held_groups(client, args.stage_dir, DATASET_BUCKET, family)
     refuse_case_variants(held, family, parts)
     repo = publishable_repo(Path(__file__).resolve().parent)
-    source, command = _seed_source(pin), _command_line(args)
+    source = SourceInfo(
+        type=SEED_SOURCE_TYPE,
+        uri=f"s3://{DATASET_BUCKET}/{dataset_prefix(pin.name, pin.version)}",
+        revision=pin.manifest_sha256,
+    )
+    command = _command_line(args)
     planned = plan_parts(
         client,
         args.stage_dir,
@@ -307,15 +285,15 @@ def run(args: argparse.Namespace, client: Any) -> int:
     run also raises on groups that differ only by case, rather than listing them.
 
     Returns:
-        0 on success; 1 when a dry run finds a group that is not a group key segment; 2 when the
-        version's image store is not ``images/<segment>/`` and no ``--family`` is given.
+        0 on success; 1 when a dry run finds a group that is not a group key segment.
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
         PublishRefused: The git tree is dirty or unpushed, or the family holds a staged or
             published part that an ingest made, or the family's newest registry was seeded from a
             later version of the same dataset (seed oldest first); nothing is staged.
-        ValueError: The family is not a lowercase key segment or has no family rules (in a dry
+        ValueError: The version's image store is not ``images/<segment>/`` and no ``--family`` is
+            given, the family is not a lowercase key segment or has no family rules (in a dry
             run too), a group not a group segment (not in a dry run), or two groups differ only
             by case (in a dry run too); nothing is staged.
         SchemaValidationError: A point or label count names an image outside the version, or the labels do not
@@ -327,14 +305,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
     pin = Pin(name=args.dataset, version=args.version, manifest_sha256=args.manifest_sha256)
     tables = (IMAGES_TABLE, POINTS_TABLE, LABELS_TABLE, LABEL_COUNTS_TABLE)
     manifest, blobs = read_version(client, args.stage_dir, args.cache_dir, pin, tables)
-    family = _family(manifest, args.family)
+    family = args.family
     if family is None:
-        print(
-            f"segdata pool seed: error: image store {manifest.image_store.prefix!r} is not "
-            "images/<family>/; pass --family",
-            file=sys.stderr,
-        )
-        return USAGE_ERROR
+        try:
+            family = image_store_segment(manifest.image_store.prefix)
+        except ValueError as exc:
+            raise ValueError(f"{exc}; pass --family") from exc
     check_segment(family, "family")
     rules = family_rules(family)
     images = _read_parquet(blobs[IMAGES_TABLE])
@@ -348,7 +324,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
     groups = sorted(parts)
     invalid = _invalid_groups(groups)
     if args.dry_run:
-        _report_groups(groups, invalid)
+        for group in groups:
+            print(f"{group} (invalid key segment)" if group in invalid else group)
         return 1 if invalid else 0
     if invalid:
         raise ValueError(f"groups {sorted(invalid)} are not group key segments")
@@ -363,6 +340,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
     refs, labels_ingest = _stage_seed(client, args, manifest, family, parts, labels, pin)
     if args.selection_out is not None:
         config = _selection_config(manifest, family, refs, labels_ingest)
-        args.selection_out.write_text(dump_selection(config))
+        args.selection_out.write_text(
+            yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False)
+        )
     logger.info("seeded %s %s into pool %s: %d parts", pin.name, pin.version, family, len(refs))
     return 0

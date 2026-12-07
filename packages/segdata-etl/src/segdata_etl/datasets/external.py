@@ -140,19 +140,18 @@ def build_labels(classes: Mapping[str, int], curated: pa.Table, attributes: pa.T
     found keeps the curated value with a null id.
 
     Raises:
+        ValueError: A class has no row in the curated map.
         AmbiguousTaxonomyName: A curated target matches more than one taxonomy name, ignoring case.
     """
     index = taxonomy_name_index(attributes)
-    targets = {
-        row["name"].lower(): row["mermaid_benthic_attribute"]
-        for row in curated.to_pylist()
-        if row["name"] is not None
-    }
+    targets = {row["name"].lower(): row["mermaid_benthic_attribute"] for row in curated.to_pylist()}
     rows = []
     for name, label_id in sorted(classes.items(), key=lambda item: item[1]):
         if label_id == 0:
             continue
-        target = targets.get(name.lower())
+        if name.lower() not in targets:
+            raise ValueError(f"the curated map has no row for class {name!r} (label {label_id})")
+        target = targets[name.lower()]
         match = resolve_taxonomy_name(target, index) if target is not None else None
         rows.append(
             {
@@ -309,11 +308,6 @@ def image_key(image: IngestedImage, media_type: str) -> str:
     return f"{image.group}/{image.image_id}.{EXTENSIONS[media_type]}"
 
 
-def _mask_dest_key(image: IngestedImage) -> str:
-    """Return ``<group>/<image_id>_mask.png``, the mask key relative to the image store prefix."""
-    return f"{image.group}/{image.image_id}_mask.png"
-
-
 def _image_row(image: IngestedImage, facts: ObjectFacts, header: ImageHeader) -> dict[str, Any]:
     """Build the maskless ``images.parquet`` row of ``image``; ``attrs`` as sorted-key JSON."""
     return {
@@ -361,9 +355,16 @@ def _probe_one(client: Any, ingested: IngestedDataset, image: IngestedImage) -> 
     )
 
 
-def _probe_result(
-    images: Sequence[IngestedImage], outcomes: Sequence[ImageOutcome]
+def probe_ingested_images(
+    client: Any, images: Sequence[IngestedImage], *, ingested: IngestedDataset, workers: int
 ) -> IngestedProbe:
+    """HEAD and sniff every ingested image on ``workers`` threads; an unreadable header drops it.
+
+    Raises:
+        SourceChanged: An image changed since the listing or while it was read.
+    """
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        outcomes = list(pool.map(lambda image: _probe_one(client, ingested, image), images))
     rows = {o.image_id: o.row for o in outcomes if o.row is not None}
     kept = [image for image in images if image.image_id in rows]
     sniffed = {
@@ -378,19 +379,6 @@ def _probe_result(
     return IngestedProbe(images=kept, rows=rows, sniffed=sniffed, unreadable=unreadable)
 
 
-def probe_ingested_images(
-    client: Any, images: Sequence[IngestedImage], *, ingested: IngestedDataset, workers: int
-) -> IngestedProbe:
-    """HEAD and sniff every ingested image on ``workers`` threads; an unreadable header drops it.
-
-    Raises:
-        SourceChanged: An image changed since the listing or while it was read.
-    """
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        outcomes = list(pool.map(lambda image: _probe_one(client, ingested, image), images))
-    return _probe_result(images, outcomes)
-
-
 def drop_unreadable_points(points: pa.Table, probe: IngestedProbe) -> pa.Table:
     """Return the points whose image the probe kept, in order."""
     kept = pa.array(list(probe.rows), pa.string())
@@ -400,7 +388,7 @@ def drop_unreadable_points(points: pa.Table, probe: IngestedProbe) -> pa.Table:
 def _mask_columns(image: IngestedImage, mask: bytes) -> dict[str, Any]:
     """Return the ``mask_*`` columns of ``image``'s row for the mask bytes staged for it."""
     return {
-        "mask_key": _mask_dest_key(image),
+        "mask_key": f"{image.group}/{image.image_id}_mask.png",
         "mask_etag": md5_hex(mask),
         "mask_size": len(mask),
         "mask_crc64nvme": crc64nvme_b64(mask),
@@ -497,23 +485,6 @@ def _image_rows(probe: IngestedProbe, masks: Mapping[str, bytes] | None) -> list
     ]
 
 
-def _ingested_copy_plan(
-    rows: Sequence[Mapping[str, Any]],
-    probe: IngestedProbe,
-    *,
-    ingested: IngestedDataset,
-    dataset: str,
-) -> list[dict[str, Any]]:
-    """Plan the copy of each image row from its ingested object into the dataset's image prefix."""
-    source_keys = {image.image_id: ingested.prefix + image.key for image in probe.images}
-    return copy_plan(
-        rows,
-        src_bucket=ingested.bucket,
-        src_key=lambda row: source_keys[row["image_id"]],
-        dst_prefix=image_prefix(dataset),
-    )
-
-
 def build_command(dataset: str, args: argparse.Namespace) -> str:
     """Reconstruct ``segdata pool ingest <dataset>`` from the options that shape the parts."""
     parts = ["segdata", "pool", "ingest", dataset, "--stage-dir", str(args.stage_dir)]
@@ -556,7 +527,7 @@ def stage_external_ingest(
         0 when every group's part is staged or reused, 1 when some group lost every image.
 
     Raises:
-        PublishRefused: The tree is dirty or unpushed, or ``uv.lock`` is missing.
+        PublishRefused: The tree is dirty or unpushed.
         ObjectConflict: A staged mask file exists with other bytes.
         SchemaValidationError: ``labels`` do not extend the family's newest label registry.
         ValueError: A group is not a group key segment, or two groups differ only by case.
@@ -565,6 +536,7 @@ def stage_external_ingest(
     uploads: list[StagedFile] = []
     if masks is not None:
         uploads = _stage_masks(args.stage_dir, dataset, rows, masks, pooled)
+    source_keys = {image.image_id: ingested.prefix + image.key for image in probe.images}
     staged = stage_ingest(
         client,
         args.stage_dir,
@@ -576,11 +548,11 @@ def stage_external_ingest(
             points,
             label_counts,
             dropped_by_group=dropped_by_group,
-            copies=_ingested_copy_plan(
+            copies=copy_plan(
                 [row for row in rows if row["key"] not in pooled],
-                probe,
-                ingested=ingested,
-                dataset=dataset,
+                src_bucket=ingested.bucket,
+                src_key=lambda row: source_keys[row["image_id"]],
+                dst_prefix=image_prefix(dataset),
             ),
             uploads=uploads,
         ),

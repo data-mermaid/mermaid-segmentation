@@ -106,16 +106,11 @@ def _decompression_limit_lifted() -> Iterator[None]:
         Image.MAX_IMAGE_PIXELS = previous
 
 
-def _load_image_rgb(path: Path) -> np.ndarray:
-    with _decompression_limit_lifted():
-        return np.asarray(Image.open(path).convert("RGB"), dtype=np.uint8)
-
-
 def _load_mask_u8(path: Path) -> np.ndarray:
     with _decompression_limit_lifted():
         arr = np.asarray(Image.open(path))
-    if arr.ndim == 3:
-        arr = arr[..., 0]
+    if arr.ndim != 2:
+        raise ValueError(f"mask {path} is not single-channel")
     return arr.astype(np.uint8, copy=False)
 
 
@@ -147,7 +142,7 @@ def _build_raw_to_global_lut(
     """Return a uint8 LUT from a site's raw mask ids to classes.json ids; unknown ids map to 0."""
     lut = np.zeros(256, dtype=np.uint8)
     for name, raw_id in variant_dict.items():
-        lut[int(raw_id)] = np.uint8(classes_global.get(name, 0))
+        lut[int(raw_id)] = np.uint8(classes_global[name])
     return lut
 
 
@@ -160,12 +155,11 @@ def _tile_site(
 ) -> tuple[list[tuple[Path, str]], list[_Row]]:
     """Write ``site``'s tile PNGs; return ``(files, annotation rows)``.
 
-    ``files`` holds ``(local_path, key suffix)`` pairs; image and mask are cropped to their
-    common size first.
+    ``files`` holds ``(local_path, key suffix)`` pairs.
     """
-    h = min(image.shape[0], mask.shape[0])
-    w = min(image.shape[1], mask.shape[1])
-    image, mask = image[:h, :w], mask[:h, :w]
+    if image.shape[:2] != mask.shape:
+        raise ValueError(f"{site}: image {image.shape} and mask {mask.shape} differ")
+    h, w = mask.shape
 
     image_dir = tiles_root / "images" / site
     label_dir = tiles_root / "labels" / site
@@ -187,9 +181,7 @@ def _tile_site(
             files.append((im_path, f"images/{site}/{image_id}.png"))
             files.append((mk_path, f"labels/{site}/{image_id}.png"))
             for gid in np.unique(crop_mk).tolist():
-                name = id_to_name.get(int(gid))
-                if name is not None:
-                    rows.append((site, image_id, name, int(y1 - y0), int(x1 - x0)))
+                rows.append((site, image_id, id_to_name[int(gid)], int(y1 - y0), int(x1 - x0)))
     return files, rows
 
 
@@ -218,7 +210,8 @@ def tile_mosaics(
     rows: list[_Row] = []
     for site, info in MOSAICS.items():
         logger.info("Tiling site %s ...", site)
-        image = _load_image_rgb(data_root / info["image"])
+        with _decompression_limit_lifted():
+            image = np.asarray(Image.open(data_root / info["image"]).convert("RGB"), dtype=np.uint8)
         mask_raw = _load_mask_u8(data_root / info["mask"])
         lut = _build_raw_to_global_lut(label_dictionaries[info["label_variant"]], classes_global)
         site_files, site_rows = _tile_site(site, image, lut[mask_raw], tiles_root, id_to_name)
@@ -226,15 +219,6 @@ def tile_mosaics(
         rows.extend(site_rows)
         logger.info("Site %s: produced %d tiles.", site, len(site_files) // 2)
     return files, _annotations_frame(rows)
-
-
-def _split_uploads(
-    files: list[tuple[Path, str]], prefix: str
-) -> tuple[list[tuple[Path, str]], list[tuple[Path, str]]]:
-    """Split ``(path, key suffix)`` pairs into ``(images, labels)`` ``(path, full key)`` lists."""
-    images = [(p, f"{prefix}/{s}") for p, s in files if s.startswith("images/")]
-    labels = [(p, f"{prefix}/{s}") for p, s in files if s.startswith("labels/")]
-    return images, labels
 
 
 def run(args: argparse.Namespace, client: Any) -> int:
@@ -256,7 +240,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
         for site in MOSAICS
     }
 
-    image_uploads, label_uploads = _split_uploads(files, target.prefix)
+    image_uploads = [(p, f"{target.prefix}/{s}") for p, s in files if s.startswith("images/")]
+    label_uploads = [(p, f"{target.prefix}/{s}") for p, s in files if s.startswith("labels/")]
     images_uploaded = upload_files(
         client, target, image_uploads, workers=args.workers, skip_existing=args.skip_existing_s3
     )

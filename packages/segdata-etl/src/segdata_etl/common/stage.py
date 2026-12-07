@@ -8,12 +8,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
-from segdata_etl.common.copy_plan import write_copies
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable
 from segdata_spec.layout import cache_path, dataset_prefix, taxonomy_prefix
@@ -39,62 +38,28 @@ ETL_PACKAGE = "segdata-etl"
 _SHA_LENGTH = 7
 
 
-def version_taken(client: Any, bucket: str, prefix: str) -> bool:
-    """Return whether any object exists under the version-folder ``prefix`` in ``bucket``."""
-    response = client.list_objects_v2(Bucket=bucket, Prefix=prefix, MaxKeys=1)
-    return bool(response.get("Contents"))
-
-
 def next_free_version(
-    stage_root: Path | None,
-    bucket: str,
-    prefix_for: Callable[[str], str],
-    *,
-    git_sha: str,
-    today: date | None = None,
-    client: Any | None = None,
+    stage_root: Path, bucket: str, prefix_for: Callable[[str], str], *, git_sha: str, client: Any
 ) -> str:
     """Return ``YYYYMMDD-<sha7>``, with ``-2``, ``-3``, ... appended until the version is free.
 
     ``prefix_for(version)`` is the version's folder prefix, e.g. ``datasets/<ds>/<version>/``. A version is
-    taken when its staged dir exists under ``stage_root`` (skipped when ``None``) or, given ``client``, when
-    any object exists under its prefix in ``bucket``, which includes a half-promoted version. ``today``
-    defaults to the current UTC date.
+    taken when its staged dir exists under ``stage_root`` or when any object exists under its prefix in
+    ``bucket``, which includes a half-promoted version. The date is the current UTC date.
     """
-    today = today or datetime.now(UTC).date()
-    base = f"{today:%Y%m%d}-{git_sha[:_SHA_LENGTH]}"
+    base = f"{datetime.now(UTC).date():%Y%m%d}-{git_sha[:_SHA_LENGTH]}"
 
     def taken(candidate: str) -> bool:
         prefix = prefix_for(candidate)
-        if stage_root is not None and cache_path(stage_root, bucket, prefix).exists():
+        if cache_path(stage_root, bucket, prefix).exists():
             return True
-        return client is not None and version_taken(client, bucket, prefix)
+        return bool(client.list_objects_v2(Bucket=bucket, Prefix=prefix, MaxKeys=1).get("Contents"))
 
     candidate, counter = base, 1
     while taken(candidate):
         counter += 1
         candidate = f"{base}-{counter}"
     return candidate
-
-
-def next_version(
-    stage_root: Path,
-    bucket: str,
-    dataset: str,
-    *,
-    git_sha: str,
-    today: date | None = None,
-    client: Any | None = None,
-) -> str:
-    """Return the first free version of ``datasets/<dataset>/``; see ``next_free_version``."""
-    return next_free_version(
-        stage_root,
-        bucket,
-        partial(dataset_prefix, dataset),
-        git_sha=git_sha,
-        today=today,
-        client=client,
-    )
 
 
 @dataclass(frozen=True)
@@ -123,16 +88,15 @@ def stage_version(
     image_store: ImageStore,
     etl_command: str,
     source: SourceInfo,
-    label_mapping: LabelMapping | None = None,
-    dropped: Mapping[str, int] | None = None,
-    taxonomy: Pin | None = None,
-    copies: Sequence[Mapping[str, Any]] = (),
-    pool: str | None = None,
-    ingests: Sequence[IngestRef] = (),
-    labels_ingest: RegistryRef | None = None,
-    selection: Selection | None = None,
+    label_mapping: LabelMapping | None,
+    dropped: Mapping[str, int] | None,
+    taxonomy: Pin | None,
+    pool: str | None,
+    ingests: Sequence[IngestRef],
+    labels_ingest: RegistryRef | None,
+    selection: Selection | None,
 ) -> StagedVersion:
-    """Name, stage and report a dataset version; write its copy plan when given.
+    """Name, stage and report a dataset version.
 
     The version is the first free name against ``stage_dir`` and the bucket (``client``). Prints
     ``version:`` and ``manifest_sha256:``.
@@ -145,7 +109,13 @@ def stage_version(
         ObjectExists: A staged table exists with other bytes.
         pydantic.ValidationError: Some pool fields are given but not all four.
     """
-    version = next_version(stage_dir, DATASET_BUCKET, dataset, git_sha=repo.git.sha, client=client)
+    version = next_free_version(
+        stage_dir,
+        DATASET_BUCKET,
+        partial(dataset_prefix, dataset),
+        git_sha=repo.git.sha,
+        client=client,
+    )
     manifest, sha = stage_dataset(
         stage_dir,
         parent_dirs=(stage_dir,),
@@ -167,13 +137,8 @@ def stage_version(
         selection=selection,
         repo=repo,
     )
-    if copies:
-        write_copies(stage_dir, dataset_prefix(dataset, version), copies)
     staged = StagedVersion(dataset=dataset, version=version, manifest=manifest, sha256=sha)
-    _report(
-        staged,
-        f": {manifest.stats.n_images} images, {len(copies)} copies, dropped {dict(dropped or {})}",
-    )
+    _report(staged, f": {manifest.stats.n_images} images, dropped {dict(dropped or {})}")
     return staged
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import shlex
 from pathlib import Path
 from typing import Any
@@ -139,9 +140,13 @@ def seed_vector(fake: FakeS3, image_id: str, points: list[tuple[int, int]]) -> b
     return data
 
 
-def attach(fake: FakeS3, tmp_path: Path, sha: str, *extra: str, template: str = TEMPLATE) -> int:
+def attach(
+    fake: FakeS3, tmp_path: Path, sha: str, *extra: str, template: str | None = TEMPLATE
+) -> int:
+    """Run ``segdata features attach``; ``template=None`` leaves out ``--source-template``."""
     spec = tmp_path / "extractor.json"
     spec.write_text(json.dumps(EXTRACTOR))
+    template_flag = [] if template is None else ["--source-template", template]
     argv = [
         "features",
         "attach",
@@ -152,8 +157,7 @@ def attach(fake: FakeS3, tmp_path: Path, sha: str, *extra: str, template: str = 
         sha,
         "--family",
         "effnet",
-        "--source-template",
-        template,
+        *template_flag,
         "--extractor-spec",
         str(spec),
         "--cache-dir",
@@ -175,7 +179,7 @@ def promote(fake: FakeS3, tmp_path: Path) -> int:
 
 
 def attach_and_promote(
-    fake: FakeS3, tmp_path: Path, sha: str, *extra: str, template: str = TEMPLATE
+    fake: FakeS3, tmp_path: Path, sha: str, *extra: str, template: str | None = TEMPLATE
 ) -> int:
     """Stage the set with ``segdata features attach``, then publish it with ``segdata promote``."""
     attach(fake, tmp_path, sha, *extra, template=template)
@@ -557,6 +561,7 @@ def test_recorded_command_with_a_spaced_stage_dir_parses_back_to_it(repo, tmp_pa
     command = json.loads(manifest_path.read_text())["etl"]["command"]
     args = cli.build_parser().parse_args(shlex.split(command)[1:])
     assert args.stage_dir == stage
+    assert args.source_template == TEMPLATE
 
 
 def test_attach_stages_the_set_and_its_copy_plan_and_writes_nothing(repo, tmp_path):
@@ -577,3 +582,104 @@ def test_attach_stages_the_set_and_its_copy_plan_and_writes_nothing(repo, tmp_pa
     assert not (staged.parent.parent / "manifest.json").exists()
     manifest = json.loads((staged / "manifest.json").read_text())
     assert manifest["dataset"] == {"name": "ds", "version": VERSION, "manifest_sha256": sha}
+
+
+def test_without_a_template_every_image_adopts_its_family_file_and_nothing_is_copied(
+    repo, tmp_path, caplog
+):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    for image_id, (_, pts) in IMAGES.items():
+        put_family_file(fake, image_id, pts)
+
+    with caplog.at_level(logging.INFO, logger="segdata_etl.features"):
+        attach(fake, tmp_path, sha, template=None)
+
+    assert "0 to copy, 2 adopted, 0 missing" in caplog.text
+    staged = tmp_path / "stage" / DATASET_BUCKET / SET_PREFIX
+    assert (staged / "copies.jsonl").read_text() == ""
+    index = pq.read_table(staged / "index.parquet").to_pylist()
+    assert sorted(r["key"] for r in index) == [
+        "features/ds/effnet/a.featurevector",
+        "features/ds/effnet/b.featurevector",
+    ]
+    assert source_calls(fake) == []
+
+
+def test_without_a_template_the_recorded_command_omits_the_flag_and_parses_back_to_none(
+    repo, tmp_path
+):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    for image_id, (_, pts) in IMAGES.items():
+        put_family_file(fake, image_id, pts)
+
+    attach(fake, tmp_path, sha, template=None)
+
+    staged = tmp_path / "stage" / DATASET_BUCKET / SET_PREFIX
+    command = json.loads((staged / "manifest.json").read_text())["etl"]["command"]
+    assert "--source-template" not in shlex.split(command)
+    args = cli.build_parser().parse_args(shlex.split(command)[1:])
+    assert args.source_template is None
+
+
+def test_without_a_template_a_point_hashed_family_file_is_adopted(repo, tmp_path, caplog):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    put_family_file(fake, "a", [(1, 3)])
+    put_family_file(fake, "a~pd9606869", IMAGES["a"][1])
+    put_family_file(fake, "b", IMAGES["b"][1])
+
+    with caplog.at_level(logging.INFO, logger="segdata_etl.features"):
+        attach(fake, tmp_path, sha, template=None)
+
+    assert "0 to copy, 2 adopted, 0 missing" in caplog.text
+    staged = tmp_path / "stage" / DATASET_BUCKET / SET_PREFIX
+    index = pq.read_table(staged / "index.parquet").to_pylist()
+    assert sorted(r["key"] for r in index) == [
+        "features/ds/effnet/a~pd9606869.featurevector",
+        "features/ds/effnet/b.featurevector",
+    ]
+    assert source_calls(fake) == []
+
+
+def test_without_a_template_an_image_lacking_its_point_hashed_file_fails_as_missing(repo, tmp_path):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    put_family_file(fake, "a", [(1, 3)])
+    put_family_file(fake, "b", IMAGES["b"][1])
+
+    with pytest.raises(FeatureVectorsMissing, match=r"1 image.*\['a'\]"):
+        attach(fake, tmp_path, sha, template=None)
+
+    assert source_calls(fake) == []
+
+
+def test_without_a_template_an_image_with_no_family_file_fails_as_missing(repo, tmp_path):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    put_family_file(fake, "a", IMAGES["a"][1])
+    seed_vector(fake, "b", IMAGES["b"][1])
+
+    with pytest.raises(FeatureVectorsMissing, match=r"1 image.*\['b'\]"):
+        attach(fake, tmp_path, sha, template=None)
+
+    assert source_calls(fake) == []
+
+
+def test_without_a_template_allow_missing_stages_the_set_without_the_uncovered_image(
+    repo, tmp_path, caplog
+):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    put_family_file(fake, "a", IMAGES["a"][1])
+
+    with caplog.at_level(logging.INFO, logger="segdata_etl.features"):
+        attach(fake, tmp_path, sha, "--allow-missing", template=None)
+
+    assert "0 to copy, 1 adopted, 1 missing" in caplog.text
+    staged = tmp_path / "stage" / DATASET_BUCKET / SET_PREFIX
+    index = pq.read_table(staged / "index.parquet").to_pylist()
+    assert [r["image_id"] for r in index] == ["a"]
+    manifest = json.loads((staged / "manifest.json").read_text())
+    assert manifest["stats"] == {"n_images": 1, "n_missing": 1}

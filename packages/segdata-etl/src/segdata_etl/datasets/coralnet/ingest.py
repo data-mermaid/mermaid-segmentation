@@ -18,7 +18,6 @@ import argparse
 import io
 import json
 import logging
-import math
 import os
 import shlex
 from collections import Counter
@@ -35,7 +34,12 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from coralnet_scraper.config import get_bucket, get_prefix, validate_workers
-from coralnet_scraper.s3_io import images_prefix, object_key_image_list_csv, pooled_image_ids
+from coralnet_scraper.s3_io import (
+    images_prefix,
+    object_key_image_list_csv,
+    pooled_image_ids,
+    read_csv_s3,
+)
 from segdata_etl.common.copy_plan import (
     ImageHeader,
     ImageOutcome,
@@ -74,12 +78,11 @@ from segdata_spec.schema import (
     LABELS_SCHEMA,
     POINTS_SCHEMA,
     POINTS_TABLE,
-    count_labels,
 )
 
 from .annotations import _IMAGE_LIST_NAME, derive_image_id
 from .config import DEFAULT_OUTPUT_S3_PREFIX, get_workers
-from .io import CsvReader, make_csv_reader_s3
+from .io import CsvReader
 from .markers import MarkerInfo, read_markers, skipped_mask, skipped_of
 
 logger = logging.getLogger(__name__)
@@ -135,18 +138,12 @@ class BuildTables:
     id2name: dict[str, Any]
 
 
-def _label_name(label_id: str, value: Any) -> str:
-    if label_id == _NONE_NAMED_LABEL and isinstance(value, float) and math.isnan(value):
-        return "None"
-    return value
-
-
 def labels_table(id2name: dict[str, Any]) -> pa.Table:
     """One identity-mapped label row per id2name entry, sorted by id."""
     rows = [
         {
             "label_id": int(label_id),
-            "name": _label_name(label_id, value),
+            "name": "None" if label_id == _NONE_NAMED_LABEL else value,
             "mermaid_benthic_attribute_id": None,
             "mermaid_benthic_attribute": None,
             "mermaid_growth_form": None,
@@ -211,18 +208,22 @@ def _select_images(
     return kept, points, dropped
 
 
-def _source_names(image_list: pd.DataFrame) -> pd.DataFrame:
+def _source_names(image_list: pd.DataFrame, source_id: int) -> pd.DataFrame:
     """Map image_id to the image_list Name without its status suffix, as the build derives it.
 
     Raises:
-        ValueError: One image_id carries two different names.
+        ValueError: An Image Page has no image id, or one image_id carries two different names.
     """
+    image_ids = derive_image_id(image_list["Image Page"])
+    if image_ids.isna().any():
+        bad = image_list["Image Page"][image_ids.isna()].tolist()
+        raise ValueError(f"source {source_id}: image_list has unparseable Image Page {bad[:10]}")
     names = pd.DataFrame(
         {
-            "image_id": derive_image_id(image_list["Image Page"]),
+            "image_id": image_ids,
             "source_name": image_list["Name"].astype(str).str.extract(_IMAGE_LIST_NAME)["stripped"],
         }
-    ).dropna(subset=["image_id"])
+    )
     names = names.drop_duplicates()
     repeated = names["image_id"][names["image_id"].duplicated()]
     if not repeated.empty:
@@ -274,7 +275,7 @@ def _images_table(rows: pd.DataFrame) -> pa.Table:
     return pa.Table.from_pandas(frame, schema=IMAGES_SCHEMA, preserve_index=False)
 
 
-def _points_and_counts(points: pd.DataFrame) -> tuple[pa.Table, pa.Table]:
+def _points_table(points: pd.DataFrame) -> pa.Table:
     frame = pd.DataFrame(
         {
             "image_id": points["image_id"].astype(str),
@@ -284,91 +285,58 @@ def _points_and_counts(points: pd.DataFrame) -> tuple[pa.Table, pa.Table]:
             "annotator": ANNOTATOR,
         }
     ).sort_values(["image_id", "row", "col"], kind="mergesort")
-    points_table = pa.Table.from_pandas(frame, schema=POINTS_SCHEMA, preserve_index=False)
-    return points_table, count_labels(points_table)
-
-
-def _list_source_etags(client: Any, bucket: str, prefix: str, source_id: int) -> dict[str, str]:
-    """Return ``{key: ETag}`` of every object under the source's ``images/`` folder."""
-    etags: dict[str, str] = {}
-    paginator = client.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket, Prefix=images_prefix(prefix, source_id)):
-        etags.update({entry["Key"]: entry["ETag"] for entry in page.get("Contents", [])})
-    return etags
+    return pa.Table.from_pandas(frame, schema=POINTS_SCHEMA, preserve_index=False)
 
 
 def _string_csv_reader(client: Any) -> CsvReader:
     """A boto3 reader yielding every cell as a string, as the DuckDB ``all_varchar`` reader does."""
-    return make_csv_reader_s3(client, dtype=str, keep_default_na=False, index_col=False)
+
+    def _reader(bucket: str, key: str) -> pd.DataFrame | None:
+        return read_csv_s3(client, bucket, key, dtype=str, keep_default_na=False, index_col=False)
+
+    return _reader
 
 
 def _read_source(
     client: Any, reader: CsvReader, bucket: str, prefix: str, source_id: int
-) -> tuple[dict[str, str], pd.DataFrame | None]:
-    """Return the source's ``{key: ETag}`` listing and its image_list names, None if unlisted."""
+) -> tuple[dict[str, str], pd.DataFrame]:
+    """Return the ``{key: ETag}`` listing of the source's ``images/`` and its image_list names.
+
+    Raises:
+        RuntimeError: The source has no image_list.csv.
+    """
     image_list = reader(bucket, object_key_image_list_csv(prefix, source_id))
     if image_list is None:
-        logger.warning("source %d: image_list.csv is missing; source names stay null", source_id)
-        names = None
-    else:
-        names = _source_names(image_list)
-    return _list_source_etags(client, bucket, prefix, source_id), names
+        raise RuntimeError(f"source {source_id}: image_list.csv is missing")
+    etags: dict[str, str] = {}
+    paginator = client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=images_prefix(prefix, source_id)):
+        etags.update({entry["Key"]: entry["ETag"] for entry in page.get("Contents", [])})
+    return etags, _source_names(image_list, source_id)
 
 
 def _gather_sources(
-    client: Any,
-    bucket: str,
-    prefix: str,
-    source_ids: Sequence[int],
-    *,
-    workers: int,
-    csv_reader: CsvReader | None,
-) -> tuple[dict[str, str], pd.DataFrame, list[int]]:
-    """Return the merged ``{key: ETag}`` listings and names, and the sources with no image_list.
-
-    An injected ``csv_reader`` reads the sources in turn; otherwise the worker threads read
-    through the shared boto3 client, never DuckDB, whose aws extension crashes when many threads
-    open connections at once.
-    """
-    if csv_reader is not None:
-        results = [_read_source(client, csv_reader, bucket, prefix, sid) for sid in source_ids]
-    else:
-        reader = _string_csv_reader(client)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(
-                pool.map(
-                    lambda sid: _read_source(client, reader, bucket, prefix, sid),
-                    source_ids,
-                )
-            )
+    client: Any, bucket: str, prefix: str, source_ids: Sequence[int]
+) -> tuple[dict[str, str], pd.DataFrame]:
+    """Return the merged ``{key: ETag}`` listings and names of ``source_ids``, read in turn."""
+    reader = _string_csv_reader(client)
+    results = [_read_source(client, reader, bucket, prefix, sid) for sid in source_ids]
     etags = {key: etag for listing, _names in results for key, etag in listing.items()}
     empty = pd.DataFrame({"image_id": pd.Series(dtype=str), "source_name": []})
-    names = pd.concat(
-        [empty, *(names for _listing, names in results if names is not None)], ignore_index=True
-    )
-    unlisted = [
-        sid for sid, (_listing, names) in zip(source_ids, results, strict=True) if names is None
-    ]
-    return etags, names, unlisted
+    names = pd.concat([empty, *(names for _listing, names in results)], ignore_index=True)
+    return etags, names
 
 
-def _count_unnamed(rows: pd.DataFrame, unlisted: list[int]) -> int:
-    """Count the rows with no source name, logging those whose source has an image_list."""
-    unnamed = rows["source_name"].isna()
-    absent = unnamed & ~rows["source_id"].isin(unlisted)
+def _count_unnamed(rows: pd.DataFrame) -> int:
+    """Count the rows with no source name, logging their image ids."""
+    absent = rows["source_name"].isna()
     if absent.any():
         logger.warning(
             "%d images are absent from their image_list.csv; source names stay null for ids: %s",
             int(absent.sum()),
             sorted(rows["image_id"][absent].astype(str).tolist()),
         )
-    return int(unnamed.sum())
-
-
-def _read_checkpoint(path: Path) -> pd.DataFrame:
-    if not path.is_file():
-        return pd.DataFrame({name: pd.Series(dtype=object) for name in _OBJECT_COLUMNS})
-    return pd.read_parquet(path, columns=_OBJECT_COLUMNS)
+    return int(absent.sum())
 
 
 def _write_checkpoint(path: Path, probed: pd.DataFrame) -> None:
@@ -445,15 +413,16 @@ def _object_facts(client: Any, bucket: str, key: str, head: Mapping[str, Any]) -
 def _probe_one(client: Any, bucket: str, image: Mapping[str, Any]) -> ImageOutcome:
     """Probe one original; a drop is ``source_missing``, ``unsupported_format`` or ``no_dimensions``.
 
-    An image with no build width has its header read from the HEAD's object version, for its
-    media type, width and height; an unreadable header is ``no_dimensions``.
+    An image with no build width, or whose size changed since the build, has its header read from
+    the HEAD's object version, for its media type, width and height; an unreadable header is
+    ``no_dimensions``.
     """
     image_id, key = str(image["image_id"]), str(image["s3_key"])
     head = head_with_checksum(client, bucket, key)
     if head is None:
         return ImageOutcome(image_id, dropped=_SOURCE_MISSING)
     header = None
-    if pd.isna(image["width"]):
+    if pd.isna(image["width"]) or image["file_size"] != head["ContentLength"]:
         header = read_image_header(client, bucket, key, head["ETag"], head["ContentLength"])
         if header is None:
             return ImageOutcome(image_id, dropped=_NO_DIMENSIONS)
@@ -486,7 +455,7 @@ def _probe_pending(
     The checkpoint, ``done`` plus the rows kept so far, is written after every
     ``_CHECKPOINT_EVERY``-th batch and once after the last batch, never twice for one state.
     """
-    columns = ["image_id", "source_id", "s3_key", "header_status", "width"]
+    columns = ["image_id", "source_id", "s3_key", "header_status", "width", "file_size"]
     images = pending[columns].to_dict("records")
     outcomes: list[ImageOutcome] = []
     starts = range(0, len(images), _CHECKPOINT_BATCH)
@@ -509,32 +478,6 @@ def _record_drops(outcomes: Sequence[ImageOutcome], dropped: dict[str, int]) -> 
         if ids:
             logger.warning("%d images dropped as %s: %s", len(ids), reason, ids)
         dropped[reason] = dropped.get(reason, 0) + reasons[reason]
-
-
-def _select_rows(
-    client: Any,
-    build: BuildTables,
-    *,
-    pool_ids: Collection[str],
-    source_bucket: str,
-    prefix: str,
-    workers: int,
-    csv_reader: CsvReader | None,
-    skipped: Mapping[int, frozenset[str]],
-    unindexed: Collection[str],
-) -> tuple[pd.DataFrame, list[str], pd.DataFrame, dict[str, int], list[int]]:
-    """Return the listed rows, the unlisted image ids, the points, the drops and the unlisted sources.
-
-    The listed rows carry their source fingerprint and name; the unlisted image ids are the kept
-    images the scrape listing lacks, and the unlisted sources those with no image_list.
-    """
-    kept, points, dropped = _select_images(build, pool_ids, skipped, unindexed)
-    source_ids = sorted(int(sid) for sid in kept["source_id"].unique())
-    etags, names, unlisted = _gather_sources(
-        client, source_bucket, prefix, source_ids, workers=workers, csv_reader=csv_reader
-    )
-    rows, absent = _attach_sources(kept, etags, names)
-    return rows, absent, points, dropped, unlisted
 
 
 def _classify(
@@ -622,28 +565,12 @@ def _source_key(row: Mapping[str, Any]) -> str:
     return source_key
 
 
-def _copies(
-    images: pa.Table, source_bucket: str, pooled_keys: frozenset[str]
-) -> list[dict[str, Any]]:
-    """Plan the server-side copy from the scrape bucket of each image whose key the pool lacks."""
-    return copy_plan(
-        [row for row in images.to_pylist() if row["key"] not in pooled_keys],
-        src_bucket=source_bucket,
-        src_key=_source_key,
-        dst_prefix=IMAGE_PREFIX,
-    )
-
-
 def _command_line(args: argparse.Namespace) -> str:
     parts = ["segdata", "pool", "ingest", "coralnet", "--stage-dir", str(args.stage_dir)]
     parts += ["--build-run", args.build_run]
     if args.source_ids is not None:
         parts += ["--source-ids", ",".join(str(sid) for sid in args.source_ids)]
     return shlex.join(parts)
-
-
-def _workers(flag: int | None) -> int:
-    return get_workers() if flag is None else validate_workers(flag)
 
 
 @dataclass(frozen=True)
@@ -666,7 +593,10 @@ def _probe_rows(
     dropped: dict[str, int],
 ) -> pd.DataFrame:
     """Return the object rows of ``pending``, from the checkpoint or a probe; add the probe's drops."""
-    done = _read_checkpoint(checkpoint)
+    if checkpoint.is_file():
+        done = pd.read_parquet(checkpoint, columns=_OBJECT_COLUMNS)
+    else:
+        done = pd.DataFrame({name: pd.Series(dtype=object) for name in _OBJECT_COLUMNS})
     reused, to_probe = _split_known(pending, done)
     logger.info("%d images to probe, %d checkpointed", len(to_probe), len(pending) - len(to_probe))
     outcomes = _probe_pending(
@@ -702,7 +632,7 @@ def _record_missing(
         logger.warning("%d source originals are missing; dropped image ids: %s", len(lost), lost)
     _warn_unindexed(held)
     dropped[_SOURCE_MISSING] = len(lost)
-    dropped[_POOLED_UNINDEXED] = dropped.get(_POOLED_UNINDEXED, 0) + len(held)
+    dropped[_POOLED_UNINDEXED] += len(held)
 
 
 def _size_changed(build_images: pd.DataFrame, pool: PoolIndex, reused: Sequence[str]) -> list[str]:
@@ -774,7 +704,6 @@ def _ingest_source(
     workers: int,
     checkpoint: Path,
     skipped: frozenset[str],
-    csv_reader: CsvReader | None = None,
 ) -> _SourcePart:
     """Return the part of one source of ``build`` against ``pool``, its group index.
 
@@ -788,6 +717,7 @@ def _ingest_source(
 
     Raises:
         ValueError: An image_list names an image twice.
+        RuntimeError: The source has no image_list.csv.
         SourceChanged: An original was replaced between its HEAD and its read.
     """
     source_build = BuildTables(
@@ -797,17 +727,12 @@ def _ingest_source(
     )
     stored = frozenset(str(i) for i in pooled_image_ids(client, source_id))
     unindexed = stored - pool.fingerprints.keys()
-    rows, absent, points, dropped, unlisted = _select_rows(
-        client,
-        source_build,
-        pool_ids=pool.fingerprints.keys(),
-        source_bucket=source_bucket,
-        prefix=prefix,
-        workers=workers,
-        csv_reader=csv_reader,
-        skipped={source_id: skipped},
-        unindexed=unindexed,
+    kept, points, dropped = _select_images(
+        source_build, pool.fingerprints.keys(), {source_id: skipped}, unindexed
     )
+    source_ids = sorted(int(sid) for sid in kept["source_id"].unique())
+    etags, names = _gather_sources(client, source_bucket, prefix, source_ids)
+    rows, absent = _attach_sources(kept, etags, names)
     reused, pending, missing = _classify(rows, absent, pool.fingerprints)
     _record_missing(missing, unindexed, dropped)
     reused = _drop_size_changed(source_build.images, pool, reused, dropped)
@@ -818,18 +743,21 @@ def _ingest_source(
     objects = _pooled_keys(objects, source_id, pool.objects, stored, matches)
     images = _part_images(pool, reused, pending, objects)
     kept_points = points[points["image_id"].astype(str).isin(images["image_id"].to_pylist())]
-    part_points, images = _drop_points_outside_images(
-        _points_and_counts(kept_points)[0], images, dropped
-    )
+    part_points, images = _drop_points_outside_images(_points_table(kept_points), images, dropped)
     names = images.select(["image_id", "source_name"]).to_pandas().assign(source_id=source_id)
-    dropped["source_name_missing"] = _count_unnamed(names, unlisted)
+    dropped["source_name_missing"] = _count_unnamed(names)
     stored_keys = objects["key"][objects["image_id"].astype(str).isin(matches)]
     pooled_keys = frozenset([*pool.published_keys, *stored_keys])
     return _SourcePart(
         images=images,
         points=part_points,
         dropped=dropped,
-        copies=_copies(images, source_bucket, pooled_keys),
+        copies=copy_plan(
+            [row for row in images.to_pylist() if row["key"] not in pooled_keys],
+            src_bucket=source_bucket,
+            src_key=_source_key,
+            dst_prefix=IMAGE_PREFIX,
+        ),
     )
 
 
@@ -848,16 +776,6 @@ def _merge_registry(prev: pa.Table | None, id2name: dict[str, Any]) -> pa.Table:
     held = {row["label_id"] for row in rows}
     rows += [row for row in built if row["label_id"] not in held]
     return pa.Table.from_pylist(sorted(rows, key=lambda row: row["label_id"]), schema=LABELS_SCHEMA)
-
-
-def _registry_labels(
-    client: Any, stage_dir: Path, cache_dir: Path, id2name: dict[str, Any]
-) -> pa.Table:
-    """Return the registry labels the build gives: the newest registry's, merged with id2name.
-
-    ``stage_ingest`` checks them to extend the newest registry.
-    """
-    return _merge_registry(previous_labels(client, stage_dir, cache_dir, FAMILY), id2name)
 
 
 def _revisions(markers: Mapping[int, MarkerInfo], source_ids: Sequence[int]) -> dict[int, str]:
@@ -939,7 +857,7 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed, or ``uv.lock`` is missing.
+        PublishRefused: The git tree is dirty or unpushed.
         ValueError: ``MERMAID_CORALNET_BUCKET`` is unset.
         RuntimeError: A source's completion marker is missing, unreadable or has no
             ``completed_at``.
@@ -947,7 +865,7 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
         SourceChanged: An original was replaced between its HEAD and its read.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
-    workers = _workers(args.workers)
+    workers = get_workers() if args.workers is None else validate_workers(args.workers)
     source_bucket, prefix = get_bucket(), get_prefix()
     build = read_build(client, source_bucket, args.build_run, args.source_ids)
     source_ids = sorted(int(sid) for sid in build.images["source_id"].unique())
@@ -962,7 +880,9 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
         family=FAMILY,
         kind="points",
         groups=_source_groups(client, args, build, scrape, revisions, skipped_of(markers)),
-        labels=_registry_labels(client, args.stage_dir, args.cache_dir, build.id2name),
+        labels=_merge_registry(
+            previous_labels(client, args.stage_dir, args.cache_dir, FAMILY), build.id2name
+        ),
         label_mapping=None,
         taxonomy=None,
         image_store=image_store(DATASET_BUCKET, FAMILY),

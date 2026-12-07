@@ -41,11 +41,22 @@ class S3Target:
     dry_run: bool
 
 
-def ensure_absent(client: Any, target: S3Target, names: list[str], *, overwrite: bool) -> None:
-    """Raise ``FileExistsError`` if any ``<prefix>/<name>`` exists, unless ``overwrite``.
+def annotations_parquet_name(dataset_name: str) -> str:
+    """Return the published annotations parquet file name for ``dataset_name``."""
+    return f"{dataset_name}_annotations.parquet"
+
+
+def preflight(client: Any, target: S3Target, dataset_name: str, *, overwrite: bool) -> None:
+    """Raise ``FileExistsError`` if any file ``put_raw_release`` writes already exists.
 
     Runs on dry-run targets too, so a dry run fails the way the real run would.
     """
+    names = [
+        annotations_parquet_name(dataset_name),
+        CLASSES_NAME,
+        "colors.json",
+        MANIFEST_NAME,
+    ]
     if overwrite:
         return
     for name in names:
@@ -54,22 +65,6 @@ def ensure_absent(client: Any, target: S3Target, names: list[str], *, overwrite:
             raise FileExistsError(
                 f"s3://{target.bucket}/{key} already exists; pass --overwrite to replace it"
             )
-
-
-def annotations_parquet_name(dataset_name: str) -> str:
-    """Return the published annotations parquet file name for ``dataset_name``."""
-    return f"{dataset_name}_annotations.parquet"
-
-
-def preflight(client: Any, target: S3Target, dataset_name: str, *, overwrite: bool) -> None:
-    """Raise ``FileExistsError`` if any file ``put_raw_release`` writes already exists."""
-    names = [
-        annotations_parquet_name(dataset_name),
-        CLASSES_NAME,
-        "colors.json",
-        MANIFEST_NAME,
-    ]
-    ensure_absent(client, target, names, overwrite=overwrite)
 
 
 def _put_bytes(
@@ -165,10 +160,9 @@ def upload_files(
         logger.info("[dry-run] would upload %d of %d files", len(pending), len(files))
         return len(pending)
 
-    def _upload(item: tuple[Path, str]) -> None:
-        client.upload_file(str(item[0]), target.bucket, item[1])
-
     with ThreadPoolExecutor(max_workers=workers) as pool:
         # Draining the iterator re-raises the first worker failure.
-        list(pool.map(_upload, pending))
+        list(
+            pool.map(lambda item: client.upload_file(str(item[0]), target.bucket, item[1]), pending)
+        )
     return len(pending)

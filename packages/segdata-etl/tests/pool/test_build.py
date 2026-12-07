@@ -37,7 +37,6 @@ from pool.test_stage import FAMILY, REPO, SOURCE, STORE, labels_table, part_tabl
 from segdata_etl.label_maps.coralnet_api import (
     CoralNetLabelMapping,
     CoralNetLabelMappings,
-    write_coralnet_label_mappings,
 )
 from segdata_etl.pool.build import _registry_drops
 from segdata_etl.pool.stage import stage_group_part
@@ -474,9 +473,12 @@ def _mapped_selection(
     publish_pool(fake, stage)
     taxonomy = _publish_taxonomy(fake, tmp_path / "taxonomy-stage")
     snapshot = repo / "mappings.json"
-    write_coralnet_label_mappings(
-        CoralNetLabelMappings(records=SNAPSHOT_RECORDS, source="api", fetched_at=FETCHED_AT),
-        snapshot,
+    snapshot.write_text(
+        json.dumps(
+            CoralNetLabelMappings(
+                records=SNAPSHOT_RECORDS, source="api", fetched_at=FETCHED_AT
+            ).to_json()
+        )
     )
     selection = repo / "sel.yaml"
     extra: dict[str, Any] = {} if curate is None else {"curate": curate}

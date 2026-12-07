@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
@@ -23,14 +25,16 @@ from s3_fake import FakeS3, client_error, crc64nvme, quoted_etag
 from uniform.conftest import jpeg_bytes, png_bytes
 
 from segdata_etl import cli, promote
-from segdata_etl.common.copy_plan import StagedFile, copy_plan, stage_bytes
+from segdata_etl.common import stage as stage_module
+from segdata_etl.common.copy_plan import StagedFile, copy_plan, stage_bytes, write_copies
 from segdata_etl.common.featurevector import gather_features, stage_features
-from segdata_etl.common.stage import StagedVersion, next_version, stage_version
+from segdata_etl.common.stage import StagedVersion, next_free_version, stage_version
 from segdata_etl.datasets import mermaid
 from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ChecksumMismatch, ExtractorMismatch, PublishRefused
 from segdata_spec.git import GitState, publishable_repo
+from segdata_spec.layout import dataset_prefix
 from segdata_spec.manifest import (
     ImageStore,
     IngestRef,
@@ -118,7 +122,8 @@ def seed(fake: FakeS3, rows: list[dict[str, Any]], images: dict[str, bytes]) -> 
 def _mermaid_tables(fake: FakeS3, rows: list[dict[str, Any]]) -> DatasetTables:
     """Return the points version tables of ``rows`` over the seeded images."""
     annotations = pd.DataFrame(rows)
-    outcomes = mermaid._probe_all(fake, mermaid.first_regions(annotations), {}, 2)
+    regions = mermaid.first_regions(annotations)
+    outcomes = [mermaid.probe_image(fake, i, regions[i], {}) for i in sorted(regions)]
     images = pa.Table.from_pylist([o.row for o in outcomes], schema=IMAGES_SCHEMA)
     labelled, pairs = mermaid.with_label_ids(annotations, {})
     points = mermaid.points_table(labelled)
@@ -131,7 +136,7 @@ def _mermaid_tables(fake: FakeS3, rows: list[dict[str, Any]]) -> DatasetTables:
 def _stage_mermaid_version(fake: FakeS3, stage: Path, tables: DatasetTables) -> StagedVersion:
     """Stage ``tables`` as a MERMAID points version, with the copy plan of its images."""
     labels = tables.labels
-    return stage_version(
+    staged = stage_version(
         stage,
         repo=publishable_repo(Path(mermaid.__file__).resolve().parent),
         client=fake,
@@ -147,13 +152,21 @@ def _stage_mermaid_version(fake: FakeS3, stage: Path, tables: DatasetTables) -> 
             n_labels=labels.num_rows,
             n_mapped=labels.num_rows,
         ),
-        copies=copy_plan(
-            tables.images.to_pylist(),
-            src_bucket=SRC_BUCKET,
-            src_key=mermaid._source_key,
-            dst_prefix=mermaid.IMAGE_PREFIX,
-        ),
+        dropped=None,
+        taxonomy=None,
+        pool=None,
+        ingests=(),
+        labels_ingest=None,
+        selection=None,
     )
+    plan = copy_plan(
+        tables.images.to_pylist(),
+        src_bucket=SRC_BUCKET,
+        src_key=mermaid._source_key,
+        dst_prefix=mermaid.IMAGE_PREFIX,
+    )
+    write_copies(stage, dataset_prefix("mermaid", staged.version), plan)
+    return staged
 
 
 def _stage_mermaid_features(
@@ -617,19 +630,20 @@ def test_table_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path): 
     assert all(c[3].get("ChecksumMode") == "ENABLED" for c in fake.ops("head")[1:])
 
 
-def test_half_uploaded_version_counts_as_taken_yet_promote_resumes_it(repo, tmp_path):  # noqa: F811
+def test_half_uploaded_version_counts_as_taken_yet_promote_resumes_it(repo, tmp_path, monkeypatch):  # noqa: F811
     fake, stage, version = stage_mermaid(tmp_path)
     prefix = f"datasets/mermaid/{version}/"
     staged_images = (version_dir(stage, "mermaid", version) / "images.parquet").read_bytes()
     fake.put(DATASET_BUCKET, prefix + "images.parquet", staged_images)
 
     day, sha = version.split("-", 1)
-    free = next_version(
+    staged_day = datetime.strptime(day, "%Y%m%d").replace(tzinfo=UTC)  # noqa: DTZ007
+    monkeypatch.setattr(stage_module, "datetime", SimpleNamespace(now=lambda tz: staged_day))
+    free = next_free_version(
         tmp_path / "empty",
         DATASET_BUCKET,
-        "mermaid",
+        partial(dataset_prefix, "mermaid"),
         git_sha=sha,
-        today=datetime.strptime(day, "%Y%m%d").date(),  # noqa: DTZ007
         client=fake,
     )
     assert free == f"{version}-2"
@@ -656,6 +670,13 @@ def test_zero_image_version_refuses_with_no_writes(tmp_path):
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix="images/empty/", owner="segdata"),
         etl_command="test",
         source=POOL_SOURCE,
+        label_mapping=None,
+        dropped=None,
+        taxonomy=None,
+        pool=None,
+        ingests=(),
+        labels_ingest=None,
+        selection=None,
     )
     fake.calls.clear()
 
@@ -1202,6 +1223,8 @@ def stage_pooled_version(
         etl_command="segdata version build",
         source=POOL_SOURCE,
         label_mapping=label_mapping,
+        dropped=None,
+        taxonomy=None,
         pool=POOL,
         ingests=tuple(refs.values()),
         labels_ingest=registry_ref,

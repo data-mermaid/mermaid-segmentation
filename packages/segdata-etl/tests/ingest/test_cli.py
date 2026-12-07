@@ -1,24 +1,18 @@
 from __future__ import annotations
 
-import io
 from pathlib import Path
 
 import pytest
-from PIL import Image
 
 from segdata_etl import cli
+
+from .raw_trees import jpg_bytes, write_catlin_tree
 
 CSV = "quadratid,x,y,label_name\n1,1,1,Sand\n"
 
 
 def _tiny_tree(root: Path) -> Path:
-    (root / "tabular-data").mkdir(parents=True)
-    (root / "tabular-data" / "annotations_ATL.csv").write_text(CSV)
-    (root / "ATL").mkdir()
-    buf = io.BytesIO()
-    Image.new("RGB", (8, 8), (10, 20, 30)).save(buf, format="JPEG")
-    (root / "ATL" / "1.jpg").write_bytes(buf.getvalue())
-    return root
+    return write_catlin_tree(root, {"ATL": CSV}, {"ATL/1": jpg_bytes(8)})
 
 
 @pytest.mark.parametrize(

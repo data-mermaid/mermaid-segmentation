@@ -171,9 +171,9 @@ def test_mo5_no_year_dirs_raises(tmp_path, fake_s3):
         moorea_labeled_corals.run(_args(root), fake_s3)
 
 
-def test_mo6_malformed_and_comment_lines_are_skipped(tmp_path, fake_s3):
+def test_mo6_comment_lines_are_skipped(tmp_path, fake_s3):
     root = tmp_path / "raw"
-    add_moorea_image(root, "2008", "a.jpg", ["# header;1;2", "x;2;Coral", "1;2;Sand", "3;4"])
+    add_moorea_image(root, "2008", "a.jpg", ["# header;1;2", "1;2;Sand"])
 
     moorea_labeled_corals.run(_args(root), fake_s3)
 
@@ -181,6 +181,15 @@ def test_mo6_malformed_and_comment_lines_are_skipped(tmp_path, fake_s3):
     assert df[["row", "col", "raw_label_name"]].to_dict("records") == [
         {"row": 1, "col": 2, "raw_label_name": "Sand"}
     ]
+
+
+@pytest.mark.parametrize("line", ["x;2;Coral", "3;4"], ids=["non-integer", "two-fields"])
+def test_mo6_malformed_line_raises(tmp_path, fake_s3, line):
+    root = tmp_path / "raw"
+    add_moorea_image(root, "2008", "a.jpg", ["1;2;Sand", line])
+
+    with pytest.raises(ValueError, match=r"a\.jpg\.txt:2"):
+        moorea_labeled_corals.run(_args(root), fake_s3)
 
 
 def test_existing_manifest_without_overwrite_raises_before_any_write(tmp_path, fake_s3):

@@ -1,7 +1,8 @@
 """``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``promote``, ``features``, ``pool`` and ``version``.
 
-``build coralnet`` stages a CoralNet dataset version. ``taxonomy`` stages the MERMAID benthic taxonomy.
-``promote`` publishes what ``build``, ``version build`` and ``taxonomy`` staged, and with
+``build coralnet`` builds the CoralNet annotations and images parquets that ``pool ingest coralnet`` reads.
+``taxonomy`` stages the MERMAID benthic taxonomy.
+``promote`` publishes what ``version build`` and ``taxonomy`` staged, and with
 ``--pool`` a family's staged pool parts. ``pool seed`` splits a dataset version into per-group
 pool parts and a label registry, ``pool ingest coralnet`` stages a part for each changed CoralNet
 source, ``pool ingest mermaid`` stages the part of MERMAID's confirmed annotations,
@@ -17,9 +18,9 @@ resolved from pool parts by a committed selection.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
-from collections.abc import Sequence
 from dataclasses import fields
 from pathlib import Path
 from types import ModuleType
@@ -44,6 +45,7 @@ from .ingest import (
     moorea_labeled_corals,
     pacific_labeled_corals,
 )
+from .label_maps import coralnet_api
 from .pool import build as pool_build
 from .pool import seed as pool_seed
 from .pool import verify as pool_verify
@@ -149,13 +151,13 @@ def _add_split_subcommands(top: Any) -> None:
     split_sub = split.add_subparsers(dest="command", required=True)
     build = split_sub.add_parser("build", help="Build a CoralNet split into --out-dir")
     _split_build_flags(build)
-    build.set_defaults(func=lambda args: split_builder.run(args, _client_for(args)))
+    build.set_defaults(run=split_builder.run)
     leakage = split_sub.add_parser("leakage", help="Check a split file for cross-split images")
     leakage.add_argument("--split-file", type=Path, required=True)
     pin_flags(leakage, "", "the coralnet dataset")
     _split_cache_flags(leakage)
     leakage.add_argument("--out-dir", type=Path, default=None, help="Write the report CSVs here")
-    leakage.set_defaults(func=lambda args: split_leakage.run(args, _client_for(args)))
+    leakage.set_defaults(run=split_leakage.run)
 
 
 # Each external pool ingest module exports ``add_arguments``, ``run(args, client)`` and ``DATASET``.
@@ -174,7 +176,7 @@ def _add_external_pool_ingests(ingest_sub: Any) -> None:
         parser = ingest_sub.add_parser(
             module.DATASET, help=f"{help_text}, and the labels", parents=[_pool_ingest_parser()]
         )
-        module.add_arguments(parser, workdir=default_workdir(module.DATASET))
+        module.add_arguments(parser)
         parser.set_defaults(run=module.run)
 
 
@@ -259,11 +261,8 @@ def _add_pool_subcommands(top: Any) -> None:
 
 def _run_snapshot_coralnet_mappings(args: argparse.Namespace) -> int:
     """Fetch the live CoralNet label mappings and write them to ``args.out``."""
-    from .label_maps import coralnet_api
-
-    coralnet_api.write_coralnet_label_mappings(
-        coralnet_api.fetch_coralnet_label_mappings(), args.out
-    )
+    mappings = coralnet_api.fetch_coralnet_label_mappings()
+    args.out.write_text(json.dumps(mappings.to_json(), indent=2) + "\n", encoding="utf-8")
     return 0
 
 
@@ -318,7 +317,7 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
     return 0
 
 
-def build_parser(modules: Sequence[ModuleType] = DATASET_MODULES) -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``promote``, ``features``, ``pool`` and ``version``.
 
     ``build`` holds the CoralNet stages; every other dataset is staged with ``pool ingest <name>``.
@@ -327,14 +326,13 @@ def build_parser(modules: Sequence[ModuleType] = DATASET_MODULES) -> argparse.Ar
     top = parser.add_subparsers(dest="action", required=True)
     build = top.add_parser(
         "build",
-        help="Stage a dataset version ('segdata promote' publishes it); the raw loaders are "
-        "'segdata ingest'",
+        help="Build dataset tables for the pool ingests; the raw loaders are 'segdata ingest'",
     )
     build_sub = build.add_subparsers(dest="dataset", required=True)
     coralnet_commands.add_subcommands(build_sub)
-    ingest = top.add_parser("ingest", help="Validate and publish an external dataset")
+    ingest = top.add_parser("ingest", help="Validate and load an external dataset's raw release")
     ingest_sub = ingest.add_subparsers(dest="dataset", required=True)
-    for module in modules:
+    for module in DATASET_MODULES:
         name = module.__name__.rsplit(".", 1)[-1]
         dataset_parser = ingest_sub.add_parser(name, parents=[_shared_parser(name)])
         module.add_arguments(dataset_parser, workdir=default_workdir(name))
@@ -367,7 +365,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.action == "promote" and (error := _promote_usage_error(args)):
         parser.error(error)
-    _configure_logging(getattr(args, "verbose", False))
+    _configure_logging(args.verbose)
     if hasattr(args, "func"):
         return int(args.func(args))
     return int(args.run(args, _client_for(args)))

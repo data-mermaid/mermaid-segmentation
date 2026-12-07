@@ -28,9 +28,9 @@ ATTRIBUTES = pa.table(
 CLASSES = {"unlabeled": 0, "Acropora digitate": 5, "Water": 7, "Mystery": 9}
 CURATED = pa.table(
     {
-        "label_id": [None, None],
-        "name": ["acropora digitate", "water"],
-        "mermaid_benthic_attribute": ["acropora", "background"],
+        "label_id": [None, None, None],
+        "name": ["acropora digitate", "water", "mystery"],
+        "mermaid_benthic_attribute": ["acropora", "background", None],
     },
     schema=CURATED_SCHEMA,
 )
@@ -54,6 +54,11 @@ def test_build_labels_resolves_targets_case_insensitively_and_drops_unlabeled() 
         _row(7, "Water", None, "background"),
         _row(9, "Mystery", None, None),
     ]
+
+
+def test_build_labels_refuses_a_class_absent_from_the_curated_map() -> None:
+    with pytest.raises(ValueError, match="curated map has no row for class .Ghost."):
+        external.build_labels({**CLASSES, "Ghost": 11}, CURATED, ATTRIBUTES)
 
 
 def test_build_labels_refuses_a_target_matching_two_taxonomy_names() -> None:
@@ -150,7 +155,7 @@ def test_drops_by_group_counts_unreadable_images_in_every_group_and_out_of_bound
 
 def test_require_known_labels_refuses_a_label_id_missing_from_labels() -> None:
     labels = external.build_labels(CLASSES, CURATED, ATTRIBUTES)
-    external.require_known_labels(_points(("7", 0, 0, 5), ("7", 0, 0, 9)), labels)
+    external.require_known_labels(_points(("7", 0, 0, 5), ("7", 0, 0, 7)), labels)
     with pytest.raises(ValueError, match=r"2 points.*\[0\]"):
         external.require_known_labels(_points(("7", 0, 0, 0), ("7", 0, 0, 0)), labels)
 

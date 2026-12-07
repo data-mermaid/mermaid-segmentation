@@ -75,39 +75,21 @@ def _ingest_keys(client: Any, bucket: str, prefix: str) -> list[str]:
     )
 
 
-def _newest(found: list[tuple[_Ingest, str]]) -> tuple[_Ingest, str] | None:
-    return max(found, key=lambda item: item[0].created_at, default=None)
-
-
 def _parsed(data: bytes, model: type[_Ingest]) -> tuple[_Ingest, str]:
     return model.model_validate_json(data), manifest_sha256(data)
-
-
-def _newest_staged(
-    stage_dir: Path, bucket: str, prefix: str, model: type[_Ingest]
-) -> tuple[_Ingest, str] | None:
-    """Return the staged ingest under ``prefix`` with the latest ``created_at`` and its sha256."""
-    root = cache_path(stage_dir, bucket, prefix)
-    return _newest([_parsed(p.read_bytes(), model) for p in sorted(root.glob(f"*/{INGEST_NAME}"))])
-
-
-def _latest_published(
-    client: Any, bucket: str, prefix: str, model: type[_Ingest]
-) -> tuple[_Ingest, str] | None:
-    """Return the published ingest under ``prefix`` with the latest ``created_at`` and its sha256."""
-    keys = _ingest_keys(client, bucket, prefix)
-    return _newest([_parsed(get_bytes(client, bucket, key), model) for key in keys])
 
 
 def _newest_ingest(
     client: Any, stage_dir: Path, bucket: str, prefix: str, model: type[_Ingest]
 ) -> tuple[_Ingest, str] | None:
     """Return the newest staged or published ingest under ``prefix`` and its ``ingest.json`` sha256."""
-    candidates = (
-        _newest_staged(stage_dir, bucket, prefix, model),
-        _latest_published(client, bucket, prefix, model),
-    )
-    return _newest([found for found in candidates if found is not None])
+    staged = sorted(cache_path(stage_dir, bucket, prefix).glob(f"*/{INGEST_NAME}"))
+    found = [_parsed(path.read_bytes(), model) for path in staged]
+    found += [
+        _parsed(get_bytes(client, bucket, key), model)
+        for key in _ingest_keys(client, bucket, prefix)
+    ]
+    return max(found, key=lambda item: item[0].created_at, default=None)
 
 
 def _refuse_taken_id(client: Any, stage_dir: Path, bucket: str, prefix: str, ingest: str) -> None:
@@ -411,7 +393,7 @@ def plan_parts(
 def latest_ingests(client: Any, bucket: str, family: str) -> list[IngestRef]:
     """Return the ref of each group's published part with the latest ``created_at``, by group.
 
-    Label registries are not groups; ``latest_registry`` picks among them.
+    Label registries are not groups.
 
     Raises:
         ValueError: ``family`` is not a lowercase key segment.
@@ -426,18 +408,3 @@ def latest_ingests(client: Any, bucket: str, family: str) -> list[IngestRef]:
         IngestRef(group=group, ingest_id=part.ingest_id, sha256=sha)
         for group, (part, sha) in sorted(latest.items())
     ]
-
-
-def latest_registry(client: Any, bucket: str, family: str) -> tuple[str, str] | None:
-    """Return the ingest_id and ``ingest.json`` sha256 of the latest published label registry.
-
-    Returns None when ``family`` has no published registry.
-
-    Raises:
-        ValueError: ``family`` is not a lowercase key segment.
-    """
-    _, registries = published_ingests(client, bucket, family)
-    if not registries:
-        return None
-    registry, sha = max(registries, key=lambda item: item[0].created_at)
-    return registry.ingest_id, sha

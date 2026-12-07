@@ -48,6 +48,7 @@ def ingest_manifest_bytes(dataset: str, dropped: Mapping[str, int] | None = None
         parquet_columns={},
         dropped=dict(dropped or {}),
         images_uploaded=0,
+        details={},
     )
     return manifest.model_dump_json().encode()
 

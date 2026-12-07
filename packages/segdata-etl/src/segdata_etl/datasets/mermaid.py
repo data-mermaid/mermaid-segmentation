@@ -127,12 +127,6 @@ def read_annotations(client: Any, uri: str) -> AnnotationsFile:
     return AnnotationsFile(frame, norm_etag(etag), head["LastModified"].isoformat())
 
 
-def apply_cutoff(annotations: pd.DataFrame, cutoff: str) -> tuple[pd.DataFrame, int]:
-    """Keep rows updated through the end of the ``cutoff`` day (UTC), inclusive; return them and the drop count."""
-    keep = annotations["updated_on"] < pd.Timestamp(cutoff, tz="UTC") + pd.Timedelta(days=1)
-    return annotations[keep], int((~keep).sum())
-
-
 def _image_row(
     image_id: str,
     source_key: str,
@@ -215,10 +209,6 @@ def first_regions(annotations: pd.DataFrame) -> dict[str, tuple[Any, Any]]:
     }
 
 
-def _gf_id(frame: pd.DataFrame) -> pd.Series:
-    return frame["growth_form_id"].fillna("")
-
-
 def growth_form_ids(taxonomy: Taxonomy) -> dict[str, str]:
     """Map each growth form name of ``taxonomy`` to its id."""
     forms = taxonomy.growth_forms
@@ -273,7 +263,7 @@ def with_label_ids(
 
     Returns the annotations with a ``label_id`` column and the labels frame.
     """
-    frame = annotations.assign(_gf=_gf_id(annotations))
+    frame = annotations.assign(_gf=annotations["growth_form_id"].fillna(""))
     pairs = (
         frame[["benthic_attribute_id", "_gf", "benthic_attribute_name", "growth_form_name"]]
         .drop_duplicates(["benthic_attribute_id", "_gf"])
@@ -418,17 +408,6 @@ def _command_line(args: argparse.Namespace) -> str:
     return shlex.join(parts)
 
 
-def _probe_all(
-    client: Any,
-    regions: Mapping[str, tuple[Any, Any]],
-    pool_rows: Mapping[str, dict[str, Any]],
-    workers: int,
-) -> list[ImageOutcome]:
-    image_ids = sorted(regions)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(lambda i: probe_image(client, i, regions[i], pool_rows), image_ids))
-
-
 def _dropped_counts(
     n_after_cutoff: int, outcomes: Sequence[ImageOutcome], points_per_image: Mapping[str, int]
 ) -> dict[str, int]:
@@ -484,10 +463,17 @@ def run(args: argparse.Namespace, client: Any) -> int:
     pin = taxonomy_pin_from_args(args)
     taxonomy = load_taxonomy(client, DATASET_BUCKET, pin, cache_dir=args.cache_dir)
     source = read_annotations(client, args.annotations_uri)
-    annotations, n_after_cutoff = apply_cutoff(source.table, args.annotation_date_cutoff)
+    keep = source.table["updated_on"] < pd.Timestamp(
+        args.annotation_date_cutoff, tz="UTC"
+    ) + pd.Timedelta(days=1)
+    annotations, n_after_cutoff = source.table[keep], int((~keep).sum())
     index = group_index(client, args.stage_dir, args.cache_dir, FAMILY, GROUP)
     pool_rows = {row["image_id"]: row for row in bare_fingerprints(index.images).to_pylist()}
-    outcomes = _probe_all(client, first_regions(annotations), pool_rows, args.workers)
+    regions = first_regions(annotations)
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        outcomes = list(
+            pool.map(lambda i: probe_image(client, i, regions[i], pool_rows), sorted(regions))
+        )
     images, copies = _part_rows(client, outcomes, index)
     points_per_image = annotations["image_id"].astype(str).value_counts().to_dict()
     prev = previous_labels(client, args.stage_dir, args.cache_dir, FAMILY)
