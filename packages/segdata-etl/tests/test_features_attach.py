@@ -561,6 +561,7 @@ def test_recorded_command_with_a_spaced_stage_dir_parses_back_to_it(repo, tmp_pa
     command = json.loads(manifest_path.read_text())["etl"]["command"]
     args = cli.build_parser().parse_args(shlex.split(command)[1:])
     assert args.stage_dir == stage
+    assert args.source_template == TEMPLATE
 
 
 def test_attach_stages_the_set_and_its_copy_plan_and_writes_nothing(repo, tmp_path):
@@ -602,6 +603,55 @@ def test_without_a_template_every_image_adopts_its_family_file_and_nothing_is_co
         "features/ds/effnet/a.featurevector",
         "features/ds/effnet/b.featurevector",
     ]
+    assert source_calls(fake) == []
+
+
+def test_without_a_template_the_recorded_command_omits_the_flag_and_parses_back_to_none(
+    repo, tmp_path
+):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    for image_id, (_, pts) in IMAGES.items():
+        put_family_file(fake, image_id, pts)
+
+    attach(fake, tmp_path, sha, template=None)
+
+    staged = tmp_path / "stage" / DATASET_BUCKET / SET_PREFIX
+    command = json.loads((staged / "manifest.json").read_text())["etl"]["command"]
+    assert "--source-template" not in shlex.split(command)
+    args = cli.build_parser().parse_args(shlex.split(command)[1:])
+    assert args.source_template is None
+
+
+def test_without_a_template_a_point_hashed_family_file_is_adopted(repo, tmp_path, caplog):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    put_family_file(fake, "a", [(1, 3)])
+    put_family_file(fake, "a~pd9606869", IMAGES["a"][1])
+    put_family_file(fake, "b", IMAGES["b"][1])
+
+    with caplog.at_level(logging.INFO, logger="segdata_etl.features"):
+        attach(fake, tmp_path, sha, template=None)
+
+    assert "0 to copy, 2 adopted, 0 missing" in caplog.text
+    staged = tmp_path / "stage" / DATASET_BUCKET / SET_PREFIX
+    index = pq.read_table(staged / "index.parquet").to_pylist()
+    assert sorted(r["key"] for r in index) == [
+        "features/ds/effnet/a~pd9606869.featurevector",
+        "features/ds/effnet/b.featurevector",
+    ]
+    assert source_calls(fake) == []
+
+
+def test_without_a_template_an_image_lacking_its_point_hashed_file_fails_as_missing(repo, tmp_path):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    put_family_file(fake, "a", [(1, 3)])
+    put_family_file(fake, "b", IMAGES["b"][1])
+
+    with pytest.raises(FeatureVectorsMissing, match=r"1 image.*\['a'\]"):
+        attach(fake, tmp_path, sha, template=None)
+
     assert source_calls(fake) == []
 
 
