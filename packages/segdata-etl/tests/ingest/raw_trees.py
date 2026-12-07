@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from segdata_etl.ingest.catlin_seaview import REGIONS
+
 CATLIN_CSV_HEADER = "quadratid,x,y,label_name"
 
 PACIFIC_SITES = ("heron_reef", "line_islands", "nanwan_bay")
@@ -28,9 +30,10 @@ def jpg_bytes(size: int = 32) -> bytes:
 
 
 def write_catlin_tree(root: Path, csvs: dict[str, str], images: dict[str, bytes]) -> Path:
-    """``csvs`` maps region -> CSV text; ``images`` maps ``region/id`` -> jpg bytes."""
+    """``csvs`` maps region -> CSV text, header only when absent; ``images`` maps ``region/id`` -> jpg bytes."""
     (root / "tabular-data").mkdir(parents=True)
-    for region, text in csvs.items():
+    for region in REGIONS:
+        text = csvs.get(region, CATLIN_CSV_HEADER)
         (root / "tabular-data" / f"annotations_{region}.csv").write_text(text)
     for rel, data in images.items():
         path = root / f"{rel}.jpg"

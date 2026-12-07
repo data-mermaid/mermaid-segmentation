@@ -31,7 +31,6 @@ from PIL import Image
 from segdata_etl.common.cli_flags import pin_command_parts, pin_flags
 from segdata_etl.common.copy_plan import ImageHeader, StagedFile, stage_bytes
 from segdata_etl.common.labels import (
-    TaxonomyNameIndex,
     label_mapping_record,
     load_taxonomy,
     resolve_taxonomy_name,
@@ -101,7 +100,6 @@ class DenseSource:
     parse_vocab: Callable[[bytes], dict[int, str]]
     describe: Callable[[Mapping[str, Any], str], RowInfo]
     assign_ids: Callable[[Sequence[RowInfo]], dict[tuple[str, str], str]]
-    extras: dict[str, Any] = field(default_factory=dict)
 
     @property
     def image_prefix(self) -> str:
@@ -130,19 +128,13 @@ def _list_repo_files(repo: str, revision: str) -> list[str]:
     return HfApi().list_repo_files(repo, repo_type="dataset", revision=revision)
 
 
-def select_shards(files: Sequence[str], pattern: re.Pattern[str]) -> list[tuple[str, str]]:
-    """Return ``(file, split)`` for each file the pattern matches, sorted by file name."""
-    found = [(f, m.group(1)) for f in files if (m := pattern.fullmatch(f))]
-    return sorted(found)
-
-
 def _shards_or_raise(files: Sequence[str], source: DenseSource) -> list[tuple[str, str]]:
     """Return the shards to stage, requiring at least one and no stray parquet in the shard dir.
 
     Raises:
         ValueError: No file matches the pattern, or a parquet under ``source.shard_dir`` does not.
     """
-    shards = select_shards(files, source.shard_pattern)
+    shards = sorted((f, m.group(1)) for f in files if (m := source.shard_pattern.fullmatch(f)))
     if not shards:
         raise ValueError(f"no shard of {source.repo} matches {source.shard_pattern.pattern}")
     matched = {name for name, _ in shards}
@@ -251,16 +243,6 @@ def read_infos(
     return infos
 
 
-def _bytes_of(cell: Mapping[str, Any] | None) -> bytes:
-    return (cell or {}).get("bytes") or b""
-
-
-def _resolve_target(target: str | None, index: TaxonomyNameIndex) -> tuple[str | None, str | None]:
-    """Return the taxonomy ``(id, canonical name)`` of ``target``, or ``(None, target)`` if absent."""
-    match = resolve_taxonomy_name(target, index) if target is not None else None
-    return match if match else (None, target)
-
-
 def labels_table(vocab: Mapping[int, str], curated: pa.Table, attributes: pa.Table) -> pa.Table:
     """Join the vocabulary to the curated map on ``label_id`` and resolve targets in the taxonomy.
 
@@ -280,11 +262,9 @@ def labels_table(vocab: Mapping[int, str], curated: pa.Table, attributes: pa.Tab
             )
     index = taxonomy_name_index(attributes)
     ids = sorted(vocab)
+    targets = [curated_rows[i]["mermaid_benthic_attribute"] for i in ids]
     resolved = [
-        _resolve_target(
-            curated_rows[i]["mermaid_benthic_attribute"] if i in curated_rows else None, index
-        )
-        for i in ids
+        (resolve_taxonomy_name(t, index) if t is not None else None) or (None, t) for t in targets
     ]
     return pa.table(
         {
@@ -432,7 +412,7 @@ def _stage_shard(
         for row in rows:
             info = source.describe(row, split)
             image_id = ids[(info.group, info.stem)]
-            image, mask = _bytes_of(row["image"]), _bytes_of(row["label"])
+            image, mask = row["image"]["bytes"], row["label"]["bytes"]
             header = read_header(image, mask)
             if header is None:
                 logger.warning("dropping image %s: unreadable image or mask header", image_id)
@@ -526,8 +506,3 @@ def run_ingest(source: DenseSource, args: argparse.Namespace, client: Any) -> in
     for group, counts in staged.emptied.items():
         logger.error("group %s: every image was dropped, no part staged: %s", group, counts)
     return 1 if staged.emptied else 0
-
-
-def stem_of(filename: str) -> str:
-    """Return the file name without its directory or extension."""
-    return PurePosixPath(filename).stem

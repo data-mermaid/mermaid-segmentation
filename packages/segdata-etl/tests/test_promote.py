@@ -122,7 +122,8 @@ def seed(fake: FakeS3, rows: list[dict[str, Any]], images: dict[str, bytes]) -> 
 def _mermaid_tables(fake: FakeS3, rows: list[dict[str, Any]]) -> DatasetTables:
     """Return the points version tables of ``rows`` over the seeded images."""
     annotations = pd.DataFrame(rows)
-    outcomes = mermaid._probe_all(fake, mermaid.first_regions(annotations), {}, 2)
+    regions = mermaid.first_regions(annotations)
+    outcomes = [mermaid.probe_image(fake, i, regions[i], {}) for i in sorted(regions)]
     images = pa.Table.from_pylist([o.row for o in outcomes], schema=IMAGES_SCHEMA)
     labelled, pairs = mermaid.with_label_ids(annotations, {})
     points = mermaid.points_table(labelled)

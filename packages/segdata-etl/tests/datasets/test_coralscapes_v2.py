@@ -38,9 +38,9 @@ from .hf_helpers import image_col, install_hub, mask_png
 
 DATASET = "coralscapes_v2"
 SHA = "8a4567b2fbec14882e09aebff63a7a1ca5e24dca"
-# Label 1 resolves in the fixture taxonomy, 2 has no target, 7 targets a name the taxonomy lacks and
-# 9 is absent from the curated map.
-CSV = "label_id,name,mermaid_benthic_attribute\n1,alpha,hard coral\n2,beta,\n7,gamma,unobtainium\n"
+# Label 1 resolves in the fixture taxonomy, 2 and 9 have no target and 7 targets a name the taxonomy
+# lacks.
+CSV = "label_id,name,mermaid_benthic_attribute\n1,alpha,hard coral\n2,beta,\n7,gamma,unobtainium\n9,delta,\n"
 ID2LABEL = {"1": "alpha", "2": "beta", "7": "gamma", "9": "delta"}
 # 4x3 mask: label 0 x5, label 2 x4, label 7 x3.
 PIXELS = [0, 0, 0, 0, 0, 2, 2, 2, 2, 7, 7, 7]

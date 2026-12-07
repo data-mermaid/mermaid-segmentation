@@ -16,7 +16,7 @@ from segdata_spec.git import GitState
 from .conftest import Staged, ingest_args, jpeg, make_repo, publish_fixture_taxonomy, stage_pool
 from .hf_helpers import image_col, install_hub, mask_png
 
-CSV = "label_id,name,mermaid_benthic_attribute\n1,Acropora (branching),acropora\n"
+CSV = "label_id,name,mermaid_benthic_attribute\n1,Acropora (branching),acropora\n2,Fungia,\n"
 CLASSES = [
     {
         "id": 1,

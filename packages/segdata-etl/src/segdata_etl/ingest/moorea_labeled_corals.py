@@ -77,16 +77,13 @@ def collect_pairs(raw_root: Path) -> list[_Pair]:
 
 
 def parse_annotations(txt_path: Path) -> list[tuple[int, int, str]]:
-    """Parse a ``row;col;label`` file, skipping ``#`` comments and malformed rows."""
+    """Parse a ``row;col;label`` file, skipping ``#`` comments."""
     rows: list[tuple[int, int, str]] = []
-    for line in txt_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        parts = [p.strip() for p in line.strip().split(";")]
-        if len(parts) != 3 or line.strip().startswith("#"):
+    for line in txt_path.read_text(encoding="utf-8").splitlines():
+        if line.strip().startswith("#"):
             continue
-        try:
-            rows.append((int(parts[0]), int(parts[1]), parts[2]))
-        except ValueError:
-            logger.warning("Skipping malformed row in %s: %r", txt_path, line)
+        row, col, label = (p.strip() for p in line.split(";"))
+        rows.append((int(row), int(col), label))
     return rows
 
 

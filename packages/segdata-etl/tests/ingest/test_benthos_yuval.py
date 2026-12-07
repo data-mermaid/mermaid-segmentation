@@ -89,14 +89,12 @@ def test_be2_raw_ids_map_to_global_ids_and_unknown_to_zero(tmp_path, fake_s3):
     assert cr.tolist() == [[2, 1]]
 
 
-def test_be3_mismatched_image_and_mask_crop_to_smaller_size(tmp_path, fake_s3):
+def test_be3_mismatched_image_and_mask_sizes_raise(tmp_path, fake_s3):
     mask = np.full((4, 6), 1, dtype=np.uint8)
     root = write_benthos_raw(tmp_path / "raw", rs24_mask=mask, rs24_image=rgb(5, 3))
 
-    benthos_yuval.run(_args(tmp_path, root), fake_s3)
-
-    assert _png(fake_s3, f"{P}/images/RS24/0_0.png").size == (3, 4)
-    assert _png(fake_s3, f"{P}/labels/RS24/0_0.png").size == (3, 4)
+    with pytest.raises(AssertionError, match="RS24"):
+        benthos_yuval.run(_args(tmp_path, root), fake_s3)
 
 
 def test_be4_missing_required_file_is_named(tmp_path, fake_s3):

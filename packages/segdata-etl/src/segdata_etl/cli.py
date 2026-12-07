@@ -174,7 +174,7 @@ def _add_external_pool_ingests(ingest_sub: Any) -> None:
         parser = ingest_sub.add_parser(
             module.DATASET, help=f"{help_text}, and the labels", parents=[_pool_ingest_parser()]
         )
-        module.add_arguments(parser, workdir=default_workdir(module.DATASET))
+        module.add_arguments(parser)
         parser.set_defaults(run=module.run)
 
 

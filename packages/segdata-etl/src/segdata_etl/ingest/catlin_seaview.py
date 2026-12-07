@@ -83,7 +83,7 @@ def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
     )
 
 
-def _stream_download(url: str, dest: Path, chunk_size: int = 1 << 20) -> None:
+def _stream_download(url: str, dest: Path) -> None:
     """Stream ``url`` into ``dest`` through a ``.part`` file."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
@@ -94,7 +94,7 @@ def _stream_download(url: str, dest: Path, chunk_size: int = 1 << 20) -> None:
             tmp.open("wb") as fh,
             tqdm(total=total, unit="B", unit_scale=True, desc=dest.name, leave=False) as pbar,
         ):
-            for chunk in resp.iter_content(chunk_size=chunk_size):
+            for chunk in resp.iter_content(chunk_size=1 << 20):
                 fh.write(chunk)
                 pbar.update(len(chunk))
     tmp.replace(dest)
@@ -138,16 +138,12 @@ def _clean_region_csv(df: pd.DataFrame, region: str) -> pd.DataFrame:
     missing = [c for c in _REQUIRED_CSV_COLUMNS if c not in df.columns]
     if missing:
         raise ValueError(f"annotations_{region}.csv is missing required columns: {missing}")
-    clean = df.dropna(subset=_REQUIRED_CSV_COLUMNS).copy()
-    clean["region"] = region
-    clean["image_id"] = clean["quadratid"].astype("Int64").astype(str)
-    clean["row"] = pd.to_numeric(clean["y"], errors="coerce").round().astype("Int64")
-    clean["col"] = pd.to_numeric(clean["x"], errors="coerce").round().astype("Int64")
-    clean["source_label_name"] = clean["label_name"].astype(str)
-    clean = clean.dropna(subset=["row", "col"])
-    clean["row"] = clean["row"].astype(int)
-    clean["col"] = clean["col"].astype(int)
-    return clean[["region", "image_id", "row", "col", "source_label_name"]].reset_index(drop=True)
+    df["region"] = region
+    df["image_id"] = df["quadratid"].astype("Int64").astype(int).astype(str)
+    df["row"] = pd.to_numeric(df["y"]).round().astype(int)
+    df["col"] = pd.to_numeric(df["x"]).round().astype(int)
+    df["source_label_name"] = df["label_name"]
+    return df[["region", "image_id", "row", "col", "source_label_name"]].reset_index(drop=True)
 
 
 def build_annotations(data_root: Path) -> pd.DataFrame:
@@ -158,17 +154,10 @@ def build_annotations(data_root: Path) -> pd.DataFrame:
             f"Expected a tabular-data directory at {tabular_root}; pass --data-dir pointing at "
             "a raw tree, or omit it to download."
         )
-    frames = []
-    for region in REGIONS:
-        csv_path = tabular_root / f"annotations_{region}.csv"
-        if not csv_path.exists():
-            logger.warning("Missing tabular CSV for region %s: %s", region, csv_path)
-            continue
-        frames.append(_clean_region_csv(pd.read_csv(csv_path), region))
-    if not frames:
-        raise RuntimeError(
-            f"No region annotation CSVs found under {tabular_root}; nothing to ingest."
-        )
+    frames = [
+        _clean_region_csv(pd.read_csv(tabular_root / f"annotations_{region}.csv"), region)
+        for region in REGIONS
+    ]
     return pd.concat(frames, ignore_index=True)
 
 
