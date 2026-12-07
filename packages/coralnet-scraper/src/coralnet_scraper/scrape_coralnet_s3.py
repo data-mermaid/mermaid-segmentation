@@ -350,14 +350,16 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         Process exit code: 0 when every source downloads (or none are attempted), 1 when
-        the CoralNet login fails, the source listing is empty or shrank below 95% of the previous run's
-        (unless ``--allow-source-drop``), any source download fails, or the circuit breaker
-        stops the run. A failed or stopped run logs ``Run stopped early: <reason>`` first
-        when it stopped, then one error line with the failed-source count and one per error
-        kind. Every run that
-        reaches the batch loop writes a JSON run report to ``<prefix>/_runs/``. The
-        ``verify-existing`` and ``invalidate`` subcommands read no credentials, do not log
-        in, and return their own codes.
+        the source listing is empty or shrank below 95% of the previous run's (unless
+        ``--allow-source-drop``), any source download fails, or the circuit breaker stops
+        the run. A failed or stopped run logs ``Run stopped early: <reason>`` first when it
+        stopped, then one error line with the failed-source count and one per error kind.
+        Every run that reaches the batch loop writes a JSON run report to
+        ``<prefix>/_runs/``. The ``verify-existing`` and ``invalidate`` subcommands read no
+        credentials, do not log in, and return their own codes.
+
+    Raises:
+        RuntimeError: If the CoralNet login fails; the process exits 1 with a traceback.
     """
     args = _parse_args(argv)
     logging.basicConfig(

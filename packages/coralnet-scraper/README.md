@@ -25,7 +25,7 @@ Run `coralnet-scrape --help`, `coralnet-scrape verify-existing --help` or `coral
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--prune` | off | Deletes cannot be undone unless the bucket has S3 versioning enabled. Read the `orphan_image_objects:<n>` [warning](#verification) in the source's marker first, and run with `--dry-run` before the real prune. |
+| `--prune` | off | Deletes cannot be undone unless the bucket has S3 versioning enabled. It acts only on sources without a marker: read the `orphan_image_objects:<n>` [warning](#verification) in the source's marker, run `invalidate` for the source, then run with `--dry-run` before the real prune. |
 | `--skip-images`, `--skip-reason` | none | Use them only after you have confirmed on CoralNet that the images cannot be fetched. |
 
 `invalidate` changes state only. Run the plain command afterwards to download. It deletes the marker and `_partial/`, which cannot be undone unless the bucket has S3 versioning enabled. Run it with `--dry-run` first and check the sources it lists.
@@ -34,7 +34,7 @@ Failure codes are `FailureCode` in `src/coralnet_scraper/models.py`. Exit codes 
 
 ### Retries and circuit breaker
 
-The retry counts and thresholds are constants in `http.py`, `walker.py`, `exporter.py`, `images.py`, `session.py` and `batch_download.py` under `src/coralnet_scraper/`.
+The retry counts and thresholds are constants in `http.py`, `walker.py`, `exporter.py`, `images.py`, `session.py`, `batch_download.py` and `scrape_coralnet_s3.py` under `src/coralnet_scraper/`.
 
 ### Run report
 
@@ -46,7 +46,7 @@ The run log prints the report's `transport` figures at the end. To choose a requ
 
 Load `.env` into your shell first; see [Quick start](../../README.md#quick-start).
 
-`.env.example` lists the variables; `src/coralnet_scraper/config.py` reads and validates them.
+`.env.example` lists the variables. `src/coralnet_scraper/config.py` reads and validates the bucket, prefix, worker and rate variables, `http.py` reads the User-Agent, and `batch_download.py` reads the credentials.
 
 S3 access uses the default boto3 credential chain, for example `AWS_PROFILE`.
 
@@ -57,7 +57,7 @@ S3 access uses the default boto3 credential chain, for example `AWS_PROFILE`.
 
 ### Verification
 
-The failure codes, warnings and marker fields are in `src/coralnet_scraper/verify.py`.
+The failure codes and warnings are in `src/coralnet_scraper/verify.py`. `_mark_complete` in `src/coralnet_scraper/downloader.py` writes the `_complete.json` marker.
 
 ### Pool images
 
