@@ -2,11 +2,13 @@
 
 Each group's images and points, or a dense version's images and label counts, go to one part,
 rows verbatim and in version order. The labels go to the family's label registry, with the
-version's pin, dropped counts, label mapping and taxonomy pin. A part
-equal to its group's newest part, staged or published, reuses it, so seeding versions oldest
-first adds a part only for a group that changed; a registry whose content is already staged or
-published is reused. A family that holds any part an ingest made, staged or published, is not
-seeded. No image is copied.
+version's pin, dropped counts, label mapping and taxonomy pin, and the ingest_id of every group's
+part, reused ones included. A part equal to its group's newest part, staged or published, reuses
+it, so seeding versions oldest first adds a part only for a group that changed; the family's
+newest registry is reused when its content is the same. A version older than the one the newest
+registry was seeded from is not seeded. The parts' ids are planned first, the registry is staged
+with them, and the parts are staged after it at the planned time. A family that holds any part an
+ingest made, staged or published, is not seeded. No image is copied.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import logging
 import shlex
 import sys
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +28,7 @@ import pyarrow.parquet as pq
 
 from segdata_etl.common.cli_flags import pin_flags
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR, ETL_PACKAGE
+from segdata_etl.pool.families import family_rules
 from segdata_etl.pool.index import previous_labels
 from segdata_etl.pool.ingest import split_by_group
 from segdata_etl.pool.selection import (
@@ -33,7 +37,13 @@ from segdata_etl.pool.selection import (
     SelectionSource,
     dump_selection,
 )
-from segdata_etl.pool.stage import published_ingests, stage_group_part, stage_registry
+from segdata_etl.pool.stage import (
+    newest_registry,
+    plan_group_part,
+    published_ingests,
+    stage_group_part,
+    stage_registry,
+)
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ManifestNotFound, PublishRefused
 from segdata_spec.git import publishable_repo
@@ -212,9 +222,40 @@ def _stage_seed(
     labels: pa.Table,
     pin: Pin,
 ) -> tuple[list[IngestRef], str]:
-    """Stage every group's part, then the registry; return the part refs and the registry id."""
+    """Stage the registry, then every group's part; return the part refs and the registry id.
+
+    Each group's ingest_id is planned first, so the registry records the ids the parts get.
+    """
     repo = publishable_repo(Path(__file__).resolve().parent)
     source, command = _seed_source(pin), _command_line(args)
+    created_at = datetime.now(UTC)
+    planned = {
+        group: plan_group_part(
+            client,
+            args.stage_dir,
+            bucket=DATASET_BUCKET,
+            family=family,
+            group=group,
+            part_tables=tables,
+            created_at=created_at,
+        )
+        for group, tables in sorted(parts.items())
+    }
+    labels_ingest, _ = stage_registry(
+        client,
+        args.stage_dir,
+        bucket=DATASET_BUCKET,
+        family=family,
+        labels=labels,
+        source=source,
+        etl_package=ETL_PACKAGE,
+        etl_command=command,
+        label_mapping=manifest.label_mapping,
+        seed=SeedInfo(pin=pin, dropped=manifest.stats.dropped),
+        taxonomy=manifest.taxonomy,
+        parts={group: plan.ingest_id for group, plan in planned.items()},
+        repo=repo,
+    )
     refs = [
         stage_group_part(
             client,
@@ -228,25 +269,30 @@ def _stage_seed(
             source=source,
             etl_package=ETL_PACKAGE,
             etl_command=command,
+            created_at=planned[group].created_at,
             repo=repo,
         )[0]
         for group, tables in sorted(parts.items())
     ]
-    labels_ingest, _ = stage_registry(
-        client,
-        args.stage_dir,
-        bucket=DATASET_BUCKET,
-        family=family,
-        labels=labels,
-        source=source,
-        etl_package=ETL_PACKAGE,
-        etl_command=command,
-        label_mapping=manifest.label_mapping,
-        seed=SeedInfo(pin=pin, dropped=manifest.stats.dropped),
-        taxonomy=manifest.taxonomy,
-        repo=repo,
-    )
     return refs, labels_ingest
+
+
+def _refuse_older_reseed(client: Any, stage_dir: Path, family: str, pin: Pin) -> None:
+    """Refuse a version dated before the one the family's newest registry was seeded from.
+
+    Raises:
+        PublishRefused: The newest registry's seed pins ``pin.name`` at a later date than
+            ``pin.version``; an equal date is not later.
+    """
+    newest = newest_registry(client, stage_dir, DATASET_BUCKET, family)
+    seeded = None if newest is None or newest.seed is None else newest.seed.pin
+    if seeded is None or seeded.name != pin.name:
+        return
+    if seeded.version[:8] > pin.version[:8]:
+        raise PublishRefused(
+            f"pool {family}: {pin.name} {pin.version} is older than {seeded.version}, which "
+            "the newest label registry was seeded from; seed oldest first"
+        )
 
 
 def run(args: argparse.Namespace, client: Any) -> int:
@@ -263,9 +309,11 @@ def run(args: argparse.Namespace, client: Any) -> int:
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
         PublishRefused: The git tree is dirty or unpushed, or the family holds a staged or
-            published part that an ingest made; nothing is staged.
-        ValueError: The family is not a lowercase key segment, a group not a group segment (not
-            in a dry run), or two groups differ only by case (in a dry run too); nothing is staged.
+            published part that an ingest made, or the family's newest registry was seeded from a
+            later version of the same dataset (seed oldest first); nothing is staged.
+        ValueError: The family is not a lowercase key segment or has no family rules (in a dry
+            run too), a group not a group segment (not in a dry run), or two groups differ only
+            by case (in a dry run too); nothing is staged.
         SchemaValidationError: A point or label count names an image outside the version, or the labels do not
             extend the family's newest registry; nothing is staged.
         ManifestNotFound: The version is neither staged nor published.
@@ -284,6 +332,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         )
         return USAGE_ERROR
     check_segment(family, "family")
+    rules = family_rules(family)
     images = _read_parquet(blobs[IMAGES_TABLE])
     if manifest.kind == "dense":
         parts = split_by_group(images, label_counts=_read_parquet(blobs[LABEL_COUNTS_TABLE]))
@@ -296,10 +345,13 @@ def run(args: argparse.Namespace, client: Any) -> int:
         return 1 if invalid else 0
     if invalid:
         raise ValueError(f"groups {sorted(invalid)} are not group key segments")
+    _refuse_older_reseed(client, args.stage_dir, family, pin)
     labels = _read_parquet(blobs[LABELS_TABLE])
     previous = previous_labels(client, args.stage_dir, args.cache_dir, family)
     if previous is not None:
-        check_registry_superset(previous, labels)
+        check_registry_superset(
+            previous, labels, external_ids=rules.external_ids, renamable=rules.renamable
+        )
     _refuse_ingested_family(client, args.stage_dir, family)
     refs, labels_ingest = _stage_seed(client, args, manifest, family, parts, labels, pin)
     if args.selection_out is not None:

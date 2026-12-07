@@ -55,6 +55,7 @@ from segdata_etl.common.s3_objects import (
 )
 from segdata_etl.common.stage import ETL_PACKAGE
 from segdata_etl.common.versions import image_store
+from segdata_etl.datasets.coralnet.known_exclusions import group_of
 from segdata_etl.pool.index import (
     PoolIndex,
     assign_pool_keys,
@@ -776,7 +777,7 @@ def _revisions(markers: Mapping[int, MarkerInfo], source_ids: Sequence[int]) -> 
     }
     lacking = [sid for sid in source_ids if sid not in revisions]
     if lacking:
-        named = ", ".join(f"s{sid}" for sid in lacking)
+        named = ", ".join(group_of(sid) for sid in lacking)
         raise RuntimeError(f"sources {named} have no completion marker with a completed_at")
     return revisions
 
@@ -795,7 +796,7 @@ def _stage_source_part(
 
     A part reused from the stage dir gets its plan rewritten, so a rerun restores a lost one.
     """
-    group = f"s{source_id}"
+    group = group_of(source_id)
     ref, created = stage_group_part(
         client,
         stage_dir,
@@ -866,7 +867,9 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
             client,
             build,
             sid,
-            pool=part_images(client, args.stage_dir, args.cache_dir, FAMILY, latest.get(f"s{sid}")),
+            pool=part_images(
+                client, args.stage_dir, args.cache_dir, FAMILY, latest.get(group_of(sid))
+            ),
             source_bucket=source_bucket,
             prefix=prefix,
             workers=workers,

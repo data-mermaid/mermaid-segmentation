@@ -280,6 +280,21 @@ def test_exclusions_leave_out_rejected_and_content_error_groups_only(tmp_path, k
     assert [ref.group for ref in resolve_selection(cfg, fake, root)] == groups
 
 
+def test_exclusions_on_a_family_without_an_exclusions_hook_are_refused(tmp_path):
+    root = tmp_path / "root"
+    cfg = SelectionConfig.model_validate(
+        config(
+            family="mermaid",
+            policy="latest",
+            labels_ingest=None,
+            exclusions=_exclusions(root, "rejected"),
+        )
+    )
+
+    with pytest.raises(ValueError, match="mermaid"):
+        resolve_selection(cfg, FakeS3(), root)
+
+
 def test_pinned_selection_naming_an_excluded_group_is_refused(tmp_path):
     stage = tmp_path / "stage"
     s1 = stage_spec_part(stage, "s1", ["a"])

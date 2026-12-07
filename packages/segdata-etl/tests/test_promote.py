@@ -1009,6 +1009,27 @@ def test_pool_promote_puts_each_units_tables_before_its_ingest_json(tmp_path):
             assert fake.objects[(DATASET_BUCKET, key)] == staged
 
 
+def test_staged_pool_units_put_the_label_registry_before_an_uppercase_group(tmp_path):
+    stage = tmp_path / "stage"
+    stage_spec_part(stage, "ATL", ["a"])
+    stage_spec_part(stage, "s1", ["b"])
+    spec_stage_registry(
+        stage,
+        bucket=DATASET_BUCKET,
+        family=POOL,
+        labels=labels_table(),
+        source=POOL_SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        created_at=datetime.now(UTC),
+        repo=POOL_REPO,
+    )
+
+    units = promote._staged_pool_units(stage, POOL)
+
+    assert [u.prefix.split("/")[2] for u in units] == ["_labels", "ATL", "s1"]
+
+
 def test_pool_promote_rerun_skips_the_published_units_with_no_puts(tmp_path):
     stage = tmp_path / "stage"
     stage_pool(stage)

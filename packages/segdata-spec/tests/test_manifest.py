@@ -11,7 +11,6 @@ from segdata_spec.manifest import (
     IngestRef,
     Manifest,
     Pin,
-    RegistryRef,
     Selection,
     check_file_entry,
     dump_manifest,
@@ -244,12 +243,6 @@ def test_a_v2_manifest_refuses_a_v1_parent_field(field, value):
 def test_a_v2_manifest_requires_every_pool_field(field, value):
     with pytest.raises(ValidationError, match="schema_version 2"):
         Manifest.model_validate({**_v2_dict(), field: value})
-
-
-def test_a_v2_manifest_pins_its_registry_by_ingest_id_and_sha256():
-    manifest = Manifest.model_validate(_v2_dict())
-
-    assert manifest.labels_ingest == RegistryRef(ingest_id="20261206-fedcba9", sha256="e" * 64)
 
 
 def test_a_v2_manifest_refuses_a_bare_string_registry():

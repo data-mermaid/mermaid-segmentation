@@ -39,9 +39,11 @@ from segdata_etl.label_maps.coralnet_api import (
     CoralNetLabelMappings,
     write_coralnet_label_mappings,
 )
+from segdata_etl.pool.build import _registry_drops
 from segdata_etl.pool.stage import stage_group_part
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.manifest import LabelMapping, Pin
+from segdata_spec.manifest import IngestRef, LabelMapping, Pin
+from segdata_spec.pool import LabelRegistry, SeedInfo
 from segdata_spec.schema import TaxonomyTables
 from segdata_spec.stage import stage_part, stage_registry, stage_taxonomy
 
@@ -203,28 +205,25 @@ def test_a_build_with_a_non_seed_part_does_not_carry_the_seeded_versions_drops(r
     assert manifest["stats"]["dropped"] == {"c": 2}
 
 
-def test_a_build_with_a_seed_part_of_another_revision_does_not_carry_the_seeded_versions_drops(
+def test_a_build_of_a_second_seed_with_reused_parts_carries_that_seeds_drops(
     repo,  # noqa: F811
     tmp_path,
 ):
     stage = tmp_path / "stage"
-    fake, selection = _seed_with_drops(repo, tmp_path)
-    other = stage_source(
-        stage, NEW, images_table([("z", "s3")]), points_table([("z", 1, 1, 1)]), dropped={"c": 7}
-    )
-    assert run_seed(FakeS3(), tmp_path, other) == 0
-    (s3,) = ingest_dirs(stage, "s3")
+    fake, _ = _seed_with_drops(repo, tmp_path)
+    images = images_table([("a", "s1"), ("b", "s2")])
+    points = points_table([("a", 3, 4, 1), ("b", 9, 9, 1)])
+    second = stage_source(stage, NEW, images, points, dropped={"c": 7})
+    selection = repo / "second.yaml"
+    assert run_seed(FakeS3(), tmp_path, second, "--selection-out", str(selection)) == 0
     publish_pool(fake, stage)
-    cfg = yaml.safe_load(selection.read_text())
-    cfg["pinned"] = {**cfg["pinned"], "s3": s3.name}
-    selection.write_text(yaml.safe_dump(cfg))
 
     assert run_build(fake, tmp_path, selection) == 0
 
     root = stage / DATASET_BUCKET / "datasets" / DATASET
     (built,) = [p for p in root.iterdir() if p.name not in (OLD, NEW)]
     manifest = json.loads((built / "manifest.json").read_bytes())
-    assert manifest["stats"]["dropped"] == {}
+    assert manifest["stats"]["dropped"] == {"c": 7}
 
 
 def test_a_build_of_a_subset_of_the_seed_parts_does_not_carry_the_seeded_versions_drops(
@@ -386,14 +385,16 @@ SNAPSHOT_DIGEST = hashlib.sha256(
 ).hexdigest()
 
 
-def _stage_part_with_keys(stage: Path, group: str, keys: dict[str, str]) -> None:
+def _stage_part_with_keys(
+    stage: Path, group: str, keys: dict[str, str], dropped: dict[str, int] | None = None
+) -> IngestRef:
     """Stage a part of ``group`` whose images (by image_id) have the store keys in ``keys``."""
     tables = part_tables(group, list(keys))
     images = tables["images.parquet"]
     images = images.set_column(
         images.schema.get_field_index("key"), "key", pa.array(list(keys.values()))
     )
-    stage_part(
+    _, ref = stage_part(
         stage,
         bucket=DATASET_BUCKET,
         family=FAMILY,
@@ -404,9 +405,11 @@ def _stage_part_with_keys(stage: Path, group: str, keys: dict[str, str]) -> None
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        dropped=dropped,
         created_at=datetime.now(UTC),
         repo=REPO,
     )
+    return ref
 
 
 def _publish_taxonomy(fake: FakeS3, stage: Path) -> Pin:
@@ -439,15 +442,20 @@ def _mapped_selection(
     keys: dict[str, dict[str, str]],
     curate: dict[str, str] | None = None,
     registry_taxonomy: Pin | None = None,
+    part_dropped: dict[str, dict[str, int]] | None = None,
+    registry_dropped: dict[str, int] | None = None,
 ) -> tuple[FakeS3, Path, Pin, str]:
     """Publish parts with ``keys`` (group to image_id to key), a registry and a taxonomy.
 
-    The registry records ``registry_taxonomy``. Writes the snapshot and a mapped selection under
+    The registry records ``registry_taxonomy``, and with ``registry_dropped`` the drops and the
+    ingest_ids of the parts. ``part_dropped`` gives each named group's part its drops. Writes the snapshot and a mapped selection under
     ``repo``; returns the fake, the selection path, the taxonomy pin and the registry's ingest_id.
     """
     stage = tmp_path / "stage"
-    for group, group_keys in keys.items():
-        _stage_part_with_keys(stage, group, group_keys)
+    refs = {
+        group: _stage_part_with_keys(stage, group, group_keys, (part_dropped or {}).get(group))
+        for group, group_keys in keys.items()
+    }
     registry, _ = stage_registry(
         stage,
         bucket=DATASET_BUCKET,
@@ -457,6 +465,8 @@ def _mapped_selection(
         etl_package="segdata-etl",
         etl_command="test",
         taxonomy=registry_taxonomy,
+        parts=None if registry_dropped is None else {g: r.ingest_id for g, r in refs.items()},
+        dropped=registry_dropped,
         created_at=datetime.now(UTC),
         repo=REPO,
     )
@@ -592,6 +602,27 @@ def test_curated_build_replaces_overridden_points_and_drops_blacklisted_images(
     }
 
 
+def test_curated_build_records_the_curation_drops_only(repo, tmp_path):  # noqa: F811
+    overrides = pd.DataFrame({"image_id": ["z"], "row": [3], "col": [3], "coralnet_id": [1]})
+    keys = {"s1": {"a": "a.jpg"}, "s2": {"c": "c.jpg"}}
+    fake, selection, _, _ = _mapped_selection(
+        repo,
+        tmp_path,
+        keys,
+        curate=_curate_files(repo, overrides),
+        part_dropped={"s1": {"a": 1}},
+        registry_dropped={"b": 2},
+    )
+
+    assert run_build(fake, tmp_path, selection) == 0
+
+    manifest = json.loads((_built(tmp_path / "stage") / "manifest.json").read_bytes())
+    assert manifest["stats"]["dropped"] == {
+        "blacklisted_images": 1,
+        "override_images_not_in_raw": 1,
+    }
+
+
 def test_override_on_an_image_with_a_suffixed_key_is_refused(repo, tmp_path):  # noqa: F811
     overrides = pd.DataFrame({"image_id": ["b"], "row": [7], "col": [6], "coralnet_id": [1]})
     keys = {"s1": {"a": "a.jpg", "b": "s1/b~0a1b2c3d.jpg"}}
@@ -603,3 +634,52 @@ def test_override_on_an_image_with_a_suffixed_key_is_refused(repo, tmp_path):  #
         run_build(fake, tmp_path, selection)
 
     assert not (tmp_path / "stage" / DATASET_BUCKET / "datasets").exists()
+
+
+def _registry(**overrides: Any) -> LabelRegistry:
+    """A registry staged with parts s1 and s2, built through the spec model."""
+    fields: dict[str, Any] = {
+        "schema_version": 1,
+        "ingest_id": "20261207-aaaaaaa",
+        "family": FAMILY,
+        "created_at": datetime(2026, 12, 7, tzinfo=UTC),
+        "source": SOURCE,
+        "files": {},
+        "content_sha256": "a" * 64,
+        "etl": {
+            "package": "segdata-etl",
+            "command": "test",
+            "git_sha": "0" * 40,
+            "git_dirty": False,
+            "uv_lock_sha256": "0" * 64,
+        },
+        "parts": {"s1": "20261207-1111111", "s2": "20261207-2222222"},
+    }
+    return LabelRegistry.model_validate({**fields, **overrides})
+
+
+def _refs(s2: str = "20261207-2222222") -> list[IngestRef]:
+    return [
+        IngestRef(group="s1", ingest_id="20261207-1111111", sha256="1" * 64),
+        IngestRef(group="s2", ingest_id=s2, sha256="2" * 64),
+    ]
+
+
+def test_registry_drops_are_its_seeds_when_the_refs_are_its_parts():
+    seed = SeedInfo(pin=TAXONOMY, dropped={"a": 5})
+
+    assert _registry_drops(_registry(seed=seed, dropped={"z": 9}), _refs()) == {"a": 5}
+
+
+def test_registry_drops_are_its_own_when_it_has_no_seed_and_the_refs_are_its_parts():
+    assert _registry_drops(_registry(dropped={"z": 9}), _refs()) == {"z": 9}
+
+
+def test_registry_drops_are_empty_when_one_ref_differs_from_its_part():
+    registry = _registry(dropped={"z": 9})
+
+    assert _registry_drops(registry, _refs(s2="20261207-3333333")) == {}
+
+
+def test_registry_drops_are_empty_when_the_registry_records_no_parts():
+    assert _registry_drops(_registry(parts=None, dropped={"z": 9}), _refs()) == {}

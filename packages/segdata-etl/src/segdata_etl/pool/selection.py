@@ -15,7 +15,7 @@ import yaml
 from botocore.exceptions import ClientError
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from segdata_etl.datasets.coralnet.known_exclusions import REJECTED, load_known_exclusions
+from segdata_etl.pool.families import family_rules
 from segdata_etl.pool.stage import latest_ingests, latest_registry
 from segdata_spec import DATASET_BUCKET
 from segdata_spec import git as spec_git
@@ -26,9 +26,6 @@ from segdata_spec.s3 import get_bytes, is_not_found
 
 # The source type of a part or registry that `pool seed` stages.
 SEED_SOURCE_TYPE = "segdata-seed"
-
-# Known-exclusion kinds whose groups a selection leaves out; the other kinds hold no new data.
-_LEFT_OUT_KINDS: frozenset[str] = frozenset({REJECTED, "content_error"})
 
 
 class _Config(BaseModel):
@@ -189,18 +186,26 @@ def _ingest_sha256(client: Any, key: str) -> str:
 
 
 def _excluded_groups(root: Path, cfg: SelectionConfig) -> set[str]:
-    """Return the groups ``s<source_id>`` of the sources ``cfg``'s exclusions file leaves out."""
+    """Return the groups ``cfg``'s exclusions file leaves out, read by its family's hook.
+
+    Raises:
+        ValueError: ``cfg`` names an exclusions file and its family has no exclusions hook, the
+            family is unknown, or the file is malformed.
+    """
     if cfg.exclusions is None:
         return set()
-    known = load_known_exclusions(root / cfg.exclusions)
-    return {f"s{sid}" for sid, row in known.items() if row.kind in _LEFT_OUT_KINDS}
+    hook = family_rules(cfg.family).excluded_groups
+    if hook is None:
+        raise ValueError(f"family {cfg.family!r} reads no exclusions file; got {cfg.exclusions}")
+    return hook(root / cfg.exclusions)
 
 
 def resolve_selection(cfg: SelectionConfig, client: Any, root: Path) -> list[IngestRef]:
     """Return the refs of the published parts ``cfg`` selects, sorted by group.
 
-    With an exclusions file, read relative to the repo ``root``, the groups of its ``rejected``
-    and ``content_error`` sources are left out; its other kinds keep their latest ingest.
+    With an exclusions file, read relative to the repo ``root`` by the family's hook, the groups
+    it names are left out; for CoralNet those are its ``rejected`` and ``content_error`` sources
+    and its other kinds keep their latest ingest.
 
     Raises:
         ManifestNotFound: A pinned ingest is not published.

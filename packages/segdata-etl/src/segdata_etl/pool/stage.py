@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -123,6 +124,54 @@ def _refuse_taken_id(client: Any, stage_dir: Path, bucket: str, prefix: str, ing
         )
 
 
+@dataclass(frozen=True)
+class PartPlan:
+    """What staging a group's part does: reuse the newest part, or write a new one.
+
+    ``reused`` holds the newest part's ref when it has the same content, else None.
+    ``ingest_id`` is the id the part has either way; ``created_at`` is the new part's time.
+    """
+
+    ingest_id: str
+    created_at: datetime
+    reused: IngestRef | None
+
+
+def plan_group_part(
+    client: Any,
+    stage_dir: Path,
+    *,
+    bucket: str,
+    family: str,
+    group: str,
+    part_tables: Mapping[str, pa.Table],
+    created_at: datetime | None = None,
+) -> PartPlan:
+    """Decide, without writing, whether a group's part is reused and what its ingest_id is.
+
+    The newest part is the one with the latest ``created_at`` among the staged and the published
+    parts. Only it is compared: an older part with the same content does not stop a new part, so
+    the group's newest part is always ``part_tables``. A new part is created at ``created_at``,
+    which defaults to now.
+
+    Raises:
+        ValueError: ``family`` is not a lowercase key segment, or ``group`` not a group segment.
+        SchemaValidationError: A table fails its schema.
+        ObjectExists: The new part's ingest_id is already held by an older part of ``group``
+            created the same day.
+    """
+    content = content_sha256(_file_entries(part_tables, DATASET_TABLES))
+    prefix = pool_group_prefix(family, group)
+    newest = _newest_ingest(client, stage_dir, bucket, prefix, IngestPart)
+    if newest is not None and newest[0].content_sha256 == content:
+        reused = IngestRef(group=group, ingest_id=newest[0].ingest_id, sha256=newest[1])
+        return PartPlan(ingest_id=reused.ingest_id, created_at=newest[0].created_at, reused=reused)
+    created = datetime.now(UTC) if created_at is None else created_at
+    new_id = ingest_id(created, content)
+    _refuse_taken_id(client, stage_dir, bucket, prefix, new_id)
+    return PartPlan(ingest_id=new_id, created_at=created, reused=None)
+
+
 def stage_group_part(
     client: Any,
     stage_dir: Path,
@@ -137,13 +186,13 @@ def stage_group_part(
     etl_package: str,
     etl_command: str,
     dropped: Mapping[str, int] | None = None,
+    created_at: datetime | None = None,
     repo: Publishable,
 ) -> tuple[IngestRef, bool]:
     """Stage one group's part, or return the group's newest part when it has the same content.
 
-    The newest part is the one with the latest ``created_at`` among the staged and the published
-    parts. Only it is compared: an older part with the same content does not stop a new part, so
-    the group's newest part is always ``part_tables``.
+    See :func:`plan_group_part` for the reuse rule; a new part is created at ``created_at``,
+    which defaults to now.
 
     Returns:
         The part's ref, and True when this call staged it, False when it reused a part.
@@ -155,13 +204,17 @@ def stage_group_part(
         ObjectExists: A staged file already exists with different bytes, or the new part's
             ingest_id is already held by an older part of ``group`` created the same day.
     """
-    content = content_sha256(_file_entries(part_tables, DATASET_TABLES))
-    prefix = pool_group_prefix(family, group)
-    newest = _newest_ingest(client, stage_dir, bucket, prefix, IngestPart)
-    if newest is not None and newest[0].content_sha256 == content:
-        return IngestRef(group=group, ingest_id=newest[0].ingest_id, sha256=newest[1]), False
-    created_at = datetime.now(UTC)
-    _refuse_taken_id(client, stage_dir, bucket, prefix, ingest_id(created_at, content))
+    plan = plan_group_part(
+        client,
+        stage_dir,
+        bucket=bucket,
+        family=family,
+        group=group,
+        part_tables=part_tables,
+        created_at=created_at,
+    )
+    if plan.reused is not None:
+        return plan.reused, False
     _, ref = spec_stage.stage_part(
         stage_dir,
         bucket=bucket,
@@ -174,7 +227,7 @@ def stage_group_part(
         etl_package=etl_package,
         etl_command=etl_command,
         dropped=dropped,
-        created_at=created_at,
+        created_at=plan.created_at,
         repo=repo,
     )
     return ref, True
@@ -258,6 +311,17 @@ def published_ingests(
         else:
             parts.append((IngestPart.model_validate_json(data), manifest_sha256(data)))
     return parts, registries
+
+
+def newest_registry(client: Any, stage_dir: Path, bucket: str, family: str) -> LabelRegistry | None:
+    """Return the family's newest staged or published label registry, or None when it has none.
+
+    Raises:
+        ValueError: ``family`` is not a lowercase key segment.
+    """
+    prefix = f"{pool_prefix(family)}{LABELS_DIR}/"
+    newest = _newest_ingest(client, stage_dir, bucket, prefix, LabelRegistry)
+    return None if newest is None else newest[0]
 
 
 def latest_ingests(client: Any, bucket: str, family: str) -> list[IngestRef]:

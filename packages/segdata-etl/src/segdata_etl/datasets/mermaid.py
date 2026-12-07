@@ -40,6 +40,7 @@ from segdata_etl.common.release import list_keys
 from segdata_etl.common.s3_objects import EXTENSIONS, split_s3_uri
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_etl.common.versions import bare_fingerprints
+from segdata_etl.pool.families import RENAMABLE_COLUMNS
 from segdata_etl.pool.index import (
     PoolIndex,
     assign_pool_keys,
@@ -68,8 +69,6 @@ IMAGE_STORE = ImageStore(bucket=DATASET_BUCKET, prefix=IMAGE_PREFIX, owner="segd
 GROUP = "mermaid"
 ANNOTATOR = "default"
 DEFAULT_WORKERS = 16
-# A MERMAID benthic attribute keeps its id when renamed, so its label keeps its label_id.
-RENAMABLE_COLUMNS = ("name", "mermaid_benthic_attribute")
 # A stored key's tail after its image id: the optional 8-hex CRC suffix and the extension.
 _KEY_TAIL = re.compile(r"(?:~[0-9a-f]{8})?\.[^./]+$")
 

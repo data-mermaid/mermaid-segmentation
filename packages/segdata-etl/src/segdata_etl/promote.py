@@ -916,11 +916,14 @@ def _staged_registry(registry_dir: Path, family: str) -> _PoolUnit:
 def _staged_pool_units(stage_dir: Path, family: str) -> list[_PoolUnit]:
     """Read and check every part and registry staged under ``pool/<family>/``, with no S3 call.
 
+    The label registries come first, then the groups' parts in group order.
+
     Raises:
         PublishRefused: Nothing is staged for ``family``, or a staged unit is inconsistent.
     """
     root = cache_path(stage_dir, DATASET_BUCKET, pool_prefix(family))
-    groups = sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+    dirs = [p for p in root.iterdir() if p.is_dir()] if root.is_dir() else []
+    groups = sorted(dirs, key=lambda p: (p.name != LABELS_DIR, p.name))
     ingest_dirs = [d for g in groups for d in sorted(g.iterdir()) if d.is_dir()]
     if not ingest_dirs:
         raise PublishRefused(f"{root} holds no staged part or label registry")

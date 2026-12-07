@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pyarrow as pa
@@ -267,6 +268,24 @@ def test_seed_stages_one_part_per_group_in_version_order_and_a_seeded_registry(r
         "dropped": {"blank": 2},
     }
     assert registry["label_mapping"]["sha256"] == "9" * 64
+    assert registry["parts"] == {"s1": s1[0].name, "s2": s2[0].name}
+
+
+def test_seed_stages_the_registry_before_any_part(repo, tmp_path, monkeypatch):
+    stage = tmp_path / "stage"
+    pin = two_group_source(stage)
+
+    def refuse(*_args, **_kwargs):
+        raise RuntimeError("part staging reached")
+
+    monkeypatch.setattr("segdata_etl.pool.stage.spec_stage.stage_part", refuse)
+
+    with pytest.raises(RuntimeError, match="part staging reached"):
+        run_seed(FakeS3(), tmp_path, pin)
+
+    assert len(ingest_dirs(stage, "_labels")) == 1
+    assert not (pool_root(stage) / "s1").exists()
+    assert not (pool_root(stage) / "s2").exists()
 
 
 def test_seeding_a_version_that_changes_one_group_adds_only_that_groups_part(repo, tmp_path):
@@ -284,6 +303,10 @@ def test_seeding_a_version_that_changes_one_group_adds_only_that_groups_part(rep
     (s2_second,) = set(ingest_dirs(stage, "s2")) - {s2_first}
     pinned = yaml.safe_load((tmp_path / "s.yaml").read_text())["pinned"]
     assert pinned == {"s1": s1_first.name, "s2": s2_second.name}
+    registries = [
+        json.loads((d / "ingest.json").read_bytes()) for d in ingest_dirs(stage, "_labels")
+    ]
+    assert max(registries, key=lambda r: r["created_at"])["parts"] == pinned
 
 
 @pytest.mark.parametrize("where", ["staged", "published"])
@@ -315,6 +338,53 @@ def test_seeding_labels_that_renumber_an_id_refuses_and_stages_nothing(repo, tmp
 
     with pytest.raises(SchemaValidationError, match="missing"):
         run_seed(FakeS3(), tmp_path, second)
+
+    assert staged_files(stage) == files
+
+
+def _on_day(monkeypatch: pytest.MonkeyPatch, day: int) -> None:
+    """Make the seed and the pool stage writers read December ``day`` 2026 as now."""
+    moment = datetime(2026, 12, day, tzinfo=UTC)
+
+    class _Now(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment
+
+    monkeypatch.setattr("segdata_etl.pool.seed.datetime", _Now)
+    monkeypatch.setattr("segdata_etl.pool.stage.datetime", _Now)
+
+
+def test_reseeding_an_older_version_is_refused_and_the_newest_still_reseeds(
+    repo, tmp_path, monkeypatch
+):
+    stage = tmp_path / "stage"
+    images = images_table([("c", "s1"), ("b", "s2"), ("a", "s1")])
+    points = points_table([("c", 5, 5, 10), ("b", 9, 9, 10), ("a", 3, 4, 10), ("c", 1, 1, 10)])
+    old = stage_source(stage, OLD, images, points, labels=labels_of({10: "a"}))
+    new = stage_source(stage, NEW, images, points, labels=labels_of({10: "a", 11: "b"}))
+    _on_day(monkeypatch, 1)
+    assert run_seed(FakeS3(), tmp_path, old) == 0
+    _on_day(monkeypatch, 2)
+    assert run_seed(FakeS3(), tmp_path, new) == 0
+    _on_day(monkeypatch, 3)
+    files = staged_files(stage)
+
+    with pytest.raises(PublishRefused, match="seed oldest first"):
+        run_seed(FakeS3(), tmp_path, old)
+
+    assert staged_files(stage) == files
+    assert run_seed(FakeS3(), tmp_path, new) == 0
+    assert staged_files(stage) == files
+
+
+def test_seeding_an_unknown_family_is_refused_and_stages_nothing(repo, tmp_path):
+    stage = tmp_path / "stage"
+    pin = two_group_source(stage)
+    files = staged_files(stage)
+
+    with pytest.raises(ValueError, match="coralnte"):
+        run_seed(FakeS3(), tmp_path, pin, "--family", "coralnte")
 
     assert staged_files(stage) == files
 
@@ -467,3 +537,47 @@ def test_a_dense_version_seeds_parts_of_images_and_label_counts_and_a_taxonomy_r
         "version": "20261101-1111111",
         "manifest_sha256": "7" * 64,
     }
+
+
+def _two_seeds(tmp_path: Path, first: pa.Table, second: pa.Table, family: str) -> tuple[Path, Pin]:
+    """Seed ``first`` as OLD, stage ``second`` as NEW; return the stage dir and NEW's pin."""
+    stage = tmp_path / "stage"
+    images = images_table([("a", "s1")])
+    points = points_table([("a", 1, 1, 10)])
+    old = stage_source(stage, OLD, images, points, labels=first)
+    assert run_seed(FakeS3(), tmp_path, old, "--family", family) == 0
+    return stage, stage_source(stage, NEW, images, points, labels=second)
+
+
+def test_coralnet_seed_accepts_an_added_label_id_below_the_earlier_maximum(repo, tmp_path):
+    _, new = _two_seeds(tmp_path, labels_of({10: "a"}), labels_of({3: "b", 10: "a"}), "coralnet")
+
+    assert run_seed(FakeS3(), tmp_path, new, "--family", "coralnet") == 0
+
+
+def test_an_external_dataset_family_seed_accepts_an_added_label_id_below_the_maximum(
+    repo, tmp_path
+):
+    _, new = _two_seeds(
+        tmp_path, labels_of({10: "a"}), labels_of({3: "b", 10: "a"}), "ucsd_mosaics"
+    )
+
+    assert run_seed(FakeS3(), tmp_path, new, "--family", "ucsd_mosaics") == 0
+
+
+def test_a_family_without_external_ids_refuses_an_added_label_id_below_the_maximum(repo, tmp_path):
+    _, new = _two_seeds(tmp_path, labels_of({10: "a"}), labels_of({3: "b", 10: "a"}), "mermaid")
+
+    with pytest.raises(SchemaValidationError, match="3"):
+        run_seed(FakeS3(), tmp_path, new, "--family", "mermaid")
+
+
+def test_mermaid_seed_accepts_a_renamed_benthic_attribute(repo, tmp_path):
+    def labels(attribute: str) -> pa.Table:
+        table = labels_of({10: "a"})
+        index = table.schema.get_field_index("mermaid_benthic_attribute")
+        return table.set_column(index, "mermaid_benthic_attribute", pa.array([attribute]))
+
+    _, new = _two_seeds(tmp_path, labels("Acropora"), labels("Acropora renamed"), "mermaid")
+
+    assert run_seed(FakeS3(), tmp_path, new, "--family", "mermaid") == 0

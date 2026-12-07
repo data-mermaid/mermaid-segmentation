@@ -31,7 +31,6 @@ from segdata_etl.label_maps.coralnet_api import (
 )
 from segdata_etl.pool.fetch import fetch_pool_objects
 from segdata_etl.pool.selection import (
-    SEED_SOURCE_TYPE,
     SelectionConfig,
     SelectionCurate,
     parse_selection,
@@ -39,7 +38,6 @@ from segdata_etl.pool.selection import (
     resolve_selection,
     selection_record,
 )
-from segdata_etl.pool.stage import published_ingests
 from segdata_spec import DATASET_BUCKET
 from segdata_spec import git as spec_git
 from segdata_spec.errors import SchemaValidationError
@@ -60,7 +58,6 @@ from segdata_spec.manifest import (
 from segdata_spec.pool import (
     IngestPart,
     LabelRegistry,
-    SeedInfo,
     read_part,
     read_registry,
     resolve_label_counts,
@@ -103,25 +100,17 @@ class _Resolved:
     label_mapping: LabelMapping | None
 
 
-def _is_seed_part(part: IngestPart, seed: SeedInfo) -> bool:
-    return part.source.type == SEED_SOURCE_TYPE and part.source.revision == seed.pin.manifest_sha256
+def _registry_drops(registry: LabelRegistry, refs: Sequence[IngestRef]) -> dict[str, int]:
+    """Return the drops ``registry`` records when ``refs`` are exactly the parts it was staged with.
 
-
-def _seed_drops(
-    client: Any, family: str, parts: Sequence[IngestPart], registry: LabelRegistry
-) -> dict[str, int]:
-    """Return the registry seed's dropped counts when ``parts`` are exactly its seed parts.
-
-    The published parts are read only when the registry has a seed and every selected part is a
-    seed part of the seed's version. The counts are returned when the published seed parts of
-    that version are the selected parts, by group and ingest_id; any other selection gets {}.
+    A registry that records no parts, or whose parts differ from ``refs`` by group or ingest_id,
+    gives {}. Otherwise the seed's dropped counts when it has a seed, else its own ``dropped``.
     """
-    seed = registry.seed
-    if seed is None or not all(_is_seed_part(part, seed) for part in parts):
+    if registry.parts is None or registry.parts != {ref.group: ref.ingest_id for ref in refs}:
         return {}
-    published, _ = published_ingests(client, DATASET_BUCKET, family)
-    seed_parts = {(p.group, p.ingest_id) for p, _ in published if _is_seed_part(p, seed)}
-    return seed.dropped if seed_parts == {(p.group, p.ingest_id) for p in parts} else {}
+    if registry.seed is not None:
+        return registry.seed.dropped
+    return registry.dropped or {}
 
 
 def _sum_dropped(parts: Sequence[IngestPart], seed_dropped: dict[str, int]) -> dict[str, int]:
@@ -163,8 +152,8 @@ def _resolve(
     """Fetch and read the parts and the registry, and resolve the version's tables.
 
     A points version counts its labels from its points; a dense version takes its parts' counts.
-    The version's dropped counts sum its parts', plus the registry seed's when the selected parts
-    are exactly the pool's published seed parts of the seed's version.
+    The version's dropped counts sum its parts', plus the registry's when the selected parts are
+    exactly the parts the registry was staged with.
     """
     if not refs:
         raise SchemaValidationError(f"selection for {cfg.dataset} resolves no pool part")
@@ -197,7 +186,7 @@ def _resolve(
             images=images, points=points, labels=labels, label_counts=label_counts
         ),
         image_store=parts[0][0].image_store,
-        dropped=_sum_dropped(selected, _seed_drops(client, cfg.family, selected, registry)),
+        dropped=_sum_dropped(selected, _registry_drops(registry, refs)),
         label_mapping=registry.label_mapping,
     )
 
@@ -218,7 +207,7 @@ def _check_override_keys(images: pd.DataFrame, overrides: pd.DataFrame) -> None:
 
 
 def _curated(resolved: _Resolved, overrides: pd.DataFrame, blacklist_ids: set[str]) -> _Resolved:
-    """Apply ``overrides`` and drop the ``blacklist_ids`` images, adding the curation drops.
+    """Apply ``overrides`` and drop the ``blacklist_ids`` images; the version's drops are the curation's.
 
     Raises:
         ValueError: An overridden image has a suffixed key.
@@ -230,8 +219,6 @@ def _curated(resolved: _Resolved, overrides: pd.DataFrame, blacklist_ids: set[st
     images = resolved.tables.images.to_pandas()
     _check_override_keys(images, overrides)
     curated = curate_frames(images, points.to_pandas(), overrides, blacklist_ids)
-    dropped = Counter(resolved.dropped)
-    dropped.update(curated.dropped)
     return replace(
         resolved,
         tables=replace(
@@ -240,7 +227,7 @@ def _curated(resolved: _Resolved, overrides: pd.DataFrame, blacklist_ids: set[st
             points=curated.points,
             label_counts=curated.label_counts,
         ),
-        dropped=dict(sorted(dropped.items())),
+        dropped=dict(sorted(curated.dropped.items())),
     )
 
 
