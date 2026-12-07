@@ -248,7 +248,7 @@ uv run --package segdata-etl segdata split leakage \
 
 ## Stage and publish a dataset
 
-`segdata pool ingest <dataset>` stages the pool parts and the label registry of MERMAID, the four ingested external datasets and the two Hugging Face dense datasets. `segdata promote --pool <dataset>` publishes them. `segdata version build` stages a version from the parts, and `segdata promote --dataset` publishes the version. The [Dataset pool](#dataset-pool) section gives the flow and the rules every ingest follows. CoralNet has its own ingest: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool).
+The [Dataset pool](#dataset-pool) section gives the flow and the rules every ingest follows. CoralNet has its own ingest: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool).
 
 ### Ingest a dataset into the pool
 
@@ -256,79 +256,24 @@ uv run --package segdata-etl segdata split leakage \
 
 `segdata pool ingest` and `segdata ingest` are different commands. `segdata ingest <name>` loads a raw release into `s3://<bucket>/external_validation_datasets/<name>/` (see [Ingest an external dataset](#ingest-an-external-dataset)). `segdata pool ingest <name>` reads that prefix and stages pool parts under `--stage-dir`. The Hugging Face datasets and MERMAID have no `segdata ingest` step.
 
-Run from the repository root. S3 access uses the default boto3 credential chain. Each ingest refuses a dirty or unpushed git tree before any S3 call, and writes nothing to S3. It stages each part under `<stage>/mermaid-ic-datasets/pool/<dataset>/<group>/<ingest_id>/` and the label registry under `<stage>/mermaid-ic-datasets/pool/<dataset>/_labels/<ingest_id>/`. This is the [cache layout](../segdata-spec/README.md#cache-layout).
+Run from the repository root. S3 access uses the default boto3 credential chain. Each ingest refuses a dirty or unpushed git tree before any S3 call, and writes nothing to S3.
 
 ```bash
 uv run --package segdata-etl segdata pool ingest <dataset> --stage-dir <stage> ...
 uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <dataset>
 ```
 
-Flags on every `pool ingest <dataset>`:
+Run `segdata pool ingest <dataset> --help` for each dataset's flags.
 
-| Flag | Default | Effect |
-|---|---|---|
-| `--stage-dir` | none (required) | Local directory the parts are staged in. Pass the same directory to `promote --pool`. |
-| `--workers` | 16 | Concurrent S3 requests. The Hugging Face ingests accept the flag and do not use it. |
-| `-v`, `--verbose` | off | Debug logging. |
-
-Each dataset:
-
-| Dataset | Flags | Source | Group | Plan file |
-|---|---|---|---|---|
-| `mermaid` | `--annotation-date-cutoff YYYY-MM-DD` (required): keep annotations with `updated_on` on or before that date (UTC); the whole day is included. `--annotations-uri` (default `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.parquet`). `--taxonomy-version` and `--taxonomy-manifest-sha256` (required): pin of the `mermaid-benthic` taxonomy. `--cache-dir` (default `outputs/segdata-cache`): local cache for the taxonomy and the fetched pool part and registry; the stage directory is read first. | Images `mermaid/<image_id>.png`, else `.jpg`, in `coral-reef-training`. | `mermaid` for every image. | `copies.jsonl` |
-| `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals`, `benthos_yuval` | `--taxonomy-version` and `--taxonomy-manifest-sha256` (required): pin of the `mermaid-benthic` taxonomy. `--cache-dir` (default `outputs/segdata-cache`): where the taxonomy and the family's label registry are synced. `--ingest-bucket` (default `dev-datamermaid-sm-sources`): bucket that holds the ingest prefix. | The prefix `external_validation_datasets/<dataset>/`. | Catlin: the region. Moorea: the year. Pacific and Benthos: the site. | `copies.jsonl`; Benthos also `uploads.jsonl` for its masks |
-| `coralscapes_v2` | `--revision` (default `8a4567b2fbec14882e09aebff63a7a1ca5e24dca`). `--taxonomy-version` and `--taxonomy-manifest-sha256` (required): pin of the `mermaid-benthic` taxonomy. `--cache-dir` (default `outputs/segdata-cache`): local cache for the taxonomy and the fetched pool parts and registry. | `josauder/coralscapesV2`, `instances` config. Licence `apache-2.0`. | The HF split: `train`, `validation` or `test`. | `uploads.jsonl` |
-| `ucsd_mosaics` | `--revision` (default `6a6483841f8ee20bd7d8ee2aa760f10d1e9db704`). The taxonomy pin and `--cache-dir`, as for `coralscapes_v2`. | `josauder/UCSD-mosaics-mirror`. Licence CC BY-NC 4.0, under UC San Diego Library's copyright terms. | The `site` column, lowercased. Two sites that differ only by case raise `ValueError`. | `uploads.jsonl` |
-
-`mermaid`, `catlin_seaview`, `moorea_labeled_corals` and `pacific_labeled_corals` are points datasets: a part holds `images.parquet` and `points.parquet`. `benthos_yuval`, `coralscapes_v2` and `ucsd_mosaics` are dense datasets: a part holds `images.parquet` and `stats/label_counts.parquet`, the mask pixels of each image and label with label 0 left out. A group keeps its source's case, as in the Catlin region `IND_CHA` and the Benthos site `CR_DoubleWreck`.
-
-The plan files sit beside a part's tables, and `promote --pool` runs them. `copies.jsonl` lists one server-side copy per image whose key is new. `uploads.jsonl` lists staged files to upload. The external ingests plan each image as a copy from the ingest prefix to `images/<dataset>/<group>/<image_id>[~<crc8>].<ext>`. Benthos also stages each mask byte for byte at `<group>/<image_id>[~<crc8>]_mask.png`. The Hugging Face ingests stage each image and mask byte for byte under `<stage>/mermaid-ic-datasets/images/<dataset>/`, as `<group>/<stem>[~<crc8>].<ext>` and `<group>/<stem>[~<crc8>]_label.png`. A key has the `~<crc8>` suffix when the bytes of an image or mask the pool or the image store already holds changed; see [Changed bytes](#rules-every-ingest-follows). An image or mask whose key is already pooled is neither copied nor uploaded.
-
-Each ingest exits 0 when every group's part is staged or reused, and 1 when a group lost every image. See [Rules every ingest follows](#rules-every-ingest-follows).
+Each ingest exits 0 when every group's part is staged or reused, and 1 when a group lost every image.
 
 #### MERMAID ingest
 
-The ingest reads the annotations parquet, then HEADs `mermaid/<image_id>.png`, else `.jpg`, for each image. It stages one part of group `mermaid`. An image whose source ETag equals its row in the group's pool index reuses that row with no read. The index holds every staged and published part of the group, each image taking its row from the newest part that holds it. For any other image the ingest reads the header, and the whole object when its ETag is multipart or it has no CRC64NVME checksum.
-
-An image key is `<image_id>.<ext>`. Bytes equal to the pooled or stored object keep its key. Other bytes of an image that the pool or the image store already holds get the key `<image_id>~<first 8 hex digits of the CRC64NVME>.<ext>`, so a published object is never replaced. `copies.jsonl` lists one copy from `coral-reef-training` to `mermaid-ic-datasets` for each key that no published part of the group names and the image store does not hold with the probed bytes. The ingest does not copy an image.
-
-The labels are the BA+GF pairs, named `BA::GF`. The trailing `::` stays when there is no growth form. The registry keeps every earlier label, so a pair keeps its `label_id`, even when no point uses it now. A new pair is numbered from the registry's highest id plus 1. The match uses the benthic attribute id and the growth form id. The registry records growth form names, so the earlier names are resolved to ids in the taxonomy the earlier registry pins, or in the ingest's taxonomy when it pins none; a name that taxonomy lacks raises `ValueError`. A renamed benthic attribute or growth form keeps its id and updates the `name`, `mermaid_benthic_attribute` and `mermaid_growth_form` columns, the registry's `renamable` columns.
-
-The ingest needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that is not published in `mermaid-ic-datasets` (`PublishRefused`), even when `--cache-dir` already holds it. It refuses with `ValueError`, naming the ids, a label whose benthic attribute id or non-empty growth form id is not in the taxonomy. It records the pin on the label registry.
-
-A MERMAID version is a points dataset. [MERMAID feature set](#mermaid-feature-set) attaches its feature vectors after the version is promoted.
-
-#### Ingested external and Hugging Face datasets
-
-The external and Hugging Face ingests need the pinned `mermaid-benthic` taxonomy, and refuse a pin that is not published in `mermaid-ic-datasets`, even when `--cache-dir` already holds it. They map the labels with the curated CSVs in `segdata_etl/label_maps/curated/`. Each curated target is looked up in the taxonomy, ignoring case. A target that is found takes the taxonomy's canonical name and its `mermaid_benthic_attribute_id`. A target that is not found keeps its curated value, with a null id. The registry records the taxonomy pin and, for the label mapping, its `path`, `git_ref` and `n_unresolved` (the count of targets with no taxonomy match).
-
-A curated CSV has one key for the whole file, set by how the dataset is ingested, not by whether it has masks. The Hugging Face ingests (`coralscapes_v2`, `ucsd_mosaics`) key it by `label_id`, with a unique id in every row whose `name` must match the dataset's vocabulary. The ingests that read an ingest prefix (`catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`) key it by lowercased `name`, and its rows have an empty `label_id`. Loading a file with mixed or wrong keys fails. The label ids are the dataset's own: the ids in `classes.json` of an ingest prefix, or the ids of the Hugging Face vocabulary.
-
-The ingests of an ingest prefix read `manifest.json` and the other files that `segdata ingest` wrote. An ingest raises `ValueError` when the manifest is not the shape `segdata ingest` writes, or when its `dataset_name` or `s3.prefix` does not match the dataset. The message says to re-run `segdata ingest <name>`. The bucket is not compared. The part's `source` has type `ingest-prefix` and records the citation and licence from the ingest manifest. The release-level drops in the manifest's `ingestion.dropped` belong to no part. When that map is not empty, the label registry records them as `dropped`, and the ingest_id of each part it stages as `parts`. A version that selects exactly those parts adds the drops to its `stats.dropped`; see [Build a version from a selection](#build-a-version-from-a-selection).
-
-Each image and each Benthos mask is keyed through its group's pool index: bytes equal to the pooled row keep its key, and changed bytes of an image or mask that the pool or the image store holds get the `~<crc8>` suffix. The Hugging Face ingests key each image and mask the same way.
-
-Each Benthos mask must pass the dense check (`label_pixel_counts` in `hf_dense.py`) and list exactly the labels of its tile's ingested rows. The first mask that fails stops the whole ingest with a `ValueError` before anything is staged. The Hugging Face ingests drop such an image as `mask_invalid` instead.
-
-The Hugging Face ingests fail when no file in the pinned revision matches the shard pattern, and when a `.parquet` under the shard directory does not match it. The shard directory is `instances/` for `coralscapes_v2` and `data/` for `ucsd_mosaics`.
-
-The `stats.dropped` of each part counts what the ingest left out of that group. The version that `version build` stages sums them. The `image_unreadable_header` key is recorded for every group, even when it is 0:
-
-| Dataset | Key | Count |
-|---|---|---|
-| `mermaid` | `annotation_after_cutoff` | Annotations updated after the cutoff. |
-| `mermaid` | `image_deleted_at_source` | Images with neither a `.png` nor a `.jpg` object. |
-| `mermaid` | `points_of_deleted_images` | Points of those images. |
-| `mermaid` | `image_unreadable_header` | Images whose size cannot be read from the header. |
-| `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals`, `benthos_yuval` | `image_unreadable_header` | Images whose header cannot be read. Their points are dropped too. |
-| `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` | `points_out_of_bounds` | Point rows outside their image. Recorded only for a group that lost a point. |
-| `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` | `all_points_out_of_bounds` | Images whose every point is outside them; the image is neither in the part nor copied. Recorded only for a group that lost such an image. |
-| `coralscapes_v2`, `ucsd_mosaics` | `image_unreadable_header` | Rows whose image is not a JPEG or PNG with a readable size, or whose mask is not a PNG. |
-| `coralscapes_v2`, `ucsd_mosaics` | `mask_invalid` | Rows whose mask cannot be decoded, differs in size from the image, is not single-channel, or holds an id outside the vocabulary. |
+The ingest needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that is not published in `mermaid-ic-datasets` (`PublishRefused`), even when `--cache-dir` already holds it.
 
 #### MERMAID feature set
 
-`segdata features attach` stages the feature vectors of a published `mermaid` version, and `segdata promote` publishes them. The vectors are the pyspacer feature vectors that the MERMAID platform keeps beside each image, `s3://coral-reef-training/mermaid/<image_id>_featurevector`. Pass that path as the source template:
+The vectors are the pyspacer feature vectors that the MERMAID platform keeps beside each image, `s3://coral-reef-training/mermaid/<image_id>_featurevector`. Pass that path as the source template:
 
 ```bash
 uv run --package segdata-etl segdata features attach mermaid \
@@ -339,7 +284,7 @@ uv run --package segdata-etl segdata features attach mermaid \
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset mermaid --version <v>
 ```
 
-The flags, the extractor spec and the checks are in [Attach a feature set](#attach-a-feature-set). An image under a `~<crc8>` key gets its feature vector at `<image_id>~<crc8>.featurevector`, so the vector of replaced bytes never takes the key of the earlier vector. A vector that no longer covers its image's points moves to a point-hashed key; see [Phases](#phases).
+The flags, the extractor spec and the checks are in [Attach a feature set](#attach-a-feature-set).
 
 #### Make a version
 
@@ -360,48 +305,11 @@ Publishing is irreversible. `mermaid-ic-datasets` denies overwrite and delete, s
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <version>
 ```
 
-`promote` also takes `--workers` (default 16) and `-v`, `--verbose`.
-
-A staged version has one of three shapes:
-
-- A version with `copies.jsonl`, which names every key in `images.parquet` and plans server-side copies of its images from S3. A version that stages `uploads.jsonl` is refused with `PublishRefused`: only pool parts upload. `promote` writes every image and mask in the `INTELLIGENT_TIERING` storage class; tables and the manifest keep the bucket default.
-- A version whose `copies.jsonl` leaves some keys unnamed. An unnamed key is carried: its image is already published. `promote` accepts carried keys only when the version has a parent on the same image store.
-- A tables-only version, with no `copies.jsonl`. Every key is carried.
-
-A schema version 3 version resolves from the pool and has no parent; see [Build a version from a selection](#build-a-version-from-a-selection) for what `promote` checks.
-
-The version folder can also hold feature sets, one folder for each family under `features/`. Each one is a unit of its own; see [Feature sets in promote](#feature-sets-in-promote).
-
-`promote` writes in this order:
-
-1. Preflight, before any write. It checks the staged tables against `manifest.json`, and refuses a manifest whose `stats.n_images` is 0. It checks that `copies.jsonl`, when staged, names each image key in `images.parquet` at most once and no other key, with the same size and checksums. Every key that no plan names is carried. For a version with carried keys, it checks that a published parent has the same image store, then HEADs each carried key in the dataset bucket: each must exist with the row's ETag, size and CRC64NVME. It refuses a version whose `manifest.json` is already in the bucket with other bytes. When the manifest pins a taxonomy, it refuses the version unless that taxonomy's `manifest.json` is in the bucket with the pinned sha256. It then HEADs every planned destination key: each image and mask key, and each table key under `datasets/<dataset>/<version>/`. It refuses when a key already exists with a different ETag, size or CRC64NVME, and names up to five such keys. A key that exists with a matching fingerprint passes, so a rerun after a partial failure completes. The feature-set checks are under [Feature sets](#feature-sets-in-promote).
-2. The images: server-side copies for `copies.jsonl`. A tables-only version writes none, and a carried key is never written.
-3. The tables.
-4. `manifest.json`.
-5. Each staged feature set, in family order (see below).
-
-Every write is write-once. A key that already holds the planned content counts as done, and other content stops the run with `ObjectConflict`. A version is visible only when its `manifest.json` exists. If `promote` stops, run it again: it continues from the objects already written.
-
-A unit whose `manifest.json` is already published with the staged bytes is done, and `promote` skips it. A rerun therefore writes only what is left, for example the feature sets after the dataset. A unit published with other bytes is refused. When every staged unit is already published, `promote` refuses the version as already published.
-
-#### Feature sets in promote
-
-Each `features/<family>/` folder is a feature set. `promote` refuses a family folder that has no `manifest.json`, because the stage stopped before the set was complete. `segdata_spec.stage.stage_feature_set` wrote it and already checked the index against the version (see the [segdata-spec README](../segdata-spec/README.md#feature-sets)). A stage can hold feature sets without the dataset files: `promote` then reads the dataset manifest from the bucket, and refuses when the version is not published.
-
-Preflight refuses, before any write, when:
-
-- The set manifest pins another dataset manifest than the staged one, or than the published one when no dataset is staged.
-- `index.parquet` differs from its entry in the set manifest (`ChecksumMismatch`).
-- A line of the family's `copies.jsonl` names a key that is not in the index, names a key twice, names a bucket other than `mermaid-ic-datasets`, or differs from its index row in ETag, size or CRC64NVME.
-- An index key that no line names is not already in `mermaid-ic-datasets` with its row's ETag, size and CRC64NVME. Such a key is carried, as a carried image is.
-- The family's `_extractor_spec.json` is already in the bucket and names another extractor than the set manifest: `ExtractorMismatch`, listing each differing identity field. Stage the set under a new family name instead.
-- A planned vector key or the index key already holds other content.
-
-For each set, `promote` claims the family with `segdata_spec.features.claim_extractor`, which writes `_extractor_spec.json` from the set manifest's extractor. It then copies the vectors in the `STANDARD` storage class, puts `index.parquet`, and puts the set's `manifest.json` last.
+If `promote` stops, run it again: it continues from the objects already written. When every staged unit is already published, `promote` refuses the version as already published.
 
 ## Attach a feature set
 
-`segdata features attach` stages feature vectors that already exist as a feature set of a published dataset version. `segdata promote` then publishes the set. An image whose file already exists in the family, at `features/<store>/<family>/<image_id>[~<crc8>].featurevector` in `mermaid-ic-datasets` (`~<crc8>` is the suffix of an image key that has one), adopts that file when it covers the image's points. A file that covers all but some of them moves the image to a point-hashed key (see [Point-hashed keys](#point-hashed-keys)). Every other image's vector is copied in from the source that the template names. The layout of a feature set is in the [segdata-spec README](../segdata-spec/README.md#feature-sets). Use it for a published version that has no feature set for the family, such as a `mermaid` version. The command is in `segdata_etl/features.py`, and the shared gathering code in `segdata_etl/common/featurevector.py`.
+`segdata features attach` stages feature vectors that already exist as a feature set of a published dataset version. Use it for a published version that has no feature set for the family, such as a `mermaid` version.
 
 ```bash
 uv run --package segdata-etl segdata features attach <dataset> \
@@ -411,57 +319,21 @@ uv run --package segdata-etl segdata features attach <dataset> \
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <v>
 ```
 
-The command syncs the version's tables (not its images) to `--cache-dir` and writes nothing to S3. It reads the sources, the family files and the family's `_extractor_spec.json`. It refuses a dirty or unpushed git tree before any S3 call, and records the command line in the set's manifest as its ETL provenance.
+It refuses a dirty or unpushed git tree before any S3 call, and records the command line in the set's manifest as its ETL provenance.
 
-| Flag | Default | Effect |
-|---|---|---|
-| `dataset` | required | Published dataset name. |
-| `--version`, `--manifest-sha256` | required | Pin of the published version. The command stops with `PinMismatch` when the published manifest differs. |
-| `--family` | required | Feature family, a lowercase key segment. Published sets are add-only, so a corrected set needs a new family. |
-| `--source-template` | required | `s3://bucket/key` template that names the source vector of each image that adopts no family file. |
-| `--extractor-spec` | required | JSON file with `class_path`, `crop_size`, `feature_dim`, `weights_uri` and `weights_sha256`. |
-| `--stage-dir` | required | Local directory the set is staged in, under the version's folder. Pass the same directory to `promote`. |
-| `--allow-missing` | off | Leave out of the set an image that has neither a family file nor a template source. Without it, such images stop the command. |
-| `--workers` | 16 | Concurrent S3 requests. |
-| `--cache-dir` | `outputs/segdata-cache` | Local cache for the synced tables. |
-| `-v`, `--verbose` | off | Debug logging. |
+Run `segdata features attach --help` for the flags.
 
 ### Source template
 
-The template is a Python format string. Its fields are the `images.parquet` row's `image_id`, `key` and `group`, plus every key of the row's `attrs` JSON; a field that is none of these stops the command before any source call. The template is resolved only for images that adopt no family file. Fields must be plain names (no positional, indexed or dotted fields), and the result must be an `s3://bucket/key` URI. A template that resolves two of those images to the same source object is refused.
-
-| Source | Template |
-|---|---|
-| MERMAID | `s3://coral-reef-training/mermaid/{image_id}_featurevector` |
-
 CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set.py` writes CoralNet vectors straight into the family, so a CoralNet attach adopts every image's family file and never resolves the template. An image whose family file lacks points has no source at its point-hashed key: the attach stops, or leaves the image out with `--allow-missing`.
-
-### Phases
-
-1. Refuse a set that is already published or staged. Read the version's `images.parquet` and `points.parquet`; a version without `points.parquet` is refused.
-2. Read the family's `_extractor_spec.json`, if it exists. Stop with `ExtractorMismatch` when it names another extractor.
-3. HEAD each image's family file in `mermaid-ic-datasets`, and read the files that exist. A file that is readable, `feature_dim` wide and matches its HEAD, and covers every point of its image, is adopted: the image's template source is never called and nothing is copied for it. A file that lacks points of its image, and has no other problem, is not adopted: the image moves to its point-hashed key (below), and steps 3 to 5 apply there. Any other problem in the file is refused in step 5.
-4. Resolve the template for the other images and HEAD their sources. Absent sources are collected. Without `--allow-missing` they stop the command, which names the count and the first ten image ids.
-5. For each `images.parquet` group in turn, GET the vectors of that group's images, adopted files and template sources alike, guarded by the HEAD ETag, and verify them. Only one group's points are held in memory at a time.
-6. Stage the set: `index.parquet` with adopted and copied files together, the set's `manifest.json`, and `copies.jsonl` with one write-once copy for each verified template source, guarded by the source ETag.
-
-### What is verified
-
-A vector is usable when it is a readable npz, its `feat` array is `feature_dim` wide, and it holds every `(row, col)` point that `points.parquet` lists for its image. An adopted file must also have the ETag, size and CRC64NVME of its bytes, as a copy must; its index row records them. A file without a CRC64NVME checksum is refused: writers put feature files with `ChecksumAlgorithm='CRC64NVME'`. The command reads all vectors and reports every refused vector, by source key and reason, in one error before it stages anything. A source that changes between its HEAD and its read stops the command with `SourceChanged`.
-
-With `--allow-missing`, the images with neither a family file nor a source vector are counted in the set's `n_missing` and have no index row.
-
-### Point-hashed keys
-
-An image's base key is `features/<store>/<family>/<image_id>[~<crc8>].featurevector`. When the base file lacks points of its image, because the image has more points than when the file was written, the image's key becomes `<image_id>[~<crc8>]~p<digest>.featurevector`. `<digest>` is the first 8 hex digits of the sha256 of the image's distinct points, sorted by `(row, col)`, as one `<row>,<col>` line each: the points (1, 3) and (2, 4) hash `1,3\n2,4\n`. The key changes with the points and with nothing else. A file already at that key is adopted under the same checks; otherwise the template source is copied there. The base file stays in the family. A file that covers its image's points keeps the base key.
 
 ### Resume
 
-`promote` resumes the set as it resumes a dataset: after a stop, run it again, and the copies already in place count as done. A staged set is never staged again; to restage it, delete its folder from the stage directory first. A rerun of `attach` with a new stage adopts the family files that an earlier promote copied.
+A staged set is never staged again; to restage it, delete its folder from the stage directory first.
 
 ## Dataset pool
 
-The pool holds a family's tables as write-once per-group parts and an append-only label registry. A schema version 2 or 3 dataset version resolves its tables from them. The layout, the `ingest.json` models and the rules are in the [segdata-spec README](../segdata-spec/README.md#pool). The code is in `segdata_etl/pool/`.
+The layout, the `ingest.json` models and the rules are in the [segdata-spec README](../segdata-spec/README.md#pool).
 
 The flow:
 
@@ -471,21 +343,6 @@ The flow:
 4. `segdata promote --dataset` publishes that version.
 5. `segdata pool verify-republish` compares its tables with the old version's.
 
-No command in this section writes to S3 except `promote`.
-
-### Rules every ingest follows
-
-These rules hold for `pool seed` and for every `pool ingest`.
-
-- **Registry.** The labels must extend the family's newest staged or published registry (the [registry rule](../segdata-spec/README.md#pool), with the `external_ids` and `renamable` settings of the family in `pool/families.py`), or the command raises `SchemaValidationError` and stages nothing. A family that `pool/families.py` does not list raises `ValueError`. The registry is compared only with the family's newest registry, and staged only when its content differs from it; an older registry with the same content does not stop a new one. It may record a taxonomy pin. `pool ingest mermaid` and the ingests of the external and Hugging Face datasets record the pin they map to, and `pool seed` records the pin of a version that has one. `pool ingest coralnet` records none. `version build` raises `ValueError` for an identity selection whose `taxonomy` differs from its registry's pin. A registry that records no taxonomy is not checked.
-- **Registry parts and drops.** `pool seed` and the external ingests whose release records drops stage the registry after planning every part's ingest_id, and the registry records them as `parts` (group to ingest_id) and, for an external ingest, the release-level drops as `dropped`. The other ingests record neither. The registry is staged before any part. A version adds a registry's drops to its `stats.dropped` only when it selects exactly the registry's parts. A seeded part records no drops: `pool seed` stages it without `dropped`, and the seeded version's drops sit on the seed registry (`seed.dropped`). A version built from seeded parts that a later `pool ingest` reused, with that ingest's registry, counts only the drops recorded on its parts and on that registry.
-- **Ingest ids.** A new part or registry whose ingest_id a staged or published part of its group, or registry of its family, already holds raises `ObjectExists`. The id repeats when the content reverts on the same UTC day to an older ingest that is not the newest. On a later day the id is new.
-- **Dense parts.** A dense part holds `stats/label_counts.parquet` in place of `points.parquet`. `version build` of a dense selection takes the version's label counts from the parts.
-- **Group names.** A group matches `[A-Za-z0-9][A-Za-z0-9._-]*` with no `..`, so it keeps its source's case. A family stays a lowercase key segment, `[a-z0-9][a-z0-9._-]*`, and so does an image store segment. A group that differs only by case from another group of the ingest, or from a staged or published group of the family, is refused with `ValueError`, because their folders collide on a case-insensitive disk. A streamed ingest stages the groups before the refused one; every other ingest stages nothing.
-- **Emptied group.** When an ingest leaves a group with no image, or a points group with no point, it stages no part for that group, logs the group's drop counts at ERROR and exits 1. It goes on with the other groups. A group with an earlier published part keeps that part as its latest.
-- **Pool index.** A group's index holds every staged and published part of the group, each image taking its row from the newest part (by `created_at`) that holds it. An ingest compares the bytes it probes with the index rows.
-- **Changed bytes.** Every `pool ingest` (CoralNet, MERMAID, external and Hugging Face) stores an image or mask whose bytes changed, when the pool or the image store already holds that image or mask, under a key with the suffix `~<crc8>`, the first 8 hex digits of its CRC64NVME: `<id>~<crc8>.<ext>`, a mask `<group>/<id>~<crc8>_mask.png`, a Hugging Face mask `<group>/<stem>~<crc8>_label.png`. A suffixed key never replaces a published object. A curated build refuses an override of such an image, and `features attach` gives its feature vector the same suffix.
-
 ### Seed the pool from a version
 
 ```bash
@@ -493,20 +350,9 @@ uv run --package segdata-etl segdata pool seed --dataset <dataset> \
   --version <v> --manifest-sha256 <sha> --stage-dir <stage> --selection-out <selection.yaml>
 ```
 
-`pool seed` reads the version's tables from `--stage-dir`, else syncs them (not the images) into `--cache-dir`. It stages one part per `images.parquet` group, with that group's image and point rows verbatim and in version order. For a dense version, a part holds the group's image rows and label counts instead. The labels go to the family's label registry, with the version's pin, its `stats.dropped`, its label mapping, its taxonomy pin and the ingest_id of every group's part, reused parts included. The command plans the parts' ingest_ids, stages the registry, then stages the parts at the planned time. Each part keeps the version's image store, so no image is copied. The source recorded on each part and on the registry has type `segdata-seed`, the version's S3 prefix as its URI and the manifest sha256 as its revision.
+It refuses a dirty or unpushed git tree, a family that holds a staged or published part whose source is not a seed, since a seed would hide those parts, and a version of the same dataset dated before the one the family's newest registry was seeded from (`PublishRefused`, comparing the dates of the version names): seed oldest first.
 
-Before it stages anything, the command checks that the family is one `pool/families.py` lists (else `ValueError`, also with `--dry-run`), that every group is a group key segment and no group differs only by case from another or from a staged or published group of the family (else `ValueError`), and that the labels extend the family's newest staged or published registry under the family's rules (else `SchemaValidationError`). It refuses a dirty or unpushed git tree, a family that holds a staged or published part whose source is not a seed, since a seed would hide those parts, and a version of the same dataset dated before the one the family's newest registry was seeded from (`PublishRefused`, comparing the dates of the version names): seed oldest first. A version with the same date as that one is not refused. A part whose content, kind and image store equal its group's newest part, staged or published, is reused, not staged again; so is a registry whose content equals the family's newest registry. A registry's content includes its label mapping, seed, taxonomy pin, parts and `dropped`, so the same labels with another label mapping give a new registry.
-
-| Flag | Default | Effect |
-|---|---|---|
-| `--dataset` | required | Dataset of the version to seed. |
-| `--version`, `--manifest-sha256` | required | Pin of the version, staged or published. |
-| `--stage-dir` | required | Local directory the parts are staged in. Pass the same directory to `promote --pool`. |
-| `--cache-dir` | `outputs/segdata-cache` | Local cache for the synced version and fetched pool objects. The stage directory is read first. |
-| `--family` | the version's image store | Pool family. Without it, the family is the segment of the version's `images/<segment>/` image store. When the store has another form, the flag is required and the command raises `ValueError` (`...; pass --family`) without it. |
-| `--selection-out` | off | Write the pinned selection YAML that names every part and the registry, for `version build`. |
-| `--dry-run` | off | Print each group, marking an invalid one `(invalid key segment)`, and stage nothing. Exits 1 when a group is invalid. Groups that differ only by case raise `ValueError`. |
-| `-v`, `--verbose` | off | Debug logging. |
+Run `segdata pool seed --help` for the flags.
 
 ### Promote pool parts
 
@@ -516,9 +362,7 @@ Publishing is irreversible, as for a version. Get explicit approval before you r
 uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <family>
 ```
 
-`--version` does not apply with `--pool`. `promote --pool` publishes every part and registry staged under `pool/<family>/`, the label registries before the groups' parts. Each is a unit of its own: its images when its folder holds copy or upload plans, then its tables, then `ingest.json` last. Seeded parts hold no plans, so every image key is carried. A part from a `pool ingest` holds `copies.jsonl`, `uploads.jsonl` or both for its new keys, and carries the rest. A carried key must already be in the image store with the row's ETag, size and CRC64NVME.
-
-Preflight refuses, before any write, when nothing is staged for the family, a folder has no `ingest.json`, an `ingest.json` names another family, group or ingest_id than its folder, a table differs from `ingest.json`, a unit is published with other `ingest.json` bytes, a carried image is absent or differs, a planned image key holds other content, or a part's table key already holds other bytes. A unit published with its staged `ingest.json` bytes is skipped, so a rerun writes only what is left. `promote --pool` does not check the registry rule; `pool seed` does.
+A unit published with its staged `ingest.json` bytes is skipped, so a rerun writes only what is left.
 
 ### Build a version from a selection
 
@@ -527,43 +371,13 @@ uv run --package segdata-etl segdata version build --selection <selection.yaml> 
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <v>
 ```
 
-`version build` (`segdata_etl/pool/build.py`) stages a schema version 3 version of a points or a dense dataset. It refuses a dirty or unpushed git tree, and a selection file, or a file it names, that git does not track. With a clean tree, a tracked file matches `HEAD`, so the selection and its files must be committed at `HEAD`.
+It refuses a dirty or unpushed git tree, and a selection file, or a file it names, that git does not track. With a clean tree, a tracked file matches `HEAD`, so the selection and its files must be committed at `HEAD`.
 
-The selection resolves against the bucket, so promote its parts and registry first. The build fetches each selected part and the registry into `--cache-dir`, unless `--stage-dir` holds them, and verifies them. It resolves the tables (see [Pool](../segdata-spec/README.md#pool)). With `curate`, it applies the overrides, then the blacklist, and refuses with `ValueError` an override of an image whose key has a `~` suffix. With `label_mode: mapped`, it maps the registry's labels by the `label_mapping` snapshot and checks the targets against the `taxonomy` pin, which must be published (else `PublishRefused`). The CoralNet details are in [What a curated build does](#what-a-curated-build-does). It computes `stats/label_counts.parquet` from the points of a points version, and takes it from the parts of a dense version. It names the version as in [Stage directory, version name and publish guard](#stage-directory-version-name-and-publish-guard) and prints the `version:` and `manifest_sha256:` lines. Every image key is carried, so the version has no copy or upload plan.
+The selection resolves against the bucket, so promote its parts and registry first. It names the version as in [Stage directory, version name and publish guard](#stage-directory-version-name-and-publish-guard) and prints the `version:` and `manifest_sha256:` lines.
 
-The manifest records `pool`, `ingests`, `labels_ingest` (`{ingest_id, sha256}`: the registry's ingest_id and the sha256 of its `ingest.json`) and `selection`. The selection record holds the file's path relative to the repo root, the `HEAD` SHA, a sha256 and its policy. The sha256 covers the selection YAML and every file it names (`exclusions`, `curate.overrides`, `curate.blacklist`, `label_mapping.path`): it hashes one `<path>:<sha256 of the file>` line per file, sorted. Its `source` takes `type`, `citation` and `license` from the selection, `s3://mermaid-ic-datasets/pool/<family>/` as its URI and the selection sha256 as its revision. `stats.dropped` sums the parts' dropped counts, plus the registry's drops when the selected parts are exactly the parts the registry records in `parts` (a subset, or any other part, adds none): the seed's dropped counts for a seeded registry, else the registry's own `dropped`. A curated version records only the curation's drops. `label_mapping` comes from the registry for an identity selection, and from the snapshot for a mapped one. A mapped version records its `taxonomy` pin.
+The selection file is a `SelectionConfig` (`segdata_etl/pool/selection.py`).
 
-| Flag | Default | Effect |
-|---|---|---|
-| `--selection` | required | Committed selection YAML. |
-| `--stage-dir` | required | Local directory the version is staged in. |
-| `--cache-dir` | `outputs/segdata-cache` | Local cache for the fetched pool objects. The stage directory is read first. |
-| `-v`, `--verbose` | off | Debug logging. |
-
-The selection file is a `SelectionConfig` (`segdata_etl/pool/selection.py`). Unknown keys are refused.
-
-| Key | Required | Value |
-|---|---|---|
-| `dataset` | yes | Dataset the version is staged as. |
-| `family` | yes | Pool family to resolve from. |
-| `kind` | yes | `points` or `dense`. A dense selection resolves masks and the parts' label counts. `curate` needs `points`. |
-| `policy` | yes | `latest` or `pinned`. |
-| `pinned` | no | Map of group to ingest_id; empty by default. Under `pinned`, an empty map resolves no part and `version build` refuses it. Under `latest`, it must be empty. |
-| `labels_ingest` | under `pinned` | ingest_id of the label registry. Under `latest`, the newest published registry when absent. |
-| `taxonomy` | under `mapped` | Taxonomy pin: `name`, `version`, `manifest_sha256`. Under `identity`, it must equal the pin that the registry records, when the registry records one; else `version build` raises `ValueError`. The manifest records it. |
-| `label_mode` | yes | `identity` keeps the registry's labels. `mapped` maps them by `label_mapping` onto `taxonomy`. |
-| `exclusions` | no | Repo-relative path of a known-exclusions CSV, in the format of [Known exclusions](#known-exclusions). |
-| `curate` | no | `mapped` only: `overrides` and `blacklist`, the repo-relative paths of the annotation-overrides and image-blacklist parquets. |
-| `label_mapping` | under `mapped` | `mapped` only: `path`, the repo-relative path of a label-mapping snapshot, and `sha256`, the sha256 of its bytes. A snapshot whose bytes differ raises `PinMismatch`. |
-| `source` | yes | `type`, and optional `citation` and `license`. |
-
-Every file the selection names must be tracked by git and clean.
-
-- **`latest`** takes each group's published part with the newest `created_at`.
-- **`pinned`** takes exactly the groups and ingest_ids in `pinned`. Each must be published, else `ManifestNotFound`.
 - **`exclusions`** leaves out the group `s<source_id>` of each source of kind `rejected` or `content_error`. A source of kind `private`, `deleted` or `no_confirmed` keeps its latest ingest. A `pinned` selection that names an excluded group raises `ValueError`.
-
-`promote --dataset` refuses a version 2 version and accepts a version 3 version once every part it names is published with the `ingest.json` bytes its ref pins and has the manifest's `kind` and `image_store`, its label registry is published with the `ingest.json` bytes that `labels_ingest.sha256` pins, and each image and mask key is in the image store with the row's ETag, size and CRC64NVME. It does not look for a parent.
 
 ### Compare a republished version
 
@@ -573,7 +387,7 @@ uv run --package segdata-etl segdata pool verify-republish --dataset <dataset> \
   --new-version <v2> --new-manifest-sha256 <sha2> --stage-dir <stage>
 ```
 
-The command reads each version from `--stage-dir`, else syncs its tables into `--cache-dir` (default `outputs/segdata-cache`). It prints one line per table that either version holds, out of `images.parquet`, `points.parquet`, `labels.parquet` and `stats/label_counts.parquet`:
+It prints one line per table that either version holds, out of `images.parquet`, `points.parquet`, `labels.parquet` and `stats/label_counts.parquet`:
 
 | Verdict | Meaning |
 |---|---|
