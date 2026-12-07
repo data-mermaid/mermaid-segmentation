@@ -5,7 +5,8 @@ and ``feat`` (float64 [n, dim]); the version's ``points.parquet`` ``row`` and ``
 directly with ``rows`` and ``cols``.
 
 ``gather_features`` decides each image's vector: a file already in the family is adopted, and any
-other image's vector comes from a source template outside the dataset bucket. Every vector is
+other image's vector comes from an optional source template outside the dataset bucket, or is
+missing when no template is given. Every vector is
 HEADed, then read and checked to cover each of its image's points, one ``images.parquet`` group at
 a time so only that group's points are held as Python objects. Nothing is written to S3;
 ``stage_features`` stages the index, the set manifest and the ``copies.jsonl`` that ``segdata
@@ -465,7 +466,7 @@ def gather_features(
     client: Any,
     images: pa.Table,
     points: pa.Table,
-    template: str,
+    template: str | None,
     *,
     image_store: ImageStore,
     family: str,
@@ -477,9 +478,10 @@ def gather_features(
 
     An image whose family file already exists in the dataset bucket adopts it, and its template
     source is never resolved. Every other image's vector is ``template`` filled from its
-    ``images.parquet`` row, copied into the family by promote. Each vector, adopted or not, must be
-    readable, ``feature_dim`` wide and cover its image's points; an adopted file must also carry the
-    ETag, size and CRC64NVME of its bytes.
+    ``images.parquet`` row, copied into the family by promote. With no ``template``, no source is
+    resolved and every image that adopts no file counts as missing. Each vector, adopted or not,
+    must be readable, ``feature_dim`` wide and cover its image's points; an adopted file must also
+    carry the ETag, size and CRC64NVME of its bytes.
 
     An image whose file at its base key (``family_destinations``) fails only the coverage check,
     its points having grown since the file was written, moves to ``_point_destinations``. The file
@@ -489,7 +491,9 @@ def gather_features(
     Raises:
         ValueError: The image store or ``family`` is not a valid feature store, or the template
             does not resolve for a row that adopts no file.
-        FeatureVectorsMissing: Sources are absent and ``allow_missing`` is false.
+        FeatureVectorsMissing: Images have neither a family file nor a present template source
+            (with no ``template``, every image without a family file), and ``allow_missing`` is
+            false.
         FeatureVectorsInvalid: A vector is refused.
         SourceChanged: A source no longer matches its HEAD ETag.
     """
@@ -503,8 +507,14 @@ def gather_features(
     adopted = {i: h for i, h in base_heads.items() if i in kept}
     adopted_moved = probe_destinations(client, {i: destinations[i] for i in moved}, workers)
     adopted.update(adopted_moved)
-    template_sources = resolve_sources([r for r in rows if r["image_id"] not in adopted], template)
-    etags, missing = probe_sources(client, template_sources, workers)
+    pending = [r for r in rows if r["image_id"] not in adopted]
+    template_sources: dict[str, Source] = {}
+    if template is None:
+        etags: dict[str, str] = {}
+        missing = sorted(r["image_id"] for r in pending)
+    else:
+        template_sources = resolve_sources(pending, template)
+        etags, missing = probe_sources(client, template_sources, workers)
     if missing and not allow_missing:
         raise FeatureVectorsMissing(
             f"{len(missing)} image(s) have no source feature vector: {sorted(missing)[:NAMED_IDS]}"

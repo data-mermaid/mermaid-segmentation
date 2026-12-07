@@ -343,7 +343,7 @@ If `promote` stops, run it again: it continues from the objects already written.
 ```bash
 uv run --package segdata-etl segdata features attach <dataset> \
   --version <v> --manifest-sha256 <sha> \
-  --family <family> --source-template <s3://bucket/key-template> \
+  --family <family> [--source-template <s3://bucket/key-template>] \
   --extractor-spec <spec.json> --stage-dir <stage>
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <v>
 ```
@@ -356,9 +356,9 @@ Run `segdata features attach --help` for the flags.
 
 ### Source template
 
-The template is an `s3://bucket/key` URI with `{}` fields: `image_id`, `key`, `group` and the keys of the image's `attrs`. An image whose family file already exists adopts it, and its template is not resolved.
+`--source-template` is optional. The template is an `s3://bucket/key` URI with `{}` fields: `image_id`, `key`, `group` and the keys of the image's `attrs`. An image whose family file already exists adopts it, and its template is not resolved.
 
-CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set.py` writes CoralNet vectors straight into the family, so a CoralNet attach adopts every image's family file and never resolves the template. An image whose family file does not cover its points, and that has no file at its point-suffixed key, falls back to the template. CoralNet has no template source, so the attach stops, or leaves the image out with `--allow-missing`.
+CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set.py` writes CoralNet vectors straight into the family, so attach a CoralNet set without `--source-template`: it adopts every image's family file. Without it, an image with no family file to adopt has no source: the attach stops, or leaves it out with `--allow-missing`.
 
 ### Resume
 
