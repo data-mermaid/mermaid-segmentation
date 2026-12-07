@@ -11,6 +11,7 @@ from segdata_spec.manifest import (
     IngestRef,
     Manifest,
     Pin,
+    RegistryRef,
     Selection,
     check_file_entry,
     dump_manifest,
@@ -162,6 +163,7 @@ _INGESTS = [
     {"group": "s1", "ingest_id": "20261206-abcdef0", "sha256": "b" * 64},
     {"group": "s2", "ingest_id": "20261205-1234567", "sha256": "c" * 64},
 ]
+_REGISTRY = {"ingest_id": "20261206-fedcba9", "sha256": "e" * 64}
 _SELECTION = {
     "path": "configs/datasets/coralnet-raw.yaml",
     "git_sha": "ab12cd3",
@@ -177,7 +179,7 @@ def _v2_dict() -> dict:
         **raw,
         "pool": "coralnet",
         "ingests": _INGESTS,
-        "labels_ingest": "20261206-fedcba9",
+        "labels_ingest": _REGISTRY,
         "selection": _SELECTION,
     }
 
@@ -192,7 +194,7 @@ def test_a_v2_manifest_round_trips_without_the_v1_parent_keys():
     assert "diff_from_parent" not in dumped
     assert dumped["ingests"] == _INGESTS
     assert dumped["selection"] == _SELECTION
-    assert (dumped["pool"], dumped["labels_ingest"]) == ("coralnet", "20261206-fedcba9")
+    assert (dumped["pool"], dumped["labels_ingest"]) == ("coralnet", _REGISTRY)
     assert Manifest.model_validate_json(data) == manifest
     assert manifest.ingests[1] == IngestRef(
         group="s2", ingest_id="20261205-1234567", sha256="c" * 64
@@ -214,7 +216,7 @@ def test_a_v1_manifest_dumps_to_the_committed_bytes():
     [
         ("pool", "coralnet"),
         ("ingests", _INGESTS),
-        ("labels_ingest", "20261206-fedcba9"),
+        ("labels_ingest", _REGISTRY),
         ("selection", _SELECTION),
     ],
 )
@@ -242,3 +244,14 @@ def test_a_v2_manifest_refuses_a_v1_parent_field(field, value):
 def test_a_v2_manifest_requires_every_pool_field(field, value):
     with pytest.raises(ValidationError, match="schema_version 2"):
         Manifest.model_validate({**_v2_dict(), field: value})
+
+
+def test_a_v2_manifest_pins_its_registry_by_ingest_id_and_sha256():
+    manifest = Manifest.model_validate(_v2_dict())
+
+    assert manifest.labels_ingest == RegistryRef(ingest_id="20261206-fedcba9", sha256="e" * 64)
+
+
+def test_a_v2_manifest_refuses_a_bare_string_registry():
+    with pytest.raises(ValidationError, match="labels_ingest"):
+        Manifest.model_validate({**_v2_dict(), "labels_ingest": "20261206-fedcba9"})

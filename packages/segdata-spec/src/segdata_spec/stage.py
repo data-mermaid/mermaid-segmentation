@@ -54,6 +54,7 @@ from segdata_spec.manifest import (
     Manifest,
     ParentRef,
     Pin,
+    RegistryRef,
     Selection,
     SourceInfo,
     Stats,
@@ -308,7 +309,7 @@ def stage_dataset(
     taxonomy: Pin | None = None,
     pool: str | None = None,
     ingests: Sequence[IngestRef] = (),
-    labels_ingest: str | None = None,
+    labels_ingest: RegistryRef | None = None,
     selection: Selection | None = None,
     repo: Publishable,
 ) -> tuple[Manifest, str]:
@@ -545,13 +546,14 @@ def stage_part(
     etl_package: str,
     etl_command: str,
     dropped: Mapping[str, int] | None = None,
+    created_at: datetime,
     repo: Publishable,
 ) -> tuple[IngestPart, IngestRef]:
     """Stage one group's part under ``<stage_dir>/<bucket>/pool/<family>/<group>/<ingest_id>/``.
 
     ``part_tables`` holds ``images.parquet`` and, for a points part, ``points.parquet``, for a
     dense part, ``stats/label_counts.parquet``. The
-    ingest_id is the creation date and the content sha7. The tables are written before
+    ingest_id is the ``created_at`` date and the content sha7. The tables are written before
     ``ingest.json``, and a staged table with identical bytes is adopted.
 
     Returns:
@@ -570,7 +572,6 @@ def stage_part(
     _check_part_tables(kind, group, conformed)
     blobs = {name: table_bytes(table) for name, table in conformed.items()}
     files = _file_entries(conformed, blobs)
-    created_at = datetime.now(UTC)
     content = content_sha256(files)
     part = IngestPart(
         schema_version=1,
@@ -605,14 +606,19 @@ def stage_registry(
     label_mapping: LabelMapping | None = None,
     seed: SeedInfo | None = None,
     taxonomy: Pin | None = None,
+    parts: Mapping[str, str] | None = None,
+    dropped: Mapping[str, int] | None = None,
+    created_at: datetime,
     repo: Publishable,
 ) -> tuple[LabelRegistry, str]:
     """Stage a family's label registry.
 
     The registry goes under ``<stage_dir>/<bucket>/pool/<family>/_labels/<ingest_id>/``. The
-    ingest_id is the creation date and the sha7 of the content: ``labels.parquet``, the label
-    mapping, the seed and the taxonomy pin. ``labels.parquet`` is written before ``ingest.json``,
-    and a staged ``labels.parquet`` with identical bytes is adopted.
+    ingest_id is the ``created_at`` date and the sha7 of the content: ``labels.parquet``, the
+    label mapping, the seed, the taxonomy pin, ``parts`` and ``dropped``. ``parts`` maps each group
+    to the ingest_id staged with the registry and ``dropped`` counts drops that belong to no part.
+    ``labels.parquet`` is written before ``ingest.json``, and a staged ``labels.parquet`` with
+    identical bytes is adopted.
 
     Returns:
         The registry's ``ingest.json`` model and the sha256 of its bytes.
@@ -629,8 +635,7 @@ def stage_registry(
     _check_labels(conformed[LABELS_TABLE])
     blobs = {LABELS_TABLE: table_bytes(conformed[LABELS_TABLE])}
     files = _file_entries(conformed, blobs)
-    created_at = datetime.now(UTC)
-    content = registry_content_sha256(files, label_mapping, seed, taxonomy)
+    content = registry_content_sha256(files, label_mapping, seed, taxonomy, parts, dropped)
     registry = LabelRegistry(
         schema_version=1,
         family=family,
@@ -643,6 +648,8 @@ def stage_registry(
         label_mapping=label_mapping,
         seed=seed,
         taxonomy=taxonomy,
+        parts=None if parts is None else dict(parts),
+        dropped=None if dropped is None else dict(dropped),
     )
     registry_dir = cache_path(stage_dir, bucket, pool_labels_prefix(family, registry.ingest_id))
     ingest_bytes = dump_manifest(registry)

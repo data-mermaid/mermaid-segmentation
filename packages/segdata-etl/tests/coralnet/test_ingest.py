@@ -682,6 +682,7 @@ def test_a_new_id_between_earlier_ids_joins_the_registry_in_id_order(tmp_path: P
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        created_at=datetime.now(UTC),
         repo=REPO,
     )
 

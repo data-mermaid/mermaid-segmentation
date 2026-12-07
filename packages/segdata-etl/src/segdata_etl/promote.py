@@ -83,13 +83,14 @@ from segdata_spec.manifest import (
     ImageStore,
     Manifest,
     Pin,
+    RegistryRef,
     TaxonomyManifest,
     check_file_entry,
     manifest_sha256,
 )
 from segdata_spec.pool import IngestPart, LabelRegistry
 from segdata_spec.s3 import crc64nvme_b64, exists, get_bytes, is_not_found, norm_etag
-from segdata_spec.schema import IMAGES_TABLE, LABELS_TABLE
+from segdata_spec.schema import IMAGES_TABLE
 from segdata_spec.sync import check_published_manifest, require_published_taxonomy
 
 logger = logging.getLogger(__name__)
@@ -498,39 +499,25 @@ def _published_ingest(client: Any, key: str) -> bytes:
         raise
 
 
-def _check_registry(client: Any, key: str, manifest: Manifest) -> None:
-    """Refuse unless the registry at ``key`` is published, and lists an identity version's labels.
-
-    A version whose label mapping has source ``mermaid_api`` is a mapped version: its labels are
-    the registry's mapped onto MERMAID, so only the registry's publication is checked. Any other
-    version must share the registry's ``labels.parquet``.
-    """
-    registry = LabelRegistry.model_validate_json(_published_ingest(client, key))
-    mapping = manifest.label_mapping
-    if mapping is not None and mapping.source == "mermaid_api":
-        return
-    published, staged = registry.files.get(LABELS_TABLE), manifest.files.get(LABELS_TABLE)
-    if published is None or staged is None or published.sha256 != staged.sha256:
-        raise PublishRefused(
-            f"s3://{DATASET_BUCKET}/{key} lists another {LABELS_TABLE} than the version"
-        )
+def _check_registry(client: Any, key: str, ref: RegistryRef) -> None:
+    """Refuse unless the registry at ``key`` is published with the bytes ``ref`` pins."""
+    if manifest_sha256(_published_ingest(client, key)) != ref.sha256:
+        raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} does not match its ref")
 
 
 def _check_ingests(client: Any, manifest: Manifest) -> None:
     """Refuse unless every part the manifest resolves from, and its label registry, is published.
 
-    Each part's ``ingest.json`` must hold the bytes its ``IngestRef`` pins. The manifest records
-    no sha256 for the registry, so for an identity version its ``labels.parquet`` must match the
-    version's instead; a mapped version requires only that the registry is published.
+    Each part's and the registry's ``ingest.json`` must hold the bytes its ref pins.
     """
-    pool, labels_ingest = manifest.pool, manifest.labels_ingest
-    if pool is None or labels_ingest is None:
+    pool, registry = manifest.pool, manifest.labels_ingest
+    if pool is None or registry is None:
         raise PublishRefused("a schema_version 2 manifest names no pool or label registry")
     for ref in manifest.ingests:
         key = pool_part_prefix(pool, ref.group, ref.ingest_id) + INGEST_NAME
         if manifest_sha256(_published_ingest(client, key)) != ref.sha256:
             raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} does not match its ref")
-    _check_registry(client, pool_labels_prefix(pool, labels_ingest) + INGEST_NAME, manifest)
+    _check_registry(client, pool_labels_prefix(pool, registry.ingest_id) + INGEST_NAME, registry)
 
 
 def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -90,7 +91,10 @@ def test_seed_then_build_reproduces_a_sorted_source_version_byte_for_byte(repo, 
     (s1,), (s2,), (labels,) = (sorted((pool / g).iterdir()) for g in ("s1", "s2", "_labels"))
     assert manifest["schema_version"] == 2
     assert manifest["pool"] == FAMILY
-    assert manifest["labels_ingest"] == labels.name
+    assert manifest["labels_ingest"] == {
+        "ingest_id": labels.name,
+        "sha256": hashlib.sha256((labels / "ingest.json").read_bytes()).hexdigest(),
+    }
     assert manifest["label_mapping"] == MAPPING.model_dump(mode="json")
     assert manifest["ingests"] == [
         staged_ref(stage, "s1", s1).model_dump(),
@@ -126,6 +130,7 @@ def test_built_version_drops_are_the_sum_of_its_parts_drops(repo, tmp_path):  # 
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        created_at=datetime.now(UTC),
         repo=REPO,
     )
     fake = FakeS3()
@@ -309,6 +314,7 @@ def test_an_identity_selection_with_a_taxonomy_builds_from_a_registry_without_on
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        created_at=datetime.now(UTC),
         repo=REPO,
     )
     fake = FakeS3()
@@ -398,6 +404,7 @@ def _stage_part_with_keys(stage: Path, group: str, keys: dict[str, str]) -> None
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        created_at=datetime.now(UTC),
         repo=REPO,
     )
 
@@ -450,6 +457,7 @@ def _mapped_selection(
         etl_package="segdata-etl",
         etl_command="test",
         taxonomy=registry_taxonomy,
+        created_at=datetime.now(UTC),
         repo=REPO,
     )
     fake = FakeS3()
@@ -479,6 +487,10 @@ def _mapped_selection(
         )
     )
     return fake, selection, taxonomy, registry.ingest_id
+
+
+def pool_dir(stage: Path) -> Path:
+    return stage / DATASET_BUCKET / "pool" / FAMILY
 
 
 def _built(stage: Path) -> Path:
@@ -518,7 +530,11 @@ def test_mapped_build_labels_carry_the_snapshot_mapping_and_record_its_provenanc
     )
     assert mapping["fetched_at"].startswith("2026-11-23T10:00:00")
     assert manifest["taxonomy"] == taxonomy.model_dump(mode="json")
-    assert manifest["labels_ingest"] == labels_ingest
+    registry_json = pool_dir(tmp_path / "stage") / "_labels" / labels_ingest / "ingest.json"
+    assert manifest["labels_ingest"] == {
+        "ingest_id": labels_ingest,
+        "sha256": hashlib.sha256(registry_json.read_bytes()).hexdigest(),
+    }
 
 
 def test_a_mapped_selection_builds_from_a_registry_on_another_taxonomy(repo, tmp_path):  # noqa: F811

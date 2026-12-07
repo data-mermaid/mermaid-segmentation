@@ -23,6 +23,7 @@ from segdata_spec.manifest import (
     LabelMapping,
     Manifest,
     Pin,
+    RegistryRef,
     Selection,
     SourceInfo,
     TaxonomyManifest,
@@ -128,7 +129,7 @@ def stage_version(
     copies: Sequence[Mapping[str, Any]] = (),
     pool: str | None = None,
     ingests: Sequence[IngestRef] = (),
-    labels_ingest: str | None = None,
+    labels_ingest: RegistryRef | None = None,
     selection: Selection | None = None,
 ) -> StagedVersion:
     """Name, stage and report a dataset version; write its copy plan when given.

@@ -1,4 +1,5 @@
 import hashlib
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -191,6 +192,63 @@ def test_registry_content_sha256_appends_a_taxonomy_line_only_when_there_is_a_ta
     assert registry_content_sha256(files, None, None, taxonomy=taxonomy) != (
         registry_content_sha256(files, None, None, taxonomy=None)
     )
+
+
+def test_registry_content_sha256_ignores_the_label_mapping_git_ref_but_not_its_sha256():
+    files = {"labels.parquet": _entry("1" * 64)}
+    at_one = LabelMapping(
+        source="curated", sha256="9" * 64, n_labels=1, n_mapped=0, git_ref="aaaaaaa"
+    )
+    at_two = at_one.model_copy(update={"git_ref": "bbbbbbb"})
+    other_file = at_one.model_copy(update={"sha256": "8" * 64})
+
+    assert registry_content_sha256(files, at_one, None) == registry_content_sha256(
+        files, at_two, None
+    )
+    assert registry_content_sha256(files, at_one, None) != registry_content_sha256(
+        files, other_file, None
+    )
+
+
+def test_registry_content_sha256_appends_parts_and_dropped_lines_only_when_set():
+    files = {"labels.parquet": _entry("1" * 64)}
+    head = b"labels.parquet:" + b"1" * 64 + b"\nlabel_mapping:null\nseed:null\n"
+
+    unset = registry_content_sha256(files, None, None, None, None, None)
+
+    assert unset == hashlib.sha256(head).hexdigest()
+    assert registry_content_sha256(files, None, None, parts={"g": "x"}) == (
+        hashlib.sha256(head + b'parts:{"g":"x"}\n').hexdigest()
+    )
+    assert registry_content_sha256(files, None, None, dropped={"corrupt": 2}) == (
+        hashlib.sha256(head + b'dropped:{"corrupt":2}\n').hexdigest()
+    )
+
+
+def test_a_registry_serializes_parts_and_dropped_only_when_set():
+    base = {
+        "schema_version": 1,
+        "family": "coralnet",
+        "ingest_id": "20261206-abcdef0",
+        "files": {},
+        "source": {"type": "test", "uri": "s3://src/", "revision": "r1"},
+        "etl": {
+            "package": "segdata-etl",
+            "command": "c",
+            "git_sha": "abc",
+            "git_dirty": False,
+            "uv_lock_sha256": "f" * 64,
+        },
+        "created_at": "2026-12-06T10:00:00Z",
+        "content_sha256": "0" * 64,
+    }
+    bare = LabelRegistry.model_validate(base)
+    full = LabelRegistry.model_validate({**base, "parts": {"g": "x"}, "dropped": {"corrupt": 2}})
+
+    assert not {"parts", "dropped"} & json.loads(bare.model_dump_json()).keys()
+    dumped = json.loads(full.model_dump_json())
+    assert (dumped["parts"], dumped["dropped"]) == ({"g": "x"}, {"corrupt": 2})
+    assert (bare.parts, bare.dropped) == (None, None)
 
 
 def test_ingest_id_is_the_creation_date_and_the_content_sha7():

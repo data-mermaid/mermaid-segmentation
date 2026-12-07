@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 
 from segdata_etl.common.s3_objects import head_with_checksum
 from segdata_etl.common.versions import bare_fingerprints
-from segdata_etl.pool.build import fetch_pool_objects
+from segdata_etl.pool.fetch import fetch_pool_objects
 from segdata_etl.pool.stage import latest_registry
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.layout import (

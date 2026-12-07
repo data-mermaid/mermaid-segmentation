@@ -37,6 +37,7 @@ from segdata_spec.manifest import (
     LabelMapping,
     Manifest,
     Pin,
+    RegistryRef,
     Selection,
     SourceInfo,
     dump_manifest,
@@ -959,6 +960,7 @@ def stage_pool(stage: Path) -> tuple[dict[str, IngestRef], str]:
         source=POOL_SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        created_at=datetime.now(UTC),
         repo=POOL_REPO,
     )
     return refs, registry.ingest_id
@@ -1145,6 +1147,10 @@ def stage_pooled_version(
     """
     pool_stage = tmp_path / "pool-stage"
     refs, labels_id = stage_pool(pool_stage)
+    registry_json = pool_stage / DATASET_BUCKET / registry_key(labels_id, "ingest.json")
+    registry_ref = RegistryRef(
+        ingest_id=labels_id, sha256=hashlib.sha256(registry_json.read_bytes()).hexdigest()
+    )
     fake = pool_fake()
     for path in (pool_stage / DATASET_BUCKET).rglob("ingest.json"):
         key = path.relative_to(pool_stage / DATASET_BUCKET).as_posix()
@@ -1175,7 +1181,7 @@ def stage_pooled_version(
         label_mapping=label_mapping,
         pool=POOL,
         ingests=tuple(refs.values()),
-        labels_ingest=labels_id,
+        labels_ingest=registry_ref,
         selection=Selection(
             path="configs/datasets/pooled.yaml", git_sha="a" * 40, sha256="b" * 64, policy="pinned"
         ),
@@ -1197,7 +1203,7 @@ def test_v2_version_with_published_refs_and_present_images_promotes_manifest_las
 
 
 @pytest.mark.parametrize(
-    "fault", ["unpublished", "other_bytes", "registry_unpublished", "registry_other_labels"]
+    "fault", ["unpublished", "other_bytes", "registry_unpublished", "registry_other_bytes"]
 )
 def test_v2_version_refuses_an_ingest_not_published_with_its_sha(tmp_path, fault):
     fake, stage, version, refs = stage_pooled_version(tmp_path)
@@ -1244,6 +1250,19 @@ def test_mapped_v2_version_refuses_an_unpublished_registry(tmp_path):
     del fake.objects[(DATASET_BUCKET, registry)]
 
     with pytest.raises(PublishRefused, match="is not published"):
+        run_promote(fake, stage, version, dataset="pooled")
+
+    assert writes(fake) == []
+
+
+def test_mapped_v2_version_refuses_a_registry_published_with_other_bytes(tmp_path):
+    fake, stage, version, _ = stage_pooled_version(tmp_path, label_mapping=MAPPED)
+    (registry,) = [k for _, k in fake.objects if k.startswith(f"pool/{POOL}/_labels/")]
+    published = json.loads(fake.objects[(DATASET_BUCKET, registry)])
+    published["files"]["labels.parquet"]["sha256"] = "0" * 64
+    fake.put(DATASET_BUCKET, registry, json.dumps(published).encode())
+
+    with pytest.raises(PublishRefused, match="does not match its ref"):
         run_promote(fake, stage, version, dataset="pooled")
 
     assert writes(fake) == []

@@ -475,6 +475,7 @@ def test_a_published_part_with_quoted_fingerprints_is_reused_unchanged(repo, tmp
         source=POOL_SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        created_at=datetime.now(UTC),
         repo=POOL_REPO,
     )
     publish_pool(fake, seeded)

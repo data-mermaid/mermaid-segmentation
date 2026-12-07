@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +101,7 @@ def test_latest_policy_without_labels_ingest_takes_the_newest_registry(tmp_path)
             source=SOURCE,
             etl_package="segdata-etl",
             etl_command="test",
+            created_at=datetime.now(UTC),
             repo=REPO,
         )
     fake = FakeS3()

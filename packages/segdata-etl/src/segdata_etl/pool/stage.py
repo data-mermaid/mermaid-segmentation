@@ -2,8 +2,9 @@
 
 A part whose tables match its group's newest part, staged or published, reuses that part; any
 other part is staged, even when an older part holds the same tables, so the group's
-latest part is always its current content. A registry whose labels, label mapping, seed and
-taxonomy match a registry already staged or published reuses it.
+latest part is always its current content. A registry is staged the same way against the
+family's newest registry: its labels, label mapping, seed, taxonomy, parts and dropped counts
+decide whether it is reused.
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from itertools import chain
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -26,7 +26,6 @@ from segdata_spec.layout import (
     LABELS_DIR,
     cache_path,
     pool_group_prefix,
-    pool_part_prefix,
     pool_prefix,
 )
 from segdata_spec.manifest import (
@@ -75,66 +74,52 @@ def _ingest_keys(client: Any, bucket: str, prefix: str) -> list[str]:
     )
 
 
-def _find_by_content(
-    client: Any,
-    stage_dir: Path,
-    bucket: str,
-    prefix: str,
-    model: type[_Ingest],
-    content_sha: str,
+def _newest(found: list[tuple[_Ingest, str]]) -> tuple[_Ingest, str] | None:
+    return max(found, key=lambda item: item[0].created_at, default=None)
+
+
+def _parsed(data: bytes, model: type[_Ingest]) -> tuple[_Ingest, str]:
+    return model.model_validate_json(data), manifest_sha256(data)
+
+
+def _newest_staged(
+    stage_dir: Path, bucket: str, prefix: str, model: type[_Ingest]
 ) -> tuple[_Ingest, str] | None:
-    """Return the ingest under ``prefix`` whose content is ``content_sha``, and its ``ingest.json`` sha256.
-
-    The stage dir is searched before the bucket.
-    """
+    """Return the staged ingest under ``prefix`` with the latest ``created_at`` and its sha256."""
     root = cache_path(stage_dir, bucket, prefix)
-    staged = (p.read_bytes() for p in sorted(root.glob(f"*/{INGEST_NAME}")))
-    published = (get_bytes(client, bucket, k) for k in _ingest_keys(client, bucket, prefix))
-    for data in chain(staged, published):
-        ingest = model.model_validate_json(data)
-        if ingest.content_sha256 == content_sha:
-            return ingest, manifest_sha256(data)
-    return None
+    return _newest([_parsed(p.read_bytes(), model) for p in sorted(root.glob(f"*/{INGEST_NAME}"))])
 
 
-def _newest(parts: list[tuple[IngestPart, str]]) -> tuple[IngestPart, str] | None:
-    return max(parts, key=lambda item: item[0].created_at, default=None)
-
-
-def _parsed(data: bytes) -> tuple[IngestPart, str]:
-    return IngestPart.model_validate_json(data), manifest_sha256(data)
-
-
-def _newest_staged_part(
-    stage_dir: Path, bucket: str, family: str, group: str
-) -> tuple[IngestPart, str] | None:
-    """Return the group's staged part with the latest ``created_at`` and its sha256, else None."""
-    root = cache_path(stage_dir, bucket, pool_group_prefix(family, group))
-    return _newest([_parsed(p.read_bytes()) for p in sorted(root.glob(f"*/{INGEST_NAME}"))])
-
-
-def _latest_published_part(
-    client: Any, bucket: str, family: str, group: str
-) -> tuple[IngestPart, str] | None:
-    """Return the group's published part with the latest ``created_at`` and its sha256, else None."""
-    prefix = pool_group_prefix(family, group)
+def _latest_published(
+    client: Any, bucket: str, prefix: str, model: type[_Ingest]
+) -> tuple[_Ingest, str] | None:
+    """Return the published ingest under ``prefix`` with the latest ``created_at`` and its sha256."""
     keys = _ingest_keys(client, bucket, prefix)
-    return _newest([_parsed(get_bytes(client, bucket, key)) for key in keys])
+    return _newest([_parsed(get_bytes(client, bucket, key), model) for key in keys])
 
 
-def _refuse_taken_id(
-    client: Any, stage_dir: Path, bucket: str, family: str, group: str, ingest: str
-) -> None:
-    """Refuse a new part whose ``ingest`` id another staged or published part of ``group`` holds.
+def _newest_ingest(
+    client: Any, stage_dir: Path, bucket: str, prefix: str, model: type[_Ingest]
+) -> tuple[_Ingest, str] | None:
+    """Return the newest staged or published ingest under ``prefix`` and its ``ingest.json`` sha256."""
+    candidates = (
+        _newest_staged(stage_dir, bucket, prefix, model),
+        _latest_published(client, bucket, prefix, model),
+    )
+    return _newest([found for found in candidates if found is not None])
+
+
+def _refuse_taken_id(client: Any, stage_dir: Path, bucket: str, prefix: str, ingest: str) -> None:
+    """Refuse a new ingest whose ``ingest`` id another staged or published ingest under ``prefix`` holds.
 
     Raises:
-        ObjectExists: ``ingest`` is staged or published for ``group``.
+        ObjectExists: ``ingest`` is staged or published under ``prefix``.
     """
-    key = pool_part_prefix(family, group, ingest) + INGEST_NAME
+    key = f"{prefix}{ingest}/{INGEST_NAME}"
     if cache_path(stage_dir, bucket, key).is_file() or exists(client, bucket, key):
         raise ObjectExists(
-            f"group {group}: ingest_id {ingest} is already held by an older part with the same "
-            "content created the same day; stage this part on another day"
+            f"{prefix}: ingest_id {ingest} is already held by an older ingest with the same "
+            "content created the same day; stage this one on another day"
         )
 
 
@@ -171,16 +156,12 @@ def stage_group_part(
             ingest_id is already held by an older part of ``group`` created the same day.
     """
     content = content_sha256(_file_entries(part_tables, DATASET_TABLES))
-    candidates = (
-        _newest_staged_part(stage_dir, bucket, family, group),
-        _latest_published_part(client, bucket, family, group),
-    )
-    newest = _newest([found for found in candidates if found is not None])
+    prefix = pool_group_prefix(family, group)
+    newest = _newest_ingest(client, stage_dir, bucket, prefix, IngestPart)
     if newest is not None and newest[0].content_sha256 == content:
         return IngestRef(group=group, ingest_id=newest[0].ingest_id, sha256=newest[1]), False
-    _refuse_taken_id(
-        client, stage_dir, bucket, family, group, ingest_id(datetime.now(UTC), content)
-    )
+    created_at = datetime.now(UTC)
+    _refuse_taken_id(client, stage_dir, bucket, prefix, ingest_id(created_at, content))
     _, ref = spec_stage.stage_part(
         stage_dir,
         bucket=bucket,
@@ -193,6 +174,7 @@ def stage_group_part(
         etl_package=etl_package,
         etl_command=etl_command,
         dropped=dropped,
+        created_at=created_at,
         repo=repo,
     )
     return ref, True
@@ -211,12 +193,16 @@ def stage_registry(
     label_mapping: LabelMapping | None = None,
     seed: SeedInfo | None = None,
     taxonomy: Pin | None = None,
+    parts: Mapping[str, str] | None = None,
+    dropped: Mapping[str, int] | None = None,
     repo: Publishable,
 ) -> tuple[str, str]:
-    """Stage a family's label registry, or reuse the one staged or published with its content.
+    """Stage a family's label registry, or return the family's newest registry when it has the same content.
 
-    The content is ``labels``, ``label_mapping``, ``seed`` and ``taxonomy``: a registry differing
-    in any of them is staged anew.
+    The newest registry is the one with the latest ``created_at`` among the staged and the
+    published registries. Only it is compared: an older registry with the same content does not
+    stop a new one. The content is ``labels``, ``label_mapping``, ``seed``, ``taxonomy``, ``parts``
+    and ``dropped``; a registry differing in any of them is staged anew.
 
     Returns:
         The registry's ingest_id and the sha256 of its ``ingest.json``.
@@ -225,14 +211,17 @@ def stage_registry(
         ValueError: ``family`` is not a lowercase key segment.
         SchemaValidationError: ``labels`` fails its schema.
         PublishRefused: ``repo`` is dirty or unpushed.
-        ObjectExists: A staged file already exists with different bytes.
+        ObjectExists: A staged file already exists with different bytes, or the new registry's
+            ingest_id is already held by an older registry created the same day.
     """
     files = _file_entries({LABELS_TABLE: labels}, {LABELS_TABLE: LABELS_SCHEMA})
-    content = registry_content_sha256(files, label_mapping, seed, taxonomy)
+    content = registry_content_sha256(files, label_mapping, seed, taxonomy, parts, dropped)
     prefix = f"{pool_prefix(family)}{LABELS_DIR}/"
-    found = _find_by_content(client, stage_dir, bucket, prefix, LabelRegistry, content)
-    if found is not None:
-        return found[0].ingest_id, found[1]
+    newest = _newest_ingest(client, stage_dir, bucket, prefix, LabelRegistry)
+    if newest is not None and newest[0].content_sha256 == content:
+        return newest[0].ingest_id, newest[1]
+    created_at = datetime.now(UTC)
+    _refuse_taken_id(client, stage_dir, bucket, prefix, ingest_id(created_at, content))
     registry, sha = spec_stage.stage_registry(
         stage_dir,
         bucket=bucket,
@@ -244,6 +233,9 @@ def stage_registry(
         label_mapping=label_mapping,
         seed=seed,
         taxonomy=taxonomy,
+        parts=parts,
+        dropped=dropped,
+        created_at=created_at,
         repo=repo,
     )
     return registry.ingest_id, sha

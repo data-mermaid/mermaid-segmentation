@@ -142,6 +142,14 @@ class IngestRef(_Model):
     sha256: str
 
 
+class RegistryRef(_Model):
+    """The label registry a version is resolved with."""
+
+    ingest_id: str
+    # sha256 of the registry's ``ingest.json``.
+    sha256: str
+
+
 class Selection(_Model):
     """The committed selection config a version is resolved by."""
 
@@ -171,7 +179,7 @@ class Manifest(_Model):
     taxonomy: Pin | None = None
     pool: str | None = None
     ingests: tuple[IngestRef, ...] = ()
-    labels_ingest: str | None = None
+    labels_ingest: RegistryRef | None = None
     selection: Selection | None = None
 
     @model_validator(mode="after")

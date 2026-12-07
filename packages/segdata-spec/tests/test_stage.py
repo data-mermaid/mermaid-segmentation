@@ -23,6 +23,7 @@ from segdata_spec.manifest import (
     IngestRef,
     ParentRef,
     Pin,
+    RegistryRef,
     Selection,
     SourceInfo,
 )
@@ -57,6 +58,7 @@ TABLES = (
 )
 CLEAN = GitState(sha="abcdef1234567", dirty=False, pushed=True)
 LOCK = b"lock-bytes"
+CREATED_AT = datetime(2026, 12, 6, 23, 59, 59, tzinfo=UTC)
 STORE = ImageStore(bucket="img-bucket", prefix="images/ds/", owner="segdata")
 SOURCE = SourceInfo(type="test", uri="s3://src/", revision="r1")
 
@@ -453,7 +455,7 @@ def test_atomic_write_never_overwrites_and_leaves_no_temp_file(tmp_path):
 POOL_FIELDS = {
     "pool": "coralnet",
     "ingests": (IngestRef(group="s1", ingest_id="20261206-abcdef0", sha256="b" * 64),),
-    "labels_ingest": "20261206-fedcba9",
+    "labels_ingest": RegistryRef(ingest_id="20261206-fedcba9", sha256="e" * 64),
     "selection": Selection(
         path="configs/datasets/coralnet-raw.yaml", git_sha="abc", sha256="d" * 64, policy="latest"
     ),
@@ -468,7 +470,10 @@ def test_stage_dataset_with_pool_fields_writes_a_v2_manifest(stage_dir, repo):
     assert stored["ingests"] == [
         {"group": "s1", "ingest_id": "20261206-abcdef0", "sha256": "b" * 64}
     ]
-    assert (stored["pool"], stored["labels_ingest"]) == ("coralnet", "20261206-fedcba9")
+    assert (stored["pool"], stored["labels_ingest"]) == (
+        "coralnet",
+        {"ingest_id": "20261206-fedcba9", "sha256": "e" * 64},
+    )
     assert "parents" not in stored
     assert manifest.selection == POOL_FIELDS["selection"]
 
@@ -498,6 +503,7 @@ def _stage_part(stage_dir: Path, repo: Publishable, **overrides):
         "source": SOURCE,
         "etl_package": "segdata-etl",
         "etl_command": "segdata pool seed",
+        "created_at": CREATED_AT,
         "repo": repo,
     }
     kwargs.update(overrides)
@@ -554,20 +560,6 @@ def test_stage_part_stages_a_dense_part_with_its_label_counts(stage_dir, repo):
     part_dir = _part_dir(stage_dir, ref)
     assert (part_dir / "stats" / "label_counts.parquet").is_file()
     assert not (part_dir / "points.parquet").exists()
-
-
-@pytest.fixture
-def frozen_now(monkeypatch) -> datetime:
-    """Pin ``stage``'s clock, so two stagings share one created_at and ingest_id."""
-    fixed = datetime(2026, 12, 6, 23, 59, 59, tzinfo=UTC)
-
-    class _Frozen(datetime):
-        @classmethod
-        def now(cls, tz=None):  # type: ignore[override]
-            return fixed
-
-    monkeypatch.setattr(stage, "datetime", _Frozen)
-    return fixed
 
 
 def _partial_part_stage(tmp_path: Path, repo: Publishable, data: bytes | None) -> tuple[Path, Path]:
@@ -664,7 +656,7 @@ def test_stage_part_refuses_a_part_that_disagrees_with_itself(stage_dir, repo, o
     assert _files(stage_dir) == []
 
 
-def test_stage_part_adopts_an_identical_staged_table(tmp_path, repo, frozen_now):
+def test_stage_part_adopts_an_identical_staged_table(tmp_path, repo):
     second, target = _partial_part_stage(tmp_path, repo, None)
 
     _stage_part(second, repo)
@@ -672,7 +664,7 @@ def test_stage_part_adopts_an_identical_staged_table(tmp_path, repo, frozen_now)
     assert (target / "ingest.json").is_file()
 
 
-def test_stage_part_refuses_a_staged_table_with_other_bytes(tmp_path, repo, frozen_now):
+def test_stage_part_refuses_a_staged_table_with_other_bytes(tmp_path, repo):
     second, target = _partial_part_stage(tmp_path, repo, b"other")
 
     with pytest.raises(ObjectExists):
@@ -689,6 +681,7 @@ def _stage_registry(stage_dir: Path, repo: Publishable, **overrides):
         "source": SOURCE,
         "etl_package": "segdata-etl",
         "etl_command": "segdata pool seed",
+        "created_at": CREATED_AT,
         "repo": repo,
     }
     kwargs.update(overrides)
@@ -713,6 +706,35 @@ def test_stage_registry_writes_labels_then_ingest_json_and_reads_back(stage_dir,
     content = registry_content_sha256(registry.files, None, seed)
     assert registry.content_sha256 == content
     assert registry.ingest_id == ingest_id(registry.created_at, content)
+
+
+def test_stage_part_and_registry_take_their_id_and_timestamp_from_created_at(stage_dir, repo):
+    late = datetime(2026, 12, 7, 23, 59, 59, tzinfo=UTC)
+
+    part, ref = _stage_part(stage_dir, repo, created_at=late)
+    registry, _ = _stage_registry(stage_dir, repo, created_at=late)
+
+    part_json = json.loads((_part_dir(stage_dir, ref) / "ingest.json").read_bytes())
+    registry_dir = cache_path(stage_dir, BUCKET, pool_labels_prefix("coralnet", registry.ingest_id))
+    registry_json = json.loads((registry_dir / "ingest.json").read_bytes())
+    assert part.ingest_id.startswith("20261207-")
+    assert registry.ingest_id.startswith("20261207-")
+    assert part_json["created_at"] == registry_json["created_at"] == "2026-12-07T23:59:59Z"
+
+
+def test_stage_registry_records_parts_and_dropped_in_the_registry_and_the_content_hash(
+    stage_dir, repo
+):
+    registry, sha = _stage_registry(
+        stage_dir, repo, parts={"s1": "20261206-abcdef0"}, dropped={"corrupt": 2}
+    )
+
+    read, _ = read_registry((stage_dir,), BUCKET, "coralnet", registry.ingest_id, sha)
+    assert read.parts == {"s1": "20261206-abcdef0"}
+    assert read.dropped == {"corrupt": 2}
+    assert registry.content_sha256 == registry_content_sha256(
+        registry.files, None, None, None, {"s1": "20261206-abcdef0"}, {"corrupt": 2}
+    )
 
 
 def test_stage_registry_records_its_taxonomy_in_the_registry_and_the_content_hash(stage_dir, repo):

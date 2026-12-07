@@ -10,12 +10,8 @@ pooled, so the version stages no copy or upload plan.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
-import json
-import os
 import shlex
-import uuid
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -33,6 +29,7 @@ from segdata_etl.label_maps.coralnet_api import (
     api_labels,
     load_coralnet_label_mappings,
 )
+from segdata_etl.pool.fetch import fetch_pool_objects
 from segdata_etl.pool.selection import (
     SEED_SOURCE_TYPE,
     SelectionConfig,
@@ -45,23 +42,20 @@ from segdata_etl.pool.selection import (
 from segdata_etl.pool.stage import published_ingests
 from segdata_spec import DATASET_BUCKET
 from segdata_spec import git as spec_git
-from segdata_spec.errors import PinMismatch, SchemaValidationError
+from segdata_spec.errors import SchemaValidationError
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import (
-    INGEST_NAME,
-    cache_path,
     pool_labels_prefix,
     pool_part_prefix,
     pool_prefix,
 )
 from segdata_spec.manifest import (
-    FileEntry,
     ImageStore,
     IngestRef,
     LabelMapping,
     Pin,
+    RegistryRef,
     SourceInfo,
-    check_file_entry,
 )
 from segdata_spec.pool import (
     IngestPart,
@@ -73,7 +67,6 @@ from segdata_spec.pool import (
     resolve_tables,
 )
 from segdata_spec.read import open_taxonomy
-from segdata_spec.s3 import get_bytes
 from segdata_spec.schema import LABELS_TABLE, DatasetTables, count_labels
 from segdata_spec.sync import require_published_taxonomy, sync_tables
 
@@ -94,56 +87,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "(default: %(default)s)",
     )
     parser.add_argument("-v", "--verbose", action="store_true")
-
-
-def _write_atomic(path: Path, data: bytes) -> None:
-    """Write via a temp file in the same directory so a reader never sees a partial file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    try:
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
-def _cached(cache_dir: Path, key: str) -> tuple[Path, bytes | None]:
-    """Return the cache path of ``key`` and its cached bytes, None when not cached."""
-    path = cache_path(cache_dir, DATASET_BUCKET, key)
-    return path, path.read_bytes() if path.is_file() else None
-
-
-def fetch_pool_objects(
-    client: Any, stage_dir: Path, cache_dir: Path, prefix: str, sha256: str
-) -> None:
-    """Fetch the ``ingest.json`` under ``prefix`` and the files it lists into ``cache_dir``.
-
-    Nothing is fetched when ``stage_dir`` holds the ``ingest.json``, or for a file already cached.
-    Each download is checked before it is cached, and ``ingest.json`` is cached last.
-
-    Raises:
-        PinMismatch: The ``ingest.json`` sha256 differs from ``sha256``.
-        ChecksumMismatch: A downloaded file differs from its ``ingest.json`` entry.
-        botocore.exceptions.ClientError: A GET failed, including a missing object.
-    """
-    if cache_path(stage_dir, DATASET_BUCKET, prefix + INGEST_NAME).is_file():
-        return
-    ingest_path, data = _cached(cache_dir, prefix + INGEST_NAME)
-    if data is None:
-        data = get_bytes(client, DATASET_BUCKET, prefix + INGEST_NAME)
-    if hashlib.sha256(data).hexdigest() != sha256:
-        raise PinMismatch(f"s3://{DATASET_BUCKET}/{prefix}{INGEST_NAME} does not match its ref")
-    for name, raw in json.loads(data)["files"].items():
-        path, cached = _cached(cache_dir, prefix + name)
-        if cached is None:
-            blob = get_bytes(client, DATASET_BUCKET, prefix + name)
-            check_file_entry(
-                FileEntry.model_validate(raw), blob, f"s3://{DATASET_BUCKET}/{prefix}{name}"
-            )
-            _write_atomic(path, blob)
-    if not ingest_path.is_file():
-        _write_atomic(ingest_path, data)
 
 
 def _read_parquet(data: bytes) -> pa.Table:
@@ -429,7 +372,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         taxonomy=cfg.taxonomy,
         pool=cfg.family,
         ingests=refs,
-        labels_ingest=labels_ref[0],
+        labels_ingest=RegistryRef(ingest_id=labels_ref[0], sha256=labels_ref[1]),
         selection=selection,
     )
     return 0

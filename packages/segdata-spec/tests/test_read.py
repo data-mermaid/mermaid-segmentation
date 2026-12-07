@@ -23,6 +23,7 @@ from segdata_spec.manifest import (
     FileEntry,
     IngestRef,
     Pin,
+    RegistryRef,
     Selection,
     dump_manifest,
     manifest_sha256,
@@ -312,7 +313,7 @@ def test_open_tables_reads_a_synced_v2_version(fake_s3, tmp_path, cache):
         pool_fields={
             "pool": "ds",
             "ingests": (ref,),
-            "labels_ingest": "20261206-fedcba9",
+            "labels_ingest": RegistryRef(ingest_id="20261206-fedcba9", sha256="e" * 64),
             "selection": Selection(
                 path="configs/datasets/ds.yaml", git_sha="abc", sha256="d" * 64, policy="pinned"
             ),

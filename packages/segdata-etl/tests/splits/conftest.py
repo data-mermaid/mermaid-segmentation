@@ -15,7 +15,15 @@ import pytest
 from s3_fake import FakeS3
 
 from segdata_spec.git import GitState, Publishable
-from segdata_spec.manifest import ImageStore, IngestRef, ParentRef, Pin, Selection, SourceInfo
+from segdata_spec.manifest import (
+    ImageStore,
+    IngestRef,
+    ParentRef,
+    Pin,
+    RegistryRef,
+    Selection,
+    SourceInfo,
+)
 from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_dataset, stage_taxonomy
 
@@ -33,7 +41,7 @@ def pool_fields(ingests: tuple[IngestRef, ...]) -> dict[str, object]:
     return {
         "pool": "test-pool",
         "ingests": ingests,
-        "labels_ingest": "20261206-fedcba9",
+        "labels_ingest": RegistryRef(ingest_id="20261206-fedcba9", sha256="e" * 64),
         "selection": SELECTION,
     }
 

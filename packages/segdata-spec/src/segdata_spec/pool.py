@@ -76,13 +76,18 @@ class LabelRegistry(_Model):
     label_mapping: LabelMapping | None = None
     seed: SeedInfo | None = None
     taxonomy: Pin | None = None
+    # Group -> ingest_id of the parts staged with this registry.
+    parts: dict[str, str] | None = None
+    # Dropped counts that belong to no part.
+    dropped: dict[str, int] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Leave out an unset ``taxonomy``, so a registry without one keeps its bytes."""
+        """Leave out an unset ``taxonomy``, ``parts`` and ``dropped``, so a registry keeps its bytes."""
         data: dict[str, Any] = handler(self)
-        if self.taxonomy is None:
-            data.pop("taxonomy", None)
+        for key in ("taxonomy", "parts", "dropped"):
+            if getattr(self, key) is None:
+                data.pop(key, None)
         return data
 
 
@@ -97,7 +102,10 @@ def content_sha256(files: Mapping[str, FileEntry]) -> str:
 
 def _canonical_json(model: _Model | None) -> str:
     """Return ``model`` as JSON with sorted keys and compact separators; None is ``null``."""
-    data = None if model is None else model.model_dump(mode="json")
+    return _compact_json(None if model is None else model.model_dump(mode="json"))
+
+
+def _compact_json(data: object) -> str:
     return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
 
@@ -106,16 +114,27 @@ def registry_content_sha256(
     label_mapping: LabelMapping | None,
     seed: SeedInfo | None,
     taxonomy: Pin | None = None,
+    parts: Mapping[str, str] | None = None,
+    dropped: Mapping[str, int] | None = None,
 ) -> str:
-    """Return the sha256 of a registry's content: its tables, label mapping, seed and taxonomy.
+    """Return the sha256 of a registry's content: its tables, label mapping, seed and more.
 
     The lines are those of ``content_sha256``, then ``label_mapping:<json>`` and ``seed:<json>``,
-    and ``taxonomy:<json>`` only when ``taxonomy`` is set, each value as sorted, compact JSON.
+    and ``taxonomy:<json>``, ``parts:<json>`` and ``dropped:<json>`` only when set, each value as
+    sorted, compact JSON. The label mapping's ``git_ref`` is left out: the same mapping file at
+    another commit is the same content.
     """
     lines = "".join(f"{name}:{files[name].sha256}\n" for name in sorted(files))
-    lines += f"label_mapping:{_canonical_json(label_mapping)}\nseed:{_canonical_json(seed)}\n"
+    # A null git_ref keeps the hash of a mapping recorded without one.
+    unpinned = None if label_mapping is None else label_mapping.model_copy(update={"git_ref": None})
+    mapping_json = _canonical_json(unpinned)
+    lines += f"label_mapping:{mapping_json}\nseed:{_canonical_json(seed)}\n"
     if taxonomy is not None:
         lines += f"taxonomy:{_canonical_json(taxonomy)}\n"
+    if parts is not None:
+        lines += f"parts:{_compact_json(dict(parts))}\n"
+    if dropped is not None:
+        lines += f"dropped:{_compact_json(dict(dropped))}\n"
     return hashlib.sha256(lines.encode("utf-8")).hexdigest()
 
 
