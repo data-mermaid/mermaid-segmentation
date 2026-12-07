@@ -88,8 +88,12 @@ def _key(sid: int, image_id: str, ext: str = "jpg") -> str:
     return f"{PREFIX}/s{sid}/images/{image_id}.{ext}"
 
 
+_FIXTURE_OBJECTS = {(1, "10"): JPEG, (2, "20"): PNG, (1, "12"): JPEG_12}
+
+
 def _images(rows: list[tuple[int, str, str, int | None, int | None]]) -> pd.DataFrame:
-    return pd.DataFrame(
+    """Build rows as the build scan records them: ``file_size`` is the fixture object's length."""
+    frame = pd.DataFrame(
         [
             {
                 "source_id": sid,
@@ -97,11 +101,14 @@ def _images(rows: list[tuple[int, str, str, int | None, int | None]]) -> pd.Data
                 "s3_key": _key(sid, image_id),
                 "width": width,
                 "height": height,
+                "file_size": len(_FIXTURE_OBJECTS[sid, image_id]) if width is not None else None,
                 "header_status": status,
             }
             for sid, image_id, status, width, height in rows
         ]
     )
+    frame["file_size"] = frame["file_size"].astype("Int64")
+    return frame
 
 
 def _annotations(rows: list[tuple[int, str, int, int, int]]) -> pd.DataFrame:
@@ -299,11 +306,18 @@ def test_annotations_without_an_image_row_are_counted_and_dropped(
 NO_SOF_JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 64
 
 
+def _scanned_as_pil_fallback(build: ingest.BuildTables, image_id: str, data: bytes) -> None:
+    """Record the build scan of ``image_id`` as ``pil_fallback`` over ``data``, the size it holds now."""
+    scanned = build.images["image_id"] == image_id
+    build.images.loc[scanned, "header_status"] = "pil_fallback"
+    build.images.loc[scanned, "file_size"] = len(data)
+
+
 def test_a_pil_fallback_jpeg_without_a_sof_is_kept_with_the_build_runs_dimensions(
     source: RecordingS3, tmp_path: Path
 ) -> None:
     build = _fixture_build()
-    build.images.loc[build.images["image_id"] == "10", "header_status"] = "pil_fallback"
+    _scanned_as_pil_fallback(build, "10", NO_SOF_JPEG)
     source.put(SRC, _key(1, "10"), NO_SOF_JPEG)
 
     row = _source(source, tmp_path, 1, build=build).images.to_pylist()[0]
@@ -322,7 +336,7 @@ def test_a_whole_read_pil_fallback_jpeg_without_a_sof_is_kept_with_facts_from_it
     source: RecordingS3, tmp_path: Path, fault: str
 ) -> None:
     build = _fixture_build()
-    build.images.loc[build.images["image_id"] == "10", "header_status"] = "pil_fallback"
+    _scanned_as_pil_fallback(build, "10", NO_SOF_JPEG)
     source.put(SRC, _key(1, "10"), NO_SOF_JPEG)
     getattr(source, fault).add((SRC, _key(1, "10")))
 
@@ -362,7 +376,7 @@ def test_an_original_neither_jpeg_nor_png_drops_the_image_and_its_points(
     source: RecordingS3, tmp_path: Path
 ) -> None:
     build = _fixture_build(annotate_12=True)
-    build.images.loc[build.images["image_id"] == "10", "header_status"] = "pil_fallback"
+    _scanned_as_pil_fallback(build, "10", b"GIF89a\x01\x00")
     source.put(SRC, _key(1, "10"), b"GIF89a\x01\x00")
 
     part = _source(source, tmp_path, 1, build=build)
@@ -563,6 +577,23 @@ def test_a_replaced_unscanned_image_the_pool_holds_takes_the_size_of_its_new_byt
 
     row = part.images.to_pylist()[0]
     assert (row["key"], row["width"], row["height"]) == (f"s1/10~{_crc8(replaced)}.jpg", 800, 600)
+
+
+def test_a_replaced_scanned_image_takes_the_size_of_its_new_bytes_not_the_builds(
+    source: RecordingS3, tmp_path: Path
+) -> None:
+    pool = _source(source, tmp_path / "first", 1).images
+    source.put(SRC, _key(1, "10"), _make_jpeg_bytes(800, 600, padding=16))
+
+    part = _source(source, tmp_path / "second", 1, build=_fixture_build(), pool=pool)
+
+    row = part.images.to_pylist()[0]
+    assert (row["width"], row["height"]) == (800, 600)
+    assert part.points.select(["row", "col"]).to_pylist() == [
+        {"row": 5, "col": 7},
+        {"row": 8, "col": 9},
+    ]
+    assert part.dropped["points_out_of_bounds"] == 1
 
 
 def test_a_replaced_unscanned_image_with_an_unreadable_header_is_dropped_as_no_dimensions(

@@ -413,15 +413,16 @@ def _object_facts(client: Any, bucket: str, key: str, head: Mapping[str, Any]) -
 def _probe_one(client: Any, bucket: str, image: Mapping[str, Any]) -> ImageOutcome:
     """Probe one original; a drop is ``source_missing``, ``unsupported_format`` or ``no_dimensions``.
 
-    An image with no build width has its header read from the HEAD's object version, for its
-    media type, width and height; an unreadable header is ``no_dimensions``.
+    An image with no build width, or whose size changed since the build, has its header read from
+    the HEAD's object version, for its media type, width and height; an unreadable header is
+    ``no_dimensions``.
     """
     image_id, key = str(image["image_id"]), str(image["s3_key"])
     head = head_with_checksum(client, bucket, key)
     if head is None:
         return ImageOutcome(image_id, dropped=_SOURCE_MISSING)
     header = None
-    if pd.isna(image["width"]):
+    if pd.isna(image["width"]) or image["file_size"] != head["ContentLength"]:
         header = read_image_header(client, bucket, key, head["ETag"], head["ContentLength"])
         if header is None:
             return ImageOutcome(image_id, dropped=_NO_DIMENSIONS)
@@ -454,7 +455,7 @@ def _probe_pending(
     The checkpoint, ``done`` plus the rows kept so far, is written after every
     ``_CHECKPOINT_EVERY``-th batch and once after the last batch, never twice for one state.
     """
-    columns = ["image_id", "source_id", "s3_key", "header_status", "width"]
+    columns = ["image_id", "source_id", "s3_key", "header_status", "width", "file_size"]
     images = pending[columns].to_dict("records")
     outcomes: list[ImageOutcome] = []
     starts = range(0, len(images), _CHECKPOINT_BATCH)
