@@ -7,10 +7,11 @@ import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pyarrow as pa
 import pyarrow.compute as pc
+from pydantic import SerializerFunctionWrapHandler, model_serializer
 
 from segdata_spec.errors import ManifestNotFound, PinMismatch, SchemaValidationError
 from segdata_spec.layout import INGEST_NAME, cache_path, pool_labels_prefix, pool_part_prefix
@@ -25,7 +26,7 @@ from segdata_spec.manifest import (
     _Model,
     check_file_entry,
 )
-from segdata_spec.schema import IMAGES_TABLE, MAX_LISTED_IDS, POINTS_TABLE
+from segdata_spec.schema import IMAGES_TABLE, LABEL_COUNTS_TABLE, MAX_LISTED_IDS, POINTS_TABLE
 
 
 class PartStats(_Model):
@@ -74,6 +75,15 @@ class LabelRegistry(_Model):
     content_sha256: str
     label_mapping: LabelMapping | None = None
     seed: SeedInfo | None = None
+    taxonomy: Pin | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Leave out an unset ``taxonomy``, so a registry without one keeps its bytes."""
+        data: dict[str, Any] = handler(self)
+        if self.taxonomy is None:
+            data.pop("taxonomy", None)
+        return data
 
 
 def content_sha256(files: Mapping[str, FileEntry]) -> str:
@@ -92,15 +102,20 @@ def _canonical_json(model: _Model | None) -> str:
 
 
 def registry_content_sha256(
-    files: Mapping[str, FileEntry], label_mapping: LabelMapping | None, seed: SeedInfo | None
+    files: Mapping[str, FileEntry],
+    label_mapping: LabelMapping | None,
+    seed: SeedInfo | None,
+    taxonomy: Pin | None = None,
 ) -> str:
-    """Return the sha256 of a registry's content: its tables, label mapping and seed.
+    """Return the sha256 of a registry's content: its tables, label mapping, seed and taxonomy.
 
     The lines are those of ``content_sha256``, then ``label_mapping:<json>`` and ``seed:<json>``,
-    each value as sorted, compact JSON.
+    and ``taxonomy:<json>`` only when ``taxonomy`` is set, each value as sorted, compact JSON.
     """
     lines = "".join(f"{name}:{files[name].sha256}\n" for name in sorted(files))
     lines += f"label_mapping:{_canonical_json(label_mapping)}\nseed:{_canonical_json(seed)}\n"
+    if taxonomy is not None:
+        lines += f"taxonomy:{_canonical_json(taxonomy)}\n"
     return hashlib.sha256(lines.encode("utf-8")).hexdigest()
 
 
@@ -109,12 +124,9 @@ def ingest_id(created: datetime, content_sha: str) -> str:
     return f"{created:%Y%m%d}-{content_sha[:7]}"
 
 
-def _rows_by_id(registry: pa.Table) -> dict[int, dict[str, object]]:
-    """Map each ``label_id`` to its row without ``name``.
-
-    ``name`` is the one column a newer registry may change.
-    """
-    return {row.pop("label_id"): row for row in registry.drop_columns(["name"]).to_pylist()}
+def _rows_by_id(registry: pa.Table, renamable: Sequence[str]) -> dict[int, dict[str, object]]:
+    """Map each ``label_id`` to its row without the ``renamable`` columns."""
+    return {row.pop("label_id"): row for row in registry.drop_columns(list(renamable)).to_pylist()}
 
 
 def _refuse_repeated_ids(registry: pa.Table, which: str) -> None:
@@ -126,21 +138,27 @@ def _refuse_repeated_ids(registry: pa.Table, which: str) -> None:
         )
 
 
-def check_registry_superset(prev: pa.Table, new: pa.Table, *, external_ids: bool = False) -> None:
+def check_registry_superset(
+    prev: pa.Table,
+    new: pa.Table,
+    *,
+    external_ids: bool = False,
+    renamable: Sequence[str] = ("name",),
+) -> None:
     """Refuse a label registry ``new`` that does not extend ``prev``.
 
-    Every ``prev`` id keeps its row, apart from ``name``, and every id ``new`` adds is above
+    Every ``prev`` id keeps its row, apart from the ``renamable`` columns, and every id ``new`` adds is above
     the largest ``prev`` id. With ``external_ids``, for a family whose ids an outside source
     assigns, an added id may be any id ``prev`` does not use.
 
     Raises:
         SchemaValidationError: Either registry repeats a ``label_id``, a ``prev`` id is missing
-            from ``new`` or its row changed, or, without ``external_ids``, an added id is not
+            from ``new`` or its row changed outside the ``renamable`` columns, or, without ``external_ids``, an added id is not
             above the largest ``prev`` id.
     """
     _refuse_repeated_ids(prev, "earlier")
     _refuse_repeated_ids(new, "newer")
-    old_rows, new_rows = _rows_by_id(prev), _rows_by_id(new)
+    old_rows, new_rows = _rows_by_id(prev, renamable), _rows_by_id(new, renamable)
     missing = sorted(old_rows.keys() - new_rows.keys())
     if missing:
         raise SchemaValidationError(
@@ -149,7 +167,7 @@ def check_registry_superset(prev: pa.Table, new: pa.Table, *, external_ids: bool
     changed = sorted(i for i, row in old_rows.items() if new_rows[i] != row)
     if changed:
         raise SchemaValidationError(
-            f"label registry: label_ids {changed[:MAX_LISTED_IDS]} changed more than their name"
+            f"label registry: label_ids {changed[:MAX_LISTED_IDS]} changed more than {list(renamable)}"
         )
     if external_ids:
         return
@@ -178,6 +196,22 @@ def _concat_sorted(tables: Sequence[pa.Table], keys: Sequence[str]) -> pa.Table:
     return table.take(
         pc.sort_indices(table, sort_keys=[(key, "ascending") for key in keys])
     ).combine_chunks()
+
+
+def resolve_label_counts(parts: Sequence[tuple[IngestPart, Mapping[str, pa.Table]]]) -> pa.Table:
+    """Resolve a dense version's per-image label counts from its pool parts.
+
+    Parts are concatenated in group order and stable-sorted by ``(image_id, label_id)``.
+
+    Raises:
+        SchemaValidationError: The parts disagree on family, kind or image store, or a part's
+            kind is not ``dense``.
+    """
+    _check_parts_agree(parts, "dense")
+    ordered = sorted(parts, key=lambda item: item[0].group)
+    return _concat_sorted(
+        [tables[LABEL_COUNTS_TABLE] for _, tables in ordered], ["image_id", "label_id"]
+    )
 
 
 def resolve_tables(

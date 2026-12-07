@@ -75,6 +75,7 @@ from segdata_spec.schema import (
     DATASET_TABLES,
     FEATURE_INDEX_SCHEMA,
     IMAGES_TABLE,
+    LABEL_COUNTS_TABLE,
     LABELS_SCHEMA,
     LABELS_TABLE,
     POINTS_SCHEMA,
@@ -499,7 +500,9 @@ def _check_part_tables(
     kind: Literal["points", "dense"], group: str, tables: Mapping[str, pa.Table]
 ) -> None:
     """Refuse a part whose tables disagree with its kind, its group or each other."""
-    expected = {IMAGES_TABLE, POINTS_TABLE} if kind == "points" else {IMAGES_TABLE}
+    expected = (
+        {IMAGES_TABLE, POINTS_TABLE} if kind == "points" else {IMAGES_TABLE, LABEL_COUNTS_TABLE}
+    )
     if set(tables) != expected:
         raise SchemaValidationError(
             f"a {kind} part needs tables {sorted(expected)}, not {sorted(tables)}"
@@ -514,14 +517,16 @@ def _check_part_tables(
     repeated = sorted(row["values"] for row in counts if row["counts"] > 1)
     if repeated:
         raise SchemaValidationError(f"part image_ids {repeated[:10]} repeat")
-    if kind == "points":
-        orphans = set(tables[POINTS_TABLE].column("image_id").to_pylist()) - set(
-            images.column("image_id").to_pylist()
+    owned_name, owned_label = (
+        (POINTS_TABLE, "points") if kind == "points" else (LABEL_COUNTS_TABLE, "label_counts")
+    )
+    orphans = set(tables[owned_name].column("image_id").to_pylist()) - set(
+        images.column("image_id").to_pylist()
+    )
+    if orphans:
+        raise SchemaValidationError(
+            f"{owned_label} image_ids {sorted(orphans)[:10]} are not images of the part"
         )
-        if orphans:
-            raise SchemaValidationError(
-                f"points image_ids {sorted(orphans)[:10]} are not images of the part"
-            )
 
 
 def stage_part(
@@ -541,7 +546,8 @@ def stage_part(
 ) -> tuple[IngestPart, IngestRef]:
     """Stage one group's part under ``<stage_dir>/<bucket>/pool/<family>/<group>/<ingest_id>/``.
 
-    ``part_tables`` holds ``images.parquet``, and ``points.parquet`` for a points family. The
+    ``part_tables`` holds ``images.parquet`` and, for a points part, ``points.parquet``, for a
+    dense part, ``stats/label_counts.parquet``. The
     ingest_id is the creation date and the content sha7. The tables are written before
     ``ingest.json``, and a staged table with identical bytes is adopted.
 
@@ -551,8 +557,8 @@ def stage_part(
     Raises:
         ValueError: ``family`` or ``group`` is not a lowercase key segment.
         SchemaValidationError: A table fails its schema, the table set does not match ``kind``, a
-            row's ``group`` is not ``group``, an ``image_id`` repeats, or a point names an image
-            outside the part.
+            row's ``group`` is not ``group``, an ``image_id`` repeats, or a point or label count
+            names an image outside the part.
         PublishRefused: ``repo`` is dirty or unpushed.
         ObjectExists: A staged file already exists with different bytes; ``ingest.json`` is then
             not written.
@@ -595,14 +601,15 @@ def stage_registry(
     etl_command: str,
     label_mapping: LabelMapping | None = None,
     seed: SeedInfo | None = None,
+    taxonomy: Pin | None = None,
     repo: Publishable,
 ) -> tuple[LabelRegistry, str]:
     """Stage a family's label registry.
 
     The registry goes under ``<stage_dir>/<bucket>/pool/<family>/_labels/<ingest_id>/``. The
     ingest_id is the creation date and the sha7 of the content: ``labels.parquet``, the label
-    mapping and the seed. ``labels.parquet`` is written before ``ingest.json``, and a staged
-    ``labels.parquet`` with identical bytes is adopted.
+    mapping, the seed and the taxonomy pin. ``labels.parquet`` is written before ``ingest.json``,
+    and a staged ``labels.parquet`` with identical bytes is adopted.
 
     Returns:
         The registry's ``ingest.json`` model and the sha256 of its bytes.
@@ -620,7 +627,7 @@ def stage_registry(
     blobs = {LABELS_TABLE: table_bytes(conformed[LABELS_TABLE])}
     files = _file_entries(conformed, blobs)
     created_at = datetime.now(UTC)
-    content = registry_content_sha256(files, label_mapping, seed)
+    content = registry_content_sha256(files, label_mapping, seed, taxonomy)
     registry = LabelRegistry(
         schema_version=1,
         family=family,
@@ -632,6 +639,7 @@ def stage_registry(
         content_sha256=content,
         label_mapping=label_mapping,
         seed=seed,
+        taxonomy=taxonomy,
     )
     registry_dir = cache_path(stage_dir, bucket, pool_labels_prefix(family, registry.ingest_id))
     ingest_bytes = dump_manifest(registry)

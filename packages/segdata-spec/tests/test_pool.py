@@ -34,9 +34,16 @@ from segdata_spec.pool import (
     read_part,
     read_registry,
     registry_content_sha256,
+    resolve_label_counts,
     resolve_tables,
 )
-from segdata_spec.schema import IMAGES_SCHEMA, LABELS_SCHEMA, POINTS_SCHEMA, conform
+from segdata_spec.schema import (
+    IMAGES_SCHEMA,
+    LABEL_COUNTS_SCHEMA,
+    LABELS_SCHEMA,
+    POINTS_SCHEMA,
+    conform,
+)
 from segdata_spec.stage import table_bytes
 
 BUCKET = "seg-bucket"
@@ -172,6 +179,20 @@ def test_registry_content_sha256_hashes_the_file_lines_then_the_mapping_and_seed
     )
 
 
+def test_registry_content_sha256_appends_a_taxonomy_line_only_when_there_is_a_taxonomy():
+    files = {"labels.parquet": _entry("1" * 64)}
+    taxonomy = Pin(name="taxonomy", version="20261101-2222222", manifest_sha256="d" * 64)
+
+    # sha256 of "labels.parquet:1…1\nlabel_mapping:null\nseed:null\ntaxonomy:{sorted compact
+    # JSON: manifest_sha256 "d…d", name "taxonomy", version "20261101-2222222"}\n".
+    assert registry_content_sha256(files, None, None, taxonomy=taxonomy) == (
+        "bab426ed30962d5cebf61a06eee7d69549d1dbb49262480c64b5fa9c602b0cff"
+    )
+    assert registry_content_sha256(files, None, None, taxonomy=taxonomy) != (
+        registry_content_sha256(files, None, None, taxonomy=None)
+    )
+
+
 def test_ingest_id_is_the_creation_date_and_the_content_sha7():
     assert ingest_id(CREATED, "abcdef0123456789" + "0" * 48) == "20261206-abcdef0"
 
@@ -186,6 +207,32 @@ def test_ingest_id_is_the_creation_date_and_the_content_sha7():
 )
 def test_check_registry_superset_accepts_an_append_or_a_rename(new):
     check_registry_superset(_registry([(5, "x", None), (6, "y", "ba-6")]), new)
+
+
+def _registry_with_attribute(rows: list[tuple[int, str | None, str | None]]) -> pa.Table:
+    """Rows are (label_id, mermaid_benthic_attribute_id, mermaid_benthic_attribute)."""
+    base = _registry([(r[0], f"n{r[0]}", r[1]) for r in rows])
+    index = base.schema.get_field_index("mermaid_benthic_attribute")
+    return base.set_column(
+        index, base.schema.field(index), pa.array([r[2] for r in rows], pa.string())
+    )
+
+
+def test_check_registry_superset_accepts_a_change_in_a_renamable_column():
+    check_registry_superset(
+        _registry_with_attribute([(5, "ba-5", "Acropora")]),
+        _registry_with_attribute([(5, "ba-5", "Acropora sp.")]),
+        renamable=("name", "mermaid_benthic_attribute"),
+    )
+
+
+def test_check_registry_superset_refuses_a_change_outside_the_renamable_columns():
+    with pytest.raises(SchemaValidationError, match=r"label_ids \[5\] changed"):
+        check_registry_superset(
+            _registry_with_attribute([(5, "ba-5", "Acropora")]),
+            _registry_with_attribute([(5, "ba-other", "Acropora")]),
+            renamable=("name", "mermaid_benthic_attribute"),
+        )
 
 
 @pytest.mark.parametrize(
@@ -332,6 +379,50 @@ def test_resolve_tables_of_a_dense_family_has_no_points_and_keeps_the_masks():
 
     assert points is None
     assert images.column("mask_key").to_pylist() == ["a.png", "b.png", "d.png"]
+
+
+def _counts(rows: list[tuple[str, int, int]]) -> pa.Table:
+    """Rows are (image_id, label_id, n)."""
+    return conform(
+        pa.table(
+            {
+                "image_id": [r[0] for r in rows],
+                "label_id": [r[1] for r in rows],
+                "n": [r[2] for r in rows],
+            }
+        ),
+        LABEL_COUNTS_SCHEMA,
+    )
+
+
+def test_resolve_label_counts_sorts_by_image_and_label_whatever_the_part_order():
+    parts = [
+        (
+            _part("g2", kind="dense"),
+            {"stats/label_counts.parquet": _counts([("d", 5, 4), ("b", 6, 2), ("b", 5, 1)])},
+        ),
+        (
+            _part("g1", kind="dense"),
+            {"stats/label_counts.parquet": _counts([("c", 6, 7), ("a", 5, 3)])},
+        ),
+    ]
+
+    counts = resolve_label_counts(parts)
+
+    assert [(r["image_id"], r["label_id"], r["n"]) for r in counts.to_pylist()] == [
+        ("a", 5, 3),
+        ("b", 5, 1),
+        ("b", 6, 2),
+        ("c", 6, 7),
+        ("d", 5, 4),
+    ]
+
+
+def test_resolve_label_counts_refuses_points_parts():
+    first, _ = _two_parts()
+
+    with pytest.raises(SchemaValidationError, match="differ from kind 'dense'"):
+        resolve_label_counts([first])
 
 
 def _write_part(root: Path, group: str, images: pa.Table) -> IngestRef:

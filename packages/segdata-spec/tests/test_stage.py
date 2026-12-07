@@ -504,6 +504,17 @@ def _stage_part(stage_dir: Path, repo: Publishable, **overrides):
     return stage_part(stage_dir, **kwargs)
 
 
+def _counts(rows: list[tuple[str, int, int]]) -> pa.Table:
+    """Rows are (image_id, label_id, n)."""
+    return pa.table(
+        {
+            "image_id": [r[0] for r in rows],
+            "label_id": pa.array([r[1] for r in rows], pa.int32()),
+            "n": pa.array([r[2] for r in rows], pa.int64()),
+        }
+    )
+
+
 def _part_dir(root: Path, ref: IngestRef) -> Path:
     return cache_path(root, BUCKET, pool_part_prefix("coralnet", ref.group, ref.ingest_id))
 
@@ -526,6 +537,23 @@ def test_stage_part_writes_the_tables_then_ingest_json(stage_dir, repo, write_lo
     assert part.stats == PartStats(
         n_images=3, n_points=2, image_bytes=60, dropped={"missing_image": 2}
     )
+
+
+def test_stage_part_stages_a_dense_part_with_its_label_counts(stage_dir, repo):
+    part, ref = _stage_part(
+        stage_dir,
+        repo,
+        kind="dense",
+        part_tables={
+            "images.parquet": _images([("a", "e1", 10, "s1")]),
+            "stats/label_counts.parquet": _counts([("a", 5, 3)]),
+        },
+    )
+
+    assert sorted(part.files) == ["images.parquet", "stats/label_counts.parquet"]
+    part_dir = _part_dir(stage_dir, ref)
+    assert (part_dir / "stats" / "label_counts.parquet").is_file()
+    assert not (part_dir / "points.parquet").exists()
 
 
 @pytest.fixture
@@ -557,12 +585,21 @@ def _partial_part_stage(tmp_path: Path, repo: Publishable, data: bytes | None) -
     ("overrides", "match"),
     [
         (
-            {"part_tables": {"images.parquet": _images([("a", "e1", 10, "s2")])}, "kind": "dense"},
+            {
+                "part_tables": {
+                    "images.parquet": _images([("a", "e1", 10, "s2")]),
+                    "stats/label_counts.parquet": _counts([("a", 5, 1)]),
+                },
+                "kind": "dense",
+            },
             r"group values \['s2'\]",
         ),
         (
             {
-                "part_tables": {"images.parquet": _images([("a", "e1", 10, "s1")] * 2)},
+                "part_tables": {
+                    "images.parquet": _images([("a", "e1", 10, "s1")] * 2),
+                    "stats/label_counts.parquet": _counts([("a", 5, 1)]),
+                },
                 "kind": "dense",
             },
             r"image_ids \['a'\] repeat",
@@ -576,13 +613,49 @@ def _partial_part_stage(tmp_path: Path, repo: Publishable, data: bytes | None) -
             },
             r"points image_ids \['z'\]",
         ),
+        (
+            {
+                "part_tables": {
+                    "images.parquet": _images([("a", "e1", 10, "s1")]),
+                    "stats/label_counts.parquet": _counts([("a", 5, 1), ("z", 5, 1)]),
+                },
+                "kind": "dense",
+            },
+            r"label_counts image_ids \['z'\] are not images of the part",
+        ),
         ({"kind": "dense"}, "tables"),
+        (
+            {
+                "part_tables": {"images.parquet": _images([("a", "e1", 10, "s1")])},
+                "kind": "dense",
+            },
+            "tables",
+        ),
+        (
+            {
+                "part_tables": {
+                    "images.parquet": _images([("a", "e1", 10, "s1")]),
+                    "points.parquet": _points([("a", 1, 1, 5)]),
+                    "stats/label_counts.parquet": _counts([("a", 5, 1)]),
+                }
+            },
+            "tables",
+        ),
         (
             {"part_tables": {"images.parquet": _images([("a", "e1", 10, "s1")])}},
             "tables",
         ),
     ],
-    ids=["other-group", "repeated-image", "orphan-point", "dense-with-points", "points-without"],
+    ids=[
+        "other-group",
+        "repeated-image",
+        "orphan-point",
+        "orphan-label-count",
+        "dense-with-points",
+        "dense-without-counts",
+        "points-with-counts",
+        "points-without",
+    ],
 )
 def test_stage_part_refuses_a_part_that_disagrees_with_itself(stage_dir, repo, overrides, match):
     with pytest.raises(SchemaValidationError, match=match):
@@ -640,6 +713,23 @@ def test_stage_registry_writes_labels_then_ingest_json_and_reads_back(stage_dir,
     content = registry_content_sha256(registry.files, None, seed)
     assert registry.content_sha256 == content
     assert registry.ingest_id == ingest_id(registry.created_at, content)
+
+
+def test_stage_registry_records_its_taxonomy_in_the_registry_and_the_content_hash(stage_dir, repo):
+    taxonomy = Pin(name="taxonomy", version="20261101-2222222", manifest_sha256="d" * 64)
+
+    registry, sha = _stage_registry(stage_dir, repo, taxonomy=taxonomy)
+
+    read, _ = read_registry((stage_dir,), BUCKET, "coralnet", registry.ingest_id, sha)
+    assert read.taxonomy == taxonomy
+    assert registry.content_sha256 == registry_content_sha256(registry.files, None, None, taxonomy)
+
+
+def test_stage_registry_without_a_taxonomy_writes_no_taxonomy_key(stage_dir, repo):
+    registry, _ = _stage_registry(stage_dir, repo)
+
+    path = cache_path(stage_dir, BUCKET, pool_labels_prefix("coralnet", registry.ingest_id))
+    assert b'"taxonomy"' not in (path / "ingest.json").read_bytes()
 
 
 @pytest.mark.parametrize(
