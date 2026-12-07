@@ -30,6 +30,7 @@ from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ChecksumMismatch, ExtractorMismatch, PublishRefused
 from segdata_spec.git import GitState, publishable_repo
+from segdata_spec.layout import INGEST_NAME
 from segdata_spec.manifest import (
     ImageStore,
     IngestRef,
@@ -593,6 +594,12 @@ def copy_destinations(stage: Path, version: str) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def assert_only_heads_past_ingests(fake: FakeS3) -> None:
+    """Preflight read nothing but HEADs, past the GETs of the version's ingest records."""
+    assert {op for op, *_ in fake.calls} == {"get", "head"}
+    assert {key.rsplit("/", 1)[-1] for _, _, key, _ in fake.ops("get")} == {INGEST_NAME}
+
+
 def test_planned_copy_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path):  # noqa: F811
     fake, stage, version = stage_mermaid(tmp_path)
     taken = copy_destinations(stage, version)[0]["dst_key"]
@@ -602,7 +609,7 @@ def test_planned_copy_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_
     with pytest.raises(PublishRefused, match=taken):
         run_promote(fake, stage, version)
 
-    assert {op for op, *_ in fake.calls} == {"get", "head"}
+    assert_only_heads_past_ingests(fake)
     assert all(c[3].get("ChecksumMode") == "ENABLED" for c in fake.ops("head")[1:])
 
 
@@ -634,7 +641,7 @@ def test_planned_copy_key_holding_same_length_other_bytes_refuses_with_only_head
     with pytest.raises(PublishRefused, match=line["dst_key"]):
         run_promote(fake, stage, version)
 
-    assert {op for op, *_ in fake.calls} == {"get", "head"}
+    assert_only_heads_past_ingests(fake)
 
 
 def test_table_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path):  # noqa: F811
@@ -647,7 +654,7 @@ def test_table_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path): 
     with pytest.raises(PublishRefused, match=taken):
         run_promote(fake, stage, version)
 
-    assert {op for op, *_ in fake.calls} == {"get", "head"}
+    assert_only_heads_past_ingests(fake)
     assert all(c[3].get("ChecksumMode") == "ENABLED" for c in fake.ops("head")[1:])
 
 

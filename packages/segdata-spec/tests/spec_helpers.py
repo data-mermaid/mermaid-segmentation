@@ -19,7 +19,6 @@ from PIL import Image
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.layout import MANIFEST_NAME, cache_path, dataset_prefix
 from segdata_spec.manifest import (
-    DiffFromParent,
     FeatureSetPin,
     ImageStore,
     IngestRef,
@@ -48,7 +47,6 @@ def stage_v1_version(
     stage_dir: Path,
     *,
     parents: Sequence[ParentRef] = (),
-    diff_from_parent: DiffFromParent | None = None,
     **kwargs: Any,
 ) -> tuple[Manifest, str]:
     """Stage a schema version 1 dataset version, like the ones published before the pool.
@@ -66,7 +64,6 @@ def stage_v1_version(
             "labels_ingest": None,
             "selection": None,
             "parents": tuple(parents),
-            "diff_from_parent": diff_from_parent,
         }
     )
     data = dump_manifest(manifest)

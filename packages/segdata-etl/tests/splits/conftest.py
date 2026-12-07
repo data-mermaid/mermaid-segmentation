@@ -130,6 +130,7 @@ class FixtureCache:
         ingests: tuple[IngestRef, ...] = (),
     ) -> Pin:
         """Stage a version; a non-empty ``ingests`` makes it schema_version 3, otherwise 1."""
+        assert not (parents and ingests), "a schema_version 3 version has no parents"
         stage = (
             partial(stage_dataset, **pool_fields(ingests))
             if ingests

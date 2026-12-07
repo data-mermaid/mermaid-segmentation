@@ -43,8 +43,9 @@ describing_configs:
 
 data_version: >-
   Published equivalents. The run read a pre-versioning cache on the Slurm cluster, which no
-  published version reproduces exactly. lineage.data_version records the pins of
-  configs/data_config.yaml, the closest published versions; differences are listed below.
+  published version reproduces exactly. The bundle's lineage.data_version records the pins of
+  configs/data_config.yaml at its export commit, the closest published versions; differences
+  are listed below, and the Pins entry relates them to the current pins.
 
 differences:
   data:
