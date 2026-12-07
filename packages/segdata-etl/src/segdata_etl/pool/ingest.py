@@ -274,7 +274,7 @@ def _stage_groups(
         refs.append(ref)
     for key in uploads:
         if key not in planned:
-            cache_path(stage_dir, DATASET_BUCKET, key).unlink(missing_ok=True)
+            cache_path(stage_dir, DATASET_BUCKET, key).unlink()
     return StagedIngest(refs=refs, emptied=dict(sorted(emptied.items())))
 
 
