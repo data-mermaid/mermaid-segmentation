@@ -61,7 +61,14 @@ from segdata_spec.manifest import (
     SourceInfo,
     check_file_entry,
 )
-from segdata_spec.pool import IngestPart, read_part, read_registry, resolve_tables
+from segdata_spec.pool import (
+    IngestPart,
+    LabelRegistry,
+    read_part,
+    read_registry,
+    resolve_label_counts,
+    resolve_tables,
+)
 from segdata_spec.read import open_taxonomy
 from segdata_spec.s3 import get_bytes
 from segdata_spec.schema import LABELS_TABLE, DatasetTables, count_labels
@@ -157,6 +164,26 @@ def _sum_dropped(parts: Sequence[IngestPart]) -> dict[str, int]:
     return dict(sorted(total.items()))
 
 
+def _check_registry_taxonomy(cfg: SelectionConfig, registry: LabelRegistry) -> None:
+    """Refuse an identity selection whose taxonomy differs from its registry's.
+
+    A registry that records no taxonomy is not checked.
+
+    Raises:
+        ValueError: Both name a taxonomy and the pins differ.
+    """
+    if (
+        cfg.label_mode == "identity"
+        and registry.taxonomy is not None
+        and registry.taxonomy != cfg.taxonomy
+    ):
+        selected = "none" if cfg.taxonomy is None else cfg.taxonomy.model_dump_json()
+        raise ValueError(
+            f"label registry {registry.ingest_id} pins taxonomy "
+            f"{registry.taxonomy.model_dump_json()}; the identity selection pins {selected}"
+        )
+
+
 def _resolve(
     client: Any,
     stage_dir: Path,
@@ -165,9 +192,10 @@ def _resolve(
     refs: Sequence[IngestRef],
     labels_ref: tuple[str, str],
 ) -> _Resolved:
-    """Fetch and read the parts and the registry, and resolve the version's tables."""
-    if cfg.kind != "points":
-        raise ValueError("version build resolves points selections only")
+    """Fetch and read the parts and the registry, and resolve the version's tables.
+
+    A points version counts its labels from its points; a dense version takes its parts' counts.
+    """
     if not refs:
         raise SchemaValidationError(f"selection for {cfg.dataset} resolves no pool part")
     dirs = (stage_dir, cache_dir)
@@ -183,14 +211,19 @@ def _resolve(
     registry, registry_blobs = read_registry(
         dirs, DATASET_BUCKET, cfg.family, labels_id, labels_sha
     )
+    _check_registry_taxonomy(cfg, registry)
     images, points, labels = resolve_tables(
         parts, _read_parquet(registry_blobs[LABELS_TABLE]), cfg.kind
     )
-    if points is None:
+    if cfg.kind == "dense":
+        label_counts = resolve_label_counts(parts)
+    elif points is None:
         raise SchemaValidationError("a points selection resolved no points table")
+    else:
+        label_counts = count_labels(points)
     return _Resolved(
         tables=DatasetTables(
-            images=images, points=points, labels=labels, label_counts=count_labels(points)
+            images=images, points=points, labels=labels, label_counts=label_counts
         ),
         image_store=parts[0][0].image_store,
         dropped=_sum_dropped([part for part, _ in parts]),
@@ -323,9 +356,10 @@ def run(args: argparse.Namespace, client: Any) -> int:
         ChecksumMismatch: A part or registry file differs from its ``ingest.json`` entry.
         SchemaValidationError: The selection resolves no part, the parts disagree, or the tables
             fail their schema.
-        ValueError: The selection is not of kind points, a pinned group is excluded, an
-            overridden image has a suffixed key, the label-mapping snapshot's records differ from
-            its sha256, or a mapped label is absent from the pinned taxonomy; nothing is staged.
+        ValueError: A pinned group is excluded, an identity selection's taxonomy differs from
+            its registry's, an overridden image has a suffixed key, the label-mapping snapshot's
+            records differ from its sha256, or a mapped label is absent from the pinned taxonomy;
+            nothing is staged.
     """
     here = Path(__file__).resolve().parent
     repo = publishable_repo(here)

@@ -138,23 +138,23 @@ def probe_image(
     image_id: str,
     source_key: str,
     head: Mapping[str, Any],
-    parent_rows: Mapping[str, dict[str, Any]],
+    pool_rows: Mapping[str, dict[str, Any]],
     build_row: Callable[[ObjectFacts, ImageHeader], dict[str, Any]],
     *,
     found_as_jpg: bool = False,
 ) -> ImageOutcome:
-    """Decide one image from its source HEAD and, unless a parent row matches, its bytes.
+    """Decide one image from its source HEAD and, unless a pool row matches, its bytes.
 
-    ``parent_rows`` hold bare source fingerprints, as ``versions.bare_fingerprints`` leaves them.
+    ``pool_rows`` hold bare source fingerprints, as ``versions.bare_fingerprints`` leaves them.
 
     A multipart ETag or a missing CRC64NVME means the whole object is read, so the row records the
     ETag and CRC64NVME a single-part copy will have; the source ETag stays the fingerprint.
     ``build_row`` turns the object facts and header into the dataset's ``images.parquet`` row.
     """
     source_etag = norm_etag(head["ETag"])
-    parent = parent_rows.get(image_id)
-    if parent is not None and parent["source_fingerprint"] == source_etag:
-        return ImageOutcome(image_id, row=parent, reused=True, found_as_jpg=found_as_jpg)
+    pooled = pool_rows.get(image_id)
+    if pooled is not None and pooled["source_fingerprint"] == source_etag:
+        return ImageOutcome(image_id, row=pooled, reused=True, found_as_jpg=found_as_jpg)
     if needs_full_read(head):
         whole = read_whole_object(client, bucket, source_key, head)
         header, facts = whole if whole is not None else (None, None)
@@ -234,6 +234,19 @@ def stage_bytes(stage_dir: Path, key: str, data: bytes) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
+
+
+def write_plan_uploads(stage_dir: Path, prefix: str, files: Sequence[StagedFile]) -> None:
+    """Write ``uploads.jsonl`` of ``files`` under the staged folder ``prefix``.
+
+    ``prefix`` is a pool part's. As with ``write_copies``, the file is written through a temporary file, so a reader never
+    sees a partial plan.
+    """
+    path = cache_path(stage_dir, DATASET_BUCKET, prefix + UPLOADS_NAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in upload_entries(files)))
+    os.replace(tmp, path)
 
 
 def upload_entries(files: Sequence[StagedFile]) -> list[dict[str, Any]]:

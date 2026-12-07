@@ -15,7 +15,7 @@ def image_store(bucket: str, dataset: str) -> ImageStore:
 
 
 def bare_fingerprints(images: pa.Table) -> pa.Table:
-    """Return a parent ``images.parquet`` table with the quotes stripped from ``source_fingerprint``.
+    """Return a pool or published images table with the quotes stripped from ``source_fingerprint``.
 
     Older versions stored quoted source ETags; a probe compares them with the bare ETag of a HEAD.
     """

@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import yaml
-from s3_fake import FakeS3
+from s3_fake import FakeS3, crc64nvme, md5_hex
 
 from pool.test_stage import FAMILY, REPO, STORE, labels_table, part_tables, stage_spec_part
 from segdata_etl import cli
@@ -64,6 +64,38 @@ def points_table(rows: list[tuple[str, int, int, int]]) -> pa.Table:
     )
 
 
+def mask_bytes(image_id: str) -> bytes:
+    """The bytes of image ``image_id``'s mask in the image store."""
+    return f"mask {image_id}".encode()
+
+
+def dense_images_table(rows: list[tuple[str, str]]) -> pa.Table:
+    """Images with one ``(image_id, group)`` row each and a mask ``<image_id>_mask.png`` each."""
+    images = images_table(rows)
+    masks = [mask_bytes(image_id) for image_id, _ in rows]
+    columns = {
+        "mask_key": pa.array([f"{image_id}_mask.png" for image_id, _ in rows]),
+        "mask_etag": pa.array([md5_hex(m) for m in masks]),
+        "mask_size": pa.array([len(m) for m in masks], pa.int64()),
+        "mask_crc64nvme": pa.array([crc64nvme(m) for m in masks]),
+    }
+    for name, column in columns.items():
+        images = images.set_column(images.schema.get_field_index(name), name, column)
+    return images
+
+
+def label_counts_table(rows: list[tuple[str, int, int]]) -> pa.Table:
+    """Label counts with one ``(image_id, label_id, n)`` row each, in the order given."""
+    image_ids, label_ids, ns = (list(column) for column in zip(*rows, strict=True))
+    return pa.table(
+        {
+            "image_id": image_ids,
+            "label_id": pa.array(label_ids, pa.int32()),
+            "n": pa.array(ns, pa.int64()),
+        }
+    )
+
+
 def labels_of(names: dict[int, str]) -> pa.Table:
     n = len(names)
     return pa.table(
@@ -109,6 +141,30 @@ def stage_source(
         source=VERSION_SOURCE,
         label_mapping=label_mapping,
         dropped=dropped,
+        repo=REPO,
+    )
+    return Pin(name=DATASET, version=version, manifest_sha256=sha)
+
+
+TAXONOMY = Pin(name="mermaid-benthic", version="20261101-1111111", manifest_sha256="7" * 64)
+
+
+def stage_dense_source(stage: Path, version: str, images: pa.Table, label_counts: pa.Table) -> Pin:
+    """Stage a v1 dense version of ``coralnet-raw`` pinning ``TAXONOMY`` and return its pin."""
+    _, sha = stage_dataset(
+        stage,
+        parent_dirs=(),
+        bucket=DATASET_BUCKET,
+        dataset=DATASET,
+        version=version,
+        kind="dense",
+        tables=DatasetTables(images=images, labels=labels_table(), label_counts=label_counts),
+        image_store=STORE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        source=VERSION_SOURCE,
+        label_mapping=MAPPING,
+        taxonomy=TAXONOMY,
         repo=REPO,
     )
     return Pin(name=DATASET, version=version, manifest_sha256=sha)
@@ -344,3 +400,43 @@ def test_selection_out_resolves_back_to_the_seeded_refs(repo, tmp_path):
         "license": "CC0",
     }
     assert (config.dataset, config.family, config.kind) == (DATASET, FAMILY, "points")
+
+
+def two_group_dense_source(stage: Path) -> Pin:
+    images = dense_images_table([("c", "s1"), ("b", "s2"), ("a", "s1")])
+    counts = label_counts_table([("a", 1, 4), ("b", 1, 2), ("c", 1, 7)])
+    return stage_dense_source(stage, OLD, images, counts)
+
+
+def test_a_dense_version_seeds_parts_of_images_and_label_counts_and_a_taxonomy_registry(
+    repo, tmp_path
+):
+    stage = tmp_path / "stage"
+    pin = two_group_dense_source(stage)
+
+    assert run_seed(FakeS3(), tmp_path, pin) == 0
+
+    (s1,), (s2,) = ingest_dirs(stage, "s1"), ingest_dirs(stage, "s2")
+    part = json.loads((s1 / "ingest.json").read_bytes())
+    assert (part["kind"], sorted(part["files"])) == (
+        "dense",
+        ["images.parquet", "stats/label_counts.parquet"],
+    )
+    assert read_parquet(s1 / "images.parquet").column("mask_key").to_pylist() == [
+        "c_mask.png",
+        "a_mask.png",
+    ]
+    assert read_parquet(s1 / "stats" / "label_counts.parquet").to_pylist() == [
+        {"image_id": "a", "label_id": 1, "n": 4},
+        {"image_id": "c", "label_id": 1, "n": 7},
+    ]
+    assert read_parquet(s2 / "stats" / "label_counts.parquet").to_pylist() == [
+        {"image_id": "b", "label_id": 1, "n": 2},
+    ]
+    (registry_dir,) = ingest_dirs(stage, "_labels")
+    registry = json.loads((registry_dir / "ingest.json").read_bytes())
+    assert registry["taxonomy"] == {
+        "name": "mermaid-benthic",
+        "version": "20261101-1111111",
+        "manifest_sha256": "7" * 64,
+    }

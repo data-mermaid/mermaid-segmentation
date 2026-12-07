@@ -2,8 +2,8 @@
 
 A part whose tables match its group's newest part, staged or published, reuses that part; any
 other part is staged, even when an older part holds the same tables, so the group's
-latest part is always its current content. A registry whose labels, label mapping and seed match
-a registry already staged or published reuses it.
+latest part is always its current content. A registry whose labels, label mapping, seed and
+taxonomy match a registry already staged or published reuses it.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from segdata_spec.manifest import (
     ImageStore,
     IngestRef,
     LabelMapping,
+    Pin,
     SourceInfo,
     manifest_sha256,
 )
@@ -209,12 +210,13 @@ def stage_registry(
     etl_command: str,
     label_mapping: LabelMapping | None = None,
     seed: SeedInfo | None = None,
+    taxonomy: Pin | None = None,
     repo: Publishable,
 ) -> tuple[str, str]:
     """Stage a family's label registry, or reuse the one staged or published with its content.
 
-    The content is ``labels``, ``label_mapping`` and ``seed``: a registry differing in any of them
-    is staged anew.
+    The content is ``labels``, ``label_mapping``, ``seed`` and ``taxonomy``: a registry differing
+    in any of them is staged anew.
 
     Returns:
         The registry's ingest_id and the sha256 of its ``ingest.json``.
@@ -226,7 +228,7 @@ def stage_registry(
         ObjectExists: A staged file already exists with different bytes.
     """
     files = _file_entries({LABELS_TABLE: labels}, {LABELS_TABLE: LABELS_SCHEMA})
-    content = registry_content_sha256(files, label_mapping, seed)
+    content = registry_content_sha256(files, label_mapping, seed, taxonomy)
     prefix = f"{pool_prefix(family)}{LABELS_DIR}/"
     found = _find_by_content(client, stage_dir, bucket, prefix, LabelRegistry, content)
     if found is not None:
@@ -241,6 +243,7 @@ def stage_registry(
         etl_command=etl_command,
         label_mapping=label_mapping,
         seed=seed,
+        taxonomy=taxonomy,
         repo=repo,
     )
     return registry.ingest_id, sha

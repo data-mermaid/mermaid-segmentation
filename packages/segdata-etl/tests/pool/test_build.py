@@ -9,6 +9,7 @@ from typing import Any
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import yaml
 from s3_fake import FakeS3
@@ -18,6 +19,7 @@ from pool.test_seed import (  # noqa: F401
     MAPPING,
     NEW,
     OLD,
+    TAXONOMY,
     images_table,
     ingest_dirs,
     points_table,
@@ -27,6 +29,7 @@ from pool.test_seed import (  # noqa: F401
     run_seed,
     stage_source,
     staged_ref,
+    two_group_dense_source,
 )
 from pool.test_selection import config
 from pool.test_stage import FAMILY, REPO, SOURCE, STORE, labels_table, part_tables
@@ -144,8 +147,67 @@ def test_built_version_drops_are_the_sum_of_its_parts_drops(repo, tmp_path):  # 
     assert manifest["stats"]["dropped"] == {"a": 3, "b": 3}
 
 
-def test_a_dense_selection_is_refused_and_nothing_is_staged(repo, tmp_path):  # noqa: F811
+def _seed_dense(repo: Path, tmp_path: Path) -> tuple[FakeS3, Path]:  # noqa: F811
+    """Seed the two-group dense source, publish its pool; return the fake and the selection."""
+    selection = repo / "sel.yaml"
+    pin = two_group_dense_source(tmp_path / "stage")
+    assert run_seed(FakeS3(), tmp_path, pin, "--selection-out", str(selection)) == 0
+    fake = FakeS3()
+    publish_pool(fake, tmp_path / "stage")
+    return fake, selection
+
+
+def test_a_seeded_dense_version_builds_back_to_its_images_and_label_counts(repo, tmp_path):  # noqa: F811
     stage = tmp_path / "stage"
+    fake, selection = _seed_dense(repo, tmp_path)
+
+    assert run_build(fake, tmp_path, selection) == 0
+
+    source_dir = stage / DATASET_BUCKET / "datasets" / DATASET / OLD
+    built = built_version_dir(stage, skip=OLD)
+    # The source's images are unsorted; a built version holds them in image_id order.
+    source_images = pq.read_table(source_dir / "images.parquet").sort_by("image_id")
+    assert pq.read_table(built / "images.parquet").equals(source_images)
+    label_counts = "stats/label_counts.parquet"
+    assert pq.read_table(built / label_counts).equals(pq.read_table(source_dir / label_counts))
+    assert not (built / "points.parquet").exists()
+
+
+def test_an_identity_selection_on_another_taxonomy_than_its_registry_is_refused(
+    repo,  # noqa: F811
+    tmp_path,
+):
+    stage = tmp_path / "stage"
+    fake, selection = _seed_dense(repo, tmp_path)
+    data = yaml.safe_load(selection.read_text())
+    data["taxonomy"]["version"] = "20261201-2222222"
+    selection.write_text(yaml.safe_dump(data))
+
+    with pytest.raises(ValueError, match="20261101-1111111.*20261201-2222222"):
+        run_build(fake, tmp_path, selection)
+
+    assert [p.name for p in (stage / DATASET_BUCKET / "datasets" / DATASET).iterdir()] == [OLD]
+
+
+def test_an_identity_selection_with_a_taxonomy_builds_from_a_registry_without_one(
+    repo,  # noqa: F811
+    tmp_path,
+):
+    stage = tmp_path / "stage"
+    ref, _ = stage_group_part(
+        FakeS3(),
+        stage,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        group="s1",
+        kind="points",
+        part_tables=part_tables("s1", ["a"]),
+        image_store=STORE,
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        repo=REPO,
+    )
     registry, _ = stage_registry(
         stage,
         bucket=DATASET_BUCKET,
@@ -160,13 +222,20 @@ def test_a_dense_selection_is_refused_and_nothing_is_staged(repo, tmp_path):  # 
     publish_pool(fake, stage)
     selection = repo / "sel.yaml"
     selection.write_text(
-        yaml.safe_dump(config(dataset=DATASET, kind="dense", labels_ingest=registry.ingest_id))
+        yaml.safe_dump(
+            config(
+                dataset=DATASET,
+                pinned={"s1": ref.ingest_id},
+                labels_ingest=registry.ingest_id,
+                taxonomy=TAXONOMY.model_dump(),
+            )
+        )
     )
 
-    with pytest.raises(ValueError, match="points selections only"):
-        run_build(fake, tmp_path, selection)
+    assert run_build(fake, tmp_path, selection) == 0
 
-    assert not (stage / DATASET_BUCKET / "datasets").exists()
+    manifest = json.loads((built_version_dir(stage) / "manifest.json").read_bytes())
+    assert manifest["taxonomy"] == TAXONOMY.model_dump(mode="json")
 
 
 def test_reseeding_unchanged_labels_with_new_provenance_stages_and_builds_from_a_new_registry(

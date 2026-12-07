@@ -14,13 +14,16 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 from botocore.exceptions import ClientError
+from pool.test_seed import dense_images_table, label_counts_table, mask_bytes
 from pool.test_stage import REPO as POOL_REPO
 from pool.test_stage import SOURCE as POOL_SOURCE
 from pool.test_stage import image_bytes, labels_table, part_tables, stage_spec_part
 from s3_fake import FakeS3, client_error, crc64nvme, quoted_etag
 
 from segdata_etl import cli, promote
+from segdata_etl.common.copy_plan import StagedFile, stage_bytes
 from segdata_etl.common.stage import next_version, stage_version
+from segdata_etl.pool.ingest import stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ChecksumMismatch, ExtractorMismatch, PublishRefused
 from segdata_spec.manifest import (
@@ -1269,6 +1272,87 @@ def test_cli_promote_pool_dispatches_to_promote_pool_and_excludes_dataset(
     assert seen == {"client": client, "stage_dir": tmp_path, "family": "coralnet", "workers": 16}
     assert excinfo.value.code == 2
     assert "not allowed with argument" in capsys.readouterr().err
+
+
+def _staged_upload(stage: Path, key: str, data: bytes, content_type: str) -> StagedFile:
+    stage_bytes(stage, key, data)
+    return StagedFile(key=key, size=len(data), crc64nvme=crc64nvme(data), content_type=content_type)
+
+
+def stage_dense_part(stage: Path, *, upload_mask: bool) -> IngestRef:
+    """Stage group ``s1``'s dense part of image ``a``, its image upload and, if asked, its mask's."""
+    uploads = [_staged_upload(stage, f"{POOL_STORE_PREFIX}a.jpg", image_bytes("a"), "image/jpeg")]
+    if upload_mask:
+        mask = _staged_upload(stage, f"{POOL_STORE_PREFIX}a_mask.png", mask_bytes("a"), "image/png")
+        uploads.append(mask)
+    (ref,) = stage_ingest(
+        FakeS3(),
+        stage,
+        stage.parent / "cache",
+        family=POOL,
+        kind="dense",
+        images=dense_images_table([("a", "s1")]),
+        points=None,
+        label_counts=label_counts_table([("a", 1, 1)]),
+        labels=labels_table(),
+        label_mapping=None,
+        taxonomy=None,
+        external_ids=False,
+        image_store=ImageStore(bucket=DATASET_BUCKET, prefix=POOL_STORE_PREFIX, owner="segdata"),
+        source=POOL_SOURCE,
+        dropped_by_group={},
+        uploads=uploads,
+        command="test",
+        repo=POOL_REPO,
+    ).refs
+    return ref
+
+
+def test_pool_promote_of_a_dense_part_uploads_its_image_and_mask_and_ingest_json_last(tmp_path):
+    stage = tmp_path / "stage"
+    ref = stage_dense_part(stage, upload_mask=True)
+    fake = FakeS3()
+
+    run_promote_pool(fake, stage)
+
+    part_puts = [key for _, _, key, _ in writes(fake) if not key.startswith(f"pool/{POOL}/_")]
+    image, mask = f"{POOL_STORE_PREFIX}a.jpg", f"{POOL_STORE_PREFIX}a_mask.png"
+    assert set(part_puts[:2]) == {image, mask}
+    assert part_puts[-1] == part_key(ref, "ingest.json")
+    assert fake.objects[(DATASET_BUCKET, image)] == image_bytes("a")
+    assert fake.objects[(DATASET_BUCKET, mask)] == mask_bytes("a")
+
+
+def test_pool_promote_carries_a_dense_parts_mask_already_published_with_its_fingerprint(
+    tmp_path,
+):
+    stage = tmp_path / "stage"
+    stage_dense_part(stage, upload_mask=False)
+    fake = FakeS3()
+    mask = f"{POOL_STORE_PREFIX}a_mask.png"
+    fake.put(DATASET_BUCKET, mask, mask_bytes("a"))
+
+    run_promote_pool(fake, stage)
+
+    assert mask not in [key for _, _, key, _ in writes(fake)]
+    assert (DATASET_BUCKET, f"{POOL_STORE_PREFIX}a.jpg") in fake.objects
+
+
+@pytest.mark.parametrize("fault", ["missing", "other_bytes"])
+def test_pool_promote_refuses_a_dense_parts_carried_mask_absent_or_changed_before_any_write(
+    tmp_path, fault
+):
+    stage = tmp_path / "stage"
+    stage_dense_part(stage, upload_mask=False)
+    fake = FakeS3()
+    mask = f"{POOL_STORE_PREFIX}a_mask.png"
+    if fault == "other_bytes":
+        fake.put(DATASET_BUCKET, mask, b"other mask")
+
+    with pytest.raises(PublishRefused, match=mask):
+        run_promote_pool(fake, stage)
+
+    assert writes(fake) == []
 
 
 @pytest.mark.parametrize(

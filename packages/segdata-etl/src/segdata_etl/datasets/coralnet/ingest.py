@@ -15,7 +15,6 @@ build's id2name and is staged when it changes.
 from __future__ import annotations
 
 import argparse
-import base64
 import io
 import json
 import logging
@@ -55,15 +54,21 @@ from segdata_etl.common.s3_objects import (
     sniff_media_type,
 )
 from segdata_etl.common.stage import ETL_PACKAGE
-from segdata_etl.common.versions import bare_fingerprints, image_store
-from segdata_etl.pool.build import fetch_pool_objects
-from segdata_etl.pool.seed import _previous_labels
+from segdata_etl.common.versions import image_store
+from segdata_etl.pool.index import (
+    PoolIndex,
+    assign_pool_keys,
+    part_images,
+    pool_index,
+    previous_labels,
+    stored_matches,
+)
 from segdata_etl.pool.stage import latest_ingests, stage_group_part, stage_registry
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable, publishable_repo
 from segdata_spec.layout import cache_path, image_prefix, pool_part_prefix
-from segdata_spec.manifest import IngestRef, SourceInfo
-from segdata_spec.pool import check_registry_superset, read_part
+from segdata_spec.manifest import SourceInfo
+from segdata_spec.pool import check_registry_superset
 from segdata_spec.s3 import crc64nvme_b64, get_bytes, norm_etag
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
@@ -95,8 +100,6 @@ _CHECKPOINT_BATCH = 1000
 _CHECKPOINT_EVERY = 20
 # Bytes read to recognise a PNG signature, the longer of the two supported magic numbers.
 _SNIFF_BYTES = 8
-# Hex digits of the CRC64NVME that suffix the key of a pooled image whose bytes changed.
-_CRC_SUFFIX_LENGTH = 8
 _SOURCE_MISSING = "source_missing"
 _SKIPPED = "skipped_by_scraper"
 _NOT_FOUND = "not_found"
@@ -483,34 +486,6 @@ def _record_drops(outcomes: Sequence[ImageOutcome], dropped: dict[str, int]) -> 
         dropped[reason] = dropped.get(reason, 0) + reasons[reason]
 
 
-@dataclass(frozen=True)
-class _PoolIndex:
-    """One group's latest part, keyed by image id.
-
-    Attributes:
-        images: The part's images rows, verbatim.
-        fingerprints: Each image's source fingerprint with its quotes stripped.
-        objects: Each image's key, size and CRC64NVME.
-    """
-
-    images: pa.Table
-    fingerprints: dict[str, str]
-    objects: dict[str, tuple[str, int, str | None]]
-
-
-def _pool_index(pool: pa.Table | None) -> _PoolIndex:
-    """Index ``pool``, a group's latest images table; None indexes no image."""
-    images = IMAGES_SCHEMA.empty_table() if pool is None else pool
-    bare = bare_fingerprints(images)
-    ids = [str(i) for i in images.column("image_id").to_pylist()]
-    rows = images.select(["key", "size", "crc64nvme"]).to_pylist()
-    return _PoolIndex(
-        images=images,
-        fingerprints=dict(zip(ids, bare.column("source_fingerprint").to_pylist(), strict=True)),
-        objects={i: (r["key"], r["size"], r["crc64nvme"]) for i, r in zip(ids, rows, strict=True)},
-    )
-
-
 def _select_rows(
     client: Any,
     build: BuildTables,
@@ -556,31 +531,6 @@ def _classify(
     return reused, rows[~matched], missing
 
 
-def _stored_matches(
-    client: Any,
-    objects: pd.DataFrame,
-    pooled: Mapping[str, tuple[str, int, str | None]],
-    stored: frozenset[str],
-) -> frozenset[str]:
-    """Return the ids whose unsuffixed key in the image store holds the probed bytes.
-
-    Only an id ``stored`` holds and ``pooled``, the latest part, lacks is checked, by a HEAD of its
-    unsuffixed key; equal bytes are an equal size and CRC64NVME.
-    """
-    matches = set()
-    for row in objects.to_dict("records"):
-        image_id = str(row["image_id"])
-        if image_id in pooled or image_id not in stored:
-            continue
-        head = head_with_checksum(client, DATASET_BUCKET, IMAGE_PREFIX + row["key"])
-        if head is not None and (head["ContentLength"], head.get("ChecksumCRC64NVME")) == (
-            row["size"],
-            row["crc64nvme"],
-        ):
-            matches.add(image_id)
-    return frozenset(matches)
-
-
 def _pooled_keys(
     objects: pd.DataFrame,
     source_id: int,
@@ -588,23 +538,14 @@ def _pooled_keys(
     stored: frozenset[str],
     matches: frozenset[str],
 ) -> pd.DataFrame:
-    """Key each probed object so that a published object is never replaced.
-
-    Bytes equal to the row of ``pooled``, the latest part, keep its key. An image ``pooled`` lacks
-    keeps its unsuffixed key when ``stored``, the image store's ids, lacks it or ``matches`` holds
-    it. Any other image gets the first hex digits of its CRC64NVME as a key suffix.
-    """
-    keys = []
-    for row in objects.to_dict("records"):
-        image_id = str(row["image_id"])
-        held = pooled.get(image_id)
-        if held is not None and (held[1], held[2]) == (row["size"], row["crc64nvme"]):
-            keys.append(held[0])
-        elif held is None and (image_id not in stored or image_id in matches):
-            keys.append(row["key"])
-        else:
-            suffix = base64.b64decode(row["crc64nvme"]).hex()[:_CRC_SUFFIX_LENGTH]
-            keys.append(_image_key(source_id, image_id, row["media_type"], suffix))
+    """Key each probed object of source ``source_id`` by ``assign_pool_keys``."""
+    keys = assign_pool_keys(
+        objects.to_dict("records"),
+        pooled,
+        stored,
+        matches,
+        lambda row, suffix: _image_key(source_id, row["image_id"], row["media_type"], suffix),
+    )
     return objects.assign(key=pd.Series(keys, index=objects.index, dtype=object))
 
 
@@ -710,7 +651,7 @@ def _probe_rows(
 
 
 def _part_images(
-    pool: _PoolIndex, reused: Sequence[str], pending: pd.DataFrame, objects: pd.DataFrame
+    pool: PoolIndex, reused: Sequence[str], pending: pd.DataFrame, objects: pd.DataFrame
 ) -> pa.Table:
     """Return the reused pool rows verbatim and the probed rows, in image_id order."""
     kept_pool = pool.images.filter(pc.is_in(pool.images["image_id"], pa.array(reused, pa.string())))
@@ -749,7 +690,7 @@ def _ingest_source(
         images=build.images[build.images["source_id"] == source_id],
         id2name=build.id2name,
     )
-    index = _pool_index(pool)
+    index = pool_index(pool)
     rows, absent, points, dropped, unlisted = _select_rows(
         client,
         source_build,
@@ -770,7 +711,9 @@ def _ingest_source(
         client, source_bucket, pending, workers=workers, checkpoint=checkpoint, dropped=dropped
     )
     stored = frozenset(str(i) for i in pooled_image_ids(client, source_id))
-    matches = _stored_matches(client, objects, index.objects, stored)
+    matches = stored_matches(
+        client, objects.to_dict("records"), index.objects, stored, IMAGE_PREFIX
+    )
     objects = _pooled_keys(objects, source_id, index.objects, stored, matches)
     images = _part_images(index, reused, pending, objects)
     names = images.select(["image_id", "source_name"]).to_pandas().assign(source_id=source_id)
@@ -813,7 +756,7 @@ def _registry_labels(
     Raises:
         SchemaValidationError: The labels do not extend the family's newest registry.
     """
-    prev = _previous_labels(client, stage_dir, cache_dir, FAMILY)
+    prev = previous_labels(client, stage_dir, cache_dir, FAMILY)
     labels = _merge_registry(prev, id2name)
     earlier = LABELS_SCHEMA.empty_table() if prev is None else prev
     check_registry_superset(earlier, labels, external_ids=True)
@@ -836,23 +779,6 @@ def _revisions(markers: Mapping[int, MarkerInfo], source_ids: Sequence[int]) -> 
         named = ", ".join(f"s{sid}" for sid in lacking)
         raise RuntimeError(f"sources {named} have no completion marker with a completed_at")
     return revisions
-
-
-def _pool_images(
-    client: Any, stage_dir: Path, cache_dir: Path, ref: IngestRef | None
-) -> pa.Table | None:
-    """Return the images of part ``ref``, fetched into the cache unless staged; None for no ref.
-
-    Raises:
-        PinMismatch: The part's ``ingest.json`` differs from ``ref``.
-        ChecksumMismatch: A part file differs from its ``ingest.json`` entry.
-    """
-    if ref is None:
-        return None
-    prefix = pool_part_prefix(FAMILY, ref.group, ref.ingest_id)
-    fetch_pool_objects(client, stage_dir, cache_dir, prefix, ref.sha256)
-    _, blobs = read_part((stage_dir, cache_dir), DATASET_BUCKET, FAMILY, ref)
-    return pq.read_table(io.BytesIO(blobs[IMAGES_TABLE]))
 
 
 def _stage_source_part(
@@ -940,7 +866,7 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
             client,
             build,
             sid,
-            pool=_pool_images(client, args.stage_dir, args.cache_dir, latest.get(f"s{sid}")),
+            pool=part_images(client, args.stage_dir, args.cache_dir, FAMILY, latest.get(f"s{sid}")),
             source_bucket=source_bucket,
             prefix=prefix,
             workers=workers,
