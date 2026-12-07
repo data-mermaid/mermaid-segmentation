@@ -6,8 +6,12 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
+from s3_fake import FakeS3, crc64nvme
 
-from segdata_etl.pool.index import assign_pool_keys
+from pool.test_seed import publish_pool
+from pool.test_stage import FAMILY, _stage_registry_once, labels_table
+from segdata_etl.pool.index import assign_pool_keys, previous_labels, stored_matches
+from segdata_spec import DATASET_BUCKET
 
 # CRC64NVME whose bytes are 0a1b2c3d4e5f6071.
 NEW_CRC = "ChssPU5fYHE="
@@ -46,3 +50,34 @@ def test_assign_pool_keys_never_points_a_new_byte_string_at_a_published_key(
     keys = assign_pool_keys([row], POOLED, frozenset(stored), frozenset(matches), _suffixed)
 
     assert keys == [expected]
+
+
+@pytest.mark.parametrize(
+    ("stored_bytes", "expected"),
+    [
+        pytest.param(b"same", frozenset({"n"}), id="unsuffixed-object-holds-the-bytes"),
+        pytest.param(None, frozenset(), id="unsuffixed-object-gone-by-its-head"),
+    ],
+)
+def test_stored_matches_heads_the_unsuffixed_key_of_a_listed_id(stored_bytes, expected):
+    client = FakeS3()
+    if stored_bytes is not None:
+        client.put(DATASET_BUCKET, "images/mermaid/n.jpg", stored_bytes)
+    row = {"image_id": "n", "key": "n.jpg", "size": 4, "crc64nvme": crc64nvme(b"same")}
+
+    matches = stored_matches(client, [row], {}, frozenset({"n"}), "images/mermaid/")
+
+    assert matches == expected
+
+
+def test_previous_labels_reads_a_published_registry_through_the_cache_dir(tmp_path):
+    client = FakeS3()
+    _stage_registry_once(client, tmp_path / "published")
+    publish_pool(client, tmp_path / "published")
+    cache = tmp_path / "cache"
+
+    labels = previous_labels(client, tmp_path / "stage", cache, FAMILY)
+
+    assert labels is not None
+    assert labels.to_pylist() == labels_table().to_pylist()
+    assert [p.name for p in cache.rglob("labels.parquet")] == ["labels.parquet"]

@@ -1,8 +1,8 @@
 """Dataset-independent source probing and the promote plans shared by the staging builders.
 
 ``copies.jsonl`` lists server-side copies from a source bucket; ``uploads.jsonl`` lists staged files.
-A version folder holds the plans of its images, and each ``features/<family>/`` folder the
-``copies.jsonl`` of its feature vectors.
+A pool part folder holds the plans of its images, a version folder its ``copies.jsonl``, and each
+``features/<family>/`` folder the ``copies.jsonl`` of its feature vectors.
 """
 
 from __future__ import annotations
@@ -239,8 +239,8 @@ def stage_bytes(stage_dir: Path, key: str, data: bytes) -> None:
 def write_plan_uploads(stage_dir: Path, prefix: str, files: Sequence[StagedFile]) -> None:
     """Write ``uploads.jsonl`` of ``files`` under the staged folder ``prefix``.
 
-    ``prefix`` is a pool part's. As with ``write_copies``, the file is written through a temporary file, so a reader never
-    sees a partial plan.
+    ``prefix`` is a pool part's. As with ``write_copies``, the file is written through a temporary
+    file, so a reader never sees a partial plan.
     """
     path = cache_path(stage_dir, DATASET_BUCKET, prefix + UPLOADS_NAME)
     path.parent.mkdir(parents=True, exist_ok=True)

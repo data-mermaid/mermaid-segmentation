@@ -147,14 +147,14 @@ def check_registry_superset(
 ) -> None:
     """Refuse a label registry ``new`` that does not extend ``prev``.
 
-    Every ``prev`` id keeps its row, apart from the ``renamable`` columns, and every id ``new`` adds is above
-    the largest ``prev`` id. With ``external_ids``, for a family whose ids an outside source
-    assigns, an added id may be any id ``prev`` does not use.
+    Every ``prev`` id keeps its row, apart from the ``renamable`` columns, and every id ``new``
+    adds is above the largest ``prev`` id. With ``external_ids``, for a family whose ids an
+    outside source assigns, an added id may be any id ``prev`` does not use.
 
     Raises:
         SchemaValidationError: Either registry repeats a ``label_id``, a ``prev`` id is missing
-            from ``new`` or its row changed outside the ``renamable`` columns, or, without ``external_ids``, an added id is not
-            above the largest ``prev`` id.
+            from ``new`` or its row changed outside the ``renamable`` columns, or, without
+            ``external_ids``, an added id is not above the largest ``prev`` id.
     """
     _refuse_repeated_ids(prev, "earlier")
     _refuse_repeated_ids(new, "newer")

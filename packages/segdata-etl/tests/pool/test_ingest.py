@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from pool.test_seed import (
     label_counts_table,
     labels_of,
     points_table,
+    publish_pool,
     staged_files,
 )
 from pool.test_stage import FAMILY, REPO, SOURCE, STORE
@@ -77,18 +79,23 @@ def _run(
     copies: Sequence[Mapping[str, Any]] = (),
     uploads: Sequence[StagedFile] = (),
     dropped_by_group: Mapping[str, Mapping[str, int]] | None = None,
+    points: pa.Table | None = None,
+    client: FakeS3 | None = None,
 ) -> StagedIngest:
-    """Stage ``images`` as dense parts whose label counts are one count of label 1 per image."""
+    """Stage ``images`` as points parts with ``points``, else as dense parts.
+
+    A dense part's label counts are one count of label 1 per image.
+    """
     ids = images.column("image_id").to_pylist()
     return stage_ingest(
-        FakeS3(),
+        FakeS3() if client is None else client,
         tmp_path / "stage",
         tmp_path / "cache",
         family=FAMILY,
-        kind="dense",
+        kind="dense" if points is None else "points",
         images=images,
-        points=None,
-        label_counts=label_counts_table([(i, 1, 1) for i in ids]),
+        points=points,
+        label_counts=None if points is not None else label_counts_table([(i, 1, 1) for i in ids]),
         labels=labels_of({1: "x"}) if labels is None else labels,
         label_mapping=None,
         taxonomy=None,
@@ -175,3 +182,45 @@ def test_labels_that_renumber_an_earlier_id_are_refused_before_anything_is_stage
         _run(tmp_path, dense_images_table([("b", "s2")]), labels=labels_of({2: "x"}))
 
     assert staged_files(tmp_path / "stage") == files
+
+
+def test_a_points_group_left_with_no_point_is_reported_and_stages_no_part(tmp_path):
+    images = images_table([("a", "s1"), ("b", "s2")])
+    dropped = {"s2": {"points_out_of_bounds": 3}}
+
+    staged = _run(tmp_path, images, points=points_table([("a", 1, 1, 1)]), dropped_by_group=dropped)
+
+    assert [ref.group for ref in staged.refs] == ["s1"]
+    assert staged.emptied == {"s2": {"points_out_of_bounds": 3}}
+    assert not (tmp_path / "stage" / DATASET_BUCKET / "pool" / FAMILY / "s2").exists()
+
+
+def _rerun_onto_a_published_part(tmp_path: Path) -> tuple[list[IngestRef], list[IngestRef], Path]:
+    """Stage and publish group s1, then rerun its ingest against an empty stage.
+
+    The rerun stages its mask upload file first, as an ingest does before it knows a part is
+    reused. Returns the first refs, the rerun's refs and the path of that upload file.
+    """
+    client = FakeS3()
+    images = dense_images_table([("a", "s1")])
+    first = _run(tmp_path, images, uploads=[_upload("a_mask.png")], client=client).refs
+    publish_pool(client, tmp_path / "stage")
+    shutil.rmtree(tmp_path / "stage")
+    loose = tmp_path / "stage" / DATASET_BUCKET / f"{STORE.prefix}a_mask.png"
+    loose.parent.mkdir(parents=True)
+    loose.write_bytes(b"mask")
+    again = _run(tmp_path, images, uploads=[_upload("a_mask.png")], client=client).refs
+    return first, again, loose
+
+
+def test_a_part_reused_from_the_bucket_gets_no_plan(tmp_path):
+    first, again, _ = _rerun_onto_a_published_part(tmp_path)
+
+    assert again == first
+    assert not _part_dir(tmp_path, again[0]).exists()
+
+
+def test_a_part_reused_from_the_bucket_leaves_none_of_its_upload_files_staged(tmp_path):
+    _, _, loose = _rerun_onto_a_published_part(tmp_path)
+
+    assert not loose.exists()

@@ -685,3 +685,14 @@ def test_large_jpeg_header_extends_the_read(repo, tmp_path):
     (row,) = table(only_part(stage), "images.parquet")
     assert (row["width"], row["height"]) == (20, 10)
     assert len(source_image_gets(fake)) == 2  # first range, extended range
+
+
+def test_annotations_replaced_between_their_head_and_get_raise_annotations_changed(monkeypatch):
+    fake = FakeS3()
+    fake.put("bucket", "annotations.parquet", b"replaced")
+    head = fake.head_object
+    # The HEAD reports the ETag of the parquet as it was before the replacement.
+    monkeypatch.setattr(fake, "head_object", lambda **kw: {**head(**kw), "ETag": '"before"'})
+
+    with pytest.raises(mermaid.AnnotationsChanged, match="rerun the ingest"):
+        mermaid.read_annotations(fake, "s3://bucket/annotations.parquet")

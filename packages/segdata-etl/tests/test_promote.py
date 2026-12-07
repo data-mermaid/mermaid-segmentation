@@ -433,6 +433,17 @@ def rewrite_plan(stage: Path, version: str, edit, name: str = "copies.jsonl") ->
     path.write_text("".join(json.dumps(line) + "\n" for line in edit(lines)))
 
 
+def test_a_version_staging_uploads_refuses_with_no_s3_call(repo, tmp_path):  # noqa: F811
+    fake, stage, version = stage_mermaid(tmp_path)
+    (version_dir(stage, "mermaid", version) / "uploads.jsonl").write_text("")
+    fake.calls.clear()
+
+    with pytest.raises(PublishRefused, match="uploads.jsonl"):
+        run_promote(fake, stage, version)
+
+    assert fake.calls == []
+
+
 def test_plan_missing_a_line_without_a_parent_refuses_at_preflight(repo, tmp_path):  # noqa: F811
     fake, stage, version = stage_mermaid(tmp_path)
     rewrite_plan(stage, version, lambda lines: lines[1:])

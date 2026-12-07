@@ -111,7 +111,7 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
    uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset mermaid --version <version>
    ```
 
-   The attach stops when an image has no vector unless you pass `--allow-missing`. It refuses a version that holds an image under a `~<crc8>` key. See [MERMAID feature set](../../packages/segdata-etl/README.md#mermaid-feature-set) and [Attach a feature set](../../packages/segdata-etl/README.md#attach-a-feature-set).
+   The attach stops when an image has no vector unless you pass `--allow-missing`. An image under a `~<crc8>` key gets a vector key with the same suffix. See [MERMAID feature set](../../packages/segdata-etl/README.md#mermaid-feature-set) and [Attach a feature set](../../packages/segdata-etl/README.md#attach-a-feature-set).
 
 6. Replace the `mermaid` pin in `configs/data_config.yaml` with the `version` and `manifest_sha256` from step 3.
 7. [Regenerate the derived configs](derived-configs.md).

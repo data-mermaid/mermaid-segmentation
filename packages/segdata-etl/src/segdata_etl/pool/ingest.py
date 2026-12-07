@@ -26,9 +26,13 @@ from segdata_spec.git import Publishable
 from segdata_spec.layout import cache_path, pool_part_prefix
 from segdata_spec.manifest import ImageStore, IngestRef, LabelMapping, Pin, SourceInfo
 from segdata_spec.pool import check_registry_superset
-from segdata_spec.schema import IMAGES_TABLE, LABEL_COUNTS_TABLE, LABELS_SCHEMA, POINTS_TABLE
-
-_MAX_LISTED_IDS = 10
+from segdata_spec.schema import (
+    IMAGES_TABLE,
+    LABEL_COUNTS_TABLE,
+    LABELS_SCHEMA,
+    MAX_LISTED_IDS,
+    POINTS_TABLE,
+)
 
 
 @dataclass(frozen=True)
@@ -67,7 +71,7 @@ def _partition_by_image_group(table: pa.Table, images: pa.Table, what: str) -> d
     if position.null_count:
         orphans = table.column("image_id").filter(pc.is_null(position)).unique().to_pylist()
         raise SchemaValidationError(
-            f"{what} name image_ids {sorted(orphans)[:_MAX_LISTED_IDS]} that are not in "
+            f"{what} name image_ids {sorted(orphans)[:MAX_LISTED_IDS]} that are not in "
             f"{IMAGES_TABLE}"
         )
     return _partition(table, images.column("group").take(position))
@@ -134,7 +138,7 @@ def _write_part_plans(
     copies: Sequence[Mapping[str, Any]],
     uploads: Sequence[StagedFile],
 ) -> None:
-    """Write the part's ``copies.jsonl`` and ``uploads.jsonl`` of ``keys``, each only when non-empty."""
+    """Write the part's ``copies.jsonl`` and ``uploads.jsonl`` of ``keys``, each when non-empty."""
     own_copies = [entry for entry in copies if entry["dst_key"] in keys]
     own_uploads = [file for file in uploads if file.key in keys]
     if own_copies:
@@ -168,11 +172,15 @@ def stage_ingest(
 ) -> StagedIngest:
     """Stage the family's label registry, then one part per image group.
 
-    A group of ``dropped_by_group`` with no image in ``images`` stages no part and is reported in
-    ``StagedIngest.emptied``; the caller logs it and decides the exit status. ``labels`` must extend the family's newest staged or published registry, read through
-    ``cache_dir``. A part still in the stage dir, new or reused, gets the ``copies`` and
-    ``uploads`` whose destination keys are its image and mask keys under ``image_store``'s prefix;
-    a part reused from the bucket gets none.
+    A group of ``dropped_by_group`` with no image in ``images``, or a points group with no point
+    left, stages no part and is reported in ``StagedIngest.emptied``; the caller logs it and
+    decides the exit status. ``labels`` must extend the family's newest staged or published
+    registry, read through ``cache_dir``.
+
+    A part still in the stage dir, new or reused, gets the ``copies`` and ``uploads`` whose
+    destination keys are its image and mask keys under ``image_store``'s prefix. A part reused
+    from the bucket gets none, and every staged file of ``uploads`` that no staged part plans is
+    deleted from the stage dir.
 
     Raises:
         SchemaValidationError: ``labels`` do not extend the newest registry, nothing being
@@ -201,10 +209,15 @@ def stage_ingest(
         taxonomy=taxonomy,
         repo=repo,
     )
+    if kind == "points":
+        parts = {group: tables for group, tables in parts.items() if tables[POINTS_TABLE].num_rows}
     emptied = {
-        group: dict(counts) for group, counts in dropped_by_group.items() if group not in parts
+        group: dict(dropped_by_group.get(group, {}))
+        for group in {*dropped_by_group, *images.column("group").to_pylist()}
+        if group not in parts
     }
     refs = []
+    planned: set[str] = set()
     for group, tables in sorted(parts.items()):
         ref, _ = stage_group_part(
             client,
@@ -225,5 +238,9 @@ def stage_ingest(
         if cache_path(stage_dir, DATASET_BUCKET, part_prefix).is_dir():
             keys = _part_keys(tables[IMAGES_TABLE], image_store.prefix)
             _write_part_plans(stage_dir, part_prefix, keys, copies, uploads)
+            planned |= keys
         refs.append(ref)
+    for file in uploads:
+        if file.key not in planned:
+            cache_path(stage_dir, DATASET_BUCKET, file.key).unlink(missing_ok=True)
     return StagedIngest(refs=refs, emptied=dict(sorted(emptied.items())))

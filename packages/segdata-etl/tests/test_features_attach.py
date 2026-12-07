@@ -238,19 +238,18 @@ def test_covering_vectors_are_copied_conditionally_and_published_as_a_set(repo, 
     assert manifest["stats"] == {"n_images": 2, "n_missing": 0}
 
 
-def test_a_version_holding_a_crc_suffixed_image_key_is_refused_before_anything_is_staged(
-    repo, tmp_path
-):
+def test_a_crc_suffixed_image_key_gives_its_vector_the_same_suffix(repo, tmp_path):
     fake = FakeS3()
     sha = publish_version(fake, repo, keys={"b": "b~0a1b2c3d.jpg"})
     for i, (_, pts) in IMAGES.items():
         seed_vector(fake, i, pts)
 
-    with pytest.raises(PublishRefused, match=r"\['b'\]"):
-        attach(fake, tmp_path, sha)
+    assert attach_and_promote(fake, tmp_path, sha) == 0
 
-    assert not (tmp_path / "stage").exists()
-    assert {bucket for _, bucket, _, _ in fake.calls} == {DATASET_BUCKET}
+    assert sorted(row["key"] for row in published_index(fake)) == [
+        "features/ds/effnet/a.featurevector",
+        "features/ds/effnet/b~0a1b2c3d.featurevector",
+    ]
 
 
 def test_absent_source_fails_with_no_copy_and_no_set(repo, tmp_path):

@@ -22,7 +22,7 @@ import zipfile
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TypeVar
 
 import numpy as np
@@ -358,10 +358,20 @@ def verify_sources(
 
 
 def family_destinations(
-    image_store: ImageStore, family: str, image_ids: Iterable[str]
+    image_store: ImageStore, family: str, rows: Iterable[Mapping[str, Any]]
 ) -> dict[str, str]:
-    """Map each image id to its family file key in the dataset bucket."""
-    return {i: feature_file_key(image_store, DATASET_BUCKET, family, i) for i in image_ids}
+    """Map each row's image id to its family file key in the dataset bucket.
+
+    An image key whose stem carries a ``~<suffix>`` gives its vector the same suffix, so a vector
+    of replaced image bytes never shares a key with the vector of the earlier bytes.
+    """
+    destinations = {}
+    for row in rows:
+        _, tilde, suffix = PurePosixPath(row["key"]).stem.partition("~")
+        destinations[row["image_id"]] = feature_file_key(
+            image_store, DATASET_BUCKET, family, row["image_id"], suffix if tilde else None
+        )
+    return destinations
 
 
 def _copy_line(source: Source, src_etag: str, dst_key: str, facts: VectorFacts) -> dict[str, Any]:
@@ -426,7 +436,7 @@ def gather_features(
         SourceChanged: A source no longer matches its HEAD ETag.
     """
     rows = images.to_pylist()
-    destinations = family_destinations(image_store, family, (r["image_id"] for r in rows))
+    destinations = family_destinations(image_store, family, rows)
     adopted = probe_destinations(client, destinations, workers)
     template_sources = resolve_sources([r for r in rows if r["image_id"] not in adopted], template)
     etags, missing = probe_sources(client, template_sources, workers)

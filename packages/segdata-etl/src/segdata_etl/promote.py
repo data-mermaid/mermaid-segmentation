@@ -6,15 +6,15 @@ The bucket denies deletes, so everything is checked before the first write. Imag
 the tables, and ``manifest.json`` last: a version is visible only once its manifest exists, and a
 rerun after a crash finds the written objects already present and carries on.
 
-A staged version carries ``copies.jsonl``, ``uploads.jsonl``, or both (a dense dataset copies its
-images from S3 and uploads its masks). Together the two files name each image and mask key in
-``images.parquet`` at most once, and no other key. Every image and mask is written in the
-Intelligent-Tiering storage class; the tables and the manifest keep the bucket default.
+A staged version may carry ``copies.jsonl``, which names each image key in ``images.parquet`` at
+most once, and no other key; a version that stages ``uploads.jsonl`` is refused, because only pool
+parts upload. Every image and mask is written in the Intelligent-Tiering storage class; the tables
+and the manifest keep the bucket default.
 
 A key in ``images.parquet`` that no plan names is carried: the image is already published. A
 version with carried keys needs a published parent on the same image store, and each carried key
-must already exist there with the row's ETag, size and CRC64NVME. A version with neither file is
-tables-only: every key is carried.
+must already exist there with the row's ETag, size and CRC64NVME. A version without
+``copies.jsonl`` is tables-only: every key is carried.
 
 A version folder may also stage feature sets, one per ``features/<family>/`` with ``index.parquet``,
 ``manifest.json`` and ``copies.jsonl``. Each is a unit of its own, written after the dataset
@@ -340,7 +340,7 @@ def _check_shared_store(manifest: Manifest, parent_bodies: Iterable[bytes]) -> N
     """Refuse a version with carried keys unless one parent publishes the same image store."""
     if not manifest.parents:
         raise PublishRefused(
-            f"a version with images no plan names, or neither {COPIES_NAME} nor {UPLOADS_NAME}, "
+            f"a version with images no plan names, or without {COPIES_NAME}, "
             "needs a published parent"
         )
     stores = [Manifest.model_validate_json(body).image_store for body in parent_bodies]
@@ -419,7 +419,9 @@ def _published_status(client: Any, key: str, staged: bytes, what: str) -> bool:
 
 
 def _staged_dataset(stage_dir: Path, version_dir: Path, dataset: str, version: str) -> _DatasetUnit:
-    """Read and check the staged dataset version and its plans, with no S3 call."""
+    """Read and check the staged dataset version and its plan, with no S3 call."""
+    if (version_dir / UPLOADS_NAME).is_file():
+        raise PublishRefused(f"{version_dir / UPLOADS_NAME}: a dataset version stages copies only")
     manifest_bytes, manifest = _read_manifest(version_dir, dataset, version)
     tables = _verify_tables(version_dir, manifest)
     expected = _image_expectations(tables[IMAGES_TABLE], manifest.image_store.prefix)

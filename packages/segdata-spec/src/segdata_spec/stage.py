@@ -228,7 +228,7 @@ def read_version_tables(
     sha256: str,
     tables: Sequence[str],
 ) -> tuple[Manifest, dict[str, bytes]]:
-    """Read a dataset version's manifest and ``tables`` from the first of ``dirs`` holding its manifest.
+    """Read a dataset version's manifest and ``tables`` from the first of ``dirs`` that holds them.
 
     ``dirs`` are stage or cache roots laid out as ``<dir>/<bucket>/<key>``. The manifest is checked
     against ``sha256`` and each table against the manifest. A table the manifest does not
@@ -237,7 +237,8 @@ def read_version_tables(
     Raises:
         ManifestNotFound: No directory holds the manifest.
         PinMismatch: The manifest's sha256 differs from ``sha256``.
-        ChecksumMismatch: A listed table is missing or its size or sha256 differs from its manifest entry.
+        ChecksumMismatch: A listed table is missing or its size or sha256 differs from its
+            manifest entry.
     """
     prefix = dataset_prefix(name, version)
     version_dir, manifest_bytes = _find_manifest(dirs, bucket, prefix)
@@ -259,7 +260,7 @@ def read_version_tables(
 def read_parent_tables(
     parent_dirs: Sequence[Path], bucket: str, parent: ParentRef
 ) -> dict[str, bytes]:
-    """Read the parent's images and points tables from the first of ``parent_dirs`` holding its manifest.
+    """Read the parent's images and points tables from the first of ``parent_dirs`` that holds them.
 
     Returns the table bytes by file name; ``points.parquet`` is absent when the parent lacks it.
 
@@ -313,10 +314,10 @@ def stage_dataset(
 ) -> tuple[Manifest, str]:
     """Stage a dataset version under ``<stage_dir>/<bucket>/datasets/<dataset>/<version>/``.
 
-    Returns the manifest and its sha256. The tables are written before the manifest. The first parent is
-    read from the first of ``parent_dirs`` that holds it. A rerun after a partial stage adopts tables whose
-    bytes are identical. Given any of ``pool``, ``ingests``, ``labels_ingest`` or ``selection``, the
-    manifest is schema version 2 and needs all four.
+    Returns the manifest and its sha256. The tables are written before the manifest. The first
+    parent is read from the first of ``parent_dirs`` that holds it. A rerun after a partial stage
+    adopts tables whose bytes are identical. Given any of ``pool``, ``ingests``, ``labels_ingest``
+    or ``selection``, the manifest is schema version 2 and needs all four.
 
     Raises:
         ValueError: ``parents`` is given with a pool field.
@@ -326,7 +327,8 @@ def stage_dataset(
         ManifestNotFound: No directory in ``parent_dirs`` holds the first parent's manifest.
         PinMismatch: The first parent's manifest differs from its ``ParentRef``.
         ChecksumMismatch: A parent table differs from the parent manifest.
-        ObjectExists: A staged table already exists with different bytes; the manifest is then not written.
+        ObjectExists: A staged table already exists with different bytes; the manifest is then
+            not written.
     """
     pooled = pool is not None or bool(ingests) or labels_ingest is not None or selection is not None
     if pooled and parents:
@@ -384,7 +386,8 @@ def stage_taxonomy(
         SchemaValidationError: A table fails its schema, ids repeat in a
             table, a ``parent_id`` is not a benthic attribute id, or the parent graph holds a cycle.
         PublishRefused: The version is already staged, or ``repo`` is dirty or unpushed.
-        ObjectExists: A staged table already exists with different bytes; the manifest is then not written.
+        ObjectExists: A staged table already exists with different bytes; the manifest is then
+            not written.
     """
     conformed = _conform_all(tables.by_file_name(), TAXONOMY_TABLES)
     validate_taxonomy_tables(conformed)

@@ -433,7 +433,7 @@ Each dataset:
 | `mermaid` | `--annotation-date-cutoff YYYY-MM-DD` (required): keep annotations with `updated_on` on or before that date (UTC); the whole day is included. `--annotations-uri` (default `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.parquet`). `--cache-dir` (default `outputs/segdata-cache`): local cache for the fetched pool part and registry; the stage directory is read first. | Images `mermaid/<image_id>.png`, else `.jpg`, in `coral-reef-training`. | `mermaid` for every image. | `copies.jsonl` |
 | `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals`, `benthos_yuval` | `--taxonomy-version` and `--taxonomy-manifest-sha256` (required): pin of the `mermaid-benthic` taxonomy. `--cache-dir` (default `outputs/segdata-cache`): where the taxonomy and the family's label registry are synced. `--ingest-bucket` (default `dev-datamermaid-sm-sources`): bucket that holds the ingest prefix. | The prefix `external_validation_datasets/<dataset>/`. | Catlin: the region. Moorea: the year. Pacific and Benthos: the site. | `copies.jsonl`; Benthos also `uploads.jsonl` for its masks |
 | `coralscapes_v2` | `--revision` (default `8a4567b2fbec14882e09aebff63a7a1ca5e24dca`). `--taxonomy-version` and `--taxonomy-manifest-sha256` (required): pin of the `mermaid-benthic` taxonomy. `--cache-dir` (default `outputs/segdata-cache`): local cache for the taxonomy and the fetched pool parts and registry. | `josauder/coralscapesV2`, `instances` config. Licence `apache-2.0`. | The HF split: `train`, `validation` or `test`. | `uploads.jsonl` |
-| `ucsd_mosaics` | `--revision` (default `6a6483841f8ee20bd7d8ee2aa760f10d1e9db704`). The taxonomy pin and `--cache-dir`, as for `coralscapes_v2`. | `josauder/UCSD-mosaics-mirror`. Licence CC BY-NC 4.0, under UC San Diego Library's copyright terms. | The `site` column, lowercased. | `uploads.jsonl` |
+| `ucsd_mosaics` | `--revision` (default `6a6483841f8ee20bd7d8ee2aa760f10d1e9db704`). The taxonomy pin and `--cache-dir`, as for `coralscapes_v2`. | `josauder/UCSD-mosaics-mirror`. Licence CC BY-NC 4.0, under UC San Diego Library's copyright terms. | The `site` column, lowercased. Two sites that differ only by case raise `ValueError`. | `uploads.jsonl` |
 
 `mermaid`, `catlin_seaview`, `moorea_labeled_corals` and `pacific_labeled_corals` are points datasets: a part holds `images.parquet` and `points.parquet`. `benthos_yuval`, `coralscapes_v2` and `ucsd_mosaics` are dense datasets: a part holds `images.parquet` and `stats/label_counts.parquet`, the mask pixels of each image and label with label 0 left out. A group keeps its source's case, as in the Catlin region `IND_CHA` and the Benthos site `CR_DoubleWreck`.
 
@@ -489,7 +489,7 @@ uv run --package segdata-etl segdata features attach mermaid \
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset mermaid --version <v>
 ```
 
-The flags, the extractor spec and the checks are in [Attach a feature set](#attach-a-feature-set). `features attach` refuses a version that holds an image under a `~<crc8>` key, because such an image has no feature-vector key. It raises `PublishRefused` and names the first ten image ids, before it stages anything.
+The flags, the extractor spec and the checks are in [Attach a feature set](#attach-a-feature-set). An image under a `~<crc8>` key gets its feature vector at `<image_id>~<crc8>.featurevector`, so the vector of replaced bytes never takes the key of the earlier vector.
 
 #### Make a version
 
@@ -514,9 +514,9 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <data
 
 A staged version has one of three shapes:
 
-- A version with `copies.jsonl`, `uploads.jsonl` or both, whose plans name every key in `images.parquet`. `copies.jsonl` plans server-side copies of images from S3; `uploads.jsonl` plans uploads of staged files. `promote` writes every image and mask in the `INTELLIGENT_TIERING` storage class; tables and the manifest keep the bucket default.
-- A version whose plans leave some keys unnamed. An unnamed key is carried: its image is already published. `promote` accepts carried keys only when the version has a parent on the same image store.
-- A tables-only version, with neither file. Every key is carried.
+- A version with `copies.jsonl`, which names every key in `images.parquet` and plans server-side copies of its images from S3. A version that stages `uploads.jsonl` is refused with `PublishRefused`: only pool parts upload. `promote` writes every image and mask in the `INTELLIGENT_TIERING` storage class; tables and the manifest keep the bucket default.
+- A version whose `copies.jsonl` leaves some keys unnamed. An unnamed key is carried: its image is already published. `promote` accepts carried keys only when the version has a parent on the same image store.
+- A tables-only version, with no `copies.jsonl`. Every key is carried.
 
 A schema version 2 version resolves from the pool and has no parent; see [Build a version from a selection](#build-a-version-from-a-selection) for what `promote` checks.
 
@@ -524,8 +524,8 @@ The version folder can also hold feature sets, one folder for each family under 
 
 `promote` writes in this order:
 
-1. Preflight, before any write. It checks the staged tables against `manifest.json`, and refuses a manifest whose `stats.n_images` is 0. It checks that `copies.jsonl` and `uploads.jsonl`, whichever are staged, together name each image and mask key in `images.parquet` at most once and no other key, with the same size and checksums, and checks each staged upload file. Every key that no plan names is carried. For a version with carried keys, it checks that a published parent has the same image store, then HEADs each carried key in the dataset bucket: each must exist with the row's ETag, size and CRC64NVME. It refuses a version whose `manifest.json` is already in the bucket with other bytes. When the manifest pins a taxonomy, it refuses the version unless that taxonomy's `manifest.json` is in the bucket with the pinned sha256. It then HEADs every planned destination key: each image and mask key, and each table key under `datasets/<dataset>/<version>/`. It refuses when a key already exists with a different ETag, size or CRC64NVME, and names up to five such keys. A key that exists with a matching fingerprint passes, so a rerun after a partial failure completes. The feature-set checks are under [Feature sets](#feature-sets-in-promote).
-2. The images and masks: server-side copies for `copies.jsonl`, uploads for `uploads.jsonl`. A tables-only version writes none, and a carried key is never written.
+1. Preflight, before any write. It checks the staged tables against `manifest.json`, and refuses a manifest whose `stats.n_images` is 0. It checks that `copies.jsonl`, when staged, names each image key in `images.parquet` at most once and no other key, with the same size and checksums. Every key that no plan names is carried. For a version with carried keys, it checks that a published parent has the same image store, then HEADs each carried key in the dataset bucket: each must exist with the row's ETag, size and CRC64NVME. It refuses a version whose `manifest.json` is already in the bucket with other bytes. When the manifest pins a taxonomy, it refuses the version unless that taxonomy's `manifest.json` is in the bucket with the pinned sha256. It then HEADs every planned destination key: each image and mask key, and each table key under `datasets/<dataset>/<version>/`. It refuses when a key already exists with a different ETag, size or CRC64NVME, and names up to five such keys. A key that exists with a matching fingerprint passes, so a rerun after a partial failure completes. The feature-set checks are under [Feature sets](#feature-sets-in-promote).
+2. The images: server-side copies for `copies.jsonl`. A tables-only version writes none, and a carried key is never written.
 3. The tables.
 4. `manifest.json`.
 5. Each staged feature set, in family order (see below).
@@ -588,7 +588,7 @@ CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set
 
 ### Phases
 
-1. Refuse a set that is already published or staged. Read the version's `images.parquet` and `points.parquet`; a version without `points.parquet` is refused. Refuse a version that holds an image under a `~<crc8>` key, which has no feature-vector key.
+1. Refuse a set that is already published or staged. Read the version's `images.parquet` and `points.parquet`; a version without `points.parquet` is refused.
 2. Read the family's `_extractor_spec.json`, if it exists. Stop with `ExtractorMismatch` when it names another extractor.
 3. HEAD each image's family file in `mermaid-ic-datasets`. An image whose file exists adopts it: its template source is never called and nothing is copied for it.
 4. Resolve the template for the other images and HEAD their sources. Absent sources are collected. Without `--allow-missing` they stop the command, which names the count and the first ten image ids.
@@ -627,7 +627,7 @@ These rules hold for `pool seed` and for every `pool ingest`.
 - **Dense parts.** A dense part holds `stats/label_counts.parquet` in place of `points.parquet`. `version build` of a dense selection takes the version's label counts from the parts.
 - **Group names.** A group matches `[A-Za-z0-9][A-Za-z0-9._-]*` with no `..`, so it keeps its source's case. A family stays a lowercase key segment, `[a-z0-9][a-z0-9._-]*`, and so does an image store segment. Groups that differ only by case are refused with `ValueError` and nothing is staged, because their folders collide on a case-insensitive disk.
 - **Emptied group.** When an ingest drops every image of a group, it stages no part for that group, logs the group's drop counts at ERROR and exits 1. It goes on with the other groups. A group with an earlier published part keeps that part as its latest.
-- **Changed bytes.** `pool ingest coralnet` and `pool ingest mermaid` store an image whose bytes changed under a key with the suffix `~<crc8>`, the first 8 hex digits of its CRC64NVME. A suffixed key never replaces a published object. A curated build refuses an override of such an image, and `features attach` refuses a version that holds one.
+- **Changed bytes.** `pool ingest coralnet` and `pool ingest mermaid` store an image whose bytes changed under a key with the suffix `~<crc8>`, the first 8 hex digits of its CRC64NVME. A suffixed key never replaces a published object. A curated build refuses an override of such an image, and `features attach` gives its feature vector the same suffix.
 
 ### Seed the pool from a version
 

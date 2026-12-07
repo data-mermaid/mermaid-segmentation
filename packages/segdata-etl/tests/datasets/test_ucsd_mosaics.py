@@ -127,6 +127,21 @@ def test_stem_repeated_within_one_site_raises_naming_the_pair_before_any_image_i
     assert not stage.exists() or not [f for f in stage.rglob("*") if f.is_file()]
 
 
+def test_sites_differing_only_by_case_raise_naming_both_before_any_image_is_staged(
+    monkeypatch, tmp_path
+):
+    shards = {
+        "data/fr5-00000-of-00002.parquet": shard("FR5", ["a.jpg"]),
+        "data/fr5-00001-of-00002.parquet": shard("fr5", ["b.jpg"]),
+    }
+
+    with pytest.raises(ValueError, match=r"\['FR5', 'fr5'\]"):
+        ingest(monkeypatch, tmp_path, shards)
+
+    stage = tmp_path / "stage"
+    assert not stage.exists() or not [f for f in stage.rglob("*") if f.is_file()]
+
+
 def test_dirty_git_refuses_before_any_shard_download(monkeypatch, tmp_path):
     repo = make_repo(tmp_path, monkeypatch)
     hub = install(

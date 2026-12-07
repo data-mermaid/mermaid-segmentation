@@ -43,8 +43,15 @@ def _assign_ids(infos: Sequence[RowInfo]) -> dict[tuple[str, str], str]:
     """Use the bare stem as the id when stems are unique across sites, else ``<group>/<stem>``.
 
     Raises:
-        ValueError: A ``(group, stem)`` pair repeats, so two rows would share an id.
+        ValueError: Two sites differ only by case, so their lowercased groups would merge; or a
+            ``(group, stem)`` pair repeats, so two rows would share an id.
     """
+    sites_by_group: dict[str, set[str]] = {}
+    for info in infos:
+        sites_by_group.setdefault(info.group, set()).add(info.attrs["site"])
+    merged = sorted(s for sites in sites_by_group.values() if len(sites) > 1 for s in sites)
+    if merged:
+        raise ValueError(f"ucsd_mosaics sites {merged} differ only by case")
     pairs = Counter((i.group, i.stem) for i in infos)
     repeated = sorted(p for p, n in pairs.items() if n > 1)
     if repeated:

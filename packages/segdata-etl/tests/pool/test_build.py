@@ -431,11 +431,12 @@ def _mapped_selection(
     tmp_path: Path,
     keys: dict[str, dict[str, str]],
     curate: dict[str, str] | None = None,
+    registry_taxonomy: Pin | None = None,
 ) -> tuple[FakeS3, Path, Pin, str]:
     """Publish parts with ``keys`` (group to image_id to key), a registry and a taxonomy.
 
-    Writes the snapshot and a mapped selection under ``repo``; returns the fake, the selection
-    path, the taxonomy pin and the registry's ingest_id.
+    The registry records ``registry_taxonomy``. Writes the snapshot and a mapped selection under
+    ``repo``; returns the fake, the selection path, the taxonomy pin and the registry's ingest_id.
     """
     stage = tmp_path / "stage"
     for group, group_keys in keys.items():
@@ -448,6 +449,7 @@ def _mapped_selection(
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        taxonomy=registry_taxonomy,
         repo=REPO,
     )
     fake = FakeS3()
@@ -517,6 +519,15 @@ def test_mapped_build_labels_carry_the_snapshot_mapping_and_record_its_provenanc
     assert mapping["fetched_at"].startswith("2026-11-23T10:00:00")
     assert manifest["taxonomy"] == taxonomy.model_dump(mode="json")
     assert manifest["labels_ingest"] == labels_ingest
+
+
+def test_a_mapped_selection_builds_from_a_registry_on_another_taxonomy(repo, tmp_path):  # noqa: F811
+    other = Pin(name="mermaid-benthic", version="20261201-2222222", manifest_sha256="e" * 64)
+    fake, selection, _, _ = _mapped_selection(
+        repo, tmp_path, {"s1": {"a": "a.jpg"}}, registry_taxonomy=other
+    )
+
+    assert run_build(fake, tmp_path, selection) == 0
 
 
 def _curate_files(repo: Path, overrides: pd.DataFrame) -> dict[str, str]:  # noqa: F811
