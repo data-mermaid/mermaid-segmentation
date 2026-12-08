@@ -1,4 +1,4 @@
-# Dev probe, 256 px: the cbm_final settings and instance for 500 updates plus one full
+# Dev probe, 256 px: the cbm_final settings for 500 updates plus one full
 # validation pass, on the smoke data subset. Measures step time and GPU memory.
 job:
   name_prefix: mermaidseg-dev-probe
