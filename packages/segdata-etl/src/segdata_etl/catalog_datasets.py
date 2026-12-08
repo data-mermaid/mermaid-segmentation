@@ -20,6 +20,7 @@ import pyarrow as pa
 import yaml
 from kedro.io import AbstractDataset, DatasetError
 
+from segdata_etl.common.copy_plan import stage_bytes
 from segdata_etl.common.ingested import IngestedDataset, read_ingested
 from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.release import INGEST_BUCKET
@@ -192,8 +193,13 @@ class S3ClientDataset(_LoadOnly):
 
 @dataclass(frozen=True)
 class StagingRequest:
-    """Everything ``stage_ingest`` takes besides the client and the stage and cache dirs."""
+    """Everything ``stage_ingest`` takes besides the client and the stage and cache dirs.
 
+    ``mask_files`` holds the bytes of each mask to stage, by dataset-bucket key; the groups'
+    uploads plan them.
+    """
+
+    mask_files: dict[str, bytes]
     family: str
     kind: Literal["points", "dense"]
     groups: list[GroupTables]
@@ -221,12 +227,24 @@ class StagedIngestDataset(AbstractDataset[StagingRequest, StagedIngest]):
         self._staged: StagedIngest | None = None
 
     def save(self, data: StagingRequest) -> None:
-        """Stage the registry and the parts ``data`` describes."""
+        """Stage the masks, then the registry and the parts ``data`` describes.
+
+        The masks are staged first, as ``stage_ingest`` deletes every staged upload no part plans.
+
+        Raises:
+            ObjectConflict: A staged mask file exists with other bytes.
+        """
+        for key, mask in data.mask_files.items():
+            stage_bytes(self._stage_dir, key, mask)
         self._staged = stage_ingest(
             make_s3_client(),
             self._stage_dir,
             self._cache_dir,
-            **{field.name: getattr(data, field.name) for field in fields(data)},
+            **{
+                field.name: getattr(data, field.name)
+                for field in fields(data)
+                if field.name != "mask_files"
+            },
         )
 
     def load(self) -> StagedIngest:

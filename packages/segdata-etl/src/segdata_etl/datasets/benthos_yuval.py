@@ -71,6 +71,36 @@ def _tile_labels(annotations: pd.DataFrame, classes: Mapping[str, int]) -> dict[
     return labels
 
 
+def build_tiles_and_images(
+    ingested: IngestedDataset, labels: pa.Table
+) -> tuple[dict[str, set[int]], list[int], list[external.IngestedImage]]:
+    """List the tiles with their mask keys, and each tile's listed labels; refuse any mismatch.
+
+    Returns the label ids each tile's rows list, the ids of ``labels`` a mask may hold, and the
+    tiles.
+
+    Raises:
+        ValueError: The annotated tile ids differ from the ingested tiles, the ingested masks
+            differ from the tiles' mask keys, or a row names a class not in ``classes.json``.
+    """
+    images = [
+        replace(image, mask_key=f"{_MASKS_FOLDER}/{image.group}/{PurePosixPath(image.key).name}")
+        for image in external.ingested_images(ingested.objects, benthos_identity)
+    ]
+    external.require_same_ids(
+        {image.image_id for image in images},
+        set(_tile_ids(ingested.annotations)),
+        what="benthos tiles",
+    )
+    external.require_same_ids(
+        {key for key in ingested.objects if PurePosixPath(key).parts[0] == _MASKS_FOLDER},
+        {str(image.mask_key) for image in images},
+        what="benthos masks",
+    )
+    tile_labels = _tile_labels(ingested.annotations, ingested.classes)
+    return tile_labels, labels.column("label_id").to_pylist(), images
+
+
 def _read_masks(
     client: Any,
     images: Sequence[external.IngestedImage],

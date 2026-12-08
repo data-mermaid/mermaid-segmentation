@@ -8,7 +8,9 @@ from pathlib import PurePosixPath
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
 
+from segdata_etl.common.ingested import IngestedDataset
 from segdata_etl.common.labels import label_mapping_record
 from segdata_etl.common.points import drop_points_outside
 from segdata_etl.datasets import external
@@ -86,6 +88,33 @@ def _require_unique_positions(annotations: pd.DataFrame) -> None:
     if len(duplicated):
         first = list(duplicated.head(_SHOWN).itertuples(index=False, name=None))
         raise ValueError(f"{len(duplicated)} duplicated positions (image_id, row, col): {first}")
+
+
+def build_points_and_images(
+    ingested: IngestedDataset, labels: pa.Table
+) -> tuple[pa.Table, list[external.IngestedImage]]:
+    """Build the long-form points and list the images with their attrs, refusing any mismatch.
+
+    Raises:
+        ValueError: A position is duplicated, the annotated (site, subset, image_id) triples differ
+            from the ingested images, an image carries several (subset, raw_imageid) pairs, or a
+            point names a class not in ``classes.json`` or a label id not in ``labels``.
+    """
+    annotations = ingested.annotations
+    points = external.build_points(_long_annotations(annotations), ingested.classes)
+    _require_unique_positions(annotations)
+    images = external.ingested_images(ingested.objects, pacific_identity)
+    external.require_same_ids(
+        {(image.group, PurePosixPath(image.key).parts[2], image.image_id) for image in images},
+        set(
+            zip(*(annotations[c].astype(str) for c in ("site", "subset", "image_id")), strict=True)
+        ),
+        what="pacific images",
+    )
+    attrs = _image_attrs(annotations)
+    images = [replace(image, attrs=attrs[image.image_id]) for image in images]
+    external.require_known_labels(points, labels)
+    return points, images
 
 
 def run(args: argparse.Namespace, client: Any) -> int:

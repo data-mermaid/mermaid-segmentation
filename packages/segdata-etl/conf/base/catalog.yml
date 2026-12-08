@@ -21,25 +21,36 @@ taxonomy:
     taxonomy_manifest_sha256: ${runtime_params:taxonomy_manifest_sha256,null}
     cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
 
-ingested:
-  type: segdata_etl.catalog_datasets.IngestedPrefixDataset
-  dataset: catlin_seaview
-
-curated:
-  type: segdata_etl.catalog_datasets.CuratedLabelMapDataset
-  dataset: catlin_seaview
-
-pool_state:
-  type: segdata_etl.catalog_datasets.PoolFamilyStateDataset
-  family: catlin_seaview
-  stage_dir: ${runtime_params:stage_dir,null}
-  cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
-
 s3_client:
   type: segdata_etl.catalog_datasets.S3ClientDataset
   workers: ${runtime_params:workers,16}
 
-staged_ingest:
+# <family>_pool_ingest: each family's datasets, in the family's namespace
+
+"{family}.ingested":
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.IngestedPrefixDataset
+    dataset: "{family}"
+
+"{family}.curated":
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.CuratedLabelMapDataset
+    dataset: "{family}"
+
+"{family}.pool_state":
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.PoolFamilyStateDataset
+    family: "{family}"
+    stage_dir: ${runtime_params:stage_dir,null}
+    cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
+
+"{family}.staged_ingest":
   type: segdata_etl.catalog_datasets.StagedIngestDataset
   stage_dir: ${runtime_params:stage_dir,null}
   cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}

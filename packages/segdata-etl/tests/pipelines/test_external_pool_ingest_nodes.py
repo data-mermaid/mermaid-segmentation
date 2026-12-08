@@ -1,4 +1,4 @@
-"""The key-assignment nodes of the ``catlin_seaview`` pipeline, on in-memory inputs only."""
+"""The key-assignment nodes of the external pool ingest pipelines, on in-memory inputs only."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pyarrow as pa
 
 from segdata_etl.catalog_datasets import PoolFamilyState
 from segdata_etl.datasets.external import IngestedImage, IngestedProbe
-from segdata_etl.pipelines.catlin_seaview_pool_ingest.nodes import (
+from segdata_etl.pipelines.external_pool_ingest.nodes import (
     assign_keys,
     stored_keys_to_check,
 )
