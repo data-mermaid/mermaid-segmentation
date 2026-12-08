@@ -11,8 +11,7 @@ from typing import Any
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
-
-from pool.test_seed import (
+from seed_fixtures import (
     dense_images_table,
     images_table,
     label_counts_table,
@@ -21,6 +20,7 @@ from pool.test_seed import (
     publish_pool,
     staged_files,
 )
+
 from pool.test_stage import FAMILY, REPO, SOURCE, STORE
 from segdata_etl.common.copy_plan import StagedFile
 from segdata_etl.pool.ingest import GroupTables, StagedIngest, split_by_group, stage_ingest

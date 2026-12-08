@@ -12,8 +12,8 @@ import pydantic
 import pytest
 import yaml
 from s3_fake import FakeS3
+from seed_fixtures import publish_pool, staged_ref
 
-from pool.test_seed import publish_pool, staged_ref
 from pool.test_stage import (
     FAMILY,
     _published_registry,

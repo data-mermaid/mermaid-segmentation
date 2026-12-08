@@ -17,9 +17,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from PIL import Image
-from pool.test_seed import labels_of, publish_pool
 from pool.test_stage import REPO, SOURCE
 from s3_fake import FakeS3, crc64nvme, md5_hex, quoted_etag
+from seed_fixtures import labels_of, publish_pool
 
 from segdata_etl import cli
 from segdata_etl.datasets.coralnet import ingest

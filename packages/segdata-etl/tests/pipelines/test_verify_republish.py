@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 from kedro_run import run_pipeline
-from pool.test_seed import NEW, OLD, images_table, points_table, stage_source
 from pool.test_verify import SORTED_IMAGES, SORTED_POINTS
 from s3_fake import FakeS3
+from seed_fixtures import NEW, OLD, images_table, points_table, stage_source
 
 from segdata_etl.pipelines.verify_republish.nodes import TablesDiffer
 from segdata_spec.manifest import Pin

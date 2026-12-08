@@ -7,8 +7,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
-
-from pool.test_seed import (
+from seed_fixtures import (
     NEW,
     OLD,
     dense_images_table,
@@ -18,6 +17,7 @@ from pool.test_seed import (
     stage_dense_source,
     stage_source,
 )
+
 from segdata_etl.pipelines.verify_republish.nodes import TablesDiffer, compare, refuse_differences
 from segdata_etl.pool.seed import read_version
 from segdata_etl.pool.verify import TABLES

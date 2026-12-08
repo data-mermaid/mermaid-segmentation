@@ -47,8 +47,8 @@ from ingest.raw_trees import (
     write_pacific_subset,
 )
 from kedro_run import run_pipeline, unwrapped
-from pool.test_seed import publish_pool
 from s3_fake import FakeS3
+from seed_fixtures import publish_pool
 from taxonomy_fixtures import TAXONOMY_VERSION, publish_fixture_taxonomy
 
 from segdata_etl import cli

@@ -29,8 +29,8 @@ from datasets.conftest import (
 from datasets.hf_helpers import FakeHub, image_col, install_hub, mask_png, write_shard
 from kedro_run import run_pipeline, unwrapped
 from PIL import Image
-from pool.test_seed import publish_pool
 from s3_fake import FakeS3, crc64nvme
+from seed_fixtures import publish_pool
 from taxonomy_fixtures import CLEAN_GIT, TAXONOMY_VERSION, publish_fixture_taxonomy
 
 from segdata_etl.catalog_datasets import (

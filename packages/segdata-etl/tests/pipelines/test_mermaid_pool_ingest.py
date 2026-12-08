@@ -30,10 +30,10 @@ from mermaid_fixtures import (
     seed,
     source_image_gets,
 )
-from pool.test_seed import publish_pool
 from pool.test_stage import REPO as POOL_REPO
 from pool.test_stage import SOURCE as POOL_SOURCE
 from s3_fake import FakeS3, crc64nvme, quoted_etag
+from seed_fixtures import publish_pool
 from taxonomy_fixtures import TAXONOMY_VERSION
 
 from segdata_etl.catalog_datasets import PinnedTaxonomy

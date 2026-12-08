@@ -3,9 +3,9 @@
 ``build coralnet`` builds the CoralNet annotations and images parquets that ``pool ingest coralnet`` reads.
 ``taxonomy`` stages the MERMAID benthic taxonomy.
 ``promote`` publishes what ``kedro run --pipelines=version_build`` and ``taxonomy`` staged, and with
-``--pool`` a family's staged pool parts. ``pool seed`` splits a dataset version into per-group
-pool parts and a label registry, ``pool ingest coralnet`` stages a part for each changed CoralNet
-source, and ``pool snapshot-mappings coralnet`` writes a snapshot of the live CoralNet label mappings.
+``--pool`` a family's staged pool parts. ``pool ingest coralnet`` stages a part for each changed
+CoralNet source, and ``pool snapshot-mappings coralnet`` writes a snapshot of the live CoralNet label
+mappings.
 """
 
 from __future__ import annotations
@@ -32,7 +32,6 @@ from .ingest import (
     pacific_labeled_corals,
 )
 from .label_maps import coralnet_api
-from .pool import seed as pool_seed
 
 DEFAULT_WORKERS = 16
 
@@ -114,13 +113,8 @@ def _add_features_subcommand(top: Any) -> None:
 
 
 def _add_pool_subcommands(top: Any) -> None:
-    pool = top.add_parser("pool", help="Seed, ingest and snapshot the dataset pool")
+    pool = top.add_parser("pool", help="Ingest and snapshot the dataset pool")
     pool_sub = pool.add_subparsers(dest="command", required=True)
-    seed = pool_sub.add_parser(
-        "seed", help="Split a dataset version into per-group pool parts and a label registry"
-    )
-    pool_seed.add_arguments(seed)
-    seed.set_defaults(run=pool_seed.run)
     ingest = pool_sub.add_parser("ingest", help="Stage pool parts from a source")
     ingest_sub = ingest.add_subparsers(dest="ingest_source", required=True)
     coralnet = ingest_sub.add_parser(

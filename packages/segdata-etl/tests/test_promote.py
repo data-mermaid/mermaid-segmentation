@@ -16,11 +16,11 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 from common.test_featurevector import featurevector_bytes
-from pool.test_seed import dense_images_table, label_counts_table, mask_bytes
 from pool.test_stage import REPO as POOL_REPO
 from pool.test_stage import SOURCE as POOL_SOURCE
 from pool.test_stage import image_bytes, labels_table, part_tables, stage_spec_part
 from s3_fake import FakeS3, client_error, crc64nvme, quoted_etag
+from seed_fixtures import dense_images_table, label_counts_table, mask_bytes
 from uniform.conftest import jpeg_bytes, png_bytes
 
 from segdata_etl import cli, promote

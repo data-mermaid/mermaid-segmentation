@@ -10,8 +10,8 @@ from typing import Any
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3, crc64nvme
+from seed_fixtures import publish_pool
 
-from pool.test_seed import publish_pool
 from pool.test_stage import (
     FAMILY,
     REPO,

@@ -13,9 +13,9 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from datasets.conftest import ingested_dataset, mask_png
-from pool.test_seed import dense_images_table, label_counts_table, labels_of
 from pool.test_stage import FAMILY, REPO, SOURCE, STORE, part_tables
 from s3_fake import crc64nvme
+from seed_fixtures import dense_images_table, label_counts_table, labels_of
 
 from segdata_etl.catalog_datasets import PoolFamilyState, StagingRequest
 from segdata_etl.common.copy_plan import ImageHeader, ImageOutcome, StagedFile

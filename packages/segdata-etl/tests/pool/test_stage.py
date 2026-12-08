@@ -47,7 +47,7 @@ REPO = Publishable(
 )
 ETL = EtlInfo(
     package="segdata-etl",
-    command="segdata pool seed",
+    command="kedro run --pipelines=pool_seed",
     git_sha="abcdef1234567",
     git_dirty=False,
     uv_lock_sha256="0" * 64,

@@ -27,7 +27,7 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 | `segdata promote --pool <family>` | Uploads a family's staged pool parts and label registries (see [Promote pool parts](#promote-pool-parts)). |
 | `segdata pool ingest coralnet` | Stages one pool part per changed CoralNet source of a build run, and the label registry (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)). |
 | `segdata pool snapshot-mappings coralnet` | Writes the live MERMAID LabelMapping API's CoralNet rows as a snapshot JSON (see [Write the curated selection](#write-the-curated-selection)). |
-| `segdata pool seed` | Splits a dataset version into per-group pool parts and a label registry (see [Seed the pool from a version](#seed-the-pool-from-a-version)). |
+| `kedro run --pipelines=pool_seed` | Splits a dataset version into per-group pool parts and a label registry (see [Seed the pool from a version](#seed-the-pool-from-a-version)). |
 | `kedro run --pipelines=version_build` | Stages a schema version 3 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
 | `kedro run --pipelines=verify_republish` | Compares an old version's tables with its republished version (see [Compare a republished version](#compare-a-republished-version)). |
 | `segdata features attach` | Stages existing feature vectors as a feature set of a published version, for `segdata promote` (see [Attach a feature set](#attach-a-feature-set)). |
@@ -388,7 +388,7 @@ The layout, the `ingest.json` models and the rules are in the [segdata-spec READ
 
 The flow:
 
-1. `segdata pool seed` stages the parts and the registry of a published or staged version. A `<dataset>_pool_ingest` pipeline (for `mermaid`, an external dataset or a Hugging Face dense dataset), or `segdata pool ingest coralnet`, stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
+1. The `pool_seed` pipeline stages the parts and the registry of a published or staged version. A `<dataset>_pool_ingest` pipeline (for `mermaid`, an external dataset or a Hugging Face dense dataset), or `segdata pool ingest coralnet`, stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
 2. `segdata promote --pool <family>` publishes them.
 3. The `version_build` pipeline stages a version from the parts that a committed selection names.
 4. `segdata promote --dataset` publishes that version.
@@ -397,15 +397,17 @@ The flow:
 ### Seed the pool from a version
 
 ```bash
-uv run --package segdata-etl segdata pool seed --dataset <dataset> \
-  --version <v> --manifest-sha256 <sha> --stage-dir <stage> --selection-out <selection.yaml>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=pool_seed \
+  --params=dataset=<dataset>,dataset_version=<v>,manifest_sha256=<sha>,stage_dir=<stage>,selection_out=configs/datasets/<dataset>.yaml
+cd ../..
 ```
+
+`dataset`, `dataset_version`, `manifest_sha256`, `stage_dir` and `selection_out` are required. `<stage>` must be absolute, for the reason given in [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool). `family` is optional: without it, the family is taken from the version's image store `images/<family>/`. Give it when the image store is not of that form. `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) is optional.
 
 It refuses a dirty or unpushed git tree, a family that holds a staged or published part whose source is not a seed, since a seed would hide those parts, and a version of the same dataset dated before the one the family's newest registry was seeded from (`PublishRefused`, comparing the dates of the version names): seed oldest first.
 
-`--selection-out` writes the `pinned` selection that rebuilds the seeded version with the `version_build` pipeline. On success it logs `seeded <dataset> <v> into pool <family>: N parts`.
-
-Run `segdata pool seed --help` for the flags.
+Every seed writes the `pinned` selection that rebuilds the seeded version with the `version_build` pipeline, to `selection_out`. The path is relative to the repository root, not to `packages/segdata-etl`.
 
 ### Promote pool parts
 

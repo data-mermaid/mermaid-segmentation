@@ -5,7 +5,10 @@ The in-memory ``FakeS3`` comes from ``s3_fake``; it keeps the suite free of netw
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+from pool.test_stage import REPO
 from s3_fake import FakeS3
 
 
@@ -22,3 +25,15 @@ def _fake_aws_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def fake_s3() -> FakeS3:
     return FakeS3()
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A clean, pushed repo root, with the selection files under it tracked."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "uv.lock").write_bytes(b"lock")
+    monkeypatch.setattr("segdata_spec.git.find_repo_root", lambda _start: root)
+    monkeypatch.setattr("segdata_spec.git.probe_git", lambda _: REPO.git)
+    monkeypatch.setattr("segdata_spec.git.is_tracked", lambda _root, _path: True)
+    return root

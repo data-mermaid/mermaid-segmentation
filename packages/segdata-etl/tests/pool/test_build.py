@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from pool.test_seed import TAXONOMY
+from seed_fixtures import TAXONOMY
+
 from pool.test_stage import FAMILY, SOURCE
 from segdata_etl.pool.build import _registry_drops
 from segdata_spec.manifest import IngestRef

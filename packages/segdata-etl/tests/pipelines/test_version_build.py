@@ -14,7 +14,10 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 from kedro_run import run_pipeline, unwrapped
-from pool.test_seed import (  # noqa: F401
+from pool.test_selection import _committed_repo, config
+from pool.test_stage import FAMILY, REPO, SOURCE, STORE, labels_table, part_tables
+from s3_fake import FakeS3
+from seed_fixtures import (
     DATASET,
     MAPPING,
     NEW,
@@ -24,15 +27,11 @@ from pool.test_seed import (  # noqa: F401
     ingest_dirs,
     points_table,
     publish_pool,
-    repo,
     run_seed,
     stage_source,
     staged_ref,
     two_group_dense_source,
 )
-from pool.test_selection import _committed_repo, config
-from pool.test_stage import FAMILY, REPO, SOURCE, STORE, labels_table, part_tables
-from s3_fake import FakeS3
 
 from segdata_etl.catalog_datasets import SelectionDataset
 from segdata_etl.label_maps.coralnet_api import CoralNetLabelMapping, CoralNetLabelMappings
@@ -99,7 +98,7 @@ def _run(tmp_path: Path) -> BaseException:
 
 
 def test_a_selection_resolving_no_part_is_refused_before_the_registry_is_fetched(
-    repo: Path,  # noqa: F811
+    repo: Path,
     s3: FakeS3,
     tmp_path: Path,
 ) -> None:
@@ -122,7 +121,7 @@ def test_a_selection_resolving_no_part_is_refused_before_the_registry_is_fetched
 
 
 def test_a_pinned_group_the_exclusions_file_rejects_is_refused(
-    repo: Path,  # noqa: F811
+    repo: Path,
     s3: FakeS3,
     tmp_path: Path,
 ) -> None:
@@ -147,7 +146,7 @@ def test_a_pinned_group_the_exclusions_file_rejects_is_refused(
 
 
 def test_an_exclusions_file_on_a_non_coralnet_family_is_refused(
-    repo: Path,  # noqa: F811
+    repo: Path,
     s3: FakeS3,
     tmp_path: Path,
 ) -> None:
@@ -197,7 +196,7 @@ def built_version_dir(stage: Path, skip: str = "") -> Path:
 
 
 def test_seed_then_build_reproduces_a_sorted_source_version_byte_for_byte(
-    repo,  # noqa: F811
+    repo,
     tmp_path,
     monkeypatch,
 ):
@@ -207,7 +206,7 @@ def test_seed_then_build_reproduces_a_sorted_source_version_byte_for_byte(
     pin = stage_source(stage, OLD, images, points)
     source_dir = stage / DATASET_BUCKET / "datasets" / DATASET / OLD
     selection = repo / "sel.yaml"
-    assert run_seed(FakeS3(), tmp_path, pin, "--selection-out", str(selection)) == 0
+    run_seed(FakeS3(), tmp_path, pin, selection_out=selection.name)
     fake = FakeS3()
     publish_pool(fake, stage)
 
@@ -232,7 +231,7 @@ def test_seed_then_build_reproduces_a_sorted_source_version_byte_for_byte(
     ]
 
 
-def test_built_version_drops_are_the_sum_of_its_parts_drops(repo, tmp_path, monkeypatch):  # noqa: F811
+def test_built_version_drops_are_the_sum_of_its_parts_drops(repo, tmp_path, monkeypatch):
     stage = tmp_path / "stage"
     refs = [
         stage_part(
@@ -282,17 +281,17 @@ def test_built_version_drops_are_the_sum_of_its_parts_drops(repo, tmp_path, monk
     assert manifest["stats"]["dropped"] == {"a": 3, "b": 3}
 
 
-def _seed_with_drops(repo: Path, tmp_path: Path) -> tuple[FakeS3, Path]:  # noqa: F811
+def _seed_with_drops(repo: Path, tmp_path: Path) -> tuple[FakeS3, Path]:
     stage = tmp_path / "stage"
     images = images_table([("a", "s1"), ("b", "s2")])
     points = points_table([("a", 3, 4, 1), ("b", 1, 1, 1)])
     pin = stage_source(stage, OLD, images, points, dropped={"a": 5, "b": 0})
     selection = repo / "sel.yaml"
-    assert run_seed(FakeS3(), tmp_path, pin, "--selection-out", str(selection)) == 0
+    run_seed(FakeS3(), tmp_path, pin, selection_out=selection.name)
     return FakeS3(), selection
 
 
-def test_a_build_of_only_seed_parts_carries_the_seeded_versions_drops(repo, tmp_path, monkeypatch):  # noqa: F811
+def test_a_build_of_only_seed_parts_carries_the_seeded_versions_drops(repo, tmp_path, monkeypatch):
     fake, selection = _seed_with_drops(repo, tmp_path)
     publish_pool(fake, tmp_path / "stage")
 
@@ -305,7 +304,7 @@ def test_a_build_of_only_seed_parts_carries_the_seeded_versions_drops(repo, tmp_
 
 
 def test_a_build_with_a_non_seed_part_does_not_carry_the_seeded_versions_drops(
-    repo,  # noqa: F811
+    repo,
     tmp_path,
     monkeypatch,
 ):
@@ -338,7 +337,7 @@ def test_a_build_with_a_non_seed_part_does_not_carry_the_seeded_versions_drops(
 
 
 def test_a_build_of_a_second_seed_with_reused_parts_carries_that_seeds_drops(
-    repo,  # noqa: F811
+    repo,
     tmp_path,
     monkeypatch,
 ):
@@ -348,7 +347,7 @@ def test_a_build_of_a_second_seed_with_reused_parts_carries_that_seeds_drops(
     points = points_table([("a", 3, 4, 1), ("b", 9, 9, 1)])
     second = stage_source(stage, NEW, images, points, dropped={"c": 7})
     selection = repo / "second.yaml"
-    assert run_seed(FakeS3(), tmp_path, second, "--selection-out", str(selection)) == 0
+    run_seed(FakeS3(), tmp_path, second, selection_out=selection.name)
     publish_pool(fake, stage)
 
     _build(monkeypatch, fake, tmp_path, selection)
@@ -360,7 +359,7 @@ def test_a_build_of_a_second_seed_with_reused_parts_carries_that_seeds_drops(
 
 
 def test_a_build_of_a_subset_of_the_seed_parts_does_not_carry_the_seeded_versions_drops(
-    repo,  # noqa: F811
+    repo,
     tmp_path,
     monkeypatch,
 ):
@@ -378,18 +377,18 @@ def test_a_build_of_a_subset_of_the_seed_parts_does_not_carry_the_seeded_version
     assert manifest["stats"]["dropped"] == {}
 
 
-def _seed_dense(repo: Path, tmp_path: Path) -> tuple[FakeS3, Path]:  # noqa: F811
+def _seed_dense(repo: Path, tmp_path: Path) -> tuple[FakeS3, Path]:
     """Seed the two-group dense source, publish its pool; return the fake and the selection."""
     selection = repo / "sel.yaml"
     pin = two_group_dense_source(tmp_path / "stage")
-    assert run_seed(FakeS3(), tmp_path, pin, "--selection-out", str(selection)) == 0
+    run_seed(FakeS3(), tmp_path, pin, selection_out=selection.name)
     fake = FakeS3()
     publish_pool(fake, tmp_path / "stage")
     return fake, selection
 
 
 def test_a_seeded_dense_version_builds_back_to_its_images_and_label_counts(
-    repo,  # noqa: F811
+    repo,
     tmp_path,
     monkeypatch,
 ):
@@ -409,7 +408,7 @@ def test_a_seeded_dense_version_builds_back_to_its_images_and_label_counts(
 
 
 def test_an_identity_selection_on_another_taxonomy_than_its_registry_is_refused(
-    repo,  # noqa: F811
+    repo,
     tmp_path,
     monkeypatch,
 ):
@@ -426,7 +425,7 @@ def test_an_identity_selection_on_another_taxonomy_than_its_registry_is_refused(
 
 
 def test_an_identity_selection_with_a_taxonomy_builds_from_a_registry_without_one(
-    repo,  # noqa: F811
+    repo,
     tmp_path,
     monkeypatch,
 ):
@@ -477,7 +476,7 @@ def test_an_identity_selection_with_a_taxonomy_builds_from_a_registry_without_on
 
 
 def test_reseeding_unchanged_labels_with_new_provenance_stages_and_builds_from_a_new_registry(
-    repo,  # noqa: F811
+    repo,
     tmp_path,
     monkeypatch,
 ):
@@ -485,12 +484,12 @@ def test_reseeding_unchanged_labels_with_new_provenance_stages_and_builds_from_a
     images = images_table([("a", "s1"), ("b", "s2")])
     points = points_table([("a", 3, 4, 1), ("b", 1, 1, 1)])
     old = stage_source(stage, OLD, images, points, dropped={"blank": 1})
-    assert run_seed(FakeS3(), tmp_path, old) == 0
+    run_seed(FakeS3(), tmp_path, old)
     other = LabelMapping(source="identity", sha256="8" * 64, n_labels=1, n_mapped=0)
     new = stage_source(stage, NEW, images, points, dropped={"blank": 2}, label_mapping=other)
     selection = repo / "sel.yaml"
 
-    assert run_seed(FakeS3(), tmp_path, new, "--selection-out", str(selection)) == 0
+    run_seed(FakeS3(), tmp_path, new, selection_out=selection.name)
 
     registries = {
         json.loads((d / "ingest.json").read_bytes())["seed"]["pin"]["version"]: d.name
@@ -578,7 +577,7 @@ def _publish_taxonomy(fake: FakeS3, stage: Path) -> Pin:
 
 
 def _mapped_selection(
-    repo: Path,  # noqa: F811
+    repo: Path,
     tmp_path: Path,
     keys: dict[str, dict[str, str]],
     curate: dict[str, str] | None = None,
@@ -653,7 +652,7 @@ def _built(stage: Path) -> Path:
 
 
 def test_mapped_build_labels_carry_the_snapshot_mapping_and_record_its_provenance(
-    repo,  # noqa: F811
+    repo,
     tmp_path,
     monkeypatch,
 ):
@@ -692,7 +691,7 @@ def test_mapped_build_labels_carry_the_snapshot_mapping_and_record_its_provenanc
     }
 
 
-def test_a_mapped_selection_builds_from_a_registry_on_another_taxonomy(repo, tmp_path, monkeypatch):  # noqa: F811
+def test_a_mapped_selection_builds_from_a_registry_on_another_taxonomy(repo, tmp_path, monkeypatch):
     other = Pin(name="mermaid-benthic", version="20261201-2222222", manifest_sha256="e" * 64)
     fake, selection, _, _ = _mapped_selection(
         repo, tmp_path, {"s1": {"a": "a.jpg"}}, registry_taxonomy=other
@@ -701,14 +700,14 @@ def test_a_mapped_selection_builds_from_a_registry_on_another_taxonomy(repo, tmp
     _build(monkeypatch, fake, tmp_path, selection)
 
 
-def _curate_files(repo: Path, overrides: pd.DataFrame) -> dict[str, str]:  # noqa: F811
+def _curate_files(repo: Path, overrides: pd.DataFrame) -> dict[str, str]:
     pd.DataFrame({"image_id": ["c"], "reason": ["exact"]}).to_parquet(repo / "blacklist.parquet")
     overrides.to_parquet(repo / "overrides.parquet")
     return {"overrides": "overrides.parquet", "blacklist": "blacklist.parquet"}
 
 
 def test_curated_build_replaces_overridden_points_and_drops_blacklisted_images(
-    repo,  # noqa: F811
+    repo,
     tmp_path,
     monkeypatch,
 ):
@@ -748,7 +747,7 @@ def test_curated_build_replaces_overridden_points_and_drops_blacklisted_images(
     }
 
 
-def test_curated_build_records_the_curation_drops_only(repo, tmp_path, monkeypatch):  # noqa: F811
+def test_curated_build_records_the_curation_drops_only(repo, tmp_path, monkeypatch):
     overrides = pd.DataFrame({"image_id": ["z"], "row": [3], "col": [3], "coralnet_id": [1]})
     keys = {"s1": {"a": "a.jpg"}, "s2": {"c": "c.jpg"}}
     fake, selection, _, _ = _mapped_selection(
@@ -769,7 +768,7 @@ def test_curated_build_records_the_curation_drops_only(repo, tmp_path, monkeypat
     }
 
 
-def test_override_on_an_image_with_a_suffixed_key_is_refused(repo, tmp_path, monkeypatch):  # noqa: F811
+def test_override_on_an_image_with_a_suffixed_key_is_refused(repo, tmp_path, monkeypatch):
     overrides = pd.DataFrame({"image_id": ["b"], "row": [7], "col": [6], "coralnet_id": [1]})
     keys = {"s1": {"a": "a.jpg", "b": "s1/b~0a1b2c3d.jpg"}}
     fake, selection, _, _ = _mapped_selection(
@@ -827,7 +826,7 @@ def _built_groups(stage: Path) -> list[str]:
 
 
 def test_a_pinned_selection_with_an_exclusions_file_stages_its_pinned_groups(
-    repo: Path,  # noqa: F811
+    repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
