@@ -5,9 +5,8 @@ class name and the kwarg keys are a contract with the bundle's consumers (see 'T
 in AGENTS.md). The fixtures in ``fixtures/model_json_architecture/`` record that shape, one file per
 schema version.
 
-Before the first deployment, change the kwargs and ``v{SCHEMA_VERSION}.json`` in place;
-``SCHEMA_VERSION`` stays 1. After it, a kwargs change bumps ``SCHEMA_VERSION`` in
-``mermaidseg/inference/bundle.py`` and adds ``v{N+1}.json``, coordinated with the consumers.
+A kwargs change bumps ``SCHEMA_VERSION`` in ``mermaidseg/inference/bundle.py`` and adds
+``v{N+1}.json``, coordinated with the consumers.
 """
 
 from __future__ import annotations

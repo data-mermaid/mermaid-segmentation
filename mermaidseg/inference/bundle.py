@@ -23,11 +23,8 @@ WEIGHTS = "weights.safetensors"
 WEIGHTS_SHA256 = "weights_sha256"
 _HASH_CHUNK_BYTES = 1024 * 1024
 # Bundles are rebuilt from the model class name and the ``architecture.kwargs`` keys, a contract
-# with the bundle's consumers (see 'The deployed model' in AGENTS.md). Before the first deployment,
-# a kwargs change edits them and v{SCHEMA_VERSION}.json in place and SCHEMA_VERSION stays 1. After
-# it, a kwargs change bumps SCHEMA_VERSION and adds v{N+1}.json, coordinated with the consumers.
-# tests/mermaidseg/test_model_json_contract.py checks them against
-# tests/mermaidseg/fixtures/model_json_architecture/v{SCHEMA_VERSION}.json.
+# with the bundle's consumers (see 'The deployed model' in AGENTS.md). A kwargs change bumps
+# SCHEMA_VERSION and adds v{N+1}.json, coordinated with the consumers.
 SCHEMA_VERSION = 1
 TASK = "segmentation_cbm"
 

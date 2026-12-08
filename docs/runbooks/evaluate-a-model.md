@@ -1,6 +1,6 @@
 # Evaluate a model
 
-This runbook scores an exported bundle with `scripts/evaluate.py`, the validation suite. The model comes only from `--bundle`. The input size, normalization, label maps and run settings come from the bundle's `model.json`.
+This runbook scores an exported bundle with `scripts/evaluate.py`, the validation suite.
 
 - [Before you start](#before-you-start)
 - [Run the evaluation](#run-the-evaluation)
@@ -12,13 +12,12 @@ This runbook scores an exported bundle with `scripts/evaluate.py`, the validatio
 ## Before you start
 
 - Export the checkpoint to a bundle. See [Export a model](export-a-model.md).
-- Fill the cache. `scripts/evaluate.py` needs `--cache-dir`, a directory that `scripts/sync_data.py` filled from the same `--data-config`. The script reads only that cache and makes no data call to S3:
+- Run from the repo checkout. The evaluation uses a CUDA GPU when one is visible and falls back to CPU otherwise. `--device` overrides this.
+- Fill the cache. `scripts/evaluate.py` needs `--cache-dir`, a directory that `scripts/sync_data.py` filled from the same `--data-config`.
 
   ```bash
   uv run python scripts/sync_data.py --data-config configs/data_config.yaml --cache-dir /path/to/cache
   ```
-
-- The benthic taxonomy comes from the taxonomy version that the data config pins, not from the MERMAID API. The CoralscapesV2 probes read the synced `coralscapes_v2` version.
 
 ## Run the evaluation
 
@@ -30,9 +29,7 @@ uv run python scripts/evaluate.py \
     --batch-size 8 --num-workers 16 --amp
 ```
 
-`--amp` runs the forward pass in the run's `training.mixed_precision_dtype`.
-
-Without `--strict`, a failed evaluation is only logged, and the script exits 0. To fail on any error, for example in a script or a job, pass `--strict`. The script then writes the summary and exits 1.
+Without `--strict`, a failed evaluation is only logged, and the script exits 0. To fail on any error, for example in a script or a job, pass `--strict`.
 
 ## Choose what to evaluate
 
@@ -46,7 +43,7 @@ Without `--strict`, a failed evaluation is only logged, and the script exits 0. 
 | `coralscapes39` | The same probe on the published 39-class map, 50 pixels per class |
 | `val_loss` | The concept-bottleneck loss components on the `--split` blocks of `--data-config`, per dataset and overall |
 
-`val_loss` reads the label space from the `label_space/` directory of the bundle. It refuses a file that `model.json` lists under `label_space` and is missing or differs from its sha256. The dataset and taxonomy pins of `--data-config` must match those of the bundle's label space.
+The dataset and taxonomy pins of `--data-config` must match those of the bundle's label space.
 
 Other options:
 
@@ -70,24 +67,11 @@ Run the script with `--help` for the defaults.
 
 The script writes each section to `summary.json` and `summary.md` in `--output-dir`, and to its own subdirectory, for example `coralnet_val/`.
 
-`summary.json` records the `bundle`, `split`, `data_config` and `evals` of the run at the top level.
-
-`summary.json` also records `coralnet_split_in_training` and `coralscapes_split_in_training`. Each is true when the data config trains on a CoralNet or CoralscapesV2 group that `--split` scores, and the script then logs a warning that names the groups. A score on such a split does not measure generalization.
-
-CoralNet and Pacific report:
-
-- class metrics
-- taxonomic accuracy and macro F1 (all, living and coral)
-- binary-concept metrics, with `bleached` and `anthropogenic` called out
-- hierarchical metrics (consistency, mistake severity, ECE)
-
-Each probe writes `metrics.json` to `coralscapes_<split>/` or `coralscapes39_<split>/`. It holds `eval`, `split`, `label_space`, `num_classes` and `by_k`. `by_k` maps each points-per-class value k to `probe` (its training points and train accuracy) and `<split>` (the scores). The 95-class probe also writes the hierarchical metrics and one block per binary concept, and each concept block counts its unannotated pixels in `n_unannotated`.
+When the `coralnet` or `coralscapes`/`coralscapes39` evals run, `summary.json` also records `coralnet_split_in_training` or `coralscapes_split_in_training`. Each is true when the data config trains on a CoralNet or CoralscapesV2 group that `--split` scores, and the script then logs a warning that names the groups. A score on such a split does not measure generalization.
 
 ## Compare two models
 
 Two scores compare only when they come from the same data. Run both bundles with the same `--data-config`, `--split`, `--evals` and, if you use it, the same `--images-per-source` and `--sample-seed`. Then compare the `summary.md` files.
-
-Evaluation counts a taxonomic value with no model channel as `not_given` at its rank, as in training. Scores from before that rule do not compare with scores computed under it.
 
 A change that alters model outputs must include metrics and the baseline they compare against in the PR. See [Experiments in AGENTS.md](../../AGENTS.md#experiments).
 
@@ -95,11 +79,4 @@ A change that alters model outputs must include metrics and the baseline they co
 
 The CoralscapesV2 probe point sets are committed in `configs/eval/`. Scores from different point sets do not compare, so a rebuild breaks comparison with earlier results.
 
-`scripts/build_coralscapes_v2_probe_points.py` rebuilds them from the `coralscapes_v2` version that the data config pins, read from the synced `--cache-dir`. Its docstring has the command for each set:
-
-| File | Set |
-|---|---|
-| `coralscapes_v2_probe_points.json` | 95 classes, 10 points per class (`--per-class 10`) |
-| `coralscapes_v2_39_probe_k50.json` | 39 classes, 50 points per class (`--per-class 50 --label-space coralscapes39`) |
-
-Each probe file carries a required `label_space` field, `coralscapes_v2` or `coralscapes39`. The evaluation rejects a file without it.
+`scripts/build_coralscapes_v2_probe_points.py` rebuilds them from the `coralscapes_v2` version that the data config pins, read from the synced `--cache-dir`. Its docstring has the command for each set.

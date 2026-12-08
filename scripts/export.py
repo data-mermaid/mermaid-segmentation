@@ -15,7 +15,8 @@ def main(argv: list[str] | None = None, *, s3_client: Any = None) -> None:
     """Export ``--checkpoint`` into ``--output-dir`` and print the bundle path.
 
     The run's pinned manifests are checked through ``s3_client`` (default: a boto3 S3 client),
-    and its commit against the ``origin/*`` refs of the working directory's checkout.
+    and its commit against the remote-tracking branches (every remote) of the working directory's
+    checkout.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)

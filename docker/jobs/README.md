@@ -16,19 +16,18 @@ On StopTrainingJob or MaxRuntime, SageMaker sends SIGTERM to the trainer. A sing
 
 ## Build
 
-Images that jobs run are built and pushed only by the `sagemaker-image` workflow, from a committed tree on `main`: Actions,
-`sagemaker-image`, Run workflow. The workflow runs in the `sagemaker-image` GitHub environment, whose deployment-branch policy (set in repo settings) allows only `main`; a dispatch from another branch fails. Each run pushes `training-<sha>` and moves `training-latest`. The image has
+Images that jobs run are built and pushed only by the `sagemaker-image` workflow, from a committed tree on `main`. To run it, follow [Build the training image](../../docs/runbooks/train-on-sagemaker.md#build-the-training-image). The image has
 no `.git`; the workflow passes the commit as the `GIT_SHA` build arg, which becomes
 `MERMAIDSEG_GIT_SHA`. A build without it yields an image whose entrypoint refuses to run.
 
-A job runs the code and `configs/` baked into its image; only the run YAML, and for an init run the init checkpoint, travels with the job. `training-latest` is `main` at the last workflow run. Merge config and code changes, and rerun the workflow, before you launch. `make sm-validate` checks only the local checkout. The `git_sha` in `model.json` and the saved `config.yaml` record what ran.
+A job runs the code and `configs/` baked into its image; what travels with the job is the run YAML; its data (the `job.data_cache` prefix as the `cache` channel, or a sync from `mermaid-ic-datasets` when it is null); the init checkpoint for an init run; and, on a resume, the run's earlier checkpoints. `training-latest` is `main` at the last workflow run. Merge config and code changes, and rerun the workflow, before you launch. `make sm-validate` checks only the local checkout. The `git_sha` in `model.json` and the saved `config.yaml` record what ran.
 
 ## Local smoke
 
 `make sm-smoke` builds `mermaid-segmentation-jobs:training-smoke-local` (no `GIT_SHA`, never
 pushed), checks the trainer imports, checks that `tini` exists at its ENTRYPOINT path, confirms
 the real ENTRYPOINT refuses a run with no config channel, and runs `launch --check` on each
-`sagemaker/runs/*.yaml` inside the image.
+`sagemaker/runs/*.yaml` and `sagemaker/runs/dev/*.yaml` inside the image.
 
 ## Prerequisites
 
@@ -39,6 +38,6 @@ the real ENTRYPOINT refuses a run with no config channel, and runs `launch --che
 - The job execution role needs `sagemaker:CallMlflowAppApi` on the MLflow App ARN named by `SM_MLFLOW_TRACKING_ARN` (`arn:aws:sagemaker:<region>:<account-id>:mlflow-app/<app-id>`). The `sagemaker-mlflow:*` actions govern only the older MLflow tracking servers; granting them alone returns 403. The tracker also writes artifacts (`config/config.json`, `metadata/*.json`, `metadata/model.json`) directly to the app's S3 artifact store (the `ArtifactStoreUri` that `aws sagemaker describe-mlflow-app` returns), so the role needs `s3:PutObject` and `s3:GetObject` on that bucket and prefix. Without the S3 grant those writes fail with only a warning, and the run finishes without its config in MLflow. The launcher passes the ARN to the job as `MLFLOW_TRACKING_URI`.
 - The repo variable `AWS_ECR_PUSH_ROLE_ARN` holds the OIDC push role defined in the mermaid-api IaC. With it unset, the credentials step fails and no image is pushed. The job runs in the `sagemaker-image` environment, so the role's trust policy must match `sub` = `repo:data-mermaid/mermaid-segmentation:environment:sagemaker-image`. A trust policy that matches a ref-based `sub` (`...:ref:refs/heads/main`) fails with AccessDenied at the credentials step.
 - The `sagemaker-image` GitHub environment exists, with a deployment-branch policy that allows only `main`.
-- The launcher caller needs `sagemaker:CreateTrainingJob`, `sagemaker:DescribeTrainingJob`, `iam:PassRole` on the job role, `ecr:DescribeImages` on `mermaid-segmentation-jobs`, `s3:PutObject` on `runs/*/config/` and `s3:GetObject` on `runs/*/checkpoints/*` in the staging bucket.
-- The job execution role needs S3 read on `mermaid-ic-datasets` (a run without `job.data_cache` syncs into `/opt/ml/cache` before training), on the prefix that `job.data_cache` names in `SM_DATA_CACHE_BUCKET` (the production run YAMLs use `segmentation-cache/`) and on the staging bucket (the config prefix, and the source job's checkpoints for the 768 px init). It needs S3 write on its own job prefix (`runs/<job>/output/` and `runs/<job>/checkpoints/`).
-- Both run YAMLs exceed the 5-day default of the account quota "Longest run time for a training job": `cbm_final` 480 h, `cbm_final_res768` 168 h. The quota is per region. The account has it raised to 1,728,000 s (480 h) in us-east-1 and us-west-2. Raise it in any other region before you launch there.
+- The launcher caller needs `sagemaker:CreateTrainingJob`, `sagemaker:DescribeTrainingJob`, `iam:PassRole` on the job role and `ecr:DescribeImages` on `mermaid-segmentation-jobs`. In the staging bucket it needs `s3:PutObject` on `runs/*/config/*`, `s3:GetObject` on `runs/*/config/*` and `runs/*/checkpoints/*`, and `s3:ListBucket` on the bucket for the `runs/*` prefixes (`s3:prefix` condition). A resume lists the source job's config and checkpoints.
+- The job execution role needs S3 read on `mermaid-ic-datasets` (a run without `job.data_cache` syncs into `/opt/ml/cache` before training), on the prefix that `job.data_cache` names in `SM_DATA_CACHE_BUCKET` (the production run YAMLs use `segmentation-cache/`) and on the staging bucket (the config prefix, and the source job's checkpoints for the 768 px init). It needs S3 read and write on `runs/*/checkpoints/*` (a resumed job reads and writes the first job's `runs/<first job>/checkpoints/`, not its own) and write on `runs/*/output/*`.
+- The account quota "Longest run time for a training job" must cover the run YAMLs' `max_runtime_hours`. See [Before you start](../../docs/runbooks/train-on-sagemaker.md#before-you-start).

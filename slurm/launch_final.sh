@@ -8,7 +8,7 @@
 #                     4k warmup then linear decay to 0, KL 0.5.
 #
 # cbm_final_res768 starts after cbm_final's job ends successfully (afterok) when
-# both are submitted together, or as soon as model_final exists otherwise.
+# both are submitted together, or once model_final has existed for 10 minutes otherwise.
 # If 768 runs out of memory, override FINAL_768_BATCH / FINAL_768_ACCUM (product 32).
 #
 #   slurm/launch_final.sh [--dry-run] [--skip-sync] [RUN...]
