@@ -6,7 +6,6 @@ per group and the label registry under a local ``--stage-dir``; plan files are r
 
 from __future__ import annotations
 
-import argparse
 import base64
 import hashlib
 import io
@@ -22,10 +21,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from PIL import Image
-from s3_fake import FakeS3, crc64nvme
-from taxonomy_fixtures import CLEAN_GIT, TAXONOMY_VERSION, publish_fixture_taxonomy
+from s3_fake import crc64nvme
+from taxonomy_fixtures import CLEAN_GIT
 
-from segdata_etl import cli
 from segdata_etl.common.ingested import IngestedDataset, IngestedObject
 from segdata_etl.common.manifest import IngestManifest, IngestSource, build_manifest
 from segdata_etl.common.release import INGEST_BUCKET, S3Target, ingest_prefix
@@ -98,14 +96,6 @@ def make_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr("segdata_spec.git.find_repo_root", lambda _start: root)
     monkeypatch.setattr("segdata_spec.git.probe_git", lambda _dir: CLEAN_GIT)
     return root
-
-
-def ingest_args(dataset: str, stage: Path, taxonomy_sha: str, *extra: str) -> argparse.Namespace:
-    """Parse ``segdata pool ingest <dataset>``, with the taxonomy and pool cached next to the stage."""
-    argv = ["pool", "ingest", dataset, "--stage-dir", str(stage)]
-    argv += ["--cache-dir", str(stage.parent / "cache")]
-    argv += ["--taxonomy-version", TAXONOMY_VERSION, "--taxonomy-manifest-sha256", taxonomy_sha]
-    return cli.build_parser().parse_args([*argv, "--workers", "2", *extra])
 
 
 def _jsonl(path: Path) -> list[dict[str, Any]]:
@@ -182,15 +172,6 @@ def open_staged(stage: Path, family: str, taxonomy_sha: str) -> Staged:
         ),
         taxonomy_sha=taxonomy_sha,
     )
-
-
-def stage_pool(dataset: str, s3: FakeS3, repo: Path, tmp_path: Path, *, status: int = 0) -> Staged:
-    """Publish the fixture taxonomy, run ``pool ingest <dataset>`` expecting ``status``, open the stage."""
-    stage = tmp_path / "stage"
-    taxonomy_sha = publish_fixture_taxonomy(s3, repo)
-    args = ingest_args(dataset, stage, taxonomy_sha)
-    assert args.run(args, s3) == status
-    return open_staged(stage, dataset, taxonomy_sha)
 
 
 def ingested_etag(data: bytes) -> str:

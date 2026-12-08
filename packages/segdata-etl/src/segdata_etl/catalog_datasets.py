@@ -20,6 +20,7 @@ from typing import Any, Literal, TypeVar
 import pandas as pd
 import pyarrow as pa
 import yaml
+from huggingface_hub import hf_hub_download
 from kedro.io import AbstractDataset, DatasetError
 
 from segdata_etl.common.copy_plan import StagedFile, stage_bytes
@@ -143,10 +144,7 @@ class CuratedMap:
 
 
 class CuratedLabelMapDataset(_LoadOnly):
-    """The curated label map shipped with the package for ``dataset``, its rows keyed by ``key``.
-
-    ``hf_dense.CURATED_ROOT``, when set, holds the CSV in place of the packaged map.
-    """
+    """The curated label map shipped with the package for ``dataset``, its rows keyed by ``key``."""
 
     def __init__(self, *, dataset: str, key: CuratedKey) -> None:
         """Read ``dataset``'s files, each row keyed by ``key``."""
@@ -155,11 +153,7 @@ class CuratedLabelMapDataset(_LoadOnly):
 
     def load(self) -> CuratedMap:
         """Read the curated CSV and its provenance."""
-        root = hf_dense.CURATED_ROOT
-        return CuratedMap(
-            load_curated(self._dataset, key=self._key, root=root),
-            curated_source(self._dataset, root=root),
-        )
+        return CuratedMap(load_curated(self._dataset, key=self._key), curated_source(self._dataset))
 
 
 @dataclass(frozen=True)
@@ -319,7 +313,7 @@ class HfShards:
     def iter_rows(self, columns: Sequence[str]) -> Iterator[tuple[str, dict[str, Any]]]:
         """Yield each row's split and its ``columns``, reading the shards a batch at a time."""
         for local, split in self.shards:
-            for rows in hf_dense._batches(local, columns):
+            for rows in hf_dense.batches(local, columns):
                 for row in rows:
                     yield split, row
 
@@ -338,17 +332,15 @@ class HfShardsDataset(_LoadOnly):
             ValueError: No shard matches, or a stray parquet sits in the shard directory.
         """
         source = self._source
-        names = hf_dense._shards_or_raise(
-            hf_dense._list_repo_files(source.repo, source.revision), source
+        names = hf_dense.shards_or_raise(
+            hf_dense.list_repo_files(source.repo, source.revision), source
         )
-        vocab_path = hf_dense.hf_hub_download(
+        vocab_path = hf_hub_download(
             source.repo, source.vocab_file, repo_type="dataset", revision=source.revision
         )
         shards = [
             (
-                hf_dense.hf_hub_download(
-                    source.repo, name, repo_type="dataset", revision=source.revision
-                ),
+                hf_hub_download(source.repo, name, repo_type="dataset", revision=source.revision),
                 split,
             )
             for name, split in names

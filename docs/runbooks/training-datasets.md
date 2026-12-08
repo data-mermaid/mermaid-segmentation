@@ -14,7 +14,7 @@ CoralNet has its own runbook: [Recreate and update the CoralNet data](coralnet-d
 
 ## How a dataset reaches training
 
-1. An ETL module in `packages/segdata-etl` stages the dataset as parts of the dataset pool (`segdata pool ingest <dataset>`, or the `<family>_pool_ingest` Kedro pipeline for an external dataset), and `segdata promote --pool <dataset>` publishes them to the `mermaid-ic-datasets` bucket. `segdata version build` stages a version from the parts that a committed selection names, and `segdata promote --dataset` publishes it. The version has a manifest, parquet tables (`images`, `labels`, `points` for point datasets, `stats/label_counts`) and the image files. Each label is mapped to a MERMAID benthic attribute and growth form in `labels.parquet`. The [segdata-spec README](../../packages/segdata-spec/README.md) defines the layout.
+1. An ETL module in `packages/segdata-etl` stages the dataset as parts of the dataset pool (`segdata pool ingest mermaid`, or the `<dataset>_pool_ingest` Kedro pipeline for any other dataset), and `segdata promote --pool <dataset>` publishes them to the `mermaid-ic-datasets` bucket. `segdata version build` stages a version from the parts that a committed selection names, and `segdata promote --dataset` publishes it. The version has a manifest, parquet tables (`images`, `labels`, `points` for point datasets, `stats/label_counts`) and the image files. Each label is mapped to a MERMAID benthic attribute and growth form in `labels.parquet`. The [segdata-spec README](../../packages/segdata-spec/README.md) defines the layout.
 2. The data config pins the version by `version` and `manifest_sha256`. It also pins the taxonomy snapshot that the label roll-up uses (`segdata taxonomy` stages it and `segdata promote --taxonomy` publishes it), and selects the groups of each split.
 3. `scripts/sync_data.py` downloads each pinned version into the cache and verifies it. For CoralNet it also resizes each image to 2048 px on its longest edge.
 4. The readers in `mermaidseg/data/` open the cache: `PointDataset` for point datasets and `DenseDataset` for mask datasets.
@@ -59,17 +59,20 @@ The launchers sync for you: [Slurm](train-on-slurm.md#fill-the-data-cache) syncs
 A new data source adds an ETL module that publishes a version. `mermaidseg` does not change.
 
 1. Write the dataset's per-family logic, on the pattern of an existing dataset of the same kind and ingest path:
-   - A Hugging Face dense dataset is a module in `packages/segdata-etl/src/segdata_etl/datasets/` on the pattern of `ucsd_mosaics.py` or `coralscapes_v2.py`.
+   - A Hugging Face dense dataset is a module in `packages/segdata-etl/src/segdata_etl/datasets/` with a `DenseSource`, on the pattern of `ucsd_mosaics.py` or `coralscapes_v2.py`. The module pins the Hugging Face revision.
    - A dataset ingested from an ingest prefix has a pure prepare node for its family, which returns the points or tiles. `pacific_labeled_corals.py` (points) and `benthos_yuval.py` (masks) in `packages/segdata-etl/src/segdata_etl/datasets/` hold theirs. `catlin_seaview` and `moorea_labeled_corals` have theirs in `packages/segdata-etl/src/segdata_etl/pipelines/external_pool_ingest/nodes.py`.
 2. Map its labels to the MERMAID taxonomy. External and dense datasets use a curated CSV in `packages/segdata-etl/src/segdata_etl/label_maps/curated/<name>.csv`. The mapping goes into the published version's `labels.parquet`. The CSV has one key for the whole file, set by the ingest path rather than by masks versus points: lowercased `name` for a dataset ingested from an ingest prefix (`benthos_yuval` included), `label_id` for a Hugging Face dense ingest (`coralscapes_v2`, `ucsd_mosaics`).
-3. Register the dataset so that its ingest runs. A Hugging Face dataset is registered in `_EXTERNAL_POOL_INGESTS` in `packages/segdata-etl/src/segdata_etl/cli.py`, so that `segdata pool ingest <name>` runs it; its module exports `DATASET`, `add_arguments` and `run`. A dataset ingested from an ingest prefix needs an ingest module in `segdata_etl/ingest/`, listed in `DATASET_MODULES`, and an entry in `FAMILIES` in `packages/segdata-etl/src/segdata_etl/pipelines/external_pool_ingest/pipeline.py`, which registers the `<name>_pool_ingest` pipeline.
+3. Register the dataset so that its ingest runs. A Hugging Face dataset is registered in `DENSE_SOURCES` in `packages/segdata-etl/src/segdata_etl/catalog_datasets.py`, which registers the `<name>_pool_ingest` pipeline. A dataset ingested from an ingest prefix needs an ingest module in `segdata_etl/ingest/`, listed in `DATASET_MODULES`, and an entry in `FAMILIES` in `packages/segdata-etl/src/segdata_etl/pipelines/external_pool_ingest/pipeline.py`, which registers the `<name>_pool_ingest` pipeline.
 4. If the taxonomy pin that the dataset maps to is not yet published, stage it with `segdata taxonomy --stage-dir <stage>` and publish it with `segdata promote --stage-dir <stage> --taxonomy mermaid-benthic --version <tax>`. The pool ingests of `mermaid` and of the external and dense datasets refuse a pin that is only staged. See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
 5. Ingest the dataset into the pool, publish the parts, then build and publish a version. Write the selection YAML that `version build` reads, for example at `configs/datasets/<name>.yaml`. Commit and push first, because staging refuses a dirty or unpushed tree and a selection that git does not track. Record the `version` and `manifest_sha256` that `version build` prints.
 
+   The pool ingest of a Hugging Face or ingest-prefix dataset runs the Kedro pipeline from `packages/segdata-etl`. The `segdata` commands run from the repository root. `<stage>` must be an absolute path, because `stage_dir` is used as given and a relative path resolves against each command's own directory.
+
    ```bash
-   uv run --package segdata-etl segdata pool ingest <name> --stage-dir <stage> ...   # Hugging Face dataset
-   # An ingest-prefix dataset runs from packages/segdata-etl instead:
-   #   kedro run --pipelines=<name>_pool_ingest --params=stage_dir=<stage>,taxonomy_version=<tv>,taxonomy_manifest_sha256=<tsha>
+   cd packages/segdata-etl
+   KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=<name>_pool_ingest \
+     --params=stage_dir=<stage>,taxonomy_version=<tv>,taxonomy_manifest_sha256=<tsha>
+   cd ../..
    uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <name>
    uv run --package segdata-etl segdata version build --selection <selection.yaml> --stage-dir <stage>
    uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <name> --version <version>

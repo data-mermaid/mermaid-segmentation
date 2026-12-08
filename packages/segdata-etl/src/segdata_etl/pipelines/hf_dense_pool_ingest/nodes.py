@@ -141,7 +141,7 @@ def assign_keys(
     ``<stem>~<crc8>_label.png``.
     """
     return pool_keying.assign_keys(
-        rows, state, heads, hf_dense._suffixed_image_key, hf_dense._suffixed_mask_key
+        rows, state, heads, hf_dense.suffixed_image_key, hf_dense.suffixed_mask_key
     )
 
 

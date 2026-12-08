@@ -6,10 +6,8 @@
 ``--pool`` a family's staged pool parts. ``pool seed`` splits a dataset version into per-group
 pool parts and a label registry, ``pool ingest coralnet`` stages a part for each changed CoralNet
 source, ``pool ingest mermaid`` stages the part of MERMAID's confirmed annotations,
-``pool ingest coralscapes_v2`` and ``pool ingest ucsd_mosaics`` stage a dense part per
-group of a pinned Hugging Face revision, ``pool snapshot-mappings coralnet``
-writes a snapshot of the live CoralNet label mappings, and ``version build`` stages a version
-resolved from pool parts by a committed selection.
+``pool snapshot-mappings coralnet`` writes a snapshot of the live CoralNet label mappings, and
+``version build`` stages a version resolved from pool parts by a committed selection.
 """
 
 from __future__ import annotations
@@ -28,7 +26,7 @@ from . import features, taxonomy
 from . import promote as promote_module
 from .common.release import INGEST_BUCKET, ingest_prefix
 from .common.s3_objects import make_s3_client
-from .datasets import coralscapes_v2, mermaid, ucsd_mosaics
+from .datasets import mermaid
 from .datasets.coralnet import commands as coralnet_commands
 from .ingest import (
     benthos_yuval,
@@ -79,32 +77,6 @@ def _shared_parser(dataset: str) -> argparse.ArgumentParser:
     parent.add_argument("--overwrite", action="store_true")
     parent.add_argument("-v", "--verbose", action="store_true")
     return parent
-
-
-def _pool_ingest_parser() -> argparse.ArgumentParser:
-    parent = argparse.ArgumentParser(add_help=False)
-    parent.add_argument(
-        "--stage-dir", type=Path, required=True, help="Local directory the pool parts are staged in"
-    )
-    parent.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
-    parent.add_argument("-v", "--verbose", action="store_true")
-    return parent
-
-
-# The Hugging Face dense pool ingests. Each module exports ``add_arguments``, ``run(args, client)`` and ``DATASET``.
-_EXTERNAL_POOL_INGESTS: tuple[tuple[ModuleType, str], ...] = (
-    (coralscapes_v2, "Stage a dense part per split of a Coralscapes V2 Hugging Face revision"),
-    (ucsd_mosaics, "Stage a dense part per site of a UCSD mosaics Hugging Face revision"),
-)
-
-
-def _add_external_pool_ingests(ingest_sub: Any) -> None:
-    for module, help_text in _EXTERNAL_POOL_INGESTS:
-        parser = ingest_sub.add_parser(
-            module.DATASET, help=f"{help_text}, and the labels", parents=[_pool_ingest_parser()]
-        )
-        module.add_arguments(parser)
-        parser.set_defaults(run=module.run)
 
 
 def _add_taxonomy_subcommand(top: Any) -> None:
@@ -166,7 +138,6 @@ def _add_pool_subcommands(top: Any) -> None:
     )
     mermaid.add_arguments(mermaid_ingest)
     mermaid_ingest.set_defaults(run=mermaid.run)
-    _add_external_pool_ingests(ingest_sub)
     snapshot = pool_sub.add_parser(
         "snapshot-mappings", help="Write a snapshot of a provider's live MERMAID label mappings"
     )
@@ -242,9 +213,8 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``promote``, ``features``, ``pool`` and ``version``.
 
-    ``build`` holds the CoralNet stages. ``pool ingest <name>`` stages CoralNet, MERMAID and the Hugging Face
-    datasets; catlin_seaview, moorea_labeled_corals, pacific_labeled_corals and benthos_yuval are staged
-    with ``kedro run --pipelines=<family>_pool_ingest``.
+    ``build`` holds the CoralNet stages. ``pool ingest <name>`` stages CoralNet and MERMAID; the external
+    datasets and the Hugging Face datasets are staged with ``kedro run --pipelines=<name>_pool_ingest``.
     """
     parser = argparse.ArgumentParser(prog="segdata", description=__doc__)
     top = parser.add_subparsers(dest="action", required=True)

@@ -1,13 +1,10 @@
-"""``segdata pool ingest ucsd_mosaics``: stage the UCSD mosaics mirror as pool parts.
+"""The UCSD mosaics mirror: one group per site, lowercased.
 
-The ingest reads image and label from the pinned Hugging Face revision, never writes to S3, and
-leaves a dense part per site under ``--stage-dir``, each with its ``uploads.jsonl``, and the label
-registry.
+``kedro run --pipelines=ucsd_mosaics_pool_ingest`` stages it.
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import re
@@ -16,7 +13,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
-from segdata_etl.datasets import hf_dense
 from segdata_etl.datasets.hf_dense import DenseSource, RowInfo
 
 logger = logging.getLogger(__name__)
@@ -78,13 +74,3 @@ SOURCE = DenseSource(
     describe=_describe,
     assign_ids=_assign_ids,
 )
-
-
-def add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add ``--revision``, the taxonomy pin and ``--cache-dir``."""
-    hf_dense.add_build_arguments(parser, SOURCE)
-
-
-def run(args: argparse.Namespace, client: Any) -> int:
-    """Stage a UCSD mosaics pool part per site and the label registry; ``client`` is only read."""
-    return hf_dense.run_ingest(SOURCE, args, client)

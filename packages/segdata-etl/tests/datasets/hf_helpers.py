@@ -12,7 +12,9 @@ import pyarrow.parquet as pq
 import pytest
 from PIL import Image
 
+from segdata_etl import catalog_datasets
 from segdata_etl.datasets import hf_dense
+from segdata_etl.label_maps import curated
 
 IMAGE_STRUCT = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
 
@@ -70,10 +72,11 @@ def install_hub(
     (hub_dir / vocab_name).write_text(json.dumps(vocab))
     files[vocab_name] = hub_dir / vocab_name
     hub = FakeHub(files)
-    monkeypatch.setattr(hf_dense, "_list_repo_files", hub.list_repo_files)
-    monkeypatch.setattr(hf_dense, "hf_hub_download", hub.download)
+    monkeypatch.setattr(hf_dense, "list_repo_files", hub.list_repo_files)
+    monkeypatch.setattr(catalog_datasets, "hf_hub_download", hub.download)
     curated_dir = tmp_path / "curated"
     curated_dir.mkdir()
     (curated_dir / f"{curated_csv[0]}.csv").write_text(curated_csv[1])
-    monkeypatch.setattr(hf_dense, "CURATED_ROOT", curated_dir)
+    # The packaged curated directory resolves to the fixture CSV; the recorded path stays packaged.
+    monkeypatch.setattr(curated, "_directory", lambda _root: curated_dir)
     return hub

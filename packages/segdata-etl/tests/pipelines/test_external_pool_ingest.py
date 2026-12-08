@@ -34,7 +34,6 @@ from datasets.conftest import (
     open_staged,
     png,
     probed_columns,
-    publish_fixture_taxonomy,
 )
 from ingest.raw_trees import (
     CATLIN_CSV_HEADER,
@@ -51,7 +50,7 @@ from kedro_run import run_pipeline, unwrapped
 from pool.test_build import run_build
 from pool.test_seed import publish_pool
 from s3_fake import FakeS3
-from taxonomy_fixtures import TAXONOMY_VERSION
+from taxonomy_fixtures import TAXONOMY_VERSION, publish_fixture_taxonomy
 
 from segdata_etl import cli
 from segdata_etl.catalog_datasets import (

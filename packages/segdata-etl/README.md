@@ -22,8 +22,8 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 |---|---|
 | `segdata build coralnet <stage>` | Builds the CoralNet annotations and images tables from a scrape (see [CoralNet](#coralnet)). |
 | `segdata ingest <name>` | Loads a raw external release into the `external_validation_datasets/<name>/` prefix. It is not `segdata pool ingest` (see [Ingest an external dataset](#ingest-an-external-dataset)). |
-| `segdata pool ingest <dataset>` | Stages one pool part per group and the label registry of `mermaid` or a Hugging Face dense dataset. It is not `segdata ingest` (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
-| `kedro run --pipelines=<family>_pool_ingest` | Stages one pool part per group and the label registry of an ingested external dataset: `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval` (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
+| `segdata pool ingest mermaid` | Stages one pool part per group and the label registry of `mermaid`. It is not `segdata ingest` (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
+| `kedro run --pipelines=<dataset>_pool_ingest` | Stages one pool part per group and the label registry of an ingested external dataset (`catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`) or a Hugging Face dense dataset (`coralscapes_v2` or `ucsd_mosaics`) (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
 | `segdata promote` | Uploads a staged dataset or taxonomy version to `mermaid-ic-datasets` (see [Promote a version](#promote-a-version)). |
 | `segdata promote --pool <family>` | Uploads a family's staged pool parts and label registries (see [Promote pool parts](#promote-pool-parts)). |
 | `segdata pool ingest coralnet` | Stages one pool part per changed CoralNet source of a build run, and the label registry (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)). |
@@ -293,34 +293,36 @@ Every param except `cache_dir` (default `outputs/segdata-cache`, relative to `pa
 
 `segdata ingest` and the pool ingest are different steps. `segdata ingest <name>` loads a raw release into `s3://<bucket>/external_validation_datasets/<name>/` (see [Ingest an external dataset](#ingest-an-external-dataset)). The pool ingest reads that prefix and stages pool parts under the stage directory. The Hugging Face datasets and MERMAID have no `segdata ingest` step.
 
-The four external datasets run as Kedro pipelines, `catlin_seaview_pool_ingest`, `moorea_labeled_corals_pool_ingest`, `pacific_labeled_corals_pool_ingest` and `benthos_yuval_pool_ingest`. `mermaid`, `coralscapes_v2` and `ucsd_mosaics` run as `segdata pool ingest <dataset>`.
+The four external datasets run as Kedro pipelines, `catlin_seaview_pool_ingest`, `moorea_labeled_corals_pool_ingest`, `pacific_labeled_corals_pool_ingest` and `benthos_yuval_pool_ingest`. The two Hugging Face dense datasets run as Kedro pipelines too, `coralscapes_v2_pool_ingest` and `ucsd_mosaics_pool_ingest`. `mermaid` runs as `segdata pool ingest mermaid`.
 
 S3 access uses the default boto3 credential chain. Each ingest refuses a dirty or unpushed git tree before any S3 call, and writes nothing to S3.
 
-For `mermaid`, `coralscapes_v2` and `ucsd_mosaics`, run from the repository root:
+For `mermaid`, run from the repository root:
 
 ```bash
-uv run --package segdata-etl segdata pool ingest <dataset> --stage-dir <stage> --taxonomy-version <tv> --taxonomy-manifest-sha256 <tsha>
-uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <dataset>
+uv run --package segdata-etl segdata pool ingest mermaid --stage-dir <stage> --taxonomy-version <tv> --taxonomy-manifest-sha256 <tsha>
+uv run --package segdata-etl segdata promote --stage-dir <stage> --pool mermaid
 ```
 
-For an external dataset, run the pipeline from `packages/segdata-etl`, then promote from the repository root:
+For any other dataset, run the pipeline from `packages/segdata-etl`, then promote from the repository root:
 
 ```bash
 cd packages/segdata-etl
-KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=<family>_pool_ingest \
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=<dataset>_pool_ingest \
   --params=stage_dir=<stage>,taxonomy_version=<tv>,taxonomy_manifest_sha256=<tsha>
 cd ../..
-uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <family>
+uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <dataset>
 ```
 
-`stage_dir`, `taxonomy_version` and `taxonomy_manifest_sha256` are required: a missing one fails the run with an error naming it. `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) and `workers` (default 16) are optional. The pipeline reads only the default ingest bucket, `dev-datamermaid-sm-sources`. The recorded `etl.command` is the `kedro run` line without `cache_dir` and `workers`.
+`<stage>` must be an absolute path, because `stage_dir` is used as given and a relative path resolves against each command's own directory.
 
-It reads `mermaid-ic-datasets` and the source. For `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, the source is the prefix that [`segdata ingest`](#run-an-ingest) wrote, so that prefix must exist. For `mermaid` it is `coral-reef-training`. `coralscapes_v2` and `ucsd_mosaics` download the pinned revision from Hugging Face, so they need network access. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` of `configs/datasets/<dataset>.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). If you use a new pin, put the same pin in the selection before `version build`. `mermaid` also needs `--annotation-date-cutoff YYYY-MM-DD` (see [MERMAID](#mermaid)). The log names each group's part as `staged` or `unchanged`. `promote` is irreversible: get approval first ([Promote pool parts](#promote-pool-parts)).
+`stage_dir`, `taxonomy_version` and `taxonomy_manifest_sha256` are required: a missing one fails the run with an error naming it. `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) and `workers` (default 16) are optional. An external pipeline reads only the default ingest bucket, `dev-datamermaid-sm-sources`. A Hugging Face pipeline has no `revision` parameter: it always stages the revision pinned in the dataset's module (`datasets/coralscapes_v2.py`, `datasets/ucsd_mosaics.py`), so a new revision is a code change. The recorded `etl.command` is the `kedro run` line without `cache_dir` and `workers`.
 
-Run `segdata pool ingest <dataset> --help` for the flags of `mermaid`, `coralscapes_v2` and `ucsd_mosaics`.
+It reads `mermaid-ic-datasets` and the source. For `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, the source is the prefix that [`segdata ingest`](#run-an-ingest) wrote, so that prefix must exist. For `mermaid` it is `coral-reef-training`. `coralscapes_v2` and `ucsd_mosaics` download the pinned revision from Hugging Face, so they need network access; the git-tree check and then the taxonomy pin check run before any download. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` of `configs/datasets/<dataset>.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). If you use a new pin, put the same pin in the selection before `version build`. `mermaid` also needs `--annotation-date-cutoff YYYY-MM-DD` (see [MERMAID](#mermaid)). The log names each group's part as `staged` or `unchanged`. `promote` is irreversible: get approval first ([Promote pool parts](#promote-pool-parts)).
 
-`segdata pool ingest` exits 0 when every group's part is staged or reused, and 1 when a group lost every image, or every point for a points dataset. When a group of an external dataset loses every image, the pipeline stages the other groups, then fails with `EmptiedGroups`, a non-zero exit.
+Run `segdata pool ingest mermaid --help` for the flags of `mermaid`.
+
+`segdata pool ingest mermaid` exits 0 when every group's part is staged or reused, and 1 when a group lost every point. When a group of a Kedro-run dataset loses every image, the pipeline stages the other groups, then fails with `EmptiedGroups`, a non-zero exit.
 
 #### MERMAID ingest
 
@@ -393,7 +395,7 @@ The layout, the `ingest.json` models and the rules are in the [segdata-spec READ
 
 The flow:
 
-1. `segdata pool seed` stages the parts and the registry of a published or staged version. `segdata pool ingest <dataset>`, or a `<family>_pool_ingest` pipeline for an ingested external dataset, stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
+1. `segdata pool seed` stages the parts and the registry of a published or staged version. `segdata pool ingest mermaid`, or a `<dataset>_pool_ingest` pipeline for an external or Hugging Face dense dataset, stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
 2. `segdata promote --pool <family>` publishes them.
 3. `segdata version build` stages a version from the parts that a committed selection names.
 4. `segdata promote --dataset` publishes that version.
@@ -642,7 +644,7 @@ Dense label masks over 95 classes for video frames of Red Sea reefs.
 | `validation` | 170 | 3 |
 | `test` | 473 | 5 |
 
-**Rebuild:** there is no `segdata ingest` step. `segdata pool ingest coralscapes_v2` reads the Hugging Face dataset. See [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
+**Rebuild:** there is no `segdata ingest` step. The `coralscapes_v2_pool_ingest` pipeline reads the Hugging Face dataset. See [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
 
 ### UCSD Mosaics
 
@@ -704,7 +706,7 @@ Dense label masks over 34 classes, in 512x512 patches cut from reef mosaics of 1
 
 The ingest reads the Hugging Face dataset [`josauder/UCSD-mosaics-mirror`](https://huggingface.co/datasets/josauder/UCSD-mosaics-mirror) at a pinned revision. It has one split for each dive site, named by the lowercased site ID. The columns are `image` (RGB, 512x512), `label` (single channel, 512x512, values 0 to 34), `filename`, `site` and `original_split` (`train` or `test` in GT-Clean). `classes.json` at the top of the repo lists the 34 classes with `id`, `raw_legend_id`, `name`, `description` and `color_rgb`. Label value 0 is the ignore label. It includes the `Unidentified` row of the source legend (raw mosaic ID 34).
 
-**Rebuild:** there is no `segdata ingest` step. `segdata pool ingest ucsd_mosaics` reads the Hugging Face dataset. See [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool). The mirror was uploaded by hand. The data and the processing are the GT-Clean release, unchanged. No script in this repository builds or uploads it.
+**Rebuild:** there is no `segdata ingest` step. The `ucsd_mosaics_pool_ingest` pipeline reads the Hugging Face dataset. See [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool). The mirror was uploaded by hand. The data and the processing are the GT-Clean release, unchanged. No script in this repository builds or uploads it.
 
 ### CoralNet sources
 
