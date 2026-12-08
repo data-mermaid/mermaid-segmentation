@@ -63,7 +63,7 @@ set -a; source .env; set +a
 
 Or use direnv: add a `.envrc` that contains `dotenv`, run `direnv allow`, and restart your shell.
 
-`.env.example` lists every variable, grouped by the tool that reads it.
+`.env.example` lists the variables you set, grouped by the tool that reads it.
 
 ## Get access to the DINOv3 models
 
@@ -92,17 +92,21 @@ The wandb project comes from `wandb_project` in `configs/logger_config.yaml`. `W
 
 ## Check the setup
 
-Sync the pinned datasets into a cache directory, then run a short local training. `--cache-dir` and `--num-workers` are required:
+Sync the small smoke dataset into a cache directory, then run the smoke training (2 epochs of 50 updates). It tests the mechanics, not model quality. `--cache-dir` and `--num-workers` are required:
 
 ```bash
-uv run python scripts/sync_data.py --data-config configs/data_config.yaml --cache-dir /path/to/cache
-uv run python scripts/train.py --num-workers 4 --cache-dir /path/to/cache
+uv run python scripts/sync_data.py --data-config configs/dev/data_config_smoke.yaml --cache-dir /path/to/cache
+uv run python scripts/train.py --data-config configs/dev/data_config_smoke.yaml \
+    --training-config configs/dev/training_config_smoke.yaml \
+    --run-name dev_smoke --num-workers 4 --cache-dir /path/to/cache
 ```
 
-The sync downloads every pinned dataset version. The final-run data config needs about 800 GB of disk, and AWS credentials that read `mermaid-ic-datasets`. See [Get the training datasets](training-datasets.md).
+A CUDA GPU is expected. Without one, training falls back to CPU.
 
-Checkpoints go to `outputs/model_checkpoints/<run>/`.
+The sync needs AWS credentials that read `mermaid-ic-datasets`. For the full cache that the final runs use, see [Get the training datasets](training-datasets.md).
 
-Run `scripts/train.py --help` for resume (`--checkpoint`), init (`--init-weights`) and the other flags.
+Checkpoints go to `outputs/model_checkpoints/<run>/`, where `<run>` is the `--run-name` value (`dev_smoke` here).
+
+Run `uv run python scripts/train.py --help` for resume (`--checkpoint`), init (`--init-weights`) and the other flags.
 
 To check the code without a training run, run the CI test selection. See [Running Tests](../../README.md#running-tests).

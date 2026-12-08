@@ -10,7 +10,8 @@ This runbook prepares a checkout on a Slurm cluster so that `slurm/launch_final.
 
 ## Before you start
 
-- Complete [Set up a development environment](set-up-dev-environment.md) on a machine with AWS credentials. Training reads only the local cache and `$MERMAIDSEG_SCRATCH/hf-cache`, so a node without AWS or Hugging Face access still trains. The launcher fills both on the login node, with AWS credentials.
+- Accept the DINOv3 licence and create a Hugging Face token, as in [Get access to the DINOv3 models](set-up-dev-environment.md#get-access-to-the-dinov3-models).
+- On the cluster login node, configure AWS credentials that read `mermaid-ic-datasets`. The launcher fills the data cache there. See [Fill the data cache](train-on-slurm.md#fill-the-data-cache).
 - Get the Slurm account, QoS and partition that your jobs submit to.
 - Get a wandb API key from [wandb.ai/authorize](https://wandb.ai/authorize). Slurm runs log to wandb.
 
@@ -62,13 +63,22 @@ The launcher and every batch job read the same env file. By default it is `.env`
    WANDB_API_KEY=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
    ```
 
-4. Make the log directory:
+4. Set the Hugging Face token and the AWS credentials for the login node:
+
+   ```bash
+   HF_TOKEN=hf_xxxxxxxxxxxx
+   AWS_PROFILE=your-profile
+   ```
+
+   A token from `hf auth login` is not seen, because the launcher moves `HF_HOME` to `$MERMAIDSEG_SCRATCH/hf-cache`. Batch jobs clear the `AWS_*` variables, so only the launcher uses them.
+
+5. Make the log directory:
 
    ```bash
    mkdir -p /path/to/scratch/logs
    ```
 
-If the env file must be outside the checkout, for example an NFS copy that a batch job can read, export `MERMAIDSEG_ENV_FILE` in the shell before you run the launcher. Setting `MERMAIDSEG_ENV_FILE` inside `.env` has no effect.
+If the env file must be outside the checkout, for example an NFS copy that a batch job can read, export `MERMAIDSEG_ENV_FILE` in the shell before you run the launcher. Do not set `MERMAIDSEG_ENV_FILE` inside `.env`. The launcher ignores it there, but batch jobs then read the other file.
 
 ## Check the setup
 
