@@ -6,6 +6,8 @@
 #   workers: threads for the S3 client and the probes (default 16)
 #   coralnet_*, raw_*, old_*, new_* version and manifest_sha256: dataset version pins
 #   dataset: the dataset of verify_republish's old and new versions
+#   annotations_uri: MERMAID's confirmed annotations parquet (default the nightly export)
+#   annotation_date_cutoff: YYYY-MM-DD; MERMAID annotations updated through this day (UTC) are kept
 #   near_dup_labels, metadata, test_sources, exclude_sources, training_config, split_file: input files
 #   out_dir: local output directory
 
@@ -79,6 +81,15 @@ clock:
 "{dataset}.hf_staged_ingest":
   type: segdata_etl.catalog_datasets.HfStagedIngestDataset
   stage_dir: ${runtime_params:stage_dir,null}
+
+# mermaid_pool_ingest; its pool state is "{family}.pool_state" and its staging "{family}.staged_ingest"
+
+mermaid.annotations:
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.MermaidAnnotationsDataset
+    uri: ${runtime_params:annotations_uri,s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.parquet}
 
 # split_build and split_leakage
 

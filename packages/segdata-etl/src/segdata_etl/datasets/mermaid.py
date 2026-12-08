@@ -75,11 +75,12 @@ class AnnotationsChanged(Exception):
 
 @dataclass(frozen=True)
 class AnnotationsFile:
-    """The annotations table and the object version it was read from."""
+    """The annotations table, the object version it was read from, and the object's URI."""
 
     table: pd.DataFrame
     etag: str
     last_modified: str
+    uri: str
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -123,7 +124,7 @@ def read_annotations(client: Any, uri: str) -> AnnotationsFile:
             ) from exc
         raise
     frame = pq.read_table(io.BytesIO(body)).to_pandas()
-    return AnnotationsFile(frame, norm_etag(etag), head["LastModified"].isoformat())
+    return AnnotationsFile(frame, norm_etag(etag), head["LastModified"].isoformat(), uri)
 
 
 def _image_row(
@@ -358,7 +359,8 @@ def points_table(labelled: pd.DataFrame) -> pa.Table:
     )
 
 
-def _suffixed_key(row: Mapping[str, Any], suffix: str) -> str:
+def suffixed_key(row: Mapping[str, Any], suffix: str) -> str:
+    """Return the key ``<image_id>~<suffix>.<ext>`` of changed bytes of a pooled image."""
     return f"{row['image_id']}~{suffix}.{EXTENSIONS[row['media_type']]}"
 
 
@@ -371,7 +373,7 @@ def _key_probed(
     probed bytes there.
     """
     keys, pooled = pool_keys(
-        client, rows, index.objects, index.published_keys, stems, IMAGE_PREFIX, _suffixed_key
+        client, rows, index.objects, index.published_keys, stems, IMAGE_PREFIX, suffixed_key
     )
     keyed = [{**row, "key": key} for row, key in zip(rows, keys, strict=True)]
     return keyed, frozenset(index.published_keys | pooled)

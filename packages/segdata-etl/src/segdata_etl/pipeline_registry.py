@@ -6,6 +6,7 @@ from kedro.pipeline import Pipeline
 
 from segdata_etl.pipelines.external_pool_ingest import pipeline as external_pool_ingest
 from segdata_etl.pipelines.hf_dense_pool_ingest import pipeline as hf_dense_pool_ingest
+from segdata_etl.pipelines.mermaid_pool_ingest import pipeline as mermaid_pool_ingest
 from segdata_etl.pipelines.split_build import pipeline as split_build
 from segdata_etl.pipelines.split_leakage import pipeline as split_leakage
 from segdata_etl.pipelines.verify_republish import pipeline as verify_republish
@@ -22,6 +23,7 @@ def register_pipelines() -> dict[str, Pipeline]:
             f"{dataset}_pool_ingest": hf_dense_pool_ingest.create_pipeline(dataset)
             for dataset in hf_dense_pool_ingest.DATASETS
         },
+        "mermaid_pool_ingest": mermaid_pool_ingest.create_pipeline(),
         "split_build": split_build.create_pipeline(),
         "split_leakage": split_leakage.create_pipeline(),
         "verify_republish": verify_republish.create_pipeline(),

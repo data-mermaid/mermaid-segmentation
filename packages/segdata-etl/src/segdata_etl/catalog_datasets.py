@@ -28,8 +28,9 @@ from segdata_etl.common.ingested import IngestedDataset, read_ingested
 from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import SourceChanged, make_s3_client
-from segdata_etl.datasets import coralscapes_v2, hf_dense, ucsd_mosaics
+from segdata_etl.datasets import coralscapes_v2, hf_dense, mermaid, ucsd_mosaics
 from segdata_etl.datasets.hf_dense import DenseSource
+from segdata_etl.datasets.mermaid import AnnotationsFile
 from segdata_etl.label_maps.curated import (
     CuratedKey,
     CuratedSource,
@@ -133,6 +134,25 @@ class IngestedPrefixDataset(_LoadOnly):
     def load(self) -> IngestedDataset:
         """Read the ingest prefix of the dataset."""
         return read_ingested(make_s3_client(), self._dataset, bucket=INGEST_BUCKET)
+
+
+class MermaidAnnotationsDataset(_LoadOnly):
+    """MERMAID's confirmed annotations parquet at ``uri``, read as one object version."""
+
+    def __init__(self, *, uri: str) -> None:
+        """Read the parquet at ``uri``."""
+        self._uri = uri
+
+    def load(self) -> AnnotationsFile:
+        """HEAD the parquet, then GET exactly that version.
+
+        Raises:
+            AnnotationsChanged: The object was replaced between the HEAD and the GET.
+        """
+        return mermaid.read_annotations(make_s3_client(), self._uri)
+
+    def _describe(self) -> dict[str, Any]:
+        return {"uri": self._uri}
 
 
 @dataclass(frozen=True)

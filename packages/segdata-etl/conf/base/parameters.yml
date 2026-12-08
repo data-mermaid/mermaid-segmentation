@@ -1,3 +1,6 @@
 workers: ${runtime_params:workers,16}
+cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
+# mermaid_pool_ingest: the required cutoff.
+annotation_date_cutoff: ${runtime_params:annotation_date_cutoff,null}
 # split_build tuning: SplitParams field overrides, as --params split_params.<field>=<value>.
 split_params: {}
