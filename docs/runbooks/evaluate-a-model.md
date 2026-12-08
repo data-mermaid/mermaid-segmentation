@@ -79,4 +79,4 @@ A change that alters model outputs must include metrics and the baseline they co
 
 The CoralscapesV2 probe point sets are committed in `configs/eval/`. Scores from different point sets do not compare, so a rebuild breaks comparison with earlier results.
 
-`scripts/build_coralscapes_v2_probe_points.py` rebuilds them from the `coralscapes_v2` version that the data config pins, read from the synced `--cache-dir`. Its docstring has the command for each set:
+`scripts/build_coralscapes_v2_probe_points.py` rebuilds them from the `coralscapes_v2` version that the data config pins, read from the synced `--cache-dir`. Its docstring has the command for each set.

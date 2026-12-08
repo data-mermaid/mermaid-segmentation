@@ -174,7 +174,7 @@ uv run --package segdata-etl segdata pool ingest coralnet --stage-dir <stage> --
 
 Check the log: it names each source's part as `staged` or `unchanged`. Exit code 1 means at least one source was left with no image or no point; the log lists its drop counts.
 
-If the run stops, run the same command again with the same `--stage-dir`: it probes only the images the checkpoint lacks. See [Resume an ingest](../../packages/segdata-etl/README.md#resume-an-ingest).
+If the run stops, run the same command again with the same `--stage-dir` and at the same commit: it probes only the images the checkpoint lacks. A rerun at another commit probes every image again. See [Resume an ingest](../../packages/segdata-etl/README.md#resume-an-ingest).
 
 ### Publish the pool parts
 
@@ -184,7 +184,7 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --pool coralnet
 
 See [Promote pool parts](../../packages/segdata-etl/README.md#promote-pool-parts).
 
-After this step, the scrape originals of the published images can be deleted. See [Delete scrape originals](../../packages/segdata-etl/README.md#delete-scrape-originals).
+After this step, you can delete the scrape originals whose `image_id` the group's latest published part holds. See [Delete scrape originals](../../packages/segdata-etl/README.md#delete-scrape-originals).
 
 ### Build and publish coralnet-raw
 
@@ -230,9 +230,9 @@ See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
    uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset coralnet --version <curated>
    ```
 
-### Find the published versions
+### The version behind `final_nov16_2026`
 
-`coralnet@20261124-cfc389d` holds the labels the `final_nov16_2026` model trained on, which was trained from the `cleaned_up_rerun` branch. To reproduce that training set, pin that version. The model's record is [`configs/attestations/final_nov16_2026.yaml`](../../configs/attestations/final_nov16_2026.yaml).
+`final_nov16_2026` was trained from a pre-versioning cache that no published version reproduces exactly. The closest is `coralnet@20261124-cfc389d`: it applies the same name mapping, blacklist and overrides, but holds more annotations in the same sources. The 585 trained sources are its 500 train sources plus 85 that are now excluded. See [`configs/attestations/final_nov16_2026.yaml`](../../configs/attestations/final_nov16_2026.yaml) for every difference.
 
 ### When a publish fails
 
@@ -253,10 +253,11 @@ See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
 | `ObjectConflict` from `promote --pool` | A destination key under `images/coralnet/` holds an object with a different ETag, size or CRC64NVME than the plan. Find out what wrote it; `promote` does not replace it. |
 | `PublishRefused: ... planned keys already hold other content` (`promote --pool`) | As for `ObjectConflict`, found in preflight. Nothing was written. |
 | `PublishRefused: ... carried keys are absent ... or hold other content` (`promote`) | A reused image is not in the image store as its row records. Nothing was written. Publish the parts it comes from first. |
-| `PublishRefused: ... is not published` (`promote --dataset`) | A part or the label registry the version names is not published. [Publish the pool parts](#publish-the-pool-parts) first. Nothing was written. |
+| `PublishRefused: s3://mermaid-ic-datasets/pool/... is not published` (`promote --dataset`) | A part or the label registry the version names is not published. [Publish the pool parts](#publish-the-pool-parts) first. Nothing was written. |
 | `PublishRefused: ... does not match its ref` (`promote --dataset`) | A part or the label registry in the bucket holds other `ingest.json` bytes than the manifest pins. Nothing was written. Build the version again from the published parts and registry. |
 | `pool ingest` warns that images were dropped as `pooled_unindexed` | The image store holds those images but no part describes them, as when a `promote --pool` stopped after it copied images. Run `promote --pool` again, then `pool ingest` again. |
-| `PublishRefused: ... is not staged` (`promote`) | The `--stage-dir`, `--dataset` or `--version` is wrong, or a staged file changed after staging. Stage the version again. |
+| `PublishRefused: .../manifest.json is not staged and <dataset> <version> is not published in mermaid-ic-datasets` (`promote --dataset`), or `.../manifest.json is not staged` (`promote` of a taxonomy) | The `--stage-dir`, `--dataset` or `--version` is wrong. Run again with the stage dir and the dataset and version that `version build` printed. |
+| `PublishRefused: ...: staged file ... does not match the plan` (`promote --pool`) | A staged upload changed after staging. Stage again into a fresh `--stage-dir`. |
 | `ChecksumMismatch: staged table ... does not match its manifest` or `... is missing` (`promote`) | A staged file changed after staging. Stage the version again. |
 | `PublishRefused: plan keys differ from images.parquet` (`promote`) | `copies.jsonl` names a key that is not in `images.parquet`, or names a key twice. Stage again. |
 | `ManifestNotFound` from `version build` | A pinned part, or the label registry, is not published. Publish it, or fix the selection. |

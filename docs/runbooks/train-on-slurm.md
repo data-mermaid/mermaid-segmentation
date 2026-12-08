@@ -147,7 +147,7 @@ To keep the new wandb run separate from the old one, change `MERMAIDSEG_WANDB_ID
 | The launcher prints `cache check failed; nothing submitted` | Read the lines above it: each failed line says what to do. For a cache failure, run `scripts/sync_data.py` with the same data config and cache dir, or launch without `--skip-sync`. |
 | The launcher prints `encoder download failed; nothing submitted` | Check `HF_TOKEN` and access to the DINOv3 repo, then run the launcher again. |
 | The job fails because a dataset is not synced | The cache lacks a version, group or resize that the data config selects. Run the launcher again without `--skip-sync` to sync it. |
-| `cbm_final_res768` runs out of GPU memory | Set `FINAL_768_BATCH` and `FINAL_768_ACCUM` in the shell before you launch. Their product must stay 32, or the launcher refuses. |
+| `cbm_final_res768` runs out of GPU memory | Set `FINAL_768_BATCH` and `FINAL_768_ACCUM` in `.env` (for example `FINAL_768_BATCH=4`, `FINAL_768_ACCUM=8`). The launcher sources `.env` after your shell, so shell values are used only when `.env` does not set them. Their product must stay 32, or the launcher refuses. |
 | A job is cancelled about a second after it starts, with no logs | Do not pass parameters with `sbatch --export=ALL,VAR=...`. A site prolog cancels such jobs. Pass them as arguments to `train.sbatch`. |
 | A multi-GPU job times out in a collective | The NCCL flight recorder writes each rank's last collectives to `logs/nccl_trace_<run>_<job id>_rank_*`. |
 

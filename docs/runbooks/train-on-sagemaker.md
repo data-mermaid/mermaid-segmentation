@@ -69,7 +69,7 @@ Launch them as in the sections below, with `SM_RUN_CONFIG=sagemaker/runs/dev/<fi
 
 ## Build or refresh the data cache
 
-Build a new prefix when `configs/data_config.yaml` changes a pin.
+When a pin changes, update the cache: if images change, build a new prefix; if only tables change, swap the tables and markers in the current prefix in place. The prefix name records when the cache was first built, not its pins; `check_cache.py` at job start is the authority.
 
 1. On an EC2 instance, fill a cache directory. The instance needs a checkout with its uv environment, AWS credentials that read `mermaid-ic-datasets`, and about 800 GB of disk:
 
@@ -89,7 +89,7 @@ Build a new prefix when `configs/data_config.yaml` changes a pin.
 4. Set `job.data_cache` in `cbm_final.yaml` and `cbm_final_res768.yaml` to the new prefix (`segmentation-cache/<YYYYMMDD>-<sha>/cache/`, with no bucket), and merge that change before you build the image.
 5. Copy the new prefix to the `SM_DATA_CACHE_BUCKET` of every region you launch in, before you launch there. The launcher does not check that the prefix exists, so a missing prefix fails at job start.
 
-If a pin changes but its images do not, start from a copy of the current cache.
+If only tables change, skip steps 3-5: upload the changed tables and markers over the current prefix in every region you launch in.
 
 ## Launch cbm_final
 

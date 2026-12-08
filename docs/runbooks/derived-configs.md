@@ -105,7 +105,7 @@ A change to the derived configs changes model outputs. Run the evaluation and pu
 | Symptom | Cause | Fix |
 |---|---|---|
 | `NotSynced` from a builder | `--cache-dir` has no sync marker for a version that the data config selects. | Run `scripts/sync_data.py` with the same data config and `--cache-dir`. |
-| `FileNotFoundError` for a manifest or table | The cache is empty, or was synced from a different data config. | Run `scripts/sync_data.py` with the same data config and `--cache-dir`. |
+| `NotCached: <path> is not in the cache; run sync first` | The version or taxonomy has a sync marker but the file is gone, or the taxonomy pin was never synced into this cache. | Run `scripts/sync_data.py` with the same data config and `--cache-dir`. |
 | `DirtyTree` from a builder | Tracked files differ from `HEAD`, or a `--data-config` or `--schema-config` is not a git-tracked file. | Commit or stash the changes, then build again. If the dirt is the first config's output, commit it before you build the second. For an untracked input, commit the input or pass a tracked file. Every builder needs its concept table, data config and split files tracked. The label space also needs the training config, removal list, source mask and `acknowledged.csv` tracked. |
 | `tests/configs/test_derived_configs.py` fails in CI | `configs/class_to_concepts.csv` changed after a sidecar was built, so its `concepts_csv_sha1` no longer matches. | Rebuild all three, in the order of this page. |
 | At training start, `ValueError: label space ... does not match this run; rebuild it with scripts/build_label_space.py` | The dataset or taxonomy pins differ from those the label space was built from. The error lists each mismatch. | Rebuild the label space. |

@@ -15,6 +15,7 @@ This runbook turns a training checkpoint into a bundle: `model.json`, `weights.s
   - SageMaker run: download from `s3://$SM_STAGING_BUCKET/runs/<job>/checkpoints/model_checkpoints/<run>/`. See [Get the checkpoints](train-on-sagemaker.md#get-the-checkpoints).
 - Have AWS credentials that read `mermaid-ic-datasets`, and run the command from a git checkout. The export checks the run's data pins against the bucket and its commit against your checkout.
 - Run `git fetch` first. The export reads the local remote-tracking branches of every remote and does not fetch.
+- The run's commit (`git_sha` in the checkpoint lineage) must be on a remote branch; push it first.
 - Choose an output directory that is empty or does not exist yet. Its parent directory must exist.
 
 ## Export the checkpoint
@@ -25,7 +26,7 @@ uv run python scripts/export.py \
     --output-dir /path/to/bundle
 ```
 
-`<checkpoint>` is `model_final` or a `model_step*` file in the run directory, which must have `model.json` and `label_space/` beside it. For a SageMaker run, use the directory you downloaded in [Get the checkpoints](train-on-sagemaker.md#get-the-checkpoints).
+`<checkpoint>` is `model_final`, or a `model_step*` or `model_preempt*` file in the run directory, which must have `model.json` and `label_space/` beside it. For a SageMaker run, use the directory you downloaded in [Get the checkpoints](train-on-sagemaker.md#get-the-checkpoints).
 
 The script prints the bundle path.
 
