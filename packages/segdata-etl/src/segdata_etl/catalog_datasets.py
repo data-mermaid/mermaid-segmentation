@@ -28,7 +28,7 @@ from segdata_etl.common.ingested import IngestedDataset, read_ingested
 from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import SourceChanged, make_s3_client
-from segdata_etl.common.stage import stage_version
+from segdata_etl.common.stage import ETL_PACKAGE, stage_version
 from segdata_etl.datasets import coralscapes_v2, hf_dense, mermaid, ucsd_mosaics
 from segdata_etl.datasets.hf_dense import DenseSource
 from segdata_etl.datasets.mermaid import AnnotationsFile
@@ -42,7 +42,15 @@ from segdata_etl.pool.index import PoolIndex, group_index, stored_ids
 from segdata_etl.pool.ingest import GroupTables, IngestPlan, StagedIngest, write_ingest
 from segdata_etl.pool.seed import read_version
 from segdata_etl.pool.selection import SelectionConfig, read_named_files
-from segdata_etl.pool.stage import FamilySnapshot, family_snapshot, now_utc
+from segdata_etl.pool.stage import (
+    FamilySnapshot,
+    PartPlan,
+    RegistryPlan,
+    family_snapshot,
+    now_utc,
+    write_part,
+    write_registry,
+)
 from segdata_etl.pool.verify import TABLES
 from segdata_etl.splits.builder import write_outputs
 from segdata_etl.splits.grouping import load_labels
@@ -57,6 +65,7 @@ from segdata_spec.manifest import (
     ImageStore,
     IngestRef,
     LabelMapping,
+    Manifest,
     Pin,
     RegistryRef,
     Selection,
@@ -64,7 +73,13 @@ from segdata_spec.manifest import (
 )
 from segdata_spec.read import Taxonomy, VersionTables, open_tables
 from segdata_spec.s3 import crc64nvme_b64
-from segdata_spec.schema import DatasetTables
+from segdata_spec.schema import (
+    IMAGES_TABLE,
+    LABEL_COUNTS_TABLE,
+    LABELS_TABLE,
+    POINTS_TABLE,
+    DatasetTables,
+)
 from segdata_spec.splits import read_split_file
 from segdata_spec.sync import sync_tables
 from segdata_spec.taxonomy import taxonomy_pin
@@ -494,8 +509,8 @@ class PinnedVersionTablesDataset(_LoadOnly):
         return PinnedTables(self._pin, open_tables(self._cache_dir, DATASET_BUCKET, self._pin))
 
 
-class StagedOrPublishedVersionDataset(_LoadOnly):
-    """The table bytes of a version read from ``stage_dir``, else synced from the bucket."""
+class _StagedOrPublishedVersion(_LoadOnly):
+    """A pinned version read from ``stage_dir``, else synced from the bucket."""
 
     def __init__(
         self,
@@ -515,6 +530,20 @@ class StagedOrPublishedVersionDataset(_LoadOnly):
         self._stage_dir = Path(_required(self, "stage_dir", stage_dir))
         self._cache_dir = Path(cache_dir)
 
+    def _read(self, tables: Sequence[str]) -> tuple[Manifest, dict[str, bytes]]:
+        """Return the manifest and the bytes of each table of ``tables`` the version holds.
+
+        Raises:
+            ManifestNotFound: The version is neither staged nor published.
+            PinMismatch: The manifest differs from the pin.
+            ChecksumMismatch: A table differs from its manifest entry.
+        """
+        return read_version(make_s3_client(), self._stage_dir, self._cache_dir, self._pin, tables)
+
+
+class StagedOrPublishedVersionDataset(_StagedOrPublishedVersion):
+    """The table bytes of a version read from ``stage_dir``, else synced from the bucket."""
+
     def load(self) -> dict[str, bytes]:
         """Return the bytes of each table of ``TABLES`` the version holds, by table name.
 
@@ -523,9 +552,36 @@ class StagedOrPublishedVersionDataset(_LoadOnly):
             PinMismatch: The manifest differs from the pin.
             ChecksumMismatch: A table differs from its manifest entry.
         """
-        client = make_s3_client()
-        _, tables = read_version(client, self._stage_dir, self._cache_dir, self._pin, TABLES)
+        _, tables = self._read(TABLES)
         return tables
+
+
+@dataclass(frozen=True)
+class PinnedVersion:
+    """A version's pin, its manifest and the bytes of the tables it was read for, by table name."""
+
+    pin: Pin
+    manifest: Manifest
+    tables: dict[str, bytes]
+
+
+# The tables a seed splits into pool parts and a label registry.
+SEED_TABLES = (IMAGES_TABLE, POINTS_TABLE, LABELS_TABLE, LABEL_COUNTS_TABLE)
+
+
+class SeedVersionDataset(_StagedOrPublishedVersion):
+    """The version a seed splits: its manifest and table bytes, read from ``stage_dir`` first."""
+
+    def load(self) -> PinnedVersion:
+        """Return the pin, the manifest and the bytes of each table of ``SEED_TABLES`` it holds.
+
+        Raises:
+            ManifestNotFound: The version is neither staged nor published.
+            PinMismatch: The manifest differs from the pin.
+            ChecksumMismatch: A table differs from its manifest entry.
+        """
+        manifest, tables = self._read(SEED_TABLES)
+        return PinnedVersion(self._pin, manifest, tables)
 
 
 class _LocalFile(_LoadOnly):
@@ -778,3 +834,71 @@ class StagedVersionDataset(AbstractDataset[VersionPlan, None]):
 
     def _describe(self) -> dict[str, Any]:
         return {"stage_dir": str(self._stage_dir)}
+
+
+@dataclass(frozen=True)
+class SeedPlan:
+    """Everything a seed stages: the planned registry and parts, their provenance and selection.
+
+    ``selection`` is the pinned selection that resolves the planned parts and registry.
+    """
+
+    registry: RegistryPlan
+    parts: list[PartPlan]
+    source: SourceInfo
+    command: str
+    repo: Publishable
+    selection: SelectionConfig
+
+
+class SeedStageDataset(AbstractDataset[SeedPlan, None]):
+    """A seed's label registry and pool parts staged under ``stage_dir``, and its selection YAML.
+
+    The selection is written to ``selection_out`` relative to the repo root, as selections are
+    committed there.
+    """
+
+    def __init__(self, *, stage_dir: str | None, selection_out: str | None) -> None:
+        """Stage under ``stage_dir``; write the selection to repo-relative ``selection_out``."""
+        self._stage_dir = Path(_required(self, "stage_dir", stage_dir))
+        self._selection_out = _required(self, "selection_out", selection_out)
+
+    def save(self, data: SeedPlan) -> None:
+        """Stage the registry, then every part, then write the selection YAML.
+
+        Raises:
+            FileNotFoundError: No repo root holding ``uv.lock`` is found.
+            PublishRefused: ``data.repo`` is dirty or unpushed.
+            ObjectExists: A staged file already exists with different bytes.
+        """
+        family = data.selection.family
+        write_registry(
+            self._stage_dir,
+            data.registry,
+            family=family,
+            source=data.source,
+            etl_package=ETL_PACKAGE,
+            etl_command=data.command,
+            repo=data.repo,
+        )
+        for part in data.parts:
+            write_part(
+                self._stage_dir,
+                part,
+                family=family,
+                source=data.source,
+                etl_package=ETL_PACKAGE,
+                etl_command=data.command,
+                repo=data.repo,
+            )
+        root = spec_git.find_repo_root(Path(__file__).resolve().parent)
+        (root / self._selection_out).write_text(
+            yaml.safe_dump(data.selection.model_dump(mode="json"), sort_keys=False)
+        )
+
+    def load(self) -> None:
+        """Refuse: the seed is only written."""
+        raise DatasetError(f"{type(self).__name__} is write-only")
+
+    def _describe(self) -> dict[str, Any]:
+        return {"stage_dir": str(self._stage_dir), "selection_out": self._selection_out}

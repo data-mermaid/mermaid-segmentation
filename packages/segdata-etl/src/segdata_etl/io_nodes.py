@@ -25,10 +25,12 @@ from segdata_etl.datasets.external import IngestedImage, probe_one
 from segdata_etl.pool.build import PoolPart, pinned_taxonomy_ids, read_pool_parts
 from segdata_etl.pool.index import head_stored
 from segdata_etl.pool.selection import SelectionConfig, resolve_labels_ingest, resolve_refs
+from segdata_etl.pool.stage import FamilySnapshot, family_snapshot, published_ingests
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable
+from segdata_spec.layout import INGEST_NAME, LABELS_DIR, cache_path, pool_prefix
 from segdata_spec.manifest import IngestRef, Selection
-from segdata_spec.pool import LabelRegistry
+from segdata_spec.pool import IngestPart, LabelRegistry
 from segdata_spec.read import Taxonomy
 from segdata_spec.s3 import is_precondition_failed
 
@@ -219,3 +221,50 @@ def taxonomy_ids(
         return TaxonomyIds(None)
     assert cfg.taxonomy is not None
     return TaxonomyIds(pinned_taxonomy_ids(client, Path(cache_dir), cfg.taxonomy))
+
+
+def _stage_path(node: str, stage_dir: str | None) -> Path:
+    """Return ``stage_dir`` as a path, refusing the null its runtime param resolves to.
+
+    Raises:
+        ValueError: ``stage_dir`` is None, as its runtime param is not given.
+    """
+    if stage_dir is None:
+        raise ValueError(
+            f"{node} needs `stage_dir`; set its runtime param with kedro run --params "
+            "(see conf/base/parameters.yml)"
+        )
+    return Path(stage_dir)
+
+
+def seed_snapshot(
+    checked_repo: Publishable, client: Any, stage_dir: str | None, cache_dir: str, family: str
+) -> FamilySnapshot:
+    """Snapshot ``family``'s staged and published parts and registries, reading ``stage_dir`` first.
+
+    ``checked_repo`` is only a dependency: the pool is read after the repo and version checks.
+
+    Raises:
+        ValueError: ``stage_dir`` is None, as its runtime param is not given.
+    """
+    return family_snapshot(client, _stage_path("seed_snapshot", stage_dir), Path(cache_dir), family)
+
+
+def ingested_parts(
+    checked_repo: Publishable, client: Any, stage_dir: str | None, family: str
+) -> list[IngestPart]:
+    """Return every staged part of ``family``, then every published one.
+
+    ``checked_repo`` is only a dependency: the pool is read after the repo and version checks.
+
+    Raises:
+        ValueError: ``stage_dir`` is None, as its runtime param is not given.
+    """
+    root = cache_path(_stage_path("ingested_parts", stage_dir), DATASET_BUCKET, pool_prefix(family))
+    staged = [
+        IngestPart.model_validate_json(path.read_bytes())
+        for path in sorted(root.glob(f"*/*/{INGEST_NAME}"))
+        if path.parent.parent.name != LABELS_DIR
+    ]
+    published, _ = published_ingests(client, DATASET_BUCKET, family)
+    return [*staged, *(part for part, _ in published)]
