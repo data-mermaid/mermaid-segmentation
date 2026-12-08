@@ -11,6 +11,7 @@ refuses, through ``_required``, a null value it needs.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -21,12 +22,19 @@ import pyarrow as pa
 import yaml
 from kedro.io import AbstractDataset, DatasetError
 
-from segdata_etl.common.copy_plan import stage_bytes
+from segdata_etl.common.copy_plan import StagedFile, stage_bytes
 from segdata_etl.common.ingested import IngestedDataset, read_ingested
 from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.release import INGEST_BUCKET
-from segdata_etl.common.s3_objects import make_s3_client
-from segdata_etl.label_maps.curated import CuratedSource, curated_source, load_curated
+from segdata_etl.common.s3_objects import SourceChanged, make_s3_client
+from segdata_etl.datasets import coralscapes_v2, hf_dense, ucsd_mosaics
+from segdata_etl.datasets.hf_dense import DenseSource
+from segdata_etl.label_maps.curated import (
+    CuratedKey,
+    CuratedSource,
+    curated_source,
+    load_curated,
+)
 from segdata_etl.pool.index import PoolIndex, group_index, stored_ids
 from segdata_etl.pool.ingest import GroupTables, IngestPlan, StagedIngest, write_ingest
 from segdata_etl.pool.seed import read_version
@@ -41,6 +49,7 @@ from segdata_spec.git import GitState, Publishable, clean_git_state, publishable
 from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import ImageStore, LabelMapping, Pin, SourceInfo
 from segdata_spec.read import Taxonomy, VersionTables, open_tables
+from segdata_spec.s3 import crc64nvme_b64
 from segdata_spec.splits import read_split_file
 from segdata_spec.sync import sync_tables
 from segdata_spec.taxonomy import taxonomy_pin
@@ -127,22 +136,30 @@ class IngestedPrefixDataset(_LoadOnly):
 
 @dataclass(frozen=True)
 class CuratedMap:
-    """A dataset's curated label map, keyed by class name, and its CSV's provenance."""
+    """A dataset's curated label map, keyed by class name or label id, and its CSV's provenance."""
 
     table: pa.Table
     source: CuratedSource
 
 
 class CuratedLabelMapDataset(_LoadOnly):
-    """The curated label map shipped with the package for ``dataset``."""
+    """The curated label map shipped with the package for ``dataset``, its rows keyed by ``key``.
 
-    def __init__(self, *, dataset: str) -> None:
-        """Read ``dataset``'s files."""
+    ``hf_dense.CURATED_ROOT``, when set, holds the CSV in place of the packaged map.
+    """
+
+    def __init__(self, *, dataset: str, key: CuratedKey) -> None:
+        """Read ``dataset``'s files, each row keyed by ``key``."""
         self._dataset = dataset
+        self._key: CuratedKey = key
 
     def load(self) -> CuratedMap:
         """Read the curated CSV and its provenance."""
-        return CuratedMap(load_curated(self._dataset, key="name"), curated_source(self._dataset))
+        root = hf_dense.CURATED_ROOT
+        return CuratedMap(
+            load_curated(self._dataset, key=self._key, root=root),
+            curated_source(self._dataset, root=root),
+        )
 
 
 @dataclass(frozen=True)
@@ -274,6 +291,138 @@ class StagedIngestDataset(AbstractDataset[StagingPlan, StagedIngest]):
         if self._staged is None:
             raise DatasetError("nothing was staged in this run")
         return self._staged
+
+    def _describe(self) -> dict[str, Any]:
+        return {"stage_dir": str(self._stage_dir)}
+
+
+# The Hugging Face dense datasets, by name.
+DENSE_SOURCES: dict[str, DenseSource] = {
+    source.dataset: source for source in (coralscapes_v2.SOURCE, ucsd_mosaics.SOURCE)
+}
+
+
+@dataclass(frozen=True)
+class HfShards:
+    """A dense dataset's shards at its pinned revision, downloaded, and its parsed vocabulary.
+
+    Attributes:
+        source: The dataset and its reading of rows and vocabulary.
+        shards: The local path and split of each shard, in shard name order.
+        vocab: The native label names by label id.
+    """
+
+    source: DenseSource
+    shards: list[tuple[str, str]]
+    vocab: dict[int, str]
+
+    def iter_rows(self, columns: Sequence[str]) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Yield each row's split and its ``columns``, reading the shards a batch at a time."""
+        for local, split in self.shards:
+            for rows in hf_dense._batches(local, columns):
+                for row in rows:
+                    yield split, row
+
+
+class HfShardsDataset(_LoadOnly):
+    """The shards and vocabulary of ``dataset`` at the revision its module pins."""
+
+    def __init__(self, *, dataset: str) -> None:
+        """Read the Hugging Face dense dataset ``dataset``."""
+        self._source = DENSE_SOURCES[dataset]
+
+    def load(self) -> HfShards:
+        """Check the repo's shard listing, then download the vocabulary and every shard.
+
+        Raises:
+            ValueError: No shard matches, or a stray parquet sits in the shard directory.
+        """
+        source = self._source
+        names = hf_dense._shards_or_raise(
+            hf_dense._list_repo_files(source.repo, source.revision), source
+        )
+        vocab_path = hf_dense.hf_hub_download(
+            source.repo, source.vocab_file, repo_type="dataset", revision=source.revision
+        )
+        shards = [
+            (
+                hf_dense.hf_hub_download(
+                    source.repo, name, repo_type="dataset", revision=source.revision
+                ),
+                split,
+            )
+            for name, split in names
+        ]
+        return HfShards(source, shards, source.parse_vocab(Path(vocab_path).read_bytes()))
+
+    def _describe(self) -> dict[str, Any]:
+        return {"dataset": self._source.dataset}
+
+
+@dataclass(frozen=True)
+class ShardObject:
+    """An image or mask staged from its shard row: the row's column and its planned upload."""
+
+    column: Literal["image", "label"]
+    file: StagedFile
+
+
+@dataclass(frozen=True)
+class HfStagingPlan:
+    """A dense dataset's staging plan, and where in its shards each unpooled object is.
+
+    Attributes:
+        plan: The registry and parts to stage.
+        shards: The shards to read the objects' bytes from.
+        ids: The image id of each row's ``(group, stem)``.
+        objects: The unpooled image and mask of each image id that stages any.
+    """
+
+    plan: StagingPlan
+    shards: HfShards
+    ids: dict[tuple[str, str], str]
+    objects: dict[str, list[ShardObject]]
+
+
+class HfStagedIngestDataset(AbstractDataset[HfStagingPlan, StagedIngest]):
+    """A dense dataset's unpooled objects, label registry and pool parts, staged under ``stage_dir``.
+
+    Saving reads the shards a second time for the objects' bytes; loading returns what that save
+    staged, so a later node can act on the emptied groups.
+    """
+
+    def __init__(self, *, stage_dir: str | None) -> None:
+        """Stage under ``stage_dir``."""
+        self._stage_dir = Path(_required(self, "stage_dir", stage_dir))
+        self._staged = StagedIngestDataset(stage_dir=stage_dir)
+
+    def save(self, data: HfStagingPlan) -> None:
+        """Stage each planned object from its shard row, then the registry and the parts.
+
+        Raises:
+            SourceChanged: An object's bytes differ from the CRC64NVME the plan was made with.
+            ObjectConflict: A staged file exists with other bytes.
+        """
+        source = data.shards.source
+        for split, row in data.shards.iter_rows((*source.meta_columns, "image", "label")):
+            info = source.describe(row, split)
+            image_id = data.ids[(info.group, info.stem)]
+            # A dropped row, or one whose image and mask are pooled, stages nothing.
+            if image_id in data.objects:
+                self._stage_row(data.objects[image_id], row)
+        self._staged.save(data.plan)
+
+    def _stage_row(self, objects: Sequence[ShardObject], row: dict[str, Any]) -> None:
+        """Stage each of ``objects`` from ``row``, its bytes checked against the planned CRC64NVME."""
+        for obj in objects:
+            blob = row[obj.column]["bytes"]
+            if crc64nvme_b64(blob) != obj.file.crc64nvme:
+                raise SourceChanged(f"{obj.file.key}: the shard bytes differ from the planned ones")
+            stage_bytes(self._stage_dir, obj.file.key, blob)
+
+    def load(self) -> StagedIngest:
+        """Return what this run's save staged."""
+        return self._staged.load()
 
     def _describe(self) -> dict[str, Any]:
         return {"stage_dir": str(self._stage_dir)}

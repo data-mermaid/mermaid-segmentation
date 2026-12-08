@@ -26,17 +26,7 @@ from segdata_etl.common.s3_objects import md5_hex
 from segdata_etl.datasets import external
 from segdata_etl.datasets.external import IngestedImage, IngestedProbe
 from segdata_etl.datasets.hf_dense import MaskInvalid, label_pixel_counts
-from segdata_etl.pool.index import (
-    IMAGE_COLUMNS,
-    MASK_COLUMNS,
-    PoolIndex,
-    assign_pool_keys,
-    match_candidates,
-    matched_ids,
-    pool_index,
-    pooled_keys,
-    stored_row_ids,
-)
+from segdata_etl.pipelines import pool_keying
 from segdata_etl.pool.ingest import StagedIngest, plan_ingest, split_by_group
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable
@@ -44,7 +34,6 @@ from segdata_spec.layout import image_prefix
 from segdata_spec.s3 import crc64nvme_b64
 from segdata_spec.schema import IMAGES_SCHEMA, LABEL_COUNTS_SCHEMA
 
-_EMPTY_INDEX = pool_index(IMAGES_SCHEMA.empty_table(), frozenset())
 _PNG = "image/png"
 
 
@@ -187,34 +176,12 @@ def with_mask_columns(probe: IngestedProbe, masks: Mapping[str, bytes]) -> Inges
     return replace(probe, rows=rows)
 
 
-def _rows_by_group(probe: IngestedProbe) -> dict[str, list[dict[str, Any]]]:
-    by_group: dict[str, list[dict[str, Any]]] = {}
-    for image in probe.images:
-        by_group.setdefault(image.group, []).append(probe.rows[image.image_id])
-    return dict(sorted(by_group.items()))
-
-
-def _index(state: PoolFamilyState, group: str) -> PoolIndex:
-    """A group with no staged or published part indexes no image."""
-    return state.indexes.get(group, _EMPTY_INDEX)
-
-
-def _masked(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [row for row in rows if row["mask_key"] is not None]
-
-
 def _suffixed_mask_key(row: Mapping[str, Any], suffix: str) -> str:
     return f"{row['group']}/{row['image_id']}~{suffix}_mask.png"
 
 
-def _candidate_keys(
-    rows: Sequence[Mapping[str, Any]],
-    held: Mapping[str, tuple[str, int, str | None]],
-    stems: frozenset[str],
-    columns: tuple[str, str, str],
-) -> list[str]:
-    stored = stored_row_ids(rows, stems, columns=columns)
-    return [row[columns[0]] for row in match_candidates(rows, held, stored)]
+def _probe_rows(probe: IngestedProbe) -> list[dict[str, Any]]:
+    return [probe.rows[image.image_id] for image in probe.images]
 
 
 def stored_keys_to_check(probe: IngestedProbe, state: PoolFamilyState) -> list[str]:
@@ -222,54 +189,7 @@ def stored_keys_to_check(probe: IngestedProbe, state: PoolFamilyState) -> list[s
 
     A HEAD settles each.
     """
-    keys = []
-    for group, rows in _rows_by_group(probe).items():
-        index = _index(state, group)
-        keys += _candidate_keys(rows, index.objects, state.stems, IMAGE_COLUMNS)
-        keys += _candidate_keys(_masked(rows), index.masks, state.stems, MASK_COLUMNS)
-    return keys
-
-
-def _pool_keys(
-    rows: Sequence[Mapping[str, Any]],
-    held: Mapping[str, tuple[str, int, str | None]],
-    published: frozenset[str],
-    stems: frozenset[str],
-    heads: Mapping[str, tuple[int, str] | None],
-    make_key: Callable[[Mapping[str, Any], str], str],
-    columns: tuple[str, str, str],
-) -> tuple[list[str], set[str]]:
-    """Key the object ``columns`` name of each row through the pool; return the keys and the pooled."""
-    stored = stored_row_ids(rows, stems, columns=columns)
-    matches = matched_ids(match_candidates(rows, held, stored), heads, columns=columns)
-    keys = assign_pool_keys(rows, held, stored, matches, make_key, columns=columns)
-    return keys, pooled_keys(rows, keys, published, matches)
-
-
-def _key_group(
-    rows: Sequence[dict[str, Any]],
-    index: PoolIndex,
-    stems: frozenset[str],
-    heads: Mapping[str, tuple[int, str] | None],
-) -> tuple[list[dict[str, Any]], set[str]]:
-    """Key one group's images, then the masks of its masked rows; return the rows and the pooled."""
-    keys, pooled = _pool_keys(
-        rows,
-        index.objects,
-        index.published_keys,
-        stems,
-        heads,
-        external.suffixed_image_key,
-        IMAGE_COLUMNS,
-    )
-    keyed = [{**row, "key": key} for row, key in zip(rows, keys, strict=True)]
-    masked = _masked(keyed)
-    mask_keys, mask_pooled = _pool_keys(
-        masked, index.masks, index.published_keys, stems, heads, _suffixed_mask_key, MASK_COLUMNS
-    )
-    for row, mask_key in zip(masked, mask_keys, strict=True):
-        row["mask_key"] = mask_key
-    return keyed, pooled | mask_pooled
+    return pool_keying.stored_keys_to_check(_probe_rows(probe), state)
 
 
 def assign_keys(
@@ -282,13 +202,9 @@ def assign_keys(
     Equal bytes keep the pooled key; other bytes of a pooled or stored object get a ``~<crc8>``
     key. A key is pooled when a published part names it or the store holds equal bytes there.
     """
-    keyed: dict[str, dict[str, Any]] = {}
-    pooled: set[str] = set()
-    for group, rows in _rows_by_group(probe).items():
-        group_rows, group_pooled = _key_group(rows, _index(state, group), state.stems, heads)
-        pooled |= group_pooled
-        keyed.update((row["image_id"], row) for row in group_rows)
-    return [keyed[image.image_id] for image in probe.images], frozenset(pooled)
+    return pool_keying.assign_keys(
+        _probe_rows(probe), state, heads, external.suffixed_image_key, _suffixed_mask_key
+    )
 
 
 def _mask_files(

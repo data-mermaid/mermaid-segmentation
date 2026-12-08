@@ -43,6 +43,7 @@ clock:
   dataset:
     type: segdata_etl.catalog_datasets.CuratedLabelMapDataset
     dataset: "{family}"
+    key: name
 
 "{family}.pool_state":
   type: CachedDataset
@@ -55,6 +56,28 @@ clock:
 
 "{family}.staged_ingest":
   type: segdata_etl.catalog_datasets.StagedIngestDataset
+  stage_dir: ${runtime_params:stage_dir,null}
+
+# <dataset>_pool_ingest of a Hugging Face dense dataset, in the dataset's namespace; its pool state
+# is "{family}.pool_state"
+
+"{dataset}.hf_shards":
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.HfShardsDataset
+    dataset: "{dataset}"
+
+"{dataset}.hf_curated":
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.CuratedLabelMapDataset
+    dataset: "{dataset}"
+    key: label_id
+
+"{dataset}.hf_staged_ingest":
+  type: segdata_etl.catalog_datasets.HfStagedIngestDataset
   stage_dir: ${runtime_params:stage_dir,null}
 
 # split_build and split_leakage
