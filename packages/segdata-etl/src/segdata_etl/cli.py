@@ -26,6 +26,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+import click
+
 from segdata_spec import DATASET_BUCKET
 
 from . import features, taxonomy
@@ -54,6 +56,9 @@ from .splits import leakage as split_leakage
 from .splits.builder import SplitParams
 
 DEFAULT_WORKERS = 16
+
+# Kedro loads ``<package>.cli.cli`` as the project's extra ``kedro`` commands; segdata adds none.
+cli = click.Group()
 WORKDIR_ROOT = Path("outputs") / "external-datasets"
 
 # Each ingest module exports ``add_arguments(parser, *, workdir)`` and ``run(args, client) -> int``; its

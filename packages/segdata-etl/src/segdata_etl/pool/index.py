@@ -176,19 +176,46 @@ def stored_matches(
     Only an id ``stored`` holds and ``pooled``, the group index, lacks is checked, by a HEAD of
     ``image_prefix`` plus its unsuffixed key; equal bytes are an equal size and CRC64NVME.
     """
+    candidates = match_candidates(rows, pooled, stored)
+    heads = head_stored(client, image_prefix, [row[columns[0]] for row in candidates])
+    return matched_ids(candidates, heads, columns=columns)
+
+
+def match_candidates(
+    rows: Sequence[Mapping[str, Any]],
+    pooled: Mapping[str, tuple[str, int, str | None]],
+    stored: frozenset[str],
+) -> list[Mapping[str, Any]]:
+    """Return the rows whose id ``stored`` holds and ``pooled`` lacks: the ones a HEAD must settle."""
+    return [
+        row for row in rows if str(row["image_id"]) not in pooled and str(row["image_id"]) in stored
+    ]
+
+
+def head_stored(
+    client: Any, image_prefix: str, keys: Sequence[str]
+) -> dict[str, tuple[int, str] | None]:
+    """HEAD ``image_prefix`` plus each key; return its size and CRC64NVME, or None when absent."""
+    heads: dict[str, tuple[int, str] | None] = {}
+    for key in keys:
+        head = head_with_checksum(client, DATASET_BUCKET, image_prefix + key)
+        heads[key] = None if head is None else (head["ContentLength"], head["ChecksumCRC64NVME"])
+    return heads
+
+
+def matched_ids(
+    candidates: Sequence[Mapping[str, Any]],
+    heads: Mapping[str, tuple[int, str] | None],
+    *,
+    columns: tuple[str, str, str] = IMAGE_COLUMNS,
+) -> frozenset[str]:
+    """Return the candidate ids whose stored object has the row's size and CRC64NVME."""
     key_column, size_column, crc_column = columns
-    matches = set()
-    for row in rows:
-        image_id = str(row["image_id"])
-        if image_id in pooled or image_id not in stored:
-            continue
-        head = head_with_checksum(client, DATASET_BUCKET, image_prefix + row[key_column])
-        if head is not None and (head["ContentLength"], head["ChecksumCRC64NVME"]) == (
-            row[size_column],
-            row[crc_column],
-        ):
-            matches.add(image_id)
-    return frozenset(matches)
+    return frozenset(
+        str(row["image_id"])
+        for row in candidates
+        if heads[row[key_column]] == (row[size_column], row[crc_column])
+    )
 
 
 def assign_pool_keys(
@@ -237,19 +264,38 @@ def pool_keys(
     ``stems`` are the image store's keys under ``prefix``, less extension and CRC suffix. A key is
     pooled when a published part names it or the image store holds the row's bytes there.
     """
-    stored = frozenset(
+    stored = stored_row_ids(rows, stems, columns=columns)
+    matches = stored_matches(client, rows, held, stored, prefix, columns=columns)
+    keys = assign_pool_keys(rows, held, stored, matches, make_key, columns=columns)
+    return keys, pooled_keys(rows, keys, published, matches)
+
+
+def stored_row_ids(
+    rows: Sequence[Mapping[str, Any]],
+    stems: frozenset[str],
+    *,
+    columns: tuple[str, str, str] = IMAGE_COLUMNS,
+) -> frozenset[str]:
+    """Return the ids of the rows whose unsuffixed key, less its extension, is one of ``stems``."""
+    return frozenset(
         str(row["image_id"])
         for row in rows
         if PurePosixPath(row[columns[0]]).with_suffix("").as_posix() in stems
     )
-    matches = stored_matches(client, rows, held, stored, prefix, columns=columns)
-    keys = assign_pool_keys(rows, held, stored, matches, make_key, columns=columns)
-    pooled = {
+
+
+def pooled_keys(
+    rows: Sequence[Mapping[str, Any]],
+    keys: Sequence[str],
+    published: frozenset[str],
+    matches: frozenset[str],
+) -> set[str]:
+    """Return the keys a published part names or whose stored bytes ``matches`` says are equal."""
+    return {
         key
         for row, key in zip(rows, keys, strict=True)
         if key in published or str(row["image_id"]) in matches
     }
-    return keys, pooled
 
 
 def previous_labels(client: Any, stage_dir: Path, cache_dir: Path, family: str) -> pa.Table | None:

@@ -343,7 +343,12 @@ def _head_listed(client: Any, ingested: IngestedDataset, image: IngestedImage) -
     return head
 
 
-def _probe_one(client: Any, ingested: IngestedDataset, image: IngestedImage) -> ImageOutcome:
+def probe_one(client: Any, ingested: IngestedDataset, image: IngestedImage) -> ImageOutcome:
+    """HEAD and sniff one ingested image; an unreadable header gives a dropped outcome.
+
+    Raises:
+        SourceChanged: The image changed since the listing or while it was read.
+    """
     return probe_image(
         client,
         ingested.bucket,
@@ -364,7 +369,14 @@ def probe_ingested_images(
         SourceChanged: An image changed since the listing or while it was read.
     """
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        outcomes = list(pool.map(lambda image: _probe_one(client, ingested, image), images))
+        outcomes = list(pool.map(lambda image: probe_one(client, ingested, image), images))
+    return probe_from_outcomes(images, outcomes)
+
+
+def probe_from_outcomes(
+    images: Sequence[IngestedImage], outcomes: Sequence[ImageOutcome]
+) -> IngestedProbe:
+    """Collect the probe outcomes of ``images``: the readable ones kept in order, the rest unreadable."""
     rows = {o.image_id: o.row for o in outcomes if o.row is not None}
     kept = [image for image in images if image.image_id in rows]
     sniffed = {
@@ -418,7 +430,8 @@ def _stage_masks(
     return files
 
 
-def _suffixed_image_key(row: Mapping[str, Any], suffix: str) -> str:
+def suffixed_image_key(row: Mapping[str, Any], suffix: str) -> str:
+    """Return ``<group>/<image_id>~<suffix>.<ext>``, the key of changed bytes of a pooled image."""
     return f"{row['group']}/{row['image_id']}~{suffix}.{EXTENSIONS[row['media_type']]}"
 
 
@@ -450,7 +463,7 @@ def _pool_keyed_rows(
             index.published_keys,
             stems,
             prefix,
-            _suffixed_image_key,
+            suffixed_image_key,
             IMAGE_COLUMNS,
         )
         new_rows = [{**row, "key": key} for row, key in zip(group_rows, keys, strict=True)]

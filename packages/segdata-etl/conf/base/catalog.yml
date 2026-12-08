@@ -1,0 +1,41 @@
+# Runtime params, given as `kedro run --params=...`:
+#   stage_dir, cache_dir: local directories, as segdata's --stage-dir and --cache-dir
+#   taxonomy_version, taxonomy_manifest_sha256: the mermaid-benthic pin
+#   workers: threads for the S3 client and the probes (default 16)
+
+repo:
+  type: segdata_etl.catalog_datasets.PublishableRepoDataset
+
+taxonomy:
+  type: segdata_etl.catalog_datasets.PinnedTaxonomyDataset
+  taxonomy_version: ${runtime_params:taxonomy_version}
+  taxonomy_manifest_sha256: ${runtime_params:taxonomy_manifest_sha256}
+  cache_dir: ${runtime_params:cache_dir}
+
+ingested:
+  type: segdata_etl.catalog_datasets.IngestedPrefixDataset
+  dataset: catlin_seaview
+
+curated:
+  type: segdata_etl.catalog_datasets.CuratedLabelMapDataset
+  dataset: catlin_seaview
+
+pool_state:
+  type: segdata_etl.catalog_datasets.PoolFamilyStateDataset
+  family: catlin_seaview
+  stage_dir: ${runtime_params:stage_dir}
+  cache_dir: ${runtime_params:cache_dir}
+
+s3_client:
+  type: segdata_etl.catalog_datasets.S3ClientDataset
+  workers: ${runtime_params:workers,16}
+
+staged_ingest:
+  type: segdata_etl.catalog_datasets.StagedIngestDataset
+  stage_dir: ${runtime_params:stage_dir}
+  cache_dir: ${runtime_params:cache_dir}
+
+# Intermediates are handed on as is: pyarrow tables and probe results are never deep-copied.
+"{name}":
+  type: MemoryDataset
+  copy_mode: assign

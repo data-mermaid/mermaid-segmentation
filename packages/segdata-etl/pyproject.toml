@@ -23,6 +23,7 @@ dependencies = [
     "requests",
     "segdata-spec",
     "tqdm",
+    "kedro>=1.9",
 ]
 
 [project.scripts]
@@ -38,6 +39,12 @@ tests = [
 [tool.uv.sources]
 coralnet-scraper = { workspace = true }
 segdata-spec = { workspace = true }
+
+[tool.kedro]
+package_name = "segdata_etl"
+project_name = "segdata-etl"
+kedro_init_version = "1.9.0"
+source_dir = "src"
 
 [tool.setuptools.packages.find]
 where = ["src"]
