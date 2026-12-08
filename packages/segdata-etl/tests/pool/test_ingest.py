@@ -24,6 +24,7 @@ from pool.test_seed import (
 from pool.test_stage import FAMILY, REPO, SOURCE, STORE
 from segdata_etl.common.copy_plan import StagedFile
 from segdata_etl.pool.ingest import GroupTables, StagedIngest, split_by_group, stage_ingest
+from segdata_etl.pool.stage import family_snapshot
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import SchemaValidationError
 from segdata_spec.manifest import IngestRef
@@ -85,7 +86,6 @@ def _run(
     dropped_by_group: Mapping[str, Mapping[str, int]] | None = None,
     points: pa.Table | None = None,
     client: FakeS3 | None = None,
-    release_dropped: Mapping[str, int] | None = None,
 ) -> StagedIngest:
     """Stage ``images`` as points parts with ``points``, else as dense parts.
 
@@ -106,7 +106,6 @@ def _run(
         kind="dense" if points is None else "points",
         labels=labels,
         client=client,
-        release_dropped=release_dropped,
     )
 
 
@@ -117,13 +116,15 @@ def _stage(
     kind: str = "dense",
     labels: pa.Table | None = None,
     client: FakeS3 | None = None,
-    release_dropped: Mapping[str, int] | None = None,
 ) -> StagedIngest:
     return stage_ingest(
-        FakeS3() if client is None else client,
+        family_snapshot(
+            FakeS3() if client is None else client,
+            tmp_path / "stage",
+            tmp_path / "cache",
+            FAMILY,
+        ),
         tmp_path / "stage",
-        tmp_path / "cache",
-        family=FAMILY,
         kind=kind,  # type: ignore[arg-type]
         groups=groups,
         labels=labels_of({1: "x"}) if labels is None else labels,
@@ -133,7 +134,6 @@ def _stage(
         source=SOURCE,
         command="test",
         repo=REPO,
-        **({} if release_dropped is None else {"release_dropped": release_dropped}),
     )
 
 
@@ -181,17 +181,6 @@ def test_stage_ingest_stages_the_registry_before_it_takes_the_first_group(tmp_pa
     assert (registry.parts, registry.dropped) == (None, None)
 
 
-def test_stage_ingest_with_release_drops_records_them_and_the_parts_in_the_registry(tmp_path):
-    images = dense_images_table([("a", "s1"), ("b", "s2")])
-
-    refs = _run(tmp_path, images, release_dropped={"corrupt": 2}).refs
-
-    (registry,) = _registries(tmp_path)
-    assert registry.parts == {ref.group: ref.ingest_id for ref in refs}
-    assert sorted(registry.parts) == ["s1", "s2"]
-    assert registry.dropped == {"corrupt": 2}
-
-
 @pytest.mark.parametrize(
     ("first", "second", "named"),
     [("ATL", "atl", r"\['ATL', 'atl'\]"), ("s1", "s1", r"\['s1', 's1'\]")],
@@ -213,19 +202,6 @@ def test_stage_ingest_refuses_streamed_groups_that_repeat_or_differ_only_by_case
     assert not list((tmp_path / "stage").rglob("ingests/*"))
 
 
-def test_stage_ingest_refuses_a_repeated_group_before_anything_is_staged(tmp_path):
-    (one,) = split_by_group(
-        dense_images_table([("a", "s1")]),
-        label_counts=label_counts_table([("a", 1, 1)]),
-        dropped_by_group={},
-    )
-
-    with pytest.raises(ValueError, match=r"\['s1', 's1'\]"):
-        _stage(tmp_path, [one, one], release_dropped={"corrupt": 1})
-
-    assert not (tmp_path / "stage").exists()
-
-
 def test_stage_ingest_refuses_groups_that_differ_only_by_case_before_anything_is_staged(tmp_path):
     images = dense_images_table([("a", "ATL"), ("b", "atl"), ("c", "s1")])
 
@@ -236,10 +212,7 @@ def test_stage_ingest_refuses_groups_that_differ_only_by_case_before_anything_is
 
 
 @pytest.mark.parametrize("held", ["staged", "published"])
-@pytest.mark.parametrize("release_dropped", [None, {"corrupt": 1}])
-def test_stage_ingest_refuses_a_group_that_differs_only_by_case_from_the_pools(
-    tmp_path, held, release_dropped
-):
+def test_stage_ingest_refuses_a_group_that_differs_only_by_case_from_the_pools(tmp_path, held):
     client = FakeS3()
     first = tmp_path / "first"
     _run(first, dense_images_table([("a", "ATL")]))
@@ -250,12 +223,7 @@ def test_stage_ingest_refuses_a_group_that_differs_only_by_case_from_the_pools(
             client.put(DATASET_BUCKET, key, path.read_bytes())
 
     with pytest.raises(ValueError, match=r"\('ATL', 'atl'\)"):
-        _run(
-            second,
-            dense_images_table([("b", "atl")]),
-            client=client,
-            release_dropped=release_dropped,
-        )
+        _run(second, dense_images_table([("b", "atl")]), client=client)
 
     pool = second / "stage" / DATASET_BUCKET / "pool" / FAMILY
     assert not [p for p in pool.glob("*") if p.name == "atl"]

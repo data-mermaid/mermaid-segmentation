@@ -30,6 +30,7 @@ from segdata_etl.common.featurevector import gather_features, stage_features
 from segdata_etl.common.stage import StagedVersion, next_free_version, stage_version
 from segdata_etl.datasets import mermaid
 from segdata_etl.pool.ingest import split_by_group, stage_ingest
+from segdata_etl.pool.stage import family_snapshot
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ChecksumMismatch, ExtractorMismatch, PublishRefused
 from segdata_spec.git import GitState, publishable_repo
@@ -1322,10 +1323,8 @@ def stage_dense_part(stage: Path, *, upload_mask: bool) -> IngestRef:
         mask = _staged_upload(stage, f"{POOL_STORE_PREFIX}a_mask.png", mask_bytes("a"), "image/png")
         uploads.append(mask)
     (ref,) = stage_ingest(
-        FakeS3(),
+        family_snapshot(FakeS3(), stage, stage.parent / "cache", POOL),
         stage,
-        stage.parent / "cache",
-        family=POOL,
         kind="dense",
         groups=split_by_group(
             dense_images_table([("a", "s1")]),

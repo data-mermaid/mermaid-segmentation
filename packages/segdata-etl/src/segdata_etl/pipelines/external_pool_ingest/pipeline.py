@@ -23,7 +23,7 @@ FAMILIES: dict[str, tuple[Kind, Callable[..., Any]]] = {
     "benthos_yuval": ("dense", benthos_yuval.build_tiles_and_images),
 }
 # Datasets every family shares, left out of the family's namespace.
-SHARED_INPUTS = {"repo", "taxonomy", "s3_client", "run_command"}
+SHARED_INPUTS = {"repo", "taxonomy", "s3_client", "run_command", "clock"}
 
 
 def _head_store(family: str) -> Callable[[Any, list[str]], dict[str, tuple[int, str] | None]]:
@@ -122,8 +122,9 @@ def create_pipeline(family: str) -> Pipeline:
                     "run_command": "run_command",
                     **tables,
                 },
-                "staged_ingest",
+                "staging_request",
             ),
+            node(nodes.plan_staging, ["staging_request", "pool_state", "clock"], "staged_ingest"),
             node(nodes.refuse_emptied, "staged_ingest", None),
         ],
         namespace=family,

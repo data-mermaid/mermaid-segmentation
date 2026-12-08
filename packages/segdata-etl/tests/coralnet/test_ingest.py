@@ -23,7 +23,8 @@ from s3_fake import FakeS3, crc64nvme, md5_hex, quoted_etag
 
 from segdata_etl import cli
 from segdata_etl.datasets.coralnet import ingest
-from segdata_etl.pool.index import pool_index, previous_labels
+from segdata_etl.pool.index import pool_index
+from segdata_etl.pool.stage import family_snapshot
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState
@@ -810,7 +811,8 @@ def test_a_new_id_between_earlier_ids_joins_the_registry_in_id_order(tmp_path: P
     )
 
     labels = ingest._merge_registry(
-        previous_labels(FakeS3(), stage, tmp_path / "cache", "coralnet"), {"3": "b", "5": "c"}
+        family_snapshot(FakeS3(), stage, tmp_path / "cache", "coralnet").previous_labels,
+        {"3": "b", "5": "c"},
     )
 
     assert [(row["label_id"], row["name"]) for row in labels.to_pylist()] == [
@@ -901,6 +903,22 @@ def test_a_new_source_stages_one_part_with_its_copies_and_writes_nothing_to_s3(
     assert [json.loads(line)["dst_key"] for line in s2_copies] == ["images/coralnet/s2/20.png"]
     assert staging.copy_calls == [] and staging.puts == []
     assert staging.objects == before
+
+
+def test_a_run_loads_the_family_snapshot_once(
+    staging: RecordingS3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loads: list[str] = []
+
+    def counted(*args: Any) -> Any:
+        loads.append(args[-1])
+        return family_snapshot(*args)
+
+    monkeypatch.setattr(ingest, "family_snapshot", counted)
+
+    assert _ingest(tmp_path) == 0
+
+    assert loads == ["coralnet"]
 
 
 def test_the_label_registry_holds_the_builds_labels(staging: RecordingS3, tmp_path: Path) -> None:

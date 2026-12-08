@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -11,10 +13,12 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from datasets.conftest import ingested_dataset, mask_png
+from pool.test_seed import dense_images_table, label_counts_table, labels_of
+from pool.test_stage import FAMILY, REPO, SOURCE, STORE, part_tables
 from s3_fake import crc64nvme
 
-from segdata_etl.catalog_datasets import PoolFamilyState
-from segdata_etl.common.copy_plan import ImageHeader, ImageOutcome
+from segdata_etl.catalog_datasets import PoolFamilyState, StagingRequest
+from segdata_etl.common.copy_plan import ImageHeader, ImageOutcome, StagedFile
 from segdata_etl.datasets.external import IngestedImage, IngestedProbe
 from segdata_etl.pipelines.external_pool_ingest.nodes import (
     assign_keys,
@@ -22,14 +26,22 @@ from segdata_etl.pipelines.external_pool_ingest.nodes import (
     drop_unusable,
     mask_label_counts,
     moorea_points_and_images,
+    plan_staging,
     stored_keys_to_check,
     with_mask_columns,
 )
 from segdata_etl.pool.index import pool_index
+from segdata_etl.pool.ingest import GroupTables, split_by_group
+from segdata_etl.pool.stage import FamilySnapshot, GroupSnapshot
+from segdata_spec import DATASET_BUCKET
 from segdata_spec.schema import IMAGES_SCHEMA, POINTS_SCHEMA
+from segdata_spec.stage import stage_part
 
 CRC_SAME = base64.b64encode(bytes.fromhex("0123456789abcdef")).decode()
 CRC_NEW = base64.b64encode(bytes.fromhex("fedcba9876543210")).decode()
+NO_POOL = FamilySnapshot(
+    family=FAMILY, parts={}, registry=None, registry_ids=frozenset(), previous_labels=None
+)
 
 
 def _row(image_id: str, group: str, crc: str) -> dict[str, Any]:
@@ -77,6 +89,7 @@ STATE = PoolFamilyState(
             frozenset({"A/a1.jpg"}),
         )
     },
+    snapshot=NO_POOL,
 )
 
 
@@ -113,6 +126,7 @@ MASKED_STATE = PoolFamilyState(
             frozenset({"A/a1.jpg", "A/a1_mask.png"}),
         )
     },
+    snapshot=NO_POOL,
 )
 
 
@@ -259,3 +273,143 @@ def test_moorea_groups_by_year_and_labels_points_by_the_case_merged_name() -> No
         ("11", "2008", "images/2008/11.png"),
         ("12", "2009", "images/2009/12.jpg"),
     ]
+
+
+NOW = datetime(2026, 12, 8, 9, tzinfo=UTC)
+
+
+def _copy(key: str) -> dict[str, Any]:
+    return {"src_bucket": "src", "src_key": f"raw/{key}", "dst_key": STORE.prefix + key}
+
+
+def _upload(key: str) -> StagedFile:
+    return StagedFile(key=STORE.prefix + key, size=4, crc64nvme="crc", content_type="image/png")
+
+
+def _dense_groups(
+    rows: list[tuple[str, str]],
+    *,
+    dropped: dict[str, dict[str, int]] | None = None,
+    copies: list[dict[str, Any]] | None = None,
+    uploads: list[StagedFile] | None = None,
+) -> list[GroupTables]:
+    return split_by_group(
+        dense_images_table(rows),
+        label_counts=label_counts_table([(image_id, 1, 1) for image_id, _ in rows]),
+        dropped_by_group={} if dropped is None else dropped,
+        copies=[] if copies is None else copies,
+        uploads=[] if uploads is None else uploads,
+    )
+
+
+def _request(
+    groups: list[GroupTables], release_dropped: dict[str, int] | None = None
+) -> StagingRequest:
+    return StagingRequest(
+        mask_files={},
+        family=FAMILY,
+        kind="dense",
+        groups=groups,
+        labels=labels_of({1: "x"}),
+        label_mapping=None,
+        taxonomy=None,
+        image_store=STORE,
+        source=SOURCE,
+        release_dropped=release_dropped,
+        command="test",
+        repo=REPO,
+    )
+
+
+def _state(snapshot: FamilySnapshot = NO_POOL) -> PoolFamilyState:
+    return PoolFamilyState(stems=frozenset(), indexes={}, snapshot=snapshot)
+
+
+def test_plan_staging_skips_and_reports_each_emptied_group() -> None:
+    groups = _dense_groups([("a", "s1")], dropped={"s2": {"no_dimensions": 2}})
+
+    plan = plan_staging(_request(groups), _state(), NOW).ingest
+
+    assert [group.group for group, _ in plan.parts] == ["s1"]
+    assert plan.emptied == {"s2": {"no_dimensions": 2}}
+
+
+def test_plan_staging_refuses_a_group_differing_only_by_case_from_a_held_group(
+    tmp_path: Path,
+) -> None:
+    held, ref = stage_part(
+        tmp_path,
+        bucket=DATASET_BUCKET,
+        family=FAMILY,
+        group="ATL",
+        kind="points",
+        part_tables=part_tables("ATL", ["z"]),
+        image_store=STORE,
+        source=SOURCE,
+        etl_package="segdata-etl",
+        etl_command="test",
+        created_at=NOW,
+        repo=REPO,
+    )
+    snapshot = FamilySnapshot(
+        family=FAMILY,
+        parts={"ATL": GroupSnapshot(newest=(held, ref.sha256), taken=frozenset({held.ingest_id}))},
+        registry=None,
+        registry_ids=frozenset(),
+        previous_labels=None,
+    )
+
+    with pytest.raises(ValueError, match=r"\('ATL', 'atl'\)"):
+        plan_staging(_request(_dense_groups([("a", "atl")])), _state(snapshot), NOW)
+
+
+def test_plan_staging_refuses_two_groups_differing_only_by_case() -> None:
+    (one,) = _dense_groups([("a", "ATL")])
+    other = GroupTables(group="atl", tables=one.tables, dropped={})
+
+    with pytest.raises(ValueError, match=r"\['ATL', 'atl'\]"):
+        plan_staging(_request([one, other]), _state(), NOW)
+
+
+@pytest.mark.parametrize("release_dropped", [None, {}])
+def test_plan_staging_without_release_drops_records_no_part_on_the_registry(
+    release_dropped: dict[str, int] | None,
+) -> None:
+    plan = plan_staging(
+        _request(_dense_groups([("a", "s1")]), release_dropped), _state(), NOW
+    ).ingest
+
+    assert (plan.registry.parts, plan.registry.dropped) == (None, None)
+
+
+def test_plan_staging_with_release_drops_records_them_and_each_part_on_the_registry() -> None:
+    groups = _dense_groups([("a", "s1"), ("b", "s2")])
+
+    plan = plan_staging(_request(groups, {"corrupt": 2}), _state(), NOW).ingest
+
+    assert plan.registry.parts == {part.group: part.ingest_id for _, part in plan.parts}
+    assert sorted(plan.registry.parts) == ["s1", "s2"]
+    assert plan.registry.dropped == {"corrupt": 2}
+
+
+def test_plan_staging_gives_each_part_only_the_copies_and_uploads_of_its_own_keys() -> None:
+    groups = _dense_groups(
+        [("b", "s2"), ("a", "s1")],
+        copies=[_copy("b.jpg"), _copy("a.jpg"), _copy("b_mask.png")],
+        uploads=[_upload("a_mask.png")],
+    )
+
+    plan = plan_staging(_request(groups), _state(), NOW).ingest
+
+    own = {
+        group.group: (
+            [copy["dst_key"] for copy in group.copies],
+            [upload.key for upload in group.uploads],
+        )
+        for group, _ in plan.parts
+    }
+    assert own == {
+        "s1": (["images/coralnet/a.jpg"], ["images/coralnet/a_mask.png"]),
+        "s2": (["images/coralnet/b.jpg", "images/coralnet/b_mask.png"], []),
+    }
+    assert plan.uploads == frozenset({"images/coralnet/a_mask.png"})

@@ -28,17 +28,19 @@ import yaml
 from segdata_etl.common.cli_flags import pin_flags
 from segdata_etl.common.stage import DEFAULT_CACHE_DIR, ETL_PACKAGE
 from segdata_etl.pool.families import family_rules
-from segdata_etl.pool.index import previous_labels
 from segdata_etl.pool.ingest import split_by_group
 from segdata_etl.pool.selection import SelectionConfig, SelectionSource
 from segdata_etl.pool.stage import (
-    held_groups,
-    newest_registry,
-    plan_parts,
+    FamilySnapshot,
+    check_labels,
+    family_snapshot,
+    now_utc,
+    plan_part,
+    plan_registry,
     published_ingests,
     refuse_case_variants,
-    stage_group_part,
-    stage_registry,
+    write_part,
+    write_registry,
 )
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ManifestNotFound, PublishRefused
@@ -54,7 +56,7 @@ from segdata_spec.layout import (
     pool_prefix,
 )
 from segdata_spec.manifest import IngestRef, Manifest, Pin, SourceInfo
-from segdata_spec.pool import IngestPart, SeedInfo, check_registry_superset
+from segdata_spec.pool import IngestPart, SeedInfo
 from segdata_spec.schema import (
     IMAGES_TABLE,
     LABEL_COUNTS_TABLE,
@@ -190,23 +192,23 @@ def _command_line(args: argparse.Namespace) -> str:
 
 
 def _stage_seed(
-    client: Any,
     args: argparse.Namespace,
+    snapshot: FamilySnapshot,
     manifest: Manifest,
-    family: str,
     parts: Mapping[str, Mapping[str, pa.Table]],
     labels: pa.Table,
     pin: Pin,
 ) -> tuple[list[IngestRef], str]:
     """Stage the registry, then every group's part; return the part refs and the registry id.
 
-    Each group's ingest_id is planned first, so the registry records the ids the parts get.
+    Each group's part is planned first, at one time, so the registry records the ids the parts
+    get.
 
     Raises:
-        ValueError: A group differs only by case from a staged or published group of ``family``.
+        ValueError: A group differs only by case from a staged or published group of the family.
     """
-    held = held_groups(client, args.stage_dir, DATASET_BUCKET, family)
-    refuse_case_variants(held, family, parts)
+    family = snapshot.family
+    refuse_case_variants(snapshot.held, family, parts)
     repo = publishable_repo(Path(__file__).resolve().parent)
     source = SourceInfo(
         type=SEED_SOURCE_TYPE,
@@ -214,66 +216,68 @@ def _stage_seed(
         revision=pin.manifest_sha256,
     )
     command = _command_line(args)
-    planned = plan_parts(
-        client,
-        args.stage_dir,
-        DATASET_BUCKET,
-        family,
-        manifest.kind,
-        [(group, tables, {}) for group, tables in sorted(parts.items())],
-        manifest.image_store,
-    )
-    labels_ingest, _ = stage_registry(
-        client,
-        args.stage_dir,
-        bucket=DATASET_BUCKET,
-        family=family,
-        labels=labels,
-        source=source,
-        etl_package=ETL_PACKAGE,
-        etl_command=command,
-        label_mapping=manifest.label_mapping,
-        seed=SeedInfo(pin=pin, dropped=manifest.stats.dropped),
-        taxonomy=manifest.taxonomy,
-        parts={group: plan.ingest_id for group, plan in planned.items()},
-        repo=repo,
-    )
-    refs = [
-        stage_group_part(
-            client,
-            args.stage_dir,
-            bucket=DATASET_BUCKET,
-            family=family,
+    now = now_utc()
+    planned = [
+        plan_part(
+            snapshot,
             group=group,
             kind=manifest.kind,
             part_tables=tables,
             image_store=manifest.image_store,
+            dropped={},
+            now=now,
+        )
+        for group, tables in sorted(parts.items())
+    ]
+    registry = plan_registry(
+        snapshot,
+        labels=labels,
+        label_mapping=manifest.label_mapping,
+        seed=SeedInfo(pin=pin, dropped=manifest.stats.dropped),
+        taxonomy=manifest.taxonomy,
+        parts={part.group: part.ingest_id for part in planned},
+        dropped=None,
+        now=now,
+    )
+    write_registry(
+        args.stage_dir,
+        registry,
+        family=family,
+        source=source,
+        etl_package=ETL_PACKAGE,
+        etl_command=command,
+        repo=repo,
+    )
+    refs = [
+        write_part(
+            args.stage_dir,
+            part,
+            family=family,
             source=source,
             etl_package=ETL_PACKAGE,
             etl_command=command,
-            created_at=planned[group].created_at,
             repo=repo,
-        )[0]
-        for group, tables in sorted(parts.items())
+        )
+        for part in planned
     ]
-    return refs, labels_ingest
+    return refs, registry.ingest_id
 
 
-def _refuse_older_reseed(client: Any, stage_dir: Path, family: str, pin: Pin) -> None:
+def _refuse_older_reseed(snapshot: FamilySnapshot, pin: Pin) -> None:
     """Refuse a version dated before the one the family's newest registry was seeded from.
 
     Raises:
         PublishRefused: The newest registry's seed pins ``pin.name`` at a later date than
             ``pin.version``; an equal date is not later.
     """
-    newest = newest_registry(client, stage_dir, DATASET_BUCKET, family)
-    seeded = None if newest is None or newest.seed is None else newest.seed.pin
+    newest = snapshot.registry
+    seeded = None if newest is None or newest[0].seed is None else newest[0].seed.pin
     if seeded is None or seeded.name != pin.name:
         return
     if seeded.version[:8] > pin.version[:8]:
         raise PublishRefused(
-            f"pool {family}: {pin.name} {pin.version} is older than {seeded.version}, which "
-            "the newest label registry was seeded from; seed oldest first"
+            f"pool {snapshot.family}: {pin.name} {pin.version} is older than {seeded.version}, "
+            "which the newest label registry was seeded from; seed oldest first"
         )
 
 
@@ -312,7 +316,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         except ValueError as exc:
             raise ValueError(f"{exc}; pass --family") from exc
     check_segment(family, "family")
-    rules = family_rules(family)
+    family_rules(family)
     images = _read_parquet(blobs[IMAGES_TABLE])
     if manifest.kind == "dense":
         split = split_by_group(
@@ -329,15 +333,13 @@ def run(args: argparse.Namespace, client: Any) -> int:
         return 1 if invalid else 0
     if invalid:
         raise ValueError(f"groups {sorted(invalid)} are not group key segments")
-    _refuse_older_reseed(client, args.stage_dir, family, pin)
+    snapshot = family_snapshot(client, args.stage_dir, args.cache_dir, family)
+    _refuse_older_reseed(snapshot, pin)
     labels = _read_parquet(blobs[LABELS_TABLE])
-    previous = previous_labels(client, args.stage_dir, args.cache_dir, family)
-    if previous is not None:
-        check_registry_superset(
-            previous, labels, external_ids=rules.external_ids, renamable=rules.renamable
-        )
+    if snapshot.previous_labels is not None:
+        check_labels(snapshot, labels)
     _refuse_ingested_family(client, args.stage_dir, family)
-    refs, labels_ingest = _stage_seed(client, args, manifest, family, parts, labels, pin)
+    refs, labels_ingest = _stage_seed(args, snapshot, manifest, parts, labels, pin)
     if args.selection_out is not None:
         config = _selection_config(manifest, family, refs, labels_ingest)
         args.selection_out.write_text(

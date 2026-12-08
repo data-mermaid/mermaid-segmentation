@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime
 from typing import Any, Literal
 
 import pandas as pd
@@ -13,6 +14,7 @@ from segdata_etl.catalog_datasets import (
     CuratedMap,
     PinnedTaxonomy,
     PoolFamilyState,
+    StagingPlan,
     StagingRequest,
 )
 from segdata_etl.common import versions
@@ -35,7 +37,7 @@ from segdata_etl.pool.index import (
     pooled_keys,
     stored_row_ids,
 )
-from segdata_etl.pool.ingest import StagedIngest, split_by_group
+from segdata_etl.pool.ingest import StagedIngest, plan_ingest, split_by_group
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable
 from segdata_spec.layout import image_prefix
@@ -361,6 +363,38 @@ def staging_request(
         release_dropped=ingested.manifest.ingestion.dropped,
         command=run_command,
         repo=repo,
+    )
+
+
+def plan_staging(
+    request: StagingRequest, pool_state: PoolFamilyState, clock: datetime
+) -> StagingPlan:
+    """Plan the request's registry and parts against the family's snapshot, new ones at ``clock``.
+
+    Raises:
+        SchemaValidationError: The labels do not extend the family's newest registry, or a table
+            fails its schema.
+        ValueError: A group is not a group segment, or repeats or differs only by case from
+            another group or a staged or published group of the family.
+        ObjectExists: A new part's or the registry's ingest_id is already held by an older
+            ingest created the same day.
+    """
+    return StagingPlan(
+        mask_files=request.mask_files,
+        source=request.source,
+        command=request.command,
+        repo=request.repo,
+        ingest=plan_ingest(
+            pool_state.snapshot,
+            kind=request.kind,
+            groups=request.groups,
+            labels=request.labels,
+            label_mapping=request.label_mapping,
+            taxonomy=request.taxonomy,
+            image_store=request.image_store,
+            release_dropped=request.release_dropped,
+            now=clock,
+        ),
     )
 
 

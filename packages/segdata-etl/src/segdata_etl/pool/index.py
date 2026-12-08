@@ -1,4 +1,4 @@
-"""A pool group's index, the keys new bytes are stored under, and a family's newest labels.
+"""A pool group's index and the keys new bytes are stored under.
 
 The index of a group holds, for each image id, the images row of the newest of the group's staged
 and published parts that holds it. An ingest compares the bytes it probes with the index: equal bytes keep the pooled key, and other bytes of a pooled or stored
@@ -22,19 +22,17 @@ from segdata_etl.common.release import list_keys
 from segdata_etl.common.s3_objects import head_with_checksum
 from segdata_etl.common.versions import bare_fingerprints
 from segdata_etl.pool.fetch import fetch_pool_objects
-from segdata_etl.pool.stage import newest_registry_with_sha
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.layout import (
     INGEST_NAME,
     cache_path,
     pool_group_prefix,
-    pool_labels_prefix,
     pool_part_prefix,
 )
 from segdata_spec.manifest import IngestRef, manifest_sha256
-from segdata_spec.pool import read_part, read_registry
+from segdata_spec.pool import read_part
 from segdata_spec.s3 import get_bytes
-from segdata_spec.schema import IMAGES_SCHEMA, IMAGES_TABLE, LABELS_TABLE
+from segdata_spec.schema import IMAGES_SCHEMA, IMAGES_TABLE
 
 # Hex digits of the CRC64NVME that suffix the key of a pooled image whose bytes changed.
 _CRC_SUFFIX_LENGTH = 8
@@ -296,18 +294,3 @@ def pooled_keys(
         for row, key in zip(rows, keys, strict=True)
         if key in published or str(row["image_id"]) in matches
     }
-
-
-def previous_labels(client: Any, stage_dir: Path, cache_dir: Path, family: str) -> pa.Table | None:
-    """Return the labels of the family's newest staged or published registry, or None."""
-    newest = newest_registry_with_sha(client, stage_dir, DATASET_BUCKET, family)
-    if newest is None:
-        return None
-    registry, sha = newest
-    fetch_pool_objects(
-        client, stage_dir, cache_dir, pool_labels_prefix(family, registry.ingest_id), sha
-    )
-    _, blobs = read_registry(
-        (stage_dir, cache_dir), DATASET_BUCKET, family, registry.ingest_id, sha
-    )
-    return pq.read_table(io.BytesIO(blobs[LABELS_TABLE]))

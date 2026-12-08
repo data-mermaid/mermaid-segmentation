@@ -11,7 +11,8 @@ refuses, through ``_required``, a null value it needs.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -27,9 +28,9 @@ from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import make_s3_client
 from segdata_etl.label_maps.curated import CuratedSource, curated_source, load_curated
 from segdata_etl.pool.index import PoolIndex, group_index, stored_ids
-from segdata_etl.pool.ingest import GroupTables, StagedIngest, stage_ingest
+from segdata_etl.pool.ingest import GroupTables, IngestPlan, StagedIngest, write_ingest
 from segdata_etl.pool.seed import read_version
-from segdata_etl.pool.stage import held_groups
+from segdata_etl.pool.stage import FamilySnapshot, family_snapshot, now_utc
 from segdata_etl.pool.verify import TABLES
 from segdata_etl.splits.builder import write_outputs
 from segdata_etl.splits.grouping import load_labels
@@ -151,14 +152,16 @@ class PoolFamilyState:
     Attributes:
         stems: The image store's keys, each less its extension and CRC suffix.
         indexes: The index of each group with a staged or published part.
+        snapshot: The family's staged and published parts and registries, and its newest labels.
     """
 
     stems: frozenset[str]
     indexes: dict[str, PoolIndex]
+    snapshot: FamilySnapshot
 
 
 class PoolFamilyStateDataset(_LoadOnly):
-    """The pool index of every staged or published group of ``family`` and its image store's stems."""
+    """The snapshot and pool indexes of ``family``'s staged and published groups, and its stems."""
 
     def __init__(self, *, family: str, stage_dir: str | None, cache_dir: str) -> None:
         """Read ``family`` from ``stage_dir`` first, then the bucket, syncing into ``cache_dir``."""
@@ -167,16 +170,25 @@ class PoolFamilyStateDataset(_LoadOnly):
         self._cache_dir = Path(cache_dir)
 
     def load(self) -> PoolFamilyState:
-        """List the image store and index every group that has a part."""
+        """Snapshot the family, list the image store and index every group that has a part."""
         client = make_s3_client()
-        groups = held_groups(client, self._stage_dir, DATASET_BUCKET, self._family).values()
+        snapshot = family_snapshot(client, self._stage_dir, self._cache_dir, self._family)
         return PoolFamilyState(
             stems=stored_ids(client, image_prefix(self._family)),
             indexes={
                 group: group_index(client, self._stage_dir, self._cache_dir, self._family, group)
-                for group in sorted(groups)
+                for group in sorted(snapshot.held.values())
             },
+            snapshot=snapshot,
         )
+
+
+class ClockDataset(_LoadOnly):
+    """The current time, the ``created_at`` of every part and registry a run plans anew."""
+
+    def load(self) -> datetime:
+        """Read the clock."""
+        return now_utc()
 
 
 class S3ClientDataset(_LoadOnly):
@@ -193,7 +205,7 @@ class S3ClientDataset(_LoadOnly):
 
 @dataclass(frozen=True)
 class StagingRequest:
-    """Everything ``stage_ingest`` takes besides the client and the stage and cache dirs.
+    """Everything an ingest stages: the masks, the groups, the labels and their provenance.
 
     ``mask_files`` holds the bytes of each mask to stage, by dataset-bucket key; the groups'
     uploads plan them.
@@ -213,38 +225,48 @@ class StagingRequest:
     repo: Publishable
 
 
-class StagedIngestDataset(AbstractDataset[StagingRequest, StagedIngest]):
-    """A family's label registry and pool parts, staged write-once under ``stage_dir``.
+@dataclass(frozen=True)
+class StagingPlan:
+    """A staging request planned against the family's snapshot: what ``StagedIngestDataset`` writes.
 
-    Saving stages the request; loading returns what that save staged, so a later node can act on
-    the emptied groups.
+    ``mask_files`` holds the bytes of each mask to stage, by dataset-bucket key.
     """
 
-    def __init__(self, *, stage_dir: str | None, cache_dir: str) -> None:
-        """Stage under ``stage_dir``; read earlier parts through ``cache_dir``."""
+    mask_files: dict[str, bytes]
+    source: SourceInfo
+    command: str
+    repo: Publishable
+    ingest: IngestPlan
+
+
+class StagedIngestDataset(AbstractDataset[StagingPlan, StagedIngest]):
+    """A family's label registry and pool parts, staged write-once under ``stage_dir``.
+
+    Saving writes the plan; loading returns what that save staged, so a later node can act on the
+    emptied groups.
+    """
+
+    def __init__(self, *, stage_dir: str | None) -> None:
+        """Stage under ``stage_dir``."""
         self._stage_dir = Path(_required(self, "stage_dir", stage_dir))
-        self._cache_dir = Path(cache_dir)
         self._staged: StagedIngest | None = None
 
-    def save(self, data: StagingRequest) -> None:
-        """Stage the masks, then the registry and the parts ``data`` describes.
+    def save(self, data: StagingPlan) -> None:
+        """Stage the masks, then the registry and the parts ``data`` plans.
 
-        The masks are staged first, as ``stage_ingest`` deletes every staged upload no part plans.
+        The masks are staged first, as the write deletes every staged upload no part plans.
 
         Raises:
             ObjectConflict: A staged mask file exists with other bytes.
         """
         for key, mask in data.mask_files.items():
             stage_bytes(self._stage_dir, key, mask)
-        self._staged = stage_ingest(
-            make_s3_client(),
+        self._staged = write_ingest(
             self._stage_dir,
-            self._cache_dir,
-            **{
-                field.name: getattr(data, field.name)
-                for field in fields(data)
-                if field.name != "mask_files"
-            },
+            data.ingest,
+            source=data.source,
+            command=data.command,
+            repo=data.repo,
         )
 
     def load(self) -> StagedIngest:

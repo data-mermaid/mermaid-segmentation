@@ -1,4 +1,4 @@
-"""Tests for ``segdata_etl.pool.stage``: content dedupe of staged parts and the latest ingest per group."""
+"""Tests for ``segdata_etl.pool.stage``: the family snapshot, the reuse plans and the latest ingests."""
 
 from __future__ import annotations
 
@@ -6,20 +6,24 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3, crc64nvme, md5_hex
 
 from segdata_etl.pool.stage import (
+    FamilySnapshot,
+    GroupSnapshot,
+    PartPlan,
+    check_labels,
+    family_snapshot,
     latest_ingests,
-    newest_registry,
-    stage_group_part,
-    stage_registry,
+    plan_part,
+    plan_registry,
 )
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import ObjectExists
+from segdata_spec.errors import ObjectExists, SchemaValidationError
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import (
     EtlInfo,
@@ -128,332 +132,263 @@ def stage_spec_part(
     return ref
 
 
-def staged_ingest(stage: Path, group: str, ingest: str) -> Path:
-    return stage / DATASET_BUCKET / "pool" / FAMILY / group / ingest / "ingest.json"
-
-
-def test_a_part_equal_to_the_latest_published_part_reuses_it_and_writes_nothing(
-    tmp_path: Path,
-):
-    elsewhere = tmp_path / "elsewhere"
-    ref = stage_spec_part(elsewhere, "s1", ["a", "b"])
-    published = FakeS3()
-    published.put(
-        DATASET_BUCKET,
-        f"pool/{FAMILY}/s1/{ref.ingest_id}/ingest.json",
-        staged_ingest(elsewhere, "s1", ref.ingest_id).read_bytes(),
-    )
-    stage = tmp_path / "stage"
-    stage.mkdir()
-
-    found = stage_group_part(
-        published,
-        stage,
+def _held_part(
+    root: Path,
+    tables: dict[str, pa.Table],
+    created_at: datetime,
+    *,
+    dropped: dict[str, int] | None = None,
+) -> tuple[IngestPart, str]:
+    """Stage a points part of group s1 under ``root`` with the spec writer; return it and its sha256."""
+    part, ref = stage_part(
+        root,
         bucket=DATASET_BUCKET,
         family=FAMILY,
         group="s1",
         kind="points",
-        part_tables=part_tables("s1", ["a", "b"]),
+        part_tables=tables,
         image_store=STORE,
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        dropped=dropped,
+        created_at=created_at,
         repo=REPO,
     )
-
-    assert found == (ref, False)
-    assert _staged_files(stage) == []
+    return part, ref.sha256
 
 
-def _at(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
-    """Make the ETL stage writers read ``moment`` as now."""
+def _snapshot(
+    parts: dict[str, GroupSnapshot] | None = None,
+    registry: tuple[LabelRegistry, str] | None = None,
+    registry_ids: frozenset[str] = frozenset(),
+    previous: pa.Table | None = None,
+) -> FamilySnapshot:
+    return FamilySnapshot(
+        family=FAMILY,
+        parts={} if parts is None else parts,
+        registry=registry,
+        registry_ids=registry_ids,
+        previous_labels=previous,
+    )
 
-    class _Now(datetime):
-        @classmethod
-        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
-            return moment
 
-    monkeypatch.setattr("segdata_etl.pool.stage.datetime", _Now)
+def _group(newest: tuple[IngestPart, str], *older: IngestPart) -> dict[str, GroupSnapshot]:
+    taken = frozenset({newest[0].ingest_id, *(part.ingest_id for part in older)})
+    return {newest[0].group: GroupSnapshot(newest=newest, taken=taken)}
 
 
-def _stage_group(
-    client: FakeS3,
-    stage: Path,
-    image_ids: list[str],
+def _plan(
+    snapshot: FamilySnapshot,
+    tables: dict[str, pa.Table],
+    now: datetime,
+    *,
+    kind: Literal["points", "dense"] = "points",
     image_store: ImageStore = STORE,
     dropped: dict[str, int] | None = None,
-) -> tuple[IngestRef, bool]:
-    return stage_group_part(
-        client,
-        stage,
-        bucket=DATASET_BUCKET,
-        family=FAMILY,
+) -> PartPlan:
+    return plan_part(
+        snapshot,
         group="s1",
-        kind="points",
-        part_tables=part_tables("s1", image_ids),
+        kind=kind,
+        part_tables=tables,
         image_store=image_store,
-        source=SOURCE,
-        etl_package="segdata-etl",
-        etl_command="test",
-        dropped=dropped,
-        repo=REPO,
+        dropped={} if dropped is None else dropped,
+        now=now,
     )
 
 
-def test_a_part_with_the_newest_parts_tables_and_other_drops_is_staged_anew_the_same_day(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_part_with_the_newest_parts_content_kind_and_store_reuses_it(tmp_path: Path):
+    tables = part_tables("s1", ["a", "b"])
+    held, sha = _held_part(tmp_path, tables, datetime(2026, 12, 1, tzinfo=UTC))
+
+    plan = _plan(_snapshot(_group((held, sha))), tables, datetime(2026, 12, 5, tzinfo=UTC))
+
+    assert plan.reused == IngestRef(group="s1", ingest_id=held.ingest_id, sha256=sha)
+    assert (plan.ingest_id, plan.created_at) == (held.ingest_id, datetime(2026, 12, 1, tzinfo=UTC))
+
+
+def test_a_part_matching_only_an_older_part_is_planned_anew_at_now(tmp_path: Path):
+    tables = part_tables("s1", ["a"])
+    older, _ = _held_part(tmp_path, tables, datetime(2026, 12, 1, tzinfo=UTC))
+    newest = _held_part(tmp_path, part_tables("s1", ["a", "b"]), datetime(2026, 12, 2, tzinfo=UTC))
+    now = datetime(2026, 12, 3, 9, tzinfo=UTC)
+
+    plan = _plan(_snapshot(_group(newest, older)), tables, now)
+
+    assert plan.reused is None
+    assert plan.ingest_id == "20261203-" + older.ingest_id.split("-")[1]
+    assert plan.created_at == now
+
+
+MOVED = ImageStore(bucket=DATASET_BUCKET, prefix="images/coralnet-moved/", owner="segdata")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"kind": "dense"}, {"image_store": MOVED}, {"dropped": {"corrupt": 4}}],
+    ids=["kind", "image-store", "dropped"],
+)
+def test_a_part_differing_from_the_newest_in_kind_store_or_drops_is_planned_anew(
+    tmp_path: Path, change: dict[str, Any]
 ):
-    stage = tmp_path / "stage"
-    _at(monkeypatch, datetime(2026, 12, 1, tzinfo=UTC))
-    old, _ = _stage_group(FakeS3(), stage, ["a"], dropped={"corrupt": 1})
+    tables = part_tables("s1", ["a"])
+    held = _held_part(tmp_path, tables, datetime(2026, 12, 1, tzinfo=UTC), dropped={"corrupt": 1})
 
-    ref, created = _stage_group(FakeS3(), stage, ["a"], dropped={"corrupt": 4})
-
-    assert created
-    assert ref.ingest_id != old.ingest_id
-    part = IngestPart.model_validate_json(staged_ingest(stage, "s1", ref.ingest_id).read_bytes())
-    assert part.stats.dropped == {"corrupt": 4}
-
-
-def test_a_part_equal_to_an_older_staged_part_under_a_newer_published_part_is_staged_anew(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    stage, elsewhere, published = tmp_path / "stage", tmp_path / "elsewhere", FakeS3()
-    _at(monkeypatch, datetime(2026, 12, 1, tzinfo=UTC))
-    old, _ = _stage_group(published, stage, ["a"])
-    _at(monkeypatch, datetime(2026, 12, 2, tzinfo=UTC))
-    newer = stage_spec_part(elsewhere, "s1", ["a", "b"], datetime(2026, 12, 2, tzinfo=UTC))
-    published.put(
-        DATASET_BUCKET,
-        f"pool/{FAMILY}/s1/{newer.ingest_id}/ingest.json",
-        staged_ingest(elsewhere, "s1", newer.ingest_id).read_bytes(),
-    )
-    _at(monkeypatch, datetime(2026, 12, 3, tzinfo=UTC))
-
-    ref, created = _stage_group(published, stage, ["a"])
-
-    assert created
-    assert ref.ingest_id not in (old.ingest_id, newer.ingest_id)
-
-
-def test_a_part_with_the_newest_parts_tables_on_another_image_store_is_staged_anew(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    stage = tmp_path / "stage"
-    moved = ImageStore(bucket=DATASET_BUCKET, prefix="images/coralnet-moved/", owner="segdata")
-    _at(monkeypatch, datetime(2026, 12, 1, tzinfo=UTC))
-    old, _ = _stage_group(FakeS3(), stage, ["a"])
-    _at(monkeypatch, datetime(2026, 12, 2, tzinfo=UTC))
-
-    ref, created = _stage_group(FakeS3(), stage, ["a"], moved)
-
-    assert created
-    assert ref.ingest_id != old.ingest_id
-    assert (
-        IngestPart.model_validate_json(
-            staged_ingest(stage, "s1", ref.ingest_id).read_bytes()
-        ).image_store
-        == moved
+    plan = _plan(
+        _snapshot(_group(held)),
+        tables,
+        datetime(2026, 12, 2, tzinfo=UTC),
+        **{"dropped": {"corrupt": 1}, **change},
     )
 
-
-def test_a_same_day_revert_onto_a_held_ingest_id_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    stage = tmp_path / "stage"
-    _at(monkeypatch, datetime(2026, 12, 1, 8, tzinfo=UTC))
-    first, _ = _stage_group(FakeS3(), stage, ["a"])
-    _at(monkeypatch, datetime(2026, 12, 1, 9, tzinfo=UTC))
-    _stage_group(FakeS3(), stage, ["a", "b"])
-    _at(monkeypatch, datetime(2026, 12, 1, 10, tzinfo=UTC))
-
-    with pytest.raises(ObjectExists, match=f"s1.*{first.ingest_id}"):
-        _stage_group(FakeS3(), stage, ["a"])
+    assert plan.reused is None
+    assert plan.ingest_id.startswith("20261202-")
 
 
-def test_a_part_staged_across_midnight_takes_its_id_from_one_clock_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    reads = iter([datetime(2026, 12, 1, 23, 59, 59, tzinfo=UTC), datetime(2026, 12, 2, tzinfo=UTC)])
-
-    class _Ticking(datetime):
-        @classmethod
-        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
-            return next(reads)
-
-    monkeypatch.setattr("segdata_etl.pool.stage.datetime", _Ticking)
-
-    ref, created = _stage_group(FakeS3(), tmp_path / "stage", ["a"])
-
-    assert created
-    assert ref.ingest_id.startswith("20261201-")
-
-
-def _stage_labels(client: FakeS3, stage: Path, names: dict[int, str]) -> tuple[str, str]:
-    return stage_registry(
-        client,
-        stage,
-        bucket=DATASET_BUCKET,
-        family=FAMILY,
-        labels=labels_table(names),
-        source=SOURCE,
-        etl_package="segdata-etl",
-        etl_command="test",
-        repo=REPO,
+def test_a_new_part_whose_ingest_id_is_taken_is_refused(tmp_path: Path):
+    tables = part_tables("s1", ["a"])
+    first, _ = _held_part(tmp_path, tables, datetime(2026, 12, 1, 8, tzinfo=UTC))
+    newest = _held_part(
+        tmp_path, part_tables("s1", ["a", "b"]), datetime(2026, 12, 1, 9, tzinfo=UTC)
     )
 
-
-def test_a_registry_reverting_to_an_older_registrys_content_is_staged_as_the_newest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    stage, client = tmp_path / "stage", FakeS3()
-    ids = []
-    for day, names in ((1, {1: "x"}), (2, {1: "x", 2: "y"}), (3, {1: "x"})):
-        _at(monkeypatch, datetime(2026, 12, day, tzinfo=UTC))
-        ids.append(_stage_labels(client, stage, names)[0])
-    root = stage / DATASET_BUCKET
-    for path in root.rglob("ingest.json"):
-        client.put(DATASET_BUCKET, path.relative_to(root).as_posix(), path.read_bytes())
-
-    assert len(set(ids)) == 3
-    assert ids[2].startswith("20261203-")
-    newest = newest_registry(client, stage, DATASET_BUCKET, FAMILY)
-    assert newest is not None
-    assert newest.ingest_id == ids[2]
+    with pytest.raises(ObjectExists, match=f"s1/: ingest_id {first.ingest_id} is already held"):
+        _plan(_snapshot(_group(newest, first)), tables, datetime(2026, 12, 1, 10, tzinfo=UTC))
 
 
-def test_a_registry_matching_an_older_registry_created_the_same_day_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    stage = tmp_path / "stage"
-    for hour, names in ((8, {1: "x"}), (9, {1: "x", 2: "y"})):
-        _at(monkeypatch, datetime(2026, 12, 1, hour, tzinfo=UTC))
-        _stage_labels(FakeS3(), stage, names)
-    _at(monkeypatch, datetime(2026, 12, 1, 10, tzinfo=UTC))
-
-    with pytest.raises(ObjectExists, match="_labels/.*already held"):
-        _stage_labels(FakeS3(), stage, {1: "x"})
-
-
-def test_staging_identical_part_content_twice_returns_the_first_ref_and_writes_nothing(
-    tmp_path: Path,
-):
-    stage = tmp_path / "stage"
-
-    def stage_once() -> tuple[IngestRef, bool]:
-        return stage_group_part(
-            FakeS3(),
-            stage,
-            bucket=DATASET_BUCKET,
-            family=FAMILY,
-            group="s1",
-            kind="points",
-            part_tables=part_tables("s1", ["a", "b"]),
-            image_store=STORE,
-            source=SOURCE,
-            etl_package="segdata-etl",
-            etl_command="test",
-            repo=REPO,
-        )
-
-    first, created = stage_once()
-    files = sorted(p.relative_to(stage) for p in stage.rglob("*") if p.is_file())
-    second, created_again = stage_once()
-
-    assert (created, created_again) == (True, False)
-    assert second == first
-    assert sorted(p.relative_to(stage) for p in stage.rglob("*") if p.is_file()) == files
-    assert [p.name for p in (stage / DATASET_BUCKET / "pool" / FAMILY / "s1").iterdir()] == [
-        first.ingest_id
-    ]
-
-
-def _stage_registry_once(client: FakeS3, stage: Path) -> tuple[str, str]:
-    return stage_registry(
-        client,
-        stage,
-        bucket=DATASET_BUCKET,
-        family=FAMILY,
-        labels=labels_table(),
-        source=SOURCE,
-        etl_package="segdata-etl",
-        etl_command="test",
-        repo=REPO,
-    )
-
-
-def _staged_files(stage: Path) -> list[Path]:
-    return sorted(p.relative_to(stage) for p in stage.rglob("*") if p.is_file())
-
-
-def test_staging_a_registry_with_the_same_mapping_and_seed_again_reuses_it(tmp_path: Path):
-    stage = tmp_path / "stage"
-    mapping = LabelMapping(source="identity", sha256="9" * 64, n_labels=1, n_mapped=0)
-    seed = SeedInfo(
+REGISTRY_CONTENT: dict[str, Any] = {
+    "labels": labels_table(),
+    "label_mapping": LabelMapping(source="identity", sha256="9" * 64, n_labels=1, n_mapped=0),
+    "seed": SeedInfo(
         pin=Pin(name="coralnet-raw", version="20261101-1111111", manifest_sha256="e" * 64),
         dropped={"blank": 2},
-    )
-
-    def stage_once() -> tuple[str, str]:
-        return stage_registry(
-            FakeS3(),
-            stage,
-            bucket=DATASET_BUCKET,
-            family=FAMILY,
-            labels=labels_table(),
-            source=SOURCE,
-            etl_package="segdata-etl",
-            etl_command="test",
-            label_mapping=mapping,
-            seed=seed,
-            repo=REPO,
-        )
-
-    first = stage_once()
-    files = _staged_files(stage)
-
-    assert stage_once() == first
-    assert _staged_files(stage) == files
+    ),
+    "taxonomy": Pin(name="mermaid-benthic", version="20261101-2222222", manifest_sha256="f" * 64),
+    "parts": {"s1": "20261101-aaaaaaa"},
+    "dropped": {"corrupt": 1},
+}
 
 
-def test_staging_labels_already_published_returns_the_published_registry_and_writes_nothing(
-    tmp_path: Path,
-):
-    elsewhere = tmp_path / "elsewhere"
-    registry, sha = spec_stage_registry(
-        elsewhere,
+def _held_registry(root: Path, created_at: datetime, **content: Any) -> tuple[LabelRegistry, str]:
+    """Stage a registry of ``REGISTRY_CONTENT``, updated by ``content``, with the spec writer."""
+    return spec_stage_registry(
+        root,
         bucket=DATASET_BUCKET,
         family=FAMILY,
-        labels=labels_table(),
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
-        created_at=datetime.now(UTC),
+        created_at=created_at,
         repo=REPO,
+        **{**REGISTRY_CONTENT, **content},
     )
-    ingest = (
-        elsewhere
-        / DATASET_BUCKET
-        / "pool"
-        / FAMILY
-        / "_labels"
-        / registry.ingest_id
-        / "ingest.json"
-    )
-    published = FakeS3()
-    published.put(
-        DATASET_BUCKET,
-        f"pool/{FAMILY}/_labels/{registry.ingest_id}/ingest.json",
-        ingest.read_bytes(),
-    )
-    stage = tmp_path / "stage"
-    stage.mkdir()
 
-    found = _stage_registry_once(published, stage)
 
-    assert found == (registry.ingest_id, sha)
-    assert found[1] == hashlib.sha256(ingest.read_bytes()).hexdigest()
-    assert _staged_files(stage) == []
+def test_a_registry_with_the_newest_registrys_content_reuses_it(tmp_path: Path):
+    newest = _held_registry(tmp_path, datetime(2026, 12, 1, tzinfo=UTC))
+    snapshot = _snapshot(registry=newest, registry_ids=frozenset({newest[0].ingest_id}))
+
+    plan = plan_registry(snapshot, **REGISTRY_CONTENT, now=datetime(2026, 12, 5, tzinfo=UTC))
+
+    assert plan.reused
+    assert (plan.ingest_id, plan.created_at) == (
+        newest[0].ingest_id,
+        datetime(2026, 12, 1, tzinfo=UTC),
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"labels": labels_table({1: "x", 2: "y"})},
+        {"label_mapping": None},
+        {"seed": None},
+        {"taxonomy": None},
+        {"parts": {"s1": "20261101-bbbbbbb"}},
+        {"dropped": None},
+    ],
+    ids=["labels", "label_mapping", "seed", "taxonomy", "parts", "dropped"],
+)
+def test_a_registry_differing_from_the_newest_in_one_field_is_planned_anew(
+    tmp_path: Path, change: dict[str, Any]
+):
+    newest = _held_registry(tmp_path, datetime(2026, 12, 1, tzinfo=UTC))
+    snapshot = _snapshot(registry=newest, registry_ids=frozenset({newest[0].ingest_id}))
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+
+    plan = plan_registry(snapshot, **{**REGISTRY_CONTENT, **change}, now=now)
+
+    assert not plan.reused
+    assert plan.ingest_id.startswith("20261202-")
+    assert plan.created_at == now
+
+
+def test_a_new_registry_whose_ingest_id_is_taken_is_refused(tmp_path: Path):
+    first, _ = _held_registry(tmp_path, datetime(2026, 12, 1, 8, tzinfo=UTC))
+    newest = _held_registry(tmp_path, datetime(2026, 12, 1, 9, tzinfo=UTC), dropped=None)
+    snapshot = _snapshot(
+        registry=newest, registry_ids=frozenset({first.ingest_id, newest[0].ingest_id})
+    )
+
+    with pytest.raises(ObjectExists, match=f"_labels/: ingest_id {first.ingest_id} is already"):
+        plan_registry(snapshot, **REGISTRY_CONTENT, now=datetime(2026, 12, 1, 10, tzinfo=UTC))
+
+
+def test_labels_changing_a_column_the_family_may_not_rename_are_refused():
+    changed = labels_table().set_column(5, "mapping_source", pa.array(["curated"]))
+
+    with pytest.raises(SchemaValidationError, match=r"\[1\] changed"):
+        check_labels(_snapshot(previous=labels_table()), changed)
+
+
+def _publish(client: FakeS3, root: Path) -> None:
+    """Put every file staged under ``root`` into ``client`` at its key."""
+    for path in sorted((root / DATASET_BUCKET).rglob("*")):
+        if path.is_file():
+            key = path.relative_to(root / DATASET_BUCKET).as_posix()
+            client.put(DATASET_BUCKET, key, path.read_bytes())
+
+
+def test_family_snapshot_counts_staged_and_published_ingests_and_keeps_the_newest(
+    tmp_path: Path,
+):
+    stage, published, client = tmp_path / "stage", tmp_path / "published", FakeS3()
+    older_part = stage_spec_part(stage, "s1", ["a"], datetime(2026, 12, 1, tzinfo=UTC))
+    newer_part = stage_spec_part(published, "s1", ["a", "b"], datetime(2026, 12, 2, tzinfo=UTC))
+    older_registry = _held_registry(published, datetime(2026, 12, 1, tzinfo=UTC), dropped=None)
+    newer_registry = _held_registry(stage, datetime(2026, 12, 2, tzinfo=UTC))
+    _publish(client, published)
+
+    snapshot = family_snapshot(client, stage, tmp_path / "cache", FAMILY)
+
+    assert snapshot.held == {"s1": "s1"}
+    assert snapshot.parts["s1"].newest == (
+        IngestPart.model_validate_json(
+            client.objects[(DATASET_BUCKET, f"pool/{FAMILY}/s1/{newer_part.ingest_id}/ingest.json")]
+        ),
+        newer_part.sha256,
+    )
+    assert snapshot.parts["s1"].taken == {older_part.ingest_id, newer_part.ingest_id}
+    assert snapshot.registry == newer_registry
+    assert snapshot.registry_ids == {older_registry[0].ingest_id, newer_registry[0].ingest_id}
+    assert snapshot.previous_labels is not None
+    assert snapshot.previous_labels.to_pylist() == labels_table().to_pylist()
+
+
+def test_family_snapshot_reads_a_published_registrys_labels_through_the_cache_dir(
+    tmp_path: Path,
+):
+    client = FakeS3()
+    _held_registry(tmp_path / "published", datetime(2026, 12, 1, tzinfo=UTC))
+    _publish(client, tmp_path / "published")
+    cache = tmp_path / "cache"
+
+    labels = family_snapshot(client, tmp_path / "stage", cache, FAMILY).previous_labels
+
+    assert labels is not None
+    assert labels.to_pylist() == labels_table().to_pylist()
+    assert [p.name for p in cache.rglob("labels.parquet")] == ["labels.parquet"]
 
 
 def _published_part(group: str, ingest: str, created: datetime) -> bytes:

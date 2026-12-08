@@ -54,6 +54,7 @@ from segdata_etl.pool.index import (
     stored_ids,
 )
 from segdata_etl.pool.ingest import split_by_group, stage_ingest
+from segdata_etl.pool.stage import family_snapshot
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
@@ -480,10 +481,8 @@ def run_ingest(source: DenseSource, args: argparse.Namespace, client: Any) -> in
         _stage_shard(source, keyer, local, split, ids, vocab.keys(), out)
     mapping_file = curated_source(source.dataset, root=CURATED_ROOT)
     staged = stage_ingest(
-        client,
+        family_snapshot(client, args.stage_dir, args.cache_dir, source.dataset),
         args.stage_dir,
-        args.cache_dir,
-        family=source.dataset,
         kind="dense",
         groups=split_by_group(
             pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),

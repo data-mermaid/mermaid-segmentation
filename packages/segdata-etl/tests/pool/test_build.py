@@ -39,7 +39,6 @@ from segdata_etl.label_maps.coralnet_api import (
     CoralNetLabelMappings,
 )
 from segdata_etl.pool.build import _registry_drops
-from segdata_etl.pool.stage import stage_group_part
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.manifest import IngestRef, LabelMapping, Pin
 from segdata_spec.pool import LabelRegistry, SeedInfo
@@ -106,8 +105,7 @@ def test_seed_then_build_reproduces_a_sorted_source_version_byte_for_byte(repo, 
 def test_built_version_drops_are_the_sum_of_its_parts_drops(repo, tmp_path):  # noqa: F811
     stage = tmp_path / "stage"
     refs = [
-        stage_group_part(
-            FakeS3(),
+        stage_part(
             stage,
             bucket=DATASET_BUCKET,
             family=FAMILY,
@@ -119,8 +117,9 @@ def test_built_version_drops_are_the_sum_of_its_parts_drops(repo, tmp_path):  # 
             etl_package="segdata-etl",
             etl_command="test",
             dropped=dropped,
+            created_at=datetime.now(UTC),
             repo=REPO,
-        )[0]
+        )[1]
         for group, image_id, dropped in (("s1", "a", {"a": 1}), ("s2", "b", {"a": 2, "b": 3}))
     ]
     registry, _ = stage_registry(
@@ -178,8 +177,7 @@ def test_a_build_of_only_seed_parts_carries_the_seeded_versions_drops(repo, tmp_
 def test_a_build_with_a_non_seed_part_does_not_carry_the_seeded_versions_drops(repo, tmp_path):  # noqa: F811
     stage = tmp_path / "stage"
     fake, selection = _seed_with_drops(repo, tmp_path)
-    (extra,) = stage_group_part(
-        FakeS3(),
+    _, extra = stage_part(
         stage,
         bucket=DATASET_BUCKET,
         family=FAMILY,
@@ -191,8 +189,9 @@ def test_a_build_with_a_non_seed_part_does_not_carry_the_seeded_versions_drops(r
         etl_package="segdata-etl",
         etl_command="test",
         dropped={"c": 2},
+        created_at=datetime.now(UTC),
         repo=REPO,
-    )[:1]
+    )
     publish_pool(fake, stage)
     cfg = yaml.safe_load(selection.read_text())
     cfg["pinned"] = {"s1": cfg["pinned"]["s1"], "s3": extra.ingest_id}
@@ -290,8 +289,7 @@ def test_an_identity_selection_with_a_taxonomy_builds_from_a_registry_without_on
     tmp_path,
 ):
     stage = tmp_path / "stage"
-    ref, _ = stage_group_part(
-        FakeS3(),
+    _, ref = stage_part(
         stage,
         bucket=DATASET_BUCKET,
         family=FAMILY,
@@ -302,6 +300,7 @@ def test_an_identity_selection_with_a_taxonomy_builds_from_a_registry_without_on
         source=SOURCE,
         etl_package="segdata-etl",
         etl_command="test",
+        created_at=datetime.now(UTC),
         repo=REPO,
     )
     registry, _ = stage_registry(

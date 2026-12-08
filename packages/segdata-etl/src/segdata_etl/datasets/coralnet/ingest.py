@@ -63,10 +63,10 @@ from segdata_etl.pool.index import (
     PoolIndex,
     assign_pool_keys,
     group_index,
-    previous_labels,
     stored_matches,
 )
 from segdata_etl.pool.ingest import GroupTables, stage_ingest
+from segdata_etl.pool.stage import family_snapshot
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
@@ -873,15 +873,15 @@ def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
     revisions = _revisions(markers, source_ids)
     checkpoints = checkpoint_dir(args.stage_dir, args.build_run, repo.git.sha)
     scrape = _Scrape(source_bucket, prefix, workers, checkpoints)
+    snapshot = family_snapshot(client, args.stage_dir, args.cache_dir, FAMILY)
     staged = stage_ingest(
-        client,
+        snapshot,
         args.stage_dir,
-        args.cache_dir,
-        family=FAMILY,
         kind="points",
         groups=_source_groups(client, args, build, scrape, revisions, skipped_of(markers)),
         labels=_merge_registry(
-            previous_labels(client, args.stage_dir, args.cache_dir, FAMILY), build.id2name
+            snapshot.previous_labels,
+            build.id2name,
         ),
         label_mapping=None,
         taxonomy=None,

@@ -1,18 +1,20 @@
 """The staging every pool ingest shares: split tables by image group, then stage labels and parts.
 
-The label registry is checked to extend the family's newest one and staged before any part, so a
-run that stops partway never leaves parts without their labels. The groups are staged one at a
-time as they come, so an ingest can stage each group as soon as it is built. Each group's part is
-staged, or the group's newest part with the same content is reused; a part still in the stage dir
-gets the copy and upload plans of its own image and mask keys written, so a rerun restores a lost
-plan.
+Staging plans against one snapshot of the family's pool, then writes what the plans say. The label
+registry is checked to extend the family's newest one and staged before any part, so a run that
+stops partway never leaves parts without their labels. Streamed groups are planned and staged one
+at a time as they come, so an ingest can stage each group as soon as it is built. Each group's
+part is staged, or the group's newest part with the same content is reused; a part still in the
+stage dir gets the copy and upload plans of its own image and mask keys written, so a rerun
+restores a lost plan.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,26 +23,26 @@ import pyarrow.compute as pc
 
 from segdata_etl.common.copy_plan import StagedFile, write_copies, write_plan_uploads
 from segdata_etl.common.stage import ETL_PACKAGE
-from segdata_etl.pool.families import family_rules
-from segdata_etl.pool.index import previous_labels
 from segdata_etl.pool.stage import (
+    FamilySnapshot,
     PartPlan,
-    held_groups,
-    plan_parts,
+    RegistryPlan,
+    check_labels,
+    now_utc,
+    plan_part,
+    plan_registry,
     refuse_case_variants,
-    stage_group_part,
-    stage_registry,
+    write_part,
+    write_registry,
 )
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import SchemaValidationError
 from segdata_spec.git import Publishable
 from segdata_spec.layout import cache_path, pool_part_prefix
 from segdata_spec.manifest import ImageStore, IngestRef, LabelMapping, Pin, SourceInfo
-from segdata_spec.pool import check_registry_superset
 from segdata_spec.schema import (
     IMAGES_TABLE,
     LABEL_COUNTS_TABLE,
-    LABELS_SCHEMA,
     MAX_LISTED_IDS,
     POINTS_TABLE,
 )
@@ -181,45 +183,237 @@ def _is_emptied(group: GroupTables, kind: Literal["points", "dense"]) -> bool:
     return kind == "points" and group.tables[POINTS_TABLE].num_rows == 0
 
 
+def _part_keys(images: pa.Table, image_store: ImageStore) -> frozenset[str]:
+    """Return the dataset-bucket keys of a part's images and masks under ``image_store``."""
+    masks = [key for key in images.column("mask_key").to_pylist() if key is not None]
+    return frozenset(
+        image_store.prefix + key for key in [*images.column("key").to_pylist(), *masks]
+    )
+
+
 def _write_part_plans(
     stage_dir: Path,
     part_prefix: str,
-    keys: frozenset[str],
     copies: Sequence[Mapping[str, Any]],
     uploads: Sequence[StagedFile],
 ) -> None:
-    """Write the part's ``copies.jsonl`` and ``uploads.jsonl`` of ``keys``, each when non-empty."""
-    own_copies = [entry for entry in copies if entry["dst_key"] in keys]
-    own_uploads = [file for file in uploads if file.key in keys]
-    if own_copies:
-        write_copies(stage_dir, part_prefix, own_copies)
-    if own_uploads:
-        write_plan_uploads(stage_dir, part_prefix, own_uploads)
+    """Write the part's ``copies.jsonl`` and ``uploads.jsonl``, each when non-empty."""
+    if copies:
+        write_copies(stage_dir, part_prefix, copies)
+    if uploads:
+        write_plan_uploads(stage_dir, part_prefix, uploads)
 
 
-def _stage_groups(
-    client: Any,
+def _write_group(
     stage_dir: Path,
-    groups: Iterable[GroupTables],
+    group: GroupTables,
+    part: PartPlan,
     *,
     family: str,
-    kind: Literal["points", "dense"],
-    image_store: ImageStore,
     source: SourceInfo,
-    plans: Mapping[str, PartPlan],
-    held: Mapping[str, str],
+    command: str,
+    repo: Publishable,
+) -> tuple[IngestRef, frozenset[str]]:
+    """Stage the group's planned part and, when it is in the stage dir, its copy and upload plans.
+
+    ``group`` carries only its own part's copies and uploads.
+
+    Returns:
+        The part's ref, and the keys its plans cover: none for a part reused from the bucket.
+    """
+    ref = write_part(
+        stage_dir,
+        part,
+        family=family,
+        source=source if group.source is None else group.source,
+        etl_package=ETL_PACKAGE,
+        etl_command=command,
+        repo=repo,
+    )
+    logger.info(
+        "group %s: part %s %s",
+        group.group,
+        ref.ingest_id,
+        "staged" if part.reused is None else "unchanged",
+    )
+    part_prefix = pool_part_prefix(family, group.group, ref.ingest_id)
+    if not cache_path(stage_dir, DATASET_BUCKET, part_prefix).is_dir():
+        return ref, frozenset()
+    keys = _part_keys(group.tables[IMAGES_TABLE], part.image_store)
+    _write_part_plans(stage_dir, part_prefix, group.copies, group.uploads)
+    return ref, keys
+
+
+def _delete_unplanned(stage_dir: Path, uploads: Iterable[str], planned: frozenset[str]) -> None:
+    """Delete each staged upload file of ``uploads`` that no staged part plans."""
+    for key in uploads:
+        if key not in planned:
+            cache_path(stage_dir, DATASET_BUCKET, key).unlink()
+
+
+@dataclass(frozen=True)
+class IngestPlan:
+    """An ingest as planned against one family snapshot, before anything is staged.
+
+    Attributes:
+        family: The family of the snapshot the ingest was planned against; it is staged under this.
+        registry: The family's label registry.
+        parts: Each kept group, with only its own copies and uploads, and its part, in group order.
+        uploads: The key of every staged upload file of the groups, kept or emptied.
+        emptied: Each group whose images were all dropped, with its dropped counts by reason.
+    """
+
+    family: str
+    registry: RegistryPlan
+    parts: list[tuple[GroupTables, PartPlan]]
+    uploads: frozenset[str]
+    emptied: dict[str, dict[str, int]]
+
+
+def _own_plans(group: GroupTables, image_store: ImageStore) -> GroupTables:
+    """Return ``group`` keeping only the copies and uploads of its part's keys."""
+    keys = _part_keys(group.tables[IMAGES_TABLE], image_store)
+    return replace(
+        group,
+        copies=[entry for entry in group.copies if entry["dst_key"] in keys],
+        uploads=[file for file in group.uploads if file.key in keys],
+    )
+
+
+def plan_ingest(
+    snapshot: FamilySnapshot,
+    *,
+    kind: Literal["points", "dense"],
+    groups: Sequence[GroupTables],
+    labels: pa.Table,
+    label_mapping: LabelMapping | None,
+    taxonomy: Pin | None,
+    image_store: ImageStore,
+    release_dropped: Mapping[str, int] | None,
+    now: datetime,
+) -> IngestPlan:
+    """Plan the registry and a part per kept group of ``groups``, every new one created at ``now``.
+
+    ``labels`` must extend the snapshot's previous labels, and no group may repeat or differ only
+    by case from another group or a held group. A group with no image, or a points group with no
+    point, plans no part and is reported in ``IngestPlan.emptied``. With ``release_dropped``, the
+    registry records each part's ingest_id and the release drops.
+
+    Raises:
+        SchemaValidationError: ``labels`` do not extend the previous labels, or a table fails its
+            schema.
+        ValueError: The family is not a known pool family, a group not a group segment, or a
+            group repeats or differs only by case from another group or a held group.
+        ObjectExists: A new part's or the registry's ingest_id is already held by an older
+            ingest created the same day.
+    """
+    check_labels(snapshot, labels)
+    _refuse_case_collisions(group.group for group in groups)
+    refuse_case_variants(snapshot.held, snapshot.family, (group.group for group in groups))
+    kept = [group for group in groups if not _is_emptied(group, kind)]
+    parts = [
+        (
+            _own_plans(group, image_store),
+            plan_part(
+                snapshot,
+                group=group.group,
+                kind=kind,
+                part_tables=group.tables,
+                image_store=image_store,
+                dropped=group.dropped,
+                now=now,
+            ),
+        )
+        for group in kept
+    ]
+    registry = plan_registry(
+        snapshot,
+        labels=labels,
+        label_mapping=label_mapping,
+        seed=None,
+        taxonomy=taxonomy,
+        parts={part.group: part.ingest_id for _, part in parts} if release_dropped else None,
+        dropped=dict(release_dropped) if release_dropped else None,
+        now=now,
+    )
+    return IngestPlan(
+        family=snapshot.family,
+        registry=registry,
+        parts=parts,
+        uploads=frozenset(file.key for group in groups for file in group.uploads),
+        emptied={
+            group.group: dict(group.dropped)
+            for group in sorted(groups, key=lambda group: group.group)
+            if _is_emptied(group, kind)
+        },
+    )
+
+
+def write_ingest(
+    stage_dir: Path,
+    plan: IngestPlan,
+    *,
+    source: SourceInfo,
     command: str,
     repo: Publishable,
 ) -> StagedIngest:
-    """Stage each group's part as it comes, at its planned time when ``plans`` holds it.
+    """Stage the planned registry, then each planned part and its plans; delete unplanned uploads.
 
-    A group that differs only by case from a group of ``held`` is refused. Every staged file of the groups' uploads that no staged part plans is deleted afterwards.
+    Everything is staged under ``plan.family``.
+
+    Raises:
+        PublishRefused: ``repo`` is dirty or unpushed.
+        ObjectExists: A staged file already exists with different bytes.
+    """
+    write_registry(
+        stage_dir,
+        plan.registry,
+        family=plan.family,
+        source=source,
+        etl_package=ETL_PACKAGE,
+        etl_command=command,
+        repo=repo,
+    )
+    refs: list[IngestRef] = []
+    planned: frozenset[str] = frozenset()
+    for group, part in plan.parts:
+        ref, keys = _write_group(
+            stage_dir,
+            group,
+            part,
+            family=plan.family,
+            source=source,
+            command=command,
+            repo=repo,
+        )
+        refs.append(ref)
+        planned |= keys
+    _delete_unplanned(stage_dir, plan.uploads, planned)
+    return StagedIngest(refs=refs, emptied=plan.emptied)
+
+
+def _stage_streamed(
+    stage_dir: Path,
+    snapshot: FamilySnapshot,
+    groups: Iterable[GroupTables],
+    *,
+    kind: Literal["points", "dense"],
+    image_store: ImageStore,
+    source: SourceInfo,
+    command: str,
+    repo: Publishable,
+) -> StagedIngest:
+    """Plan and stage each group's part as it comes, each new part created when it is planned.
+
+    A group that repeats, or differs only by case from an earlier group or a held group, is
+    refused, the groups before it being staged. Every staged file of the groups' uploads that no
+    staged part plans is deleted afterwards.
     """
     refs: list[IngestRef] = []
     emptied: dict[str, dict[str, int]] = {}
     seen: dict[str, str] = {}
-    planned: set[str] = set()
-    uploads: dict[str, StagedFile] = {}
+    planned: frozenset[str] = frozenset()
+    uploads: set[str] = set()
     for group in groups:
         earlier = seen.get(group.group.casefold())
         if earlier is not None:
@@ -227,53 +421,39 @@ def _stage_groups(
                 f"groups {sorted([earlier, group.group])} repeat or differ only by case"
             )
         seen[group.group.casefold()] = group.group
-        refuse_case_variants(held, family, [group.group])
-        uploads.update((file.key, file) for file in group.uploads)
+        refuse_case_variants(snapshot.held, snapshot.family, [group.group])
+        uploads.update(file.key for file in group.uploads)
         if _is_emptied(group, kind):
             emptied[group.group] = dict(group.dropped)
             continue
-        plan = plans.get(group.group)
-        ref, created = stage_group_part(
-            client,
-            stage_dir,
-            bucket=DATASET_BUCKET,
-            family=family,
+        part = plan_part(
+            snapshot,
             group=group.group,
             kind=kind,
             part_tables=group.tables,
             image_store=image_store,
-            source=source if group.source is None else group.source,
-            etl_package=ETL_PACKAGE,
-            etl_command=command,
             dropped=group.dropped,
-            created_at=None if plan is None else plan.created_at,
+            now=now_utc(),
+        )
+        ref, keys = _write_group(
+            stage_dir,
+            _own_plans(group, image_store),
+            part,
+            family=snapshot.family,
+            source=source,
+            command=command,
             repo=repo,
         )
-        logger.info(
-            "group %s: part %s %s", group.group, ref.ingest_id, "staged" if created else "unchanged"
-        )
-        part_prefix = pool_part_prefix(family, group.group, ref.ingest_id)
-        if cache_path(stage_dir, DATASET_BUCKET, part_prefix).is_dir():
-            images = group.tables[IMAGES_TABLE]
-            masks = [key for key in images.column("mask_key").to_pylist() if key is not None]
-            keys = frozenset(
-                image_store.prefix + key for key in [*images.column("key").to_pylist(), *masks]
-            )
-            _write_part_plans(stage_dir, part_prefix, keys, group.copies, group.uploads)
-            planned |= keys
         refs.append(ref)
-    for key in uploads:
-        if key not in planned:
-            cache_path(stage_dir, DATASET_BUCKET, key).unlink()
+        planned |= keys
+    _delete_unplanned(stage_dir, uploads, planned)
     return StagedIngest(refs=refs, emptied=dict(sorted(emptied.items())))
 
 
 def stage_ingest(
-    client: Any,
+    snapshot: FamilySnapshot,
     stage_dir: Path,
-    cache_dir: Path,
     *,
-    family: str,
     kind: Literal["points", "dense"],
     groups: Iterable[GroupTables],
     labels: pa.Table,
@@ -281,17 +461,14 @@ def stage_ingest(
     taxonomy: Pin | None,
     image_store: ImageStore,
     source: SourceInfo,
-    release_dropped: Mapping[str, int] | None = None,
     command: str,
     repo: Publishable,
 ) -> StagedIngest:
     """Stage the family's label registry, then one part per group of ``groups``.
 
-    ``labels`` must extend the family's newest staged or published registry, read through
-    ``cache_dir``, under the family's rules. With no ``release_dropped``, the registry is staged
-    first and ``groups`` is consumed one group at a time, each staged before the next is taken.
-    With ``release_dropped``, every group is taken first and its part planned, and the registry
-    records each group's part ingest_id and the release drops before the parts are staged.
+    ``snapshot`` is the family's pool as the caller loaded it; its family names the registry and
+    every part. ``labels`` must extend its previous labels under the family's rules. The registry is staged first and ``groups`` is
+    consumed one group at a time, each planned and staged before the next is taken.
 
     A group with no image, or a points group with no point, stages no part and is reported in
     ``StagedIngest.emptied``; the caller logs it and decides the exit status. A part still in the
@@ -303,59 +480,40 @@ def stage_ingest(
     Raises:
         SchemaValidationError: ``labels`` do not extend the newest registry, nothing being
             staged; or a table fails its schema.
-        ValueError: ``family`` is not a known pool family or a group not a group segment; or a
-            group differs only by case from another group of ``groups`` or from a staged or
-            published group of the family, the groups before it being staged.
+        ValueError: The snapshot's family is not a known pool family or a group not a group
+            segment; or a group differs only by case from another group of ``groups`` or from a
+            staged or published group of the family, the groups before it being staged.
         PublishRefused: ``repo`` is dirty or unpushed.
         ObjectExists: A staged file already exists with different bytes, or a new part's
             ingest_id is already held by an older part of its group created the same day.
     """
-    rules = family_rules(family)
-    prev = previous_labels(client, stage_dir, cache_dir, family)
-    earlier = LABELS_SCHEMA.empty_table() if prev is None else prev
-    check_registry_superset(
-        earlier, labels, external_ids=rules.external_ids, renamable=rules.renamable
-    )
-    held = held_groups(client, stage_dir, DATASET_BUCKET, family)
-    plans: dict[str, PartPlan] = {}
-    if release_dropped:
-        groups = list(groups)
-        _refuse_case_collisions(group.group for group in groups)
-        refuse_case_variants(held, family, (group.group for group in groups))
-        plans = plan_parts(
-            client,
-            stage_dir,
-            DATASET_BUCKET,
-            family,
-            kind,
-            ((g.group, g.tables, g.dropped) for g in groups if not _is_emptied(g, kind)),
-            image_store,
-        )
-    stage_registry(
-        client,
-        stage_dir,
-        bucket=DATASET_BUCKET,
-        family=family,
+    check_labels(snapshot, labels)
+    registry = plan_registry(
+        snapshot,
         labels=labels,
+        label_mapping=label_mapping,
+        seed=None,
+        taxonomy=taxonomy,
+        parts=None,
+        dropped=None,
+        now=now_utc(),
+    )
+    write_registry(
+        stage_dir,
+        registry,
+        family=snapshot.family,
         source=source,
         etl_package=ETL_PACKAGE,
         etl_command=command,
-        label_mapping=label_mapping,
-        taxonomy=taxonomy,
-        parts={group: plan.ingest_id for group, plan in plans.items()} if release_dropped else None,
-        dropped=dict(release_dropped) if release_dropped else None,
         repo=repo,
     )
-    return _stage_groups(
-        client,
+    return _stage_streamed(
         stage_dir,
+        snapshot,
         groups,
-        family=family,
         kind=kind,
         image_store=image_store,
         source=source,
-        plans=plans,
-        held=held,
         command=command,
         repo=repo,
     )

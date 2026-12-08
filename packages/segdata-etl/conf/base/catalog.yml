@@ -25,6 +25,9 @@ s3_client:
   type: segdata_etl.catalog_datasets.S3ClientDataset
   workers: ${runtime_params:workers,16}
 
+clock:
+  type: segdata_etl.catalog_datasets.ClockDataset
+
 # <family>_pool_ingest: each family's datasets, in the family's namespace
 
 "{family}.ingested":
@@ -53,7 +56,6 @@ s3_client:
 "{family}.staged_ingest":
   type: segdata_etl.catalog_datasets.StagedIngestDataset
   stage_dir: ${runtime_params:stage_dir,null}
-  cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
 
 # split_build and split_leakage
 

@@ -44,11 +44,10 @@ from segdata_etl.pool.index import (
     PoolIndex,
     group_index,
     pool_keys,
-    previous_labels,
     stored_ids,
 )
 from segdata_etl.pool.ingest import split_by_group, stage_ingest
-from segdata_etl.pool.stage import newest_registry
+from segdata_etl.pool.stage import FamilySnapshot, family_snapshot
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
@@ -428,14 +427,16 @@ def _revision(file: AnnotationsFile, cutoff: str) -> str:
     )
 
 
-def _earlier_form_ids(client: Any, args: argparse.Namespace, taxonomy: Taxonomy) -> dict[str, str]:
+def _earlier_form_ids(
+    client: Any, args: argparse.Namespace, snapshot: FamilySnapshot, taxonomy: Taxonomy
+) -> dict[str, str]:
     """Return the growth form ids by name of the taxonomy the newest registry's names come from.
 
     That is the registry's own taxonomy pin; a registry without one (a seed of a version that
     pinned none) is read with ``taxonomy``, the taxonomy of this ingest.
     """
-    registry = newest_registry(client, args.stage_dir, DATASET_BUCKET, FAMILY)
-    assert registry is not None, "previous_labels found the registry"
+    assert snapshot.registry is not None, "the previous labels are the newest registry's"
+    registry, _ = snapshot.registry
     if registry.taxonomy is None:
         return growth_form_ids(taxonomy)
     earlier = load_taxonomy(client, DATASET_BUCKET, registry.taxonomy, cache_dir=args.cache_dir)
@@ -476,9 +477,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
         )
     images, copies = _part_rows(client, outcomes, index)
     points_per_image = annotations["image_id"].astype(str).value_counts().to_dict()
-    prev = previous_labels(client, args.stage_dir, args.cache_dir, FAMILY)
+    snapshot = family_snapshot(client, args.stage_dir, args.cache_dir, FAMILY)
+    prev = snapshot.previous_labels
     known = (
-        {} if prev is None else earlier_label_ids(prev, _earlier_form_ids(client, args, taxonomy))
+        {}
+        if prev is None
+        else earlier_label_ids(prev, _earlier_form_ids(client, args, snapshot, taxonomy))
     )
     labelled, pairs = with_label_ids(
         annotations[annotations["image_id"].astype(str).isin(images["image_id"].to_pylist())],
@@ -487,10 +491,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
     _require_taxonomy_ids(pairs, taxonomy)
     registry = registry_labels(prev, pairs)
     staged = stage_ingest(
-        client,
+        snapshot,
         args.stage_dir,
-        args.cache_dir,
-        family=FAMILY,
         kind="points",
         groups=split_by_group(
             images,

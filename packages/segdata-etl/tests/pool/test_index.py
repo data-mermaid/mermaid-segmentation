@@ -17,8 +17,6 @@ from pool.test_stage import (
     REPO,
     SOURCE,
     STORE,
-    _stage_registry_once,
-    labels_table,
     part_tables,
 )
 from segdata_etl.pool.index import (
@@ -26,7 +24,6 @@ from segdata_etl.pool.index import (
     assign_pool_keys,
     group_index,
     pool_keys,
-    previous_labels,
     stored_ids,
     stored_matches,
 )
@@ -161,19 +158,6 @@ def test_stored_matches_heads_the_unsuffixed_key_of_a_listed_id(stored_bytes, ex
     matches = stored_matches(client, [row], {}, frozenset({"n"}), "images/mermaid/")
 
     assert matches == expected
-
-
-def test_previous_labels_reads_a_published_registry_through_the_cache_dir(tmp_path):
-    client = FakeS3()
-    _stage_registry_once(client, tmp_path / "published")
-    publish_pool(client, tmp_path / "published")
-    cache = tmp_path / "cache"
-
-    labels = previous_labels(client, tmp_path / "stage", cache, FAMILY)
-
-    assert labels is not None
-    assert labels.to_pylist() == labels_table().to_pylist()
-    assert [p.name for p in cache.rglob("labels.parquet")] == ["labels.parquet"]
 
 
 def _stage_at(stage: Path, tables: dict[str, pa.Table], day: int) -> None:
