@@ -17,6 +17,7 @@ from botocore.exceptions import ClientError
 
 from segdata_etl.catalog_datasets import PoolFamilyState
 from segdata_etl.common.copy_plan import ImageOutcome
+from segdata_etl.common.featurevector import GatheredFeatures, gather_features
 from segdata_etl.common.ingested import IngestedDataset
 from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.s3_objects import SourceChanged
@@ -27,12 +28,20 @@ from segdata_etl.pool.index import head_stored
 from segdata_etl.pool.selection import SelectionConfig, resolve_labels_ingest, resolve_refs
 from segdata_etl.pool.stage import FamilySnapshot, family_snapshot, published_ingests
 from segdata_spec import DATASET_BUCKET
+from segdata_spec.features import extractor_key
 from segdata_spec.git import Publishable
-from segdata_spec.layout import INGEST_NAME, LABELS_DIR, cache_path, pool_prefix
-from segdata_spec.manifest import IngestRef, Selection
+from segdata_spec.layout import (
+    INGEST_NAME,
+    LABELS_DIR,
+    MANIFEST_NAME,
+    cache_path,
+    feature_set_prefix,
+    pool_prefix,
+)
+from segdata_spec.manifest import ImageStore, IngestRef, Pin, Selection
 from segdata_spec.pool import IngestPart, LabelRegistry
-from segdata_spec.read import Taxonomy
-from segdata_spec.s3 import is_precondition_failed
+from segdata_spec.read import Taxonomy, VersionTables
+from segdata_spec.s3 import exists, get_bytes, is_not_found, is_precondition_failed
 
 
 def probe_ingested_images(
@@ -268,3 +277,88 @@ def ingested_parts(
     ]
     published, _ = published_ingests(client, DATASET_BUCKET, family)
     return [*staged, *(part for part, _ in published)]
+
+
+def feature_set_state(
+    checked_repo: Publishable, client: Any, stage_dir: str | None, pin: Pin, family: str
+) -> tuple[bool, bool]:
+    """Return whether feature set ``family`` of ``pin`` is published, and whether it is staged.
+
+    ``checked_repo`` is only a dependency: the set is looked up after the repo and version checks.
+
+    Raises:
+        ValueError: ``stage_dir`` is None, as its runtime param is not given.
+    """
+    prefix = feature_set_prefix(pin.name, pin.version, family)
+    staged_manifest = (
+        cache_path(_stage_path("feature_set_state", stage_dir), DATASET_BUCKET, prefix)
+        / MANIFEST_NAME
+    )
+    return exists(client, DATASET_BUCKET, prefix + MANIFEST_NAME), staged_manifest.exists()
+
+
+@dataclass(frozen=True)
+class StoredExtractor:
+    """The bytes of a family's stored extractor spec, or None when the family has none.
+
+    A Kedro dataset refuses to hold None, so the absent spec travels in this wrapper.
+    """
+
+    spec: bytes | None
+
+
+def stored_extractor(
+    checked_repo: Publishable, client: Any, image_store: ImageStore, family: str
+) -> StoredExtractor:
+    """Read ``family``'s stored extractor spec for ``image_store``.
+
+    ``checked_repo`` is only a dependency: the spec is read after the repo and version checks.
+
+    Raises:
+        ValueError: The image store is not a valid store, or ``family`` is not a lowercase key
+            segment; raised before any S3 call.
+    """
+    key = extractor_key(image_store, DATASET_BUCKET, family)
+    try:
+        return StoredExtractor(get_bytes(client, DATASET_BUCKET, key))
+    except ClientError as exc:
+        if is_not_found(exc):
+            return StoredExtractor(None)
+        raise
+
+
+def gather(
+    checked_repo: Publishable,
+    client: Any,
+    tables: VersionTables,
+    template: str | None,
+    family: str,
+    extractor: dict[str, Any],
+    workers: int,
+    allow_missing: bool,
+) -> GatheredFeatures:
+    """Gather each image's vector for feature set ``family`` with ``gather_features``.
+
+    ``checked_repo`` is only a dependency: no vector is read before the repo and version checks.
+
+    Raises:
+        ValueError: The image store or ``family`` is not a valid feature store, or the template
+            does not resolve for a row that adopts no file.
+        FeatureVectorsMissing: Images have neither a family file nor a present template source,
+            and ``allow_missing`` is false.
+        FeatureVectorsInvalid: A vector is refused.
+        SourceChanged: A source no longer matches its HEAD ETag.
+    """
+    # check_inputs refuses a version without points.
+    assert tables.points is not None
+    return gather_features(
+        client,
+        tables.images,
+        tables.points,
+        template,
+        image_store=tables.manifest.image_store,
+        family=family,
+        feature_dim=extractor["feature_dim"],
+        workers=workers,
+        allow_missing=allow_missing,
+    )

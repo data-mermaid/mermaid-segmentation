@@ -159,11 +159,23 @@ def extractor_spec_bytes(extractor: Mapping[str, Any]) -> bytes:
     return (json.dumps(dict(extractor), indent=2, sort_keys=True) + "\n").encode()
 
 
-def _extractor_key(image_store: ImageStore, bucket: str, family: str) -> str:
+def extractor_key(image_store: ImageStore, bucket: str, family: str) -> str:
+    """Return the key of ``family``'s stored extractor spec for ``image_store``.
+
+    Raises:
+        ValueError: The image store is not a valid store in ``bucket``, or ``family`` is not a
+            lowercase key segment.
+    """
     return feature_store_family_prefix(image_store, bucket, family) + EXTRACTOR_SPEC_NAME
 
 
-def _refuse_other_identity(stored: bytes, extractor: Mapping[str, Any], where: str) -> None:
+def refuse_other_identity(stored: bytes, extractor: Mapping[str, Any], where: str) -> None:
+    """Refuse when the ``stored`` spec, read from ``where``, names another identity than ``extractor``.
+
+    Raises:
+        ValueError: ``extractor`` lacks an identity key.
+        ExtractorMismatch: The stored spec names another identity.
+    """
     differences = _identity_differences(json.loads(stored), extractor_identity(extractor))
     if differences:
         raise ExtractorMismatch(f"{where} names another extractor: {differences}")
@@ -188,7 +200,7 @@ def claim_extractor(
             invalid; raised before any S3 call.
         ExtractorMismatch: The stored spec names another identity.
     """
-    key = _extractor_key(image_store, bucket, family)
+    key = extractor_key(image_store, bucket, family)
     extractor_identity(extractor)
     try:
         client.put_object(
@@ -199,7 +211,7 @@ def claim_extractor(
             raise
     else:
         return
-    _refuse_other_identity(get_bytes(client, bucket, key), extractor, f"s3://{bucket}/{key}")
+    refuse_other_identity(get_bytes(client, bucket, key), extractor, f"s3://{bucket}/{key}")
 
 
 def check_claimed_extractor(
@@ -219,7 +231,7 @@ def check_claimed_extractor(
             invalid; raised before any S3 call.
         ExtractorMismatch: The stored spec names another identity.
     """
-    key = _extractor_key(image_store, bucket, family)
+    key = extractor_key(image_store, bucket, family)
     extractor_identity(extractor)
     try:
         stored = get_bytes(client, bucket, key)
@@ -227,4 +239,4 @@ def check_claimed_extractor(
         if is_not_found(exc):
             return
         raise
-    _refuse_other_identity(stored, extractor, f"s3://{bucket}/{key}")
+    refuse_other_identity(stored, extractor, f"s3://{bucket}/{key}")

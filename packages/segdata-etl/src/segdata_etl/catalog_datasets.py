@@ -11,6 +11,7 @@ refuses, through ``_required``, a null value it needs.
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -24,6 +25,7 @@ from huggingface_hub import hf_hub_download
 from kedro.io import AbstractDataset, DatasetError
 
 from segdata_etl.common.copy_plan import StagedFile, stage_bytes
+from segdata_etl.common.featurevector import GatheredFeatures, read_extractor_spec, stage_features
 from segdata_etl.common.ingested import IngestedDataset, read_ingested
 from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.release import INGEST_BUCKET
@@ -85,6 +87,8 @@ from segdata_spec.sync import sync_tables
 from segdata_spec.taxonomy import taxonomy_pin
 
 _T = TypeVar("_T")
+
+logger = logging.getLogger(__name__)
 
 
 def _required(owner: object, name: str, value: _T | None) -> _T:
@@ -490,14 +494,14 @@ class PinnedVersionTablesDataset(_LoadOnly):
     def __init__(
         self,
         *,
-        dataset: str,
+        dataset: str | None,
         dataset_version: str | None,
         manifest_sha256: str | None,
         cache_dir: str,
     ) -> None:
         """Pin ``dataset`` at ``dataset_version``, synced into ``cache_dir``."""
         self._pin = Pin(
-            name=dataset,
+            name=_required(self, "dataset", dataset),
             version=_required(self, "dataset_version", dataset_version),
             manifest_sha256=_required(self, "manifest_sha256", manifest_sha256),
         )
@@ -902,3 +906,88 @@ class SeedStageDataset(AbstractDataset[SeedPlan, None]):
 
     def _describe(self) -> dict[str, Any]:
         return {"stage_dir": str(self._stage_dir), "selection_out": self._selection_out}
+
+
+class ExtractorSpecDataset(_LoadOnly):
+    """The extractor spec JSON at the absolute path ``extractor_spec``.
+
+    The argument is not named ``path``: Kedro resolves a ``path`` against the project directory.
+    """
+
+    def __init__(self, *, extractor_spec: str | None) -> None:
+        """Read the spec at ``extractor_spec``."""
+        self._path = Path(_required(self, "extractor_spec", extractor_spec))
+
+    def load(self) -> dict[str, Any]:
+        """Read the spec.
+
+        Raises:
+            ValueError: ``extractor_spec`` is not absolute, or the spec is not a JSON object or
+                lacks an identity key.
+        """
+        if not self._path.is_absolute():
+            raise ValueError(f"extractor_spec {self._path} is not an absolute path")
+        return read_extractor_spec(self._path)
+
+    def _describe(self) -> dict[str, Any]:
+        return {"extractor_spec": str(self._path)}
+
+
+@dataclass(frozen=True)
+class AttachPlan:
+    """Everything a feature set attach stages: the gathered vectors and the set's provenance."""
+
+    gathered: GatheredFeatures
+    pin: Pin
+    family: str
+    extractor: dict[str, Any]
+    allow_missing: bool
+    command: str
+    repo: Publishable
+
+
+class StagedFeatureSetDataset(AbstractDataset[AttachPlan, None]):
+    """A feature set and its ``copies.jsonl`` staged under ``stage_dir``, from tables in ``cache_dir``."""
+
+    def __init__(self, *, stage_dir: str | None, cache_dir: str) -> None:
+        """Stage under ``stage_dir``; read the version manifest from ``cache_dir``."""
+        self._stage_dir = Path(_required(self, "stage_dir", stage_dir))
+        self._cache_dir = Path(cache_dir)
+
+    def save(self, data: AttachPlan) -> None:
+        """Stage the set and its copy plan, then log the counts.
+
+        Raises:
+            PublishRefused: ``data.repo`` is dirty or unpushed, or the set is already staged.
+            ManifestNotFound: ``cache_dir`` does not hold the version manifest.
+            FeatureIndexInvalid: The index leaves images out without ``allow_missing``.
+            ObjectExists: A staged file exists with other bytes.
+        """
+        feature_pin = stage_features(
+            self._stage_dir,
+            data.gathered,
+            dataset_dirs=(self._cache_dir,),
+            dataset=data.pin,
+            family=data.family,
+            extractor=data.extractor,
+            allow_missing=data.allow_missing,
+            command=data.command,
+            repo=data.repo,
+        )
+        logger.info(
+            "staged %s of %s %s (set manifest sha256 %s): %d to copy, %d adopted, %d missing",
+            data.family,
+            data.pin.name,
+            data.pin.version,
+            feature_pin.manifest_sha256,
+            len(data.gathered.copies),
+            data.gathered.adopted,
+            data.gathered.missing,
+        )
+
+    def load(self) -> None:
+        """Refuse: the feature set is only written."""
+        raise DatasetError(f"{type(self).__name__} is write-only")
+
+    def _describe(self) -> dict[str, Any]:
+        return {"stage_dir": str(self._stage_dir), "cache_dir": str(self._cache_dir)}

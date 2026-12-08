@@ -5,13 +5,15 @@
 #   taxonomy_version, taxonomy_manifest_sha256: the mermaid-benthic pin
 #   workers: threads for the S3 client and the probes (default 16)
 #   coralnet_*, raw_*, old_*, new_* version and manifest_sha256: dataset version pins
-#   dataset: the dataset of verify_republish's old and new versions, and of pool_seed's version
+#   dataset: the dataset of verify_republish's old and new versions, and of pool_seed's and
+#     features_attach's version
 #   annotations_uri: MERMAID's confirmed annotations parquet (default the nightly export)
 #   annotation_date_cutoff: YYYY-MM-DD; MERMAID annotations updated through this day (UTC) are kept
 #   near_dup_labels, metadata, test_sources, exclude_sources, training_config, split_file: input files
 #   out_dir: local output directory
 #   selection: version_build's committed selection YAML, relative to the repo root
-#   dataset_version, manifest_sha256: pool_seed's version pin, of `dataset`
+#   dataset_version, manifest_sha256: pool_seed's and features_attach's version pin, of `dataset`
+#   extractor_spec: features_attach's extractor spec JSON, an absolute path
 #   selection_out: pool_seed's pinned selection YAML, written relative to the repo root
 
 repo:
@@ -217,6 +219,27 @@ staged_seed:
   type: segdata_etl.catalog_datasets.SeedStageDataset
   stage_dir: ${runtime_params:stage_dir,null}
   selection_out: ${runtime_params:selection_out,null}
+
+# features_attach
+
+attach_version:
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.PinnedVersionTablesDataset
+    dataset: ${runtime_params:dataset,null}
+    dataset_version: ${runtime_params:dataset_version,null}
+    manifest_sha256: ${runtime_params:manifest_sha256,null}
+    cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
+
+extractor_spec:
+  type: segdata_etl.catalog_datasets.ExtractorSpecDataset
+  extractor_spec: ${runtime_params:extractor_spec,null}
+
+staged_feature_set:
+  type: segdata_etl.catalog_datasets.StagedFeatureSetDataset
+  stage_dir: ${runtime_params:stage_dir,null}
+  cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
 
 # Intermediates are handed on as is: pyarrow tables and probe results are never deep-copied.
 "{name}":

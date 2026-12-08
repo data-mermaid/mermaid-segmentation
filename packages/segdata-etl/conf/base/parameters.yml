@@ -1,6 +1,7 @@
 workers: ${runtime_params:workers,16}
 cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
-# version_build and pool_seed: the stage dir their pool reads look in first; an IO node refuses a null.
+# version_build and pool_seed: the stage dir their pool reads look in first; features_attach: the
+# stage dir it refuses an already staged set in. An IO node refuses a null.
 stage_dir: ${runtime_params:stage_dir,null}
 # mermaid_pool_ingest: the required cutoff.
 annotation_date_cutoff: ${runtime_params:annotation_date_cutoff,null}
@@ -8,3 +9,8 @@ annotation_date_cutoff: ${runtime_params:annotation_date_cutoff,null}
 family: ${runtime_params:family,null}
 # split_build tuning: SplitParams field overrides, as --params split_params.<field>=<value>.
 split_params: {}
+# features_attach: the required feature family; the optional s3://bucket/key source template,
+# null to adopt family files only; and whether images with no vector are left out of the set.
+feature_family: ${runtime_params:feature_family,null}
+source_template: ${runtime_params:source_template,null}
+allow_missing: ${runtime_params:allow_missing,false}

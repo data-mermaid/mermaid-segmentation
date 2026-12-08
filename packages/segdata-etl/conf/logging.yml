@@ -1,0 +1,19 @@
+# Kedro's default rich logging, plus segdata_etl at INFO: the root logger stays at WARNING, so the
+# package's info lines (staged counts, seed plans) would not show otherwise.
+version: 1
+
+disable_existing_loggers: False
+
+handlers:
+  rich:
+    class: kedro.logging.RichHandler
+    rich_tracebacks: True
+
+loggers:
+  kedro:
+    level: INFO
+  segdata_etl:
+    level: INFO
+
+root:
+  handlers: [rich]
