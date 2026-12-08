@@ -135,7 +135,7 @@ def number_labels(
     labelled, pairs = mermaid.with_label_ids(
         annotations[annotations["image_id"].astype(str).isin(kept)], known
     )
-    mermaid._require_taxonomy_ids(pairs, taxonomy.taxonomy)
+    mermaid.require_taxonomy_ids(pairs, taxonomy.taxonomy)
     return labelled, mermaid.registry_labels(prev, pairs)
 
 
@@ -147,7 +147,7 @@ def _copies(
     return copy_plan(
         [row for row in rows if row["key"] not in held],
         src_bucket=mermaid.SOURCE_BUCKET,
-        src_key=mermaid._source_key,
+        src_key=mermaid.source_key,
         dst_prefix=mermaid.IMAGE_PREFIX,
     )
 
@@ -180,7 +180,7 @@ def staging_request(
             pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA),
             mermaid.points_table(labelled),
             dropped_by_group={
-                mermaid.GROUP: mermaid._dropped_counts(n_after_cutoff, outcomes, points_per_image)
+                mermaid.GROUP: mermaid.dropped_counts(n_after_cutoff, outcomes, points_per_image)
             },
             copies=_copies(rows, pooled, state),
         ),
@@ -196,7 +196,7 @@ def staging_request(
         source=SourceInfo(
             type="mermaid-confirmed-annotations",
             uri=source.uri,
-            revision=mermaid._revision(source, cutoff),
+            revision=mermaid.revision(source, cutoff),
         ),
         release_dropped=None,
         command=run_command,

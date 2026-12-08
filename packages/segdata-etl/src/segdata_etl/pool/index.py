@@ -247,27 +247,6 @@ def assign_pool_keys(
     return keys
 
 
-def pool_keys(
-    client: Any,
-    rows: Sequence[Mapping[str, Any]],
-    held: Mapping[str, tuple[str, int, str | None]],
-    published: frozenset[str],
-    stems: frozenset[str],
-    prefix: str,
-    make_key: Callable[[Mapping[str, Any], str], str],
-    columns: tuple[str, str, str] = IMAGE_COLUMNS,
-) -> tuple[list[str], set[str]]:
-    """Key the object ``columns`` name of each row through the pool; return the keys and the pooled.
-
-    ``stems`` are the image store's keys under ``prefix``, less extension and CRC suffix. A key is
-    pooled when a published part names it or the image store holds the row's bytes there.
-    """
-    stored = stored_row_ids(rows, stems, columns=columns)
-    matches = stored_matches(client, rows, held, stored, prefix, columns=columns)
-    keys = assign_pool_keys(rows, held, stored, matches, make_key, columns=columns)
-    return keys, pooled_keys(rows, keys, published, matches)
-
-
 def stored_row_ids(
     rows: Sequence[Mapping[str, Any]],
     stems: frozenset[str],

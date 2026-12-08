@@ -22,8 +22,7 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 |---|---|
 | `segdata build coralnet <stage>` | Builds the CoralNet annotations and images tables from a scrape (see [CoralNet](#coralnet)). |
 | `segdata ingest <name>` | Loads a raw external release into the `external_validation_datasets/<name>/` prefix. It is not `segdata pool ingest` (see [Ingest an external dataset](#ingest-an-external-dataset)). |
-| `segdata pool ingest mermaid` | Stages one pool part per group and the label registry of `mermaid`. It is not `segdata ingest` (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
-| `kedro run --pipelines=<dataset>_pool_ingest` | Stages one pool part per group and the label registry of an ingested external dataset (`catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`) or a Hugging Face dense dataset (`coralscapes_v2` or `ucsd_mosaics`) (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
+| `kedro run --pipelines=<dataset>_pool_ingest` | Stages one pool part per group and the label registry of `mermaid`, an ingested external dataset (`catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`) or a Hugging Face dense dataset (`coralscapes_v2` or `ucsd_mosaics`) (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
 | `segdata promote` | Uploads a staged dataset or taxonomy version to `mermaid-ic-datasets` (see [Promote a version](#promote-a-version)). |
 | `segdata promote --pool <family>` | Uploads a family's staged pool parts and label registries (see [Promote pool parts](#promote-pool-parts)). |
 | `segdata pool ingest coralnet` | Stages one pool part per changed CoralNet source of a build run, and the label registry (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)). |
@@ -293,18 +292,11 @@ Every param except `cache_dir` (default `outputs/segdata-cache`, relative to `pa
 
 `segdata ingest` and the pool ingest are different steps. `segdata ingest <name>` loads a raw release into `s3://<bucket>/external_validation_datasets/<name>/` (see [Ingest an external dataset](#ingest-an-external-dataset)). The pool ingest reads that prefix and stages pool parts under the stage directory. The Hugging Face datasets and MERMAID have no `segdata ingest` step.
 
-The four external datasets run as Kedro pipelines, `catlin_seaview_pool_ingest`, `moorea_labeled_corals_pool_ingest`, `pacific_labeled_corals_pool_ingest` and `benthos_yuval_pool_ingest`. The two Hugging Face dense datasets run as Kedro pipelines too, `coralscapes_v2_pool_ingest` and `ucsd_mosaics_pool_ingest`. `mermaid` runs as `segdata pool ingest mermaid`.
+The four external datasets run as Kedro pipelines, `catlin_seaview_pool_ingest`, `moorea_labeled_corals_pool_ingest`, `pacific_labeled_corals_pool_ingest` and `benthos_yuval_pool_ingest`. The two Hugging Face dense datasets run as Kedro pipelines too, `coralscapes_v2_pool_ingest` and `ucsd_mosaics_pool_ingest`. `mermaid` runs as the Kedro pipeline `mermaid_pool_ingest`. `segdata pool ingest` holds only `coralnet`.
 
 S3 access uses the default boto3 credential chain. Each ingest refuses a dirty or unpushed git tree before any S3 call, and writes nothing to S3.
 
-For `mermaid`, run from the repository root:
-
-```bash
-uv run --package segdata-etl segdata pool ingest mermaid --stage-dir <stage> --taxonomy-version <tv> --taxonomy-manifest-sha256 <tsha>
-uv run --package segdata-etl segdata promote --stage-dir <stage> --pool mermaid
-```
-
-For any other dataset, run the pipeline from `packages/segdata-etl`, then promote from the repository root:
+Run the pipeline from `packages/segdata-etl`, then promote from the repository root. `mermaid_pool_ingest` also takes `annotation_date_cutoff=YYYY-MM-DD` in `--params`.
 
 ```bash
 cd packages/segdata-etl
@@ -316,17 +308,15 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <dataset
 
 `<stage>` must be an absolute path, because `stage_dir` is used as given and a relative path resolves against each command's own directory.
 
-`stage_dir`, `taxonomy_version` and `taxonomy_manifest_sha256` are required: a missing one fails the run with an error naming it. `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) and `workers` (default 16) are optional. An external pipeline reads only the default ingest bucket, `dev-datamermaid-sm-sources`. A Hugging Face pipeline has no `revision` parameter: it always stages the revision pinned in the dataset's module (`datasets/coralscapes_v2.py`, `datasets/ucsd_mosaics.py`), so a new revision is a code change. The recorded `etl.command` is the `kedro run` line without `cache_dir` and `workers`.
+`stage_dir`, `taxonomy_version` and `taxonomy_manifest_sha256` are required: a missing one fails the run with an error naming it. `mermaid_pool_ingest` also requires `annotation_date_cutoff` (see [MERMAID](#mermaid)), and the run refuses any form other than `YYYY-MM-DD`. Its `annotations_uri` is optional and defaults to `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.parquet`. `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) and `workers` (default 16) are optional. An external pipeline reads only the default ingest bucket, `dev-datamermaid-sm-sources`. A Hugging Face pipeline has no `revision` parameter: it always stages the revision pinned in the dataset's module (`datasets/coralscapes_v2.py`, `datasets/ucsd_mosaics.py`), so a new revision is a code change. The recorded `etl.command` is the `kedro run` line without `cache_dir` and `workers`.
 
-It reads `mermaid-ic-datasets` and the source. For `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, the source is the prefix that [`segdata ingest`](#run-an-ingest) wrote, so that prefix must exist. For `mermaid` it is `coral-reef-training`. `coralscapes_v2` and `ucsd_mosaics` download the pinned revision from Hugging Face, so they need network access; the git-tree check and then the taxonomy pin check run before any download. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` of `configs/datasets/<dataset>.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). If you use a new pin, put the same pin in the selection before `version build`. `mermaid` also needs `--annotation-date-cutoff YYYY-MM-DD` (see [MERMAID](#mermaid)). The log names each group's part as `staged` or `unchanged`. `promote` is irreversible: get approval first ([Promote pool parts](#promote-pool-parts)).
+It reads `mermaid-ic-datasets` and the source. For `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, the source is the prefix that [`segdata ingest`](#run-an-ingest) wrote, so that prefix must exist. For `mermaid` it is `coral-reef-training`. `coralscapes_v2` and `ucsd_mosaics` download the pinned revision from Hugging Face, so they need network access; the git-tree check and then the taxonomy pin check run before any download. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` of `configs/datasets/<dataset>.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). If you use a new pin, put the same pin in the selection before `version build`. The log names each group's part as `staged` or `unchanged`. `promote` is irreversible: get approval first ([Promote pool parts](#promote-pool-parts)).
 
-Run `segdata pool ingest mermaid --help` for the flags of `mermaid`.
-
-`segdata pool ingest mermaid` exits 0 when every group's part is staged or reused, and 1 when a group lost every point. When a group of a Kedro-run dataset loses every image, the pipeline stages the other groups, then fails with `EmptiedGroups`, a non-zero exit.
+When a group loses every image, the pipeline stages the other groups, then fails with `EmptiedGroups`, a non-zero exit.
 
 #### MERMAID ingest
 
-The ingest needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that is not published in `mermaid-ic-datasets` (`PublishRefused`), even when `--cache-dir` already holds it.
+The ingest needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that is not published in `mermaid-ic-datasets` (`PublishRefused`), even when `cache_dir` already holds it.
 
 #### MERMAID feature set
 
@@ -395,7 +385,7 @@ The layout, the `ingest.json` models and the rules are in the [segdata-spec READ
 
 The flow:
 
-1. `segdata pool seed` stages the parts and the registry of a published or staged version. `segdata pool ingest mermaid`, or a `<dataset>_pool_ingest` pipeline for an external or Hugging Face dense dataset, stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
+1. `segdata pool seed` stages the parts and the registry of a published or staged version. A `<dataset>_pool_ingest` pipeline (for `mermaid`, an external dataset or a Hugging Face dense dataset), or `segdata pool ingest coralnet`, stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
 2. `segdata promote --pool <family>` publishes them.
 3. `segdata version build` stages a version from the parts that a committed selection names.
 4. `segdata promote --dataset` publishes that version.
@@ -718,7 +708,7 @@ Point-annotated images from the public sources on [CoralNet](https://coralnet.uc
 
 Point-annotated images confirmed by users of the [MERMAID platform](https://datamermaid.org/). Users upload images and confirm annotations, so the dataset grows over time. Each image has 25 points on a 5x5 grid. The labels are MERMAID benthic attributes, the target label space of the project.
 
-**Source:** the bucket `coral-reef-training` holds `mermaid/mermaid_confirmed_annotations.parquet` (columns include `image_id`, `row`, `col`, `benthic_attribute_name`, `updated_on`, `region_id` and `region_name`) and `mermaid/<image_id>.png`, or `mermaid/<image_id>.jpg` when no `.png` exists. Some `.png` objects hold JPEG data. A check on 2026-07-24 found 14,258 JPEG and 2,423 PNG objects among the 16,681 that the parquet references. The parquet changes in place, so `--annotation-date-cutoff` freezes a part: it keeps only annotations with `updated_on` on or before that date, in UTC.
+**Source:** the bucket `coral-reef-training` holds `mermaid/mermaid_confirmed_annotations.parquet` (columns include `image_id`, `row`, `col`, `benthic_attribute_name`, `updated_on`, `region_id` and `region_name`) and `mermaid/<image_id>.png`, or `mermaid/<image_id>.jpg` when no `.png` exists. Some `.png` objects hold JPEG data. A check on 2026-07-24 found 14,258 JPEG and 2,423 PNG objects among the 16,681 that the parquet references. The parquet changes in place, so `annotation_date_cutoff` freezes a part: it keeps only annotations with `updated_on` on or before that date, in UTC.
 
 **Rebuild:** this repository does not write the parquet or the images. The MERMAID platform exports them. To stage a version of newer annotations, see [Update the MERMAID data](../../docs/runbooks/training-datasets.md#update-the-mermaid-data).
 

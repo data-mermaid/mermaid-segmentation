@@ -211,7 +211,7 @@ def _stage_mermaid_version(fake: FakeS3, stage: Path, tables: DatasetTables) -> 
     plan = copy_plan(
         tables.images.to_pylist(),
         src_bucket=SRC_BUCKET,
-        src_key=mermaid._source_key,
+        src_key=mermaid.source_key,
         dst_prefix=mermaid.IMAGE_PREFIX,
     )
     write_copies(stage, dataset_prefix("mermaid", staged.version), plan)

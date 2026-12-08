@@ -23,7 +23,6 @@ from segdata_etl.pool.index import (
     MASK_COLUMNS,
     assign_pool_keys,
     group_index,
-    pool_keys,
     stored_ids,
     stored_matches,
 )
@@ -116,30 +115,6 @@ def test_stored_matches_compares_the_mask_columns_at_the_mask_key():
     matches = stored_matches(client, [row], {}, frozenset({"n"}), "images/d/", columns=MASK_COLUMNS)
 
     assert matches == {"n"}
-
-
-def test_pool_keys_pools_a_published_key_and_stored_bytes_but_not_a_suffixed_key():
-    client = FakeS3()
-    client.put(DATASET_BUCKET, "images/d/s1/m.jpg", b"same")
-    client.put(DATASET_BUCKET, "images/d/s1/x.jpg", b"stored")
-    rows = [
-        {"image_id": "a", "key": "s1/a.jpg", "size": 10, "crc64nvme": POOLED_CRC},
-        {"image_id": "m", "key": "s1/m.jpg", "size": 4, "crc64nvme": crc64nvme(b"same")},
-        {"image_id": "x", "key": "s1/x.jpg", "size": 5, "crc64nvme": NEW_CRC},
-    ]
-
-    keys, pooled = pool_keys(
-        client,
-        rows,
-        POOLED,
-        frozenset({"s1/pooled-a.jpg"}),
-        frozenset({"s1/m", "s1/x"}),
-        "images/d/",
-        _suffixed,
-    )
-
-    assert keys == ["s1/pooled-a.jpg", "s1/m.jpg", "s1/x~0a1b2c3d.jpg"]
-    assert pooled == {"s1/pooled-a.jpg", "s1/m.jpg"}
 
 
 @pytest.mark.parametrize(

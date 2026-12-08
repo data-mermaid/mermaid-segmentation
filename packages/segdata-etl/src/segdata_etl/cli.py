@@ -5,8 +5,7 @@
 ``promote`` publishes what ``version build`` and ``taxonomy`` staged, and with
 ``--pool`` a family's staged pool parts. ``pool seed`` splits a dataset version into per-group
 pool parts and a label registry, ``pool ingest coralnet`` stages a part for each changed CoralNet
-source, ``pool ingest mermaid`` stages the part of MERMAID's confirmed annotations,
-``pool snapshot-mappings coralnet`` writes a snapshot of the live CoralNet label mappings, and
+source, ``pool snapshot-mappings coralnet`` writes a snapshot of the live CoralNet label mappings, and
 ``version build`` stages a version resolved from pool parts by a committed selection.
 """
 
@@ -26,7 +25,6 @@ from . import features, taxonomy
 from . import promote as promote_module
 from .common.release import INGEST_BUCKET, ingest_prefix
 from .common.s3_objects import make_s3_client
-from .datasets import mermaid
 from .datasets.coralnet import commands as coralnet_commands
 from .ingest import (
     benthos_yuval,
@@ -133,11 +131,6 @@ def _add_pool_subcommands(top: Any) -> None:
     )
     coralnet_commands.add_ingest_arguments(coralnet)
     coralnet.set_defaults(run=_run_coralnet_ingest)
-    mermaid_ingest = ingest_sub.add_parser(
-        "mermaid", help="Stage the part of MERMAID's confirmed annotations, and the labels"
-    )
-    mermaid.add_arguments(mermaid_ingest)
-    mermaid_ingest.set_defaults(run=mermaid.run)
     snapshot = pool_sub.add_parser(
         "snapshot-mappings", help="Write a snapshot of a provider's live MERMAID label mappings"
     )

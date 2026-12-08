@@ -14,7 +14,7 @@ CoralNet has its own runbook: [Recreate and update the CoralNet data](coralnet-d
 
 ## How a dataset reaches training
 
-1. An ETL module in `packages/segdata-etl` stages the dataset as parts of the dataset pool (`segdata pool ingest mermaid`, or the `<dataset>_pool_ingest` Kedro pipeline for any other dataset), and `segdata promote --pool <dataset>` publishes them to the `mermaid-ic-datasets` bucket. `segdata version build` stages a version from the parts that a committed selection names, and `segdata promote --dataset` publishes it. The version has a manifest, parquet tables (`images`, `labels`, `points` for point datasets, `stats/label_counts`) and the image files. Each label is mapped to a MERMAID benthic attribute and growth form in `labels.parquet`. The [segdata-spec README](../../packages/segdata-spec/README.md) defines the layout.
+1. An ETL module in `packages/segdata-etl` stages the dataset as parts of the dataset pool (the `<dataset>_pool_ingest` Kedro pipeline), and `segdata promote --pool <dataset>` publishes them to the `mermaid-ic-datasets` bucket. `segdata version build` stages a version from the parts that a committed selection names, and `segdata promote --dataset` publishes it. The version has a manifest, parquet tables (`images`, `labels`, `points` for point datasets, `stats/label_counts`) and the image files. Each label is mapped to a MERMAID benthic attribute and growth form in `labels.parquet`. The [segdata-spec README](../../packages/segdata-spec/README.md) defines the layout.
 2. The data config pins the version by `version` and `manifest_sha256`. It also pins the taxonomy snapshot that the label roll-up uses (`segdata taxonomy` stages it and `segdata promote --taxonomy` publishes it), and selects the groups of each split.
 3. `scripts/sync_data.py` downloads each pinned version into the cache and verifies it. For CoralNet it also resizes each image to 2048 px on its longest edge.
 4. The readers in `mermaidseg/data/` open the cache: `PointDataset` for point datasets and `DenseDataset` for mask datasets.
@@ -66,7 +66,7 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
 4. If the taxonomy pin that the dataset maps to is not yet published, stage it with `segdata taxonomy --stage-dir <stage>` and publish it with `segdata promote --stage-dir <stage> --taxonomy mermaid-benthic --version <tax>`. The pool ingests of `mermaid` and of the external and dense datasets refuse a pin that is only staged. See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
 5. Ingest the dataset into the pool, publish the parts, then build and publish a version. Write the selection YAML that `version build` reads, for example at `configs/datasets/<name>.yaml`. Commit and push first, because staging refuses a dirty or unpushed tree and a selection that git does not track. Record the `version` and `manifest_sha256` that `version build` prints.
 
-   The pool ingest of a Hugging Face or ingest-prefix dataset runs the Kedro pipeline from `packages/segdata-etl`. The `segdata` commands run from the repository root. `<stage>` must be an absolute path, because `stage_dir` is used as given and a relative path resolves against each command's own directory.
+   The pool ingest of a dataset runs the Kedro pipeline from `packages/segdata-etl`. The `segdata` commands run from the repository root. `<stage>` must be an absolute path, because `stage_dir` is used as given and a relative path resolves against each command's own directory.
 
    ```bash
    cd packages/segdata-etl
@@ -91,12 +91,15 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
 1. Stage a part with the new cutoff:
 
    ```bash
-   uv run --package segdata-etl segdata pool ingest mermaid --stage-dir <stage> \
-     --annotation-date-cutoff YYYY-MM-DD \
-     --taxonomy-version <version> --taxonomy-manifest-sha256 <sha256>
+   cd packages/segdata-etl
+   KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=mermaid_pool_ingest \
+     --params=stage_dir=<stage>,annotation_date_cutoff=YYYY-MM-DD,taxonomy_version=<version>,taxonomy_manifest_sha256=<sha256>
+   cd ../..
    ```
 
-   The pin is a published `mermaid-benthic` taxonomy: the ingest refuses a label whose benthic attribute or growth form id the taxonomy lacks, and records the pin on the label registry. The ingest extends the family's label registry, so labels keep their ids, and reuses the row of an image whose source is unchanged. An image whose bytes changed gets a `~<crc8>` key. Run `segdata pool ingest mermaid --help` for the flags.
+   `<stage>` must be an absolute path; the reason is in step 5 of [Add a dataset](#add-a-dataset).
+
+   The pin is a published `mermaid-benthic` taxonomy: the ingest refuses a label whose benthic attribute or growth form id the taxonomy lacks, and records the pin on the label registry. The ingest extends the family's label registry, so labels keep their ids, and reuses the row of an image whose source is unchanged. An image whose bytes changed gets a `~<crc8>` key.
 
 2. Publish the part and the registry with `segdata promote --stage-dir <stage> --pool mermaid`. Get approval first: a published part cannot be changed. If promote stops, run it again: it skips what is already published. See [Promote pool parts](../../packages/segdata-etl/README.md#promote-pool-parts).
 3. Commit a selection YAML for the version, with `family: mermaid`, `kind: points` and `label_mode: identity`. The keys are the fields of `SelectionConfig` (`packages/segdata-etl/src/segdata_etl/pool/selection.py`). Then stage the version from the published parts:

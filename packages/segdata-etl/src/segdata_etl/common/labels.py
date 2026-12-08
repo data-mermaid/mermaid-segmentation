@@ -1,13 +1,11 @@
 """Label helpers shared by the dataset builds.
 
-Class-id and palette construction, benthic-attribute name lookup in a taxonomy, reading the
-``--taxonomy-*`` pin flags, loading the pinned taxonomy, and the manifest record of a curated
-label mapping.
+Class-id and palette construction, benthic-attribute name lookup in a taxonomy, loading the
+pinned taxonomy, and the manifest record of a curated label mapping.
 """
 
 from __future__ import annotations
 
-import argparse
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -16,11 +14,9 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 
-from segdata_etl.common.cli_flags import pin_values
 from segdata_spec.manifest import LabelMapping, Pin
 from segdata_spec.read import Taxonomy, open_taxonomy
 from segdata_spec.sync import require_published_taxonomy, sync
-from segdata_spec.taxonomy import TAXONOMY_NAME
 
 TaxonomyNameIndex = Mapping[str, list[tuple[str, str]]]
 
@@ -85,12 +81,6 @@ def resolve_taxonomy_name(name: str, index: TaxonomyNameIndex) -> tuple[str, str
     if len(matches) > 1:
         raise AmbiguousTaxonomyName(name, [match_name for _, match_name in matches])
     return matches[0] if matches else None
-
-
-def taxonomy_pin_from_args(args: argparse.Namespace) -> Pin:
-    """Return the ``mermaid-benthic`` pin given by the ``--taxonomy-*`` flags."""
-    version, sha = pin_values(args, "taxonomy-")
-    return Pin.model_validate({"name": TAXONOMY_NAME, "version": version, "manifest_sha256": sha})
 
 
 def load_taxonomy(client: Any, bucket: str, pin: Pin, *, cache_dir: Path) -> Taxonomy:
