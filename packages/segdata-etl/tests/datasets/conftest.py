@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -25,7 +26,8 @@ from s3_fake import FakeS3, crc64nvme
 from taxonomy_fixtures import CLEAN_GIT, TAXONOMY_VERSION, publish_fixture_taxonomy
 
 from segdata_etl import cli
-from segdata_etl.common.manifest import IngestSource, build_manifest
+from segdata_etl.common.ingested import IngestedDataset, IngestedObject
+from segdata_etl.common.manifest import IngestManifest, IngestSource, build_manifest
 from segdata_etl.common.release import INGEST_BUCKET, S3Target, ingest_prefix
 from segdata_etl.label_maps.curated import curated_source
 from segdata_spec import DATASET_BUCKET
@@ -51,6 +53,22 @@ def ingest_manifest_bytes(dataset: str, dropped: Mapping[str, int] | None = None
         details={},
     )
     return manifest.model_dump_json().encode()
+
+
+def ingested_dataset(
+    dataset: str, annotations: pd.DataFrame, classes: dict[str, int], keys: list[str]
+) -> IngestedDataset:
+    """Return an in-memory ingested prefix of ``dataset`` listing ``keys``, each with etag ``e-<key>``."""
+    return IngestedDataset(
+        name=dataset,
+        bucket=INGEST_BUCKET,
+        prefix=ingest_prefix(dataset) + "/",
+        annotations=annotations,
+        classes=classes,
+        manifest=IngestManifest.model_validate_json(ingest_manifest_bytes(dataset)),
+        manifest_sha256="0" * 64,
+        objects={key: IngestedObject(key, f"e-{key}", 10) for key in keys},
+    )
 
 
 def jpeg(width: int, height: int) -> bytes:

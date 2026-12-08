@@ -22,7 +22,8 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 |---|---|
 | `segdata build coralnet <stage>` | Builds the CoralNet annotations and images tables from a scrape (see [CoralNet](#coralnet)). |
 | `segdata ingest <name>` | Loads a raw external release into the `external_validation_datasets/<name>/` prefix. It is not `segdata pool ingest` (see [Ingest an external dataset](#ingest-an-external-dataset)). |
-| `segdata pool ingest <dataset>` | Stages one pool part per group and the label registry of `mermaid`, an ingested external dataset or a Hugging Face dense dataset. It is not `segdata ingest` (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
+| `segdata pool ingest <dataset>` | Stages one pool part per group and the label registry of `mermaid` or a Hugging Face dense dataset. It is not `segdata ingest` (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
+| `kedro run --pipelines=<family>_pool_ingest` | Stages one pool part per group and the label registry of an ingested external dataset: `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval` (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
 | `segdata promote` | Uploads a staged dataset or taxonomy version to `mermaid-ic-datasets` (see [Promote a version](#promote-a-version)). |
 | `segdata promote --pool <family>` | Uploads a family's staged pool parts and label registries (see [Promote pool parts](#promote-pool-parts)). |
 | `segdata pool ingest coralnet` | Stages one pool part per changed CoralNet source of a build run, and the label registry (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)). |
@@ -290,20 +291,36 @@ Every param except `cache_dir` (default `outputs/segdata-cache`, relative to `pa
 
 `<dataset>` is `mermaid`, `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals`, `benthos_yuval`, `coralscapes_v2` or `ucsd_mosaics`. The pool family is the dataset name.
 
-`segdata pool ingest` and `segdata ingest` are different commands. `segdata ingest <name>` loads a raw release into `s3://<bucket>/external_validation_datasets/<name>/` (see [Ingest an external dataset](#ingest-an-external-dataset)). `segdata pool ingest <name>` reads that prefix and stages pool parts under `--stage-dir`. The Hugging Face datasets and MERMAID have no `segdata ingest` step.
+`segdata ingest` and the pool ingest are different steps. `segdata ingest <name>` loads a raw release into `s3://<bucket>/external_validation_datasets/<name>/` (see [Ingest an external dataset](#ingest-an-external-dataset)). The pool ingest reads that prefix and stages pool parts under the stage directory. The Hugging Face datasets and MERMAID have no `segdata ingest` step.
 
-Run from the repository root. S3 access uses the default boto3 credential chain. Each ingest refuses a dirty or unpushed git tree before any S3 call, and writes nothing to S3.
+The four external datasets run as Kedro pipelines, `catlin_seaview_pool_ingest`, `moorea_labeled_corals_pool_ingest`, `pacific_labeled_corals_pool_ingest` and `benthos_yuval_pool_ingest`. `mermaid`, `coralscapes_v2` and `ucsd_mosaics` run as `segdata pool ingest <dataset>`.
+
+S3 access uses the default boto3 credential chain. Each ingest refuses a dirty or unpushed git tree before any S3 call, and writes nothing to S3.
+
+For `mermaid`, `coralscapes_v2` and `ucsd_mosaics`, run from the repository root:
 
 ```bash
 uv run --package segdata-etl segdata pool ingest <dataset> --stage-dir <stage> --taxonomy-version <tv> --taxonomy-manifest-sha256 <tsha>
 uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <dataset>
 ```
 
+For an external dataset, run the pipeline from `packages/segdata-etl`, then promote from the repository root:
+
+```bash
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=<family>_pool_ingest \
+  --params=stage_dir=<stage>,taxonomy_version=<tv>,taxonomy_manifest_sha256=<tsha>
+cd ../..
+uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <family>
+```
+
+`stage_dir`, `taxonomy_version` and `taxonomy_manifest_sha256` are required: a missing one fails the run with an error naming it. `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) and `workers` (default 16) are optional. The pipeline reads only the default ingest bucket, `dev-datamermaid-sm-sources`. The recorded `etl.command` is the `kedro run` line without `cache_dir` and `workers`.
+
 It reads `mermaid-ic-datasets` and the source. For `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, the source is the prefix that [`segdata ingest`](#run-an-ingest) wrote, so that prefix must exist. For `mermaid` it is `coral-reef-training`. `coralscapes_v2` and `ucsd_mosaics` download the pinned revision from Hugging Face, so they need network access. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` of `configs/datasets/<dataset>.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). If you use a new pin, put the same pin in the selection before `version build`. `mermaid` also needs `--annotation-date-cutoff YYYY-MM-DD` (see [MERMAID](#mermaid)). The log names each group's part as `staged` or `unchanged`. `promote` is irreversible: get approval first ([Promote pool parts](#promote-pool-parts)).
 
-Run `segdata pool ingest <dataset> --help` for each dataset's flags.
+Run `segdata pool ingest <dataset> --help` for the flags of `mermaid`, `coralscapes_v2` and `ucsd_mosaics`.
 
-Each ingest exits 0 when every group's part is staged or reused, and 1 when a group lost every image, or every point for a points dataset.
+`segdata pool ingest` exits 0 when every group's part is staged or reused, and 1 when a group lost every image, or every point for a points dataset. When a group of an external dataset loses every image, the pipeline stages the other groups, then fails with `EmptiedGroups`, a non-zero exit.
 
 #### MERMAID ingest
 
@@ -376,7 +393,7 @@ The layout, the `ingest.json` models and the rules are in the [segdata-spec READ
 
 The flow:
 
-1. `segdata pool seed` stages the parts and the registry of a published or staged version. `segdata pool ingest <dataset>` stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
+1. `segdata pool seed` stages the parts and the registry of a published or staged version. `segdata pool ingest <dataset>`, or a `<family>_pool_ingest` pipeline for an ingested external dataset, stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
 2. `segdata promote --pool <family>` publishes them.
 3. `segdata version build` stages a version from the parts that a committed selection names.
 4. `segdata promote --dataset` publishes that version.
@@ -449,7 +466,7 @@ The run fails with `TablesDiffer`, a non-zero exit, when a table differs. It doe
 
 ## Ingest an external dataset
 
-`segdata ingest <name>` loads the raw release of an external dataset into S3. `<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. The code is in `segdata_etl/ingest/`. It writes the `external_validation_datasets/<name>/` prefix, which training does not read. `segdata pool ingest <name>` reads that prefix and stages the pool parts that a version resolves from; see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
+`segdata ingest <name>` loads the raw release of an external dataset into S3. `<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. The code is in `segdata_etl/ingest/`. It writes the `external_validation_datasets/<name>/` prefix, which training does not read. The `<name>_pool_ingest` pipeline reads that prefix and stages the pool parts that a version resolves from; see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
 
 ### Write order and safety
 
@@ -472,7 +489,7 @@ Run from the repository root. `uv run --package segdata-etl` installs the packag
 uv run --package segdata-etl segdata ingest <name> --data-dir <raw dir>
 ```
 
-It needs write access to the ingest bucket, `dev-datamermaid-sm-sources` by default. Keep the default `--prefix`: `segdata pool ingest` reads only `external_validation_datasets/<name>/`. With another `--bucket`, pass the same bucket to `segdata pool ingest` as `--ingest-bucket`. The run worked when `manifest.json` exists under the prefix; the log ends with `Wrote s3://…/manifest.json`.
+It needs write access to the ingest bucket, `dev-datamermaid-sm-sources` by default. Keep the default `--prefix` and `--bucket`: the pool ingest reads only `external_validation_datasets/<name>/` in the default ingest bucket. The run worked when `manifest.json` exists under the prefix; the log ends with `Wrote s3://…/manifest.json`.
 
 Run `uv run --package segdata-etl segdata ingest <name> --help` for the flags; they are defined in `segdata_etl/cli.py` and the dataset's module in `segdata_etl/ingest/`.
 
@@ -705,7 +722,7 @@ Point-annotated images confirmed by users of the [MERMAID platform](https://data
 
 ## Taxonomy snapshot
 
-`segdata taxonomy` stages the MERMAID benthic hierarchy, from `/v1/benthicattributes/` and the growth forms in `/v1/choices/`, as `taxonomy/mermaid-benthic/<version>/` under `<stage>/mermaid-ic-datasets/`. The command prints the version and its manifest sha256, which are the taxonomy pin for every `segdata pool ingest` except `coralnet`, for the `split_build` pipeline, and for the `taxonomy` key of a selection.
+`segdata taxonomy` stages the MERMAID benthic hierarchy, from `/v1/benthicattributes/` and the growth forms in `/v1/choices/`, as `taxonomy/mermaid-benthic/<version>/` under `<stage>/mermaid-ic-datasets/`. The command prints the version and its manifest sha256, which are the taxonomy pin for every pool ingest except `coralnet`, for the `split_build` pipeline, and for the `taxonomy` key of a selection.
 
 Run it from a clean, pushed checkout. It needs network access to `api.datamermaid.org` and S3 read access to `mermaid-ic-datasets`, where it checks that the version name is free. `<version>` in the promote command is the `version:` it prints.
 
@@ -716,7 +733,7 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --taxonomy merm
 
 Publishing is irreversible: get approval first, as for [Promote a version](#promote-a-version).
 
-A taxonomy pin that is only staged or cached is refused by every `segdata pool ingest` except `coralnet`, by `segdata version build` of a `mapped` selection, by the `split_build` pipeline, and by `promote` of a dataset version that pins it.
+A taxonomy pin that is only staged or cached is refused by every pool ingest except `coralnet`, by `segdata version build` of a `mapped` selection, by the `split_build` pipeline, and by `promote` of a dataset version that pins it.
 
 ## Tests
 
