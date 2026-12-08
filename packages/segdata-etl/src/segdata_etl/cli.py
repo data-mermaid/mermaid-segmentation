@@ -1,4 +1,4 @@
-"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``promote``, ``features`` and ``pool``.
+"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``promote`` and ``pool``.
 
 ``build coralnet`` builds the CoralNet annotations and images parquets that ``pool ingest coralnet`` reads.
 ``taxonomy`` stages the MERMAID benthic taxonomy.
@@ -20,8 +20,8 @@ from typing import Any
 
 import click
 
-from . import features, taxonomy
 from . import promote as promote_module
+from . import taxonomy
 from .common.release import INGEST_BUCKET, ingest_prefix
 from .common.s3_objects import make_s3_client
 from .datasets.coralnet import commands as coralnet_commands
@@ -102,16 +102,6 @@ def _add_promote_subcommand(top: Any) -> None:
     promote.set_defaults(run=_run_promote)
 
 
-def _add_features_subcommand(top: Any) -> None:
-    parser = top.add_parser("features", help="Attach feature sets to published dataset versions")
-    features_sub = parser.add_subparsers(dest="command", required=True)
-    attach = features_sub.add_parser(
-        "attach", help="Copy existing feature vectors into a published version as a feature set"
-    )
-    features.add_arguments(attach)
-    attach.set_defaults(run=features.run)
-
-
 def _add_pool_subcommands(top: Any) -> None:
     pool = top.add_parser("pool", help="Ingest and snapshot the dataset pool")
     pool_sub = pool.add_subparsers(dest="command", required=True)
@@ -186,7 +176,7 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``promote``, ``features`` and ``pool``.
+    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``promote`` and ``pool``.
 
     ``build`` holds the CoralNet stages. ``pool ingest <name>`` stages CoralNet and MERMAID; the external
     datasets and the Hugging Face datasets are staged with ``kedro run --pipelines=<name>_pool_ingest``.
@@ -208,7 +198,6 @@ def build_parser() -> argparse.ArgumentParser:
         dataset_parser.set_defaults(run=module.run)
     _add_taxonomy_subcommand(top)
     _add_promote_subcommand(top)
-    _add_features_subcommand(top)
     _add_pool_subcommands(top)
     return parser
 

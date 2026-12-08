@@ -3,7 +3,7 @@
 The ``mermaid_pool_ingest`` Kedro pipeline wires them. An image whose source ETag matches its row in
 the group's pool index reuses that row with no read. Bytes equal to the pooled or stored object
 keep its key; other bytes get a key suffixed with their CRC64NVME, so a published object is never
-replaced. Feature vectors attach later, with ``segdata features attach``, once a version is promoted.
+replaced. Feature vectors attach later, with the ``features_attach`` pipeline, once a version is promoted.
 """
 
 from __future__ import annotations

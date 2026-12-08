@@ -1,10 +1,11 @@
-"""Tests for ``segdata features attach``: existing vectors copied into a published version."""
+"""Tests for ``kedro run --pipelines=features_attach``: existing vectors copied into a published version."""
 
 from __future__ import annotations
 
 import io
 import json
 import logging
+import re
 import shlex
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from common.test_featurevector import featurevector_bytes
+from kedro_run import run_pipeline, unwrapped
 from s3_fake import FakeS3, client_error, crc64nvme, md5_hex
 from v1_fixture import stage_v1_version
 
@@ -58,11 +60,12 @@ def publish_version(
     repo: Path,
     groups: dict[str, str] | None = None,
     keys: dict[str, str] | None = None,
+    dense: bool = False,
 ) -> str:
     """Publish dataset ``ds`` with IMAGES and their points; return its manifest sha; clear calls.
 
     ``groups`` maps image ids to their group (default ``g``); ``keys`` to their key (default
-    ``<id>.jpg``).
+    ``<id>.jpg``). ``dense`` publishes masks in place of points.
     """
     groups = groups or {}
     keys = keys or {}
@@ -79,9 +82,11 @@ def publish_version(
             "width": [8] * len(ids),
             "height": [8] * len(ids),
             "group": [groups.get(i, "g") for i in ids],
-            "mask_key": pa.nulls(len(ids), pa.string()),
-            "mask_etag": pa.nulls(len(ids), pa.string()),
-            "mask_size": pa.nulls(len(ids), pa.int64()),
+            "mask_key": [f"{i}_mask.png" for i in ids]
+            if dense
+            else pa.nulls(len(ids), pa.string()),
+            "mask_etag": ["m"] * len(ids) if dense else pa.nulls(len(ids), pa.string()),
+            "mask_size": [1] * len(ids) if dense else pa.nulls(len(ids), pa.int64()),
             "mask_crc64nvme": pa.nulls(len(ids), pa.string()),
             "source_fingerprint": ["fp"] * len(ids),
             "source_name": pa.nulls(len(ids), pa.string()),
@@ -90,7 +95,9 @@ def publish_version(
     )
     tables = DatasetTables(
         images=images,
-        points=pa.table(
+        points=None
+        if dense
+        else pa.table(
             {
                 "image_id": [p[0] for p in points],
                 "row": [p[1] for p in points],
@@ -117,7 +124,7 @@ def publish_version(
         bucket=DATASET_BUCKET,
         dataset="ds",
         version=VERSION,
-        kind="points",
+        kind="dense" if dense else "points",
         tables=tables,
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix="images/ds/", owner="segdata"),
         etl_package="segdata-etl",
@@ -140,35 +147,35 @@ def seed_vector(fake: FakeS3, image_id: str, points: list[tuple[int, int]]) -> b
 
 
 def attach(
-    fake: FakeS3, tmp_path: Path, sha: str, *extra: str, template: str | None = TEMPLATE
-) -> int:
-    """Run ``segdata features attach``; ``template=None`` leaves out ``--source-template``."""
+    fake: FakeS3,
+    tmp_path: Path,
+    sha: str,
+    *,
+    template: str | None = TEMPLATE,
+    allow_missing: bool | str = False,
+    **params: Any,
+) -> None:
+    """Run ``features_attach`` on ``fake``; ``template=None`` leaves ``source_template`` unset."""
     spec = tmp_path / "extractor.json"
     spec.write_text(json.dumps(EXTRACTOR))
-    template_flag = [] if template is None else ["--source-template", template]
-    argv = [
-        "features",
-        "attach",
-        "ds",
-        "--version",
-        VERSION,
-        "--manifest-sha256",
-        sha,
-        "--family",
-        "effnet",
-        *template_flag,
-        "--extractor-spec",
-        str(spec),
-        "--cache-dir",
-        str(tmp_path / "cache"),
-        "--stage-dir",
-        str(tmp_path / "stage"),
-        "--workers",
-        "2",
-        *extra,
-    ]
-    args = cli.build_parser().parse_args(argv)
-    return int(args.run(args, fake))
+    runtime: dict[str, Any] = {
+        "dataset": "ds",
+        "dataset_version": VERSION,
+        "manifest_sha256": sha,
+        "feature_family": "effnet",
+        "extractor_spec": str(spec),
+        "stage_dir": str(tmp_path / "stage"),
+        "cache_dir": str(tmp_path / "cache"),
+        "workers": 2,
+        **params,
+    }
+    if template is not None:
+        runtime["source_template"] = template
+    if allow_missing is not False:
+        runtime["allow_missing"] = allow_missing
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("segdata_etl.catalog_datasets.make_s3_client", lambda workers=None: fake)
+        run_pipeline("features_attach", runtime)
 
 
 def promote(fake: FakeS3, tmp_path: Path) -> int:
@@ -177,12 +184,32 @@ def promote(fake: FakeS3, tmp_path: Path) -> int:
     return int(args.run(args, fake))
 
 
-def attach_and_promote(
-    fake: FakeS3, tmp_path: Path, sha: str, *extra: str, template: str | None = TEMPLATE
-) -> int:
-    """Stage the set with ``segdata features attach``, then publish it with ``segdata promote``."""
-    attach(fake, tmp_path, sha, *extra, template=template)
+def attach_and_promote(fake: FakeS3, tmp_path: Path, sha: str, **kwargs: Any) -> int:
+    """Stage the set with ``features_attach``, then publish it with ``segdata promote``."""
+    attach(fake, tmp_path, sha, **kwargs)
     return promote(fake, tmp_path)
+
+
+def _refusal(
+    error_type: type[BaseException],
+    pattern: str,
+    fake: FakeS3,
+    tmp_path: Path,
+    sha: str,
+    **kwargs: Any,
+) -> None:
+    """Run ``features_attach``; assert it raised ``error_type`` with ``pattern`` in its text."""
+    with pytest.raises(Exception) as caught:
+        attach(fake, tmp_path, sha, **kwargs)
+    error = unwrapped(caught.value)
+    assert isinstance(error, error_type)
+    assert re.search(pattern, str(error))
+
+
+def _recorded_params(command: str) -> dict[str, str]:
+    """The ``--params`` of a recorded ``kedro run`` command, parsed back into a dict."""
+    (params,) = [t for t in shlex.split(command) if t.startswith("--params=")]
+    return dict(pair.partition("=")[::2] for pair in params.removeprefix("--params=").split(","))
 
 
 def published_index(fake: FakeS3) -> list[dict[str, Any]]:
@@ -194,10 +221,14 @@ def test_unknown_template_field_fails_before_any_source_call(repo, tmp_path):
     fake = FakeS3()
     sha = publish_version(fake, repo)
 
-    with pytest.raises(ValueError, match="nope"):
-        attach_and_promote(
-            fake, tmp_path, sha, template="s3://vectors/{nope}/{image_id}.featurevector"
-        )
+    _refusal(
+        ValueError,
+        "nope",
+        fake,
+        tmp_path,
+        sha,
+        template="s3://vectors/{nope}/{image_id}.featurevector",
+    )
 
     assert {bucket for _, bucket, _, _ in fake.calls} == {DATASET_BUCKET}
     assert fake.copy_calls == []
@@ -260,8 +291,7 @@ def test_absent_source_fails_with_no_copy_and_no_set(repo, tmp_path):
     sha = publish_version(fake, repo)
     seed_vector(fake, "a", IMAGES["a"][1])
 
-    with pytest.raises(FeatureVectorsMissing, match=r"1 image.*\['b'\]"):
-        attach_and_promote(fake, tmp_path, sha)
+    _refusal(FeatureVectorsMissing, r"1 image.*\['b'\]", fake, tmp_path, sha)
 
     assert fake.copy_calls == []
     assert (DATASET_BUCKET, SET_PREFIX + "manifest.json") not in fake.objects
@@ -272,7 +302,7 @@ def test_absent_source_with_allow_missing_publishes_the_rest(repo, tmp_path):
     sha = publish_version(fake, repo)
     seed_vector(fake, "a", IMAGES["a"][1])
 
-    attach_and_promote(fake, tmp_path, sha, "--allow-missing")
+    attach_and_promote(fake, tmp_path, sha, allow_missing=True)
 
     assert [call["Key"] for call in fake.copy_calls] == ["features/ds/effnet/a.featurevector"]
     manifest = json.loads(fake.objects[(DATASET_BUCKET, SET_PREFIX + "manifest.json")])
@@ -285,8 +315,7 @@ def test_vector_missing_one_point_fails_with_no_copy_and_no_set(repo, tmp_path):
     seed_vector(fake, "a", [(1, 3)])
     seed_vector(fake, "b", IMAGES["b"][1])
 
-    with pytest.raises(FeatureVectorsInvalid, match="s3://vectors/s1/a.featurevector"):
-        attach_and_promote(fake, tmp_path, sha)
+    _refusal(FeatureVectorsInvalid, "s3://vectors/s1/a.featurevector", fake, tmp_path, sha)
 
     assert fake.copy_calls == []
     assert (DATASET_BUCKET, SET_PREFIX + "manifest.json") not in fake.objects
@@ -298,8 +327,7 @@ def test_wrong_manifest_sha_fails_before_any_source_head(repo, tmp_path):
     for image_id, (_, pts) in IMAGES.items():
         seed_vector(fake, image_id, pts)
 
-    with pytest.raises(PinMismatch):
-        attach(fake, tmp_path, "f" * 64)
+    _refusal(PinMismatch, "", fake, tmp_path, "f" * 64)
 
     assert fake.ops("head") == [] and fake.copy_calls == []
 
@@ -308,8 +336,14 @@ def test_template_naming_one_source_for_two_images_fails_before_any_source_call(
     fake = FakeS3()
     sha = publish_version(fake, repo, groups={"a": "g1", "b": "g1"})
 
-    with pytest.raises(ValueError, match=r"same source.*\['a', 'b'\]"):
-        attach_and_promote(fake, tmp_path, sha, template="s3://v/{group}/{group}.featurevector")
+    _refusal(
+        ValueError,
+        r"same source.*\['a', 'b'\]",
+        fake,
+        tmp_path,
+        sha,
+        template="s3://v/{group}/{group}.featurevector",
+    )
 
     assert {bucket for _, bucket, _, _ in fake.calls} == {DATASET_BUCKET}
 
@@ -352,10 +386,13 @@ def test_adopted_file_of_the_wrong_width_is_refused_by_its_key(repo, tmp_path):
     seed_vector(fake, "a", IMAGES["a"][1])
     seed_vector(fake, "b", IMAGES["b"][1])
 
-    with pytest.raises(
-        FeatureVectorsInvalid, match=f"s3://{DATASET_BUCKET}/features/ds/effnet/a.featurevector"
-    ):
-        attach_and_promote(fake, tmp_path, sha)
+    _refusal(
+        FeatureVectorsInvalid,
+        f"s3://{DATASET_BUCKET}/features/ds/effnet/a.featurevector",
+        fake,
+        tmp_path,
+        sha,
+    )
 
     assert fake.copy_calls == []
     assert (DATASET_BUCKET, SET_PREFIX + "manifest.json") not in fake.objects
@@ -410,8 +447,7 @@ def test_a_point_hashed_file_that_lacks_points_is_refused_by_its_key(repo, tmp_p
     seed_vector(fake, "a", IMAGES["a"][1])
     seed_vector(fake, "b", IMAGES["b"][1])
 
-    with pytest.raises(FeatureVectorsInvalid, match="a~pd9606869.featurevector: lacks 1 of 2"):
-        attach_and_promote(fake, tmp_path, sha)
+    _refusal(FeatureVectorsInvalid, "a~pd9606869.featurevector: lacks 1 of 2", fake, tmp_path, sha)
 
 
 def test_a_crc_suffixed_image_that_gained_points_gets_both_suffixes(repo, tmp_path):
@@ -438,8 +474,7 @@ def test_family_claimed_by_another_extractor_refuses_before_any_source_call(repo
     for image_id, (_, pts) in IMAGES.items():
         seed_vector(fake, image_id, pts)
 
-    with pytest.raises(ExtractorMismatch, match="weights_sha256"):
-        attach_and_promote(fake, tmp_path, sha)
+    _refusal(ExtractorMismatch, "weights_sha256", fake, tmp_path, sha)
 
     assert fake.copy_calls == []
     assert source_calls(fake) == []
@@ -459,8 +494,7 @@ def test_adopted_file_whose_metadata_disagrees_with_its_bytes_is_refused(
     fake.put(DATASET_BUCKET, key, featurevector_bytes(IMAGES["a"][1]), **seed_kwargs)
     seed_vector(fake, "b", IMAGES["b"][1])
 
-    with pytest.raises(FeatureVectorsInvalid, match=f"s3://{DATASET_BUCKET}/{key}: .*{reason}"):
-        attach_and_promote(fake, tmp_path, sha)
+    _refusal(FeatureVectorsInvalid, f"s3://{DATASET_BUCKET}/{key}: .*{reason}", fake, tmp_path, sha)
 
     assert fake.copy_calls == []
     assert (DATASET_BUCKET, SET_PREFIX + "manifest.json") not in fake.objects
@@ -476,8 +510,7 @@ def test_a_base_file_lacking_points_with_a_crc_mismatch_is_refused_naming_the_mi
     seed_vector(fake, "a", IMAGES["a"][1])
     seed_vector(fake, "b", IMAGES["b"][1])
 
-    with pytest.raises(FeatureVectorsInvalid, match="a.featurevector: lacks 1 of 2.*not the"):
-        attach_and_promote(fake, tmp_path, sha)
+    _refusal(FeatureVectorsInvalid, "a.featurevector: lacks 1 of 2.*not the", fake, tmp_path, sha)
 
     assert fake.copy_calls == []
 
@@ -515,8 +548,9 @@ def test_rerun_after_a_published_set_refuses_as_already_published(repo, tmp_path
     attach_and_promote(fake, tmp_path, sha)
     fake.calls.clear()
 
-    with pytest.raises(PublishRefused, match="already published"):
-        attach_and_promote(fake, tmp_path, sha)
+    _refusal(PublishRefused, "already published", fake, tmp_path, sha)
+
+    assert [c for c in fake.calls if c[2].endswith(".featurevector")] == []
 
     assert [c for c in fake.calls if c[0] in ("put", "copy")] == []
 
@@ -529,8 +563,7 @@ def test_rerun_after_a_staged_set_refuses_before_any_vector_read(repo, tmp_path)
     attach(fake, tmp_path, sha)
     fake.calls.clear()
 
-    with pytest.raises(PublishRefused, match="already staged"):
-        attach(fake, tmp_path, sha)
+    _refusal(PublishRefused, "already staged", fake, tmp_path, sha)
 
     assert source_calls(fake) == []
     assert [c for c in fake.calls if c[2].endswith(".featurevector")] == []
@@ -541,8 +574,7 @@ def test_missing_uv_lock_refuses_before_any_s3_call(repo, tmp_path):
     sha = publish_version(fake, repo)
     (repo / "uv.lock").unlink()
 
-    with pytest.raises(PublishRefused, match="uv.lock"):
-        attach_and_promote(fake, tmp_path, sha)
+    _refusal(PublishRefused, "uv.lock", fake, tmp_path, sha)
 
     assert fake.calls == []
 
@@ -554,13 +586,27 @@ def test_recorded_command_with_a_spaced_stage_dir_parses_back_to_it(repo, tmp_pa
         seed_vector(fake, image_id, pts)
     stage = tmp_path / "my stage"
 
-    attach(fake, tmp_path, sha, "--stage-dir", str(stage))
+    attach(fake, tmp_path, sha, stage_dir=str(stage))
 
     manifest_path = stage / DATASET_BUCKET / SET_PREFIX / "manifest.json"
     command = json.loads(manifest_path.read_text())["etl"]["command"]
-    args = cli.build_parser().parse_args(shlex.split(command)[1:])
-    assert args.stage_dir == stage
-    assert args.source_template == TEMPLATE
+    assert command == shlex.join(
+        [
+            "kedro",
+            "run",
+            "--pipelines=features_attach",
+            "--params=dataset=ds,"
+            f"dataset_version={VERSION},"
+            f"extractor_spec={tmp_path / 'extractor.json'},"
+            "feature_family=effnet,"
+            f"manifest_sha256={sha},"
+            f"source_template={TEMPLATE},"
+            f"stage_dir={stage}",
+        ]
+    )
+    params = _recorded_params(command)
+    assert Path(params["stage_dir"]) == stage
+    assert params["source_template"] == TEMPLATE
 
 
 def test_attach_stages_the_set_and_its_copy_plan_and_writes_nothing(repo, tmp_path):
@@ -591,7 +637,7 @@ def test_without_a_template_every_image_adopts_its_family_file_and_nothing_is_co
     for image_id, (_, pts) in IMAGES.items():
         put_family_file(fake, image_id, pts)
 
-    with caplog.at_level(logging.INFO, logger="segdata_etl.features"):
+    with caplog.at_level(logging.INFO, logger="segdata_etl.catalog_datasets"):
         attach(fake, tmp_path, sha, template=None)
 
     assert "0 to copy, 2 adopted, 0 missing" in caplog.text
@@ -605,9 +651,7 @@ def test_without_a_template_every_image_adopts_its_family_file_and_nothing_is_co
     assert source_calls(fake) == []
 
 
-def test_without_a_template_the_recorded_command_omits_the_flag_and_parses_back_to_none(
-    repo, tmp_path
-):
+def test_without_a_template_the_recorded_command_omits_the_param(repo, tmp_path):
     fake = FakeS3()
     sha = publish_version(fake, repo)
     for image_id, (_, pts) in IMAGES.items():
@@ -617,9 +661,7 @@ def test_without_a_template_the_recorded_command_omits_the_flag_and_parses_back_
 
     staged = tmp_path / "stage" / DATASET_BUCKET / SET_PREFIX
     command = json.loads((staged / "manifest.json").read_text())["etl"]["command"]
-    assert "--source-template" not in shlex.split(command)
-    args = cli.build_parser().parse_args(shlex.split(command)[1:])
-    assert args.source_template is None
+    assert "source_template" not in _recorded_params(command)
 
 
 def test_without_a_template_a_point_hashed_family_file_is_adopted(repo, tmp_path, caplog):
@@ -629,7 +671,7 @@ def test_without_a_template_a_point_hashed_family_file_is_adopted(repo, tmp_path
     put_family_file(fake, "a~pd9606869", IMAGES["a"][1])
     put_family_file(fake, "b", IMAGES["b"][1])
 
-    with caplog.at_level(logging.INFO, logger="segdata_etl.features"):
+    with caplog.at_level(logging.INFO, logger="segdata_etl.catalog_datasets"):
         attach(fake, tmp_path, sha, template=None)
 
     assert "0 to copy, 2 adopted, 0 missing" in caplog.text
@@ -648,8 +690,7 @@ def test_without_a_template_an_image_lacking_its_point_hashed_file_fails_as_miss
     put_family_file(fake, "a", [(1, 3)])
     put_family_file(fake, "b", IMAGES["b"][1])
 
-    with pytest.raises(FeatureVectorsMissing, match=r"1 image.*\['a'\]"):
-        attach(fake, tmp_path, sha, template=None)
+    _refusal(FeatureVectorsMissing, r"1 image.*\['a'\]", fake, tmp_path, sha, template=None)
 
     assert source_calls(fake) == []
 
@@ -660,8 +701,7 @@ def test_without_a_template_an_image_with_no_family_file_fails_as_missing(repo, 
     put_family_file(fake, "a", IMAGES["a"][1])
     seed_vector(fake, "b", IMAGES["b"][1])
 
-    with pytest.raises(FeatureVectorsMissing, match=r"1 image.*\['b'\]"):
-        attach(fake, tmp_path, sha, template=None)
+    _refusal(FeatureVectorsMissing, r"1 image.*\['b'\]", fake, tmp_path, sha, template=None)
 
     assert source_calls(fake) == []
 
@@ -673,8 +713,8 @@ def test_without_a_template_allow_missing_stages_the_set_without_the_uncovered_i
     sha = publish_version(fake, repo)
     put_family_file(fake, "a", IMAGES["a"][1])
 
-    with caplog.at_level(logging.INFO, logger="segdata_etl.features"):
-        attach(fake, tmp_path, sha, "--allow-missing", template=None)
+    with caplog.at_level(logging.INFO, logger="segdata_etl.catalog_datasets"):
+        attach(fake, tmp_path, sha, allow_missing=True, template=None)
 
     assert "0 to copy, 1 adopted, 1 missing" in caplog.text
     staged = tmp_path / "stage" / DATASET_BUCKET / SET_PREFIX
@@ -682,3 +722,37 @@ def test_without_a_template_allow_missing_stages_the_set_without_the_uncovered_i
     assert [r["image_id"] for r in index] == ["a"]
     manifest = json.loads((staged / "manifest.json").read_text())
     assert manifest["stats"] == {"n_images": 1, "n_missing": 1}
+
+
+def test_a_non_bool_allow_missing_is_refused_before_any_source_call(repo, tmp_path):
+    fake = FakeS3()
+    sha = publish_version(fake, repo)
+    seed_vector(fake, "a", IMAGES["a"][1])
+
+    _refusal(ValueError, r"allow_missing.*'flase'", fake, tmp_path, sha, allow_missing="flase")
+
+    assert source_calls(fake) == []
+    assert not (tmp_path / "stage").exists()
+
+
+@pytest.mark.parametrize(
+    ("params", "dense", "error_type", "pattern"),
+    [
+        ({"extractor_spec": "extractor.json"}, False, ValueError, "is not an absolute path"),
+        ({"extractor_spec": None}, False, ValueError, "needs `extractor_spec`"),
+        ({"feature_family": None}, False, ValueError, "needs `feature_family`"),
+        ({}, True, ValueError, "has no points.parquet"),
+    ],
+    ids=["relative-spec", "null-spec", "null-family", "no-points"],
+)
+def test_a_bad_input_is_refused_before_any_source_call_and_stages_nothing(
+    repo, tmp_path, params, dense, error_type, pattern
+):
+    fake = FakeS3()
+    sha = publish_version(fake, repo, dense=dense)
+    seed_vector(fake, "a", IMAGES["a"][1])
+
+    _refusal(error_type, pattern, fake, tmp_path, sha, **params)
+
+    assert source_calls(fake) == []
+    assert not (tmp_path / "stage").exists()

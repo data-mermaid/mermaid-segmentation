@@ -120,14 +120,16 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
 5. Attach the feature vectors that sit next to the images in `coral-reef-training`, then publish the set:
 
    ```bash
-   uv run --package segdata-etl segdata features attach mermaid \
-     --version <version> --manifest-sha256 <sha> \
-     --source-template 's3://coral-reef-training/mermaid/{image_id}_featurevector' \
-     --extractor-spec <spec.json> --family <family> --stage-dir <stage>
+   cd packages/segdata-etl
+   KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=features_attach \
+     --params=dataset=mermaid,dataset_version=<version>,manifest_sha256=<sha>,feature_family=<family>,source_template=s3://coral-reef-training/mermaid/{image_id}_featurevector,extractor_spec=<spec.json>,stage_dir=<stage>
+   cd ../..
    uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset mermaid --version <version>
    ```
 
-   The attach stops when an image has no vector unless you pass `--allow-missing`. An image under a `~<crc8>` key gets a vector key with the same suffix. A vector that no longer covers its image's points moves to a key with a `~p<8 hex>` suffix. See [MERMAID feature set](../../packages/segdata-etl/README.md#mermaid-feature-set) and [Attach a feature set](../../packages/segdata-etl/README.md#attach-a-feature-set).
+   `<spec.json>` and `<stage>` must be absolute paths.
+
+   The attach stops when an image has no vector unless you pass `allow_missing=true`. An image under a `~<crc8>` key gets a vector key with the same suffix. A vector that no longer covers its image's points moves to a key with a `~p<8 hex>` suffix. See [MERMAID feature set](../../packages/segdata-etl/README.md#mermaid-feature-set) and [Attach a feature set](../../packages/segdata-etl/README.md#attach-a-feature-set).
 
 6. Replace the `mermaid` pin in `configs/data_config.yaml` with the `version` and `manifest_sha256` from step 3.
 7. [Regenerate the derived configs](derived-configs.md).

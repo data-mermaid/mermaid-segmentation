@@ -29,9 +29,11 @@ def check_inputs(
         ValueError: The ``feature_family`` param is not given, ``allow_missing`` is not a bool, or
             the version has no points.
     """
-    # --params parses only true and false as bools; a typo arrives as a truthy string.
+    # OmegaConf reads a YAML boolean (true, false, yes, off, ...) as a bool; any other value arrives as a string.
     if not isinstance(allow_missing, bool):
-        raise ValueError(f"allow_missing must be true or false, not {allow_missing!r}")
+        raise ValueError(
+            f"allow_missing must be a YAML boolean such as true or false, not {allow_missing!r}"
+        )
     if family is None:
         raise ValueError(
             "features_attach needs `feature_family`; set its runtime param with kedro run "

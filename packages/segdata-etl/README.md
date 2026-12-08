@@ -30,7 +30,7 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 | `kedro run --pipelines=pool_seed` | Splits a dataset version into per-group pool parts and a label registry (see [Seed the pool from a version](#seed-the-pool-from-a-version)). |
 | `kedro run --pipelines=version_build` | Stages a schema version 3 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
 | `kedro run --pipelines=verify_republish` | Compares an old version's tables with its republished version (see [Compare a republished version](#compare-a-republished-version)). |
-| `segdata features attach` | Stages existing feature vectors as a feature set of a published version, for `segdata promote` (see [Attach a feature set](#attach-a-feature-set)). |
+| `kedro run --pipelines=features_attach` | Stages existing feature vectors as a feature set of a published version, for `segdata promote` (see [Attach a feature set](#attach-a-feature-set)). |
 | `segdata taxonomy` | Stages the MERMAID benthic taxonomy as a version (see [Taxonomy snapshot](#taxonomy-snapshot)). |
 | `kedro run --pipelines=split_build`, `kedro run --pipelines=split_leakage` | Builds and checks the CoralNet split (see [CoralNet split](#coralnet-split)). |
 
@@ -323,20 +323,21 @@ The ingest needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that i
 
 #### MERMAID feature set
 
-Run `segdata features attach` after `promote` has published the `mermaid` version. `<v>` and `<sha>` are the pin that the `version_build` run printed.
+Run the `features_attach` pipeline after `promote` has published the `mermaid` version. `<v>` and `<sha>` are the pin that the `version_build` run printed.
 
 The vectors are the pyspacer feature vectors that the MERMAID platform keeps beside each image, `s3://coral-reef-training/mermaid/<image_id>_featurevector`. Pass that path as the source template:
 
 ```bash
-uv run --package segdata-etl segdata features attach mermaid \
-  --version <v> --manifest-sha256 <sha> \
-  --family <family> \
-  --source-template 's3://coral-reef-training/mermaid/{image_id}_featurevector' \
-  --extractor-spec <spec.json> --stage-dir <stage>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=features_attach \
+  --params=dataset=mermaid,dataset_version=<v>,manifest_sha256=<sha>,feature_family=<family>,\
+source_template=s3://coral-reef-training/mermaid/{image_id}_featurevector,\
+extractor_spec=<spec.json>,stage_dir=<stage>
+cd ../..
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset mermaid --version <v>
 ```
 
-[Attach a feature set](#attach-a-feature-set) explains `<family>` and the extractor spec.
+[Attach a feature set](#attach-a-feature-set) explains `<family>` (`feature_family`) and the extractor spec.
 
 #### Make a version
 
@@ -356,27 +357,28 @@ If `promote` stops, run it again: it continues from the objects already written.
 
 ## Attach a feature set
 
-`segdata features attach` stages feature vectors that already exist as a feature set of a published dataset version. Use it for a published version that has no feature set for the family, such as a `mermaid` version.
+The `features_attach` pipeline stages feature vectors that already exist as a feature set of a published dataset version. Use it for a published version that has no feature set for the family, such as a `mermaid` version.
 
 ```bash
-uv run --package segdata-etl segdata features attach <dataset> \
-  --version <v> --manifest-sha256 <sha> \
-  --family <family> [--source-template <s3://bucket/key-template>] \
-  --extractor-spec <spec.json> --stage-dir <stage>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=features_attach \
+  --params=dataset=<dataset>,dataset_version=<v>,manifest_sha256=<sha>,feature_family=<family>,\
+extractor_spec=<spec.json>,stage_dir=<stage>
+cd ../..
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <v>
 ```
 
-It refuses a dirty or unpushed git tree before any S3 call, and records the command line in the set's manifest as its ETL provenance.
+`dataset`, `dataset_version`, `manifest_sha256`, `feature_family`, `extractor_spec` and `stage_dir` are required. `source_template` (see [Source template](#source-template)), `allow_missing` and `workers` (default 16) are optional; `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) is optional too. `extractor_spec` and `<stage>` must be absolute paths; `<stage>` for the reason given in [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
 
-`<family>` names the feature family, a lowercase key segment. The vectors go under `features/<store>/<family>/` in `mermaid-ic-datasets`, and one family holds one extractor's vectors. `<spec.json>` is a JSON object with `class_path`, `crop_size`, `feature_dim` and `weights_sha256`. When the family already has `_extractor_spec.json`, those four values must match it, or the attach raises `ExtractorMismatch`. An image with no vector stops the attach unless you pass `--allow-missing`. On success it logs `staged <family> of <dataset> <version> (set manifest sha256 <sha256>): N to copy, N adopted, N missing`.
+It refuses a dirty or unpushed git tree before any S3 call, and records the `kedro run` line in the set's manifest as its ETL provenance.
 
-Run `segdata features attach --help` for the flags.
+`<family>` names the feature family, a lowercase key segment. The vectors go under `features/<store>/<family>/` in `mermaid-ic-datasets`, and one family holds one extractor's vectors. `<spec.json>` is a JSON object with `class_path`, `crop_size`, `feature_dim` and `weights_sha256`. When the family already has `_extractor_spec.json`, those four values must match it, or the attach raises `ExtractorMismatch`. An image with no vector stops the attach unless you pass `allow_missing=true`; the value is a YAML boolean such as `true` or `false`; any other value is refused. On success it logs, at INFO and so under `kedro run`, `staged <family> of <dataset> <version> (set manifest sha256 <sha256>): N to copy, N adopted, N missing`.
 
 ### Source template
 
-`--source-template` is optional. The template is an `s3://bucket/key` URI with `{}` fields: `image_id`, `key`, `group` and the keys of the image's `attrs`. An image whose family file already exists adopts it, and its template is not resolved.
+`source_template` is optional. The template is an `s3://bucket/key` URI with `{}` fields: `image_id`, `key`, `group` and the keys of the image's `attrs`, for example `s3://coral-reef-training/mermaid/{image_id}_featurevector`. It cannot contain a comma, because `--params` splits on commas. An image whose family file already exists adopts it, and its template is not resolved.
 
-CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set.py` writes CoralNet vectors straight into the family, so attach a CoralNet set without `--source-template`: it adopts every image's family file. Without it, an image with no family file to adopt has no source: the attach stops, or leaves it out with `--allow-missing`.
+CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set.py` writes CoralNet vectors straight into the family, so attach a CoralNet set without `source_template`: it adopts every image's family file. Without it, every image adopts its existing family file, and an image with none counts as missing: the attach stops, or leaves it out with `allow_missing=true`.
 
 ### Resume
 
