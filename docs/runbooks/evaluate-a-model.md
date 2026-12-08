@@ -12,6 +12,7 @@ This runbook scores an exported bundle with `scripts/evaluate.py`, the validatio
 ## Before you start
 
 - Export the checkpoint to a bundle. See [Export a model](export-a-model.md).
+- Run from the repo checkout. The evaluation uses a CUDA GPU when one is visible and falls back to CPU otherwise. `--device` overrides this.
 - Fill the cache. `scripts/evaluate.py` needs `--cache-dir`, a directory that `scripts/sync_data.py` filled from the same `--data-config`.
 
   ```bash
@@ -66,7 +67,7 @@ Run the script with `--help` for the defaults.
 
 The script writes each section to `summary.json` and `summary.md` in `--output-dir`, and to its own subdirectory, for example `coralnet_val/`.
 
-`summary.json` also records `coralnet_split_in_training` and `coralscapes_split_in_training`. Each is true when the data config trains on a CoralNet or CoralscapesV2 group that `--split` scores, and the script then logs a warning that names the groups. A score on such a split does not measure generalization.
+When the `coralnet` or `coralscapes`/`coralscapes39` evals run, `summary.json` also records `coralnet_split_in_training` or `coralscapes_split_in_training`. Each is true when the data config trains on a CoralNet or CoralscapesV2 group that `--split` scores, and the script then logs a warning that names the groups. A score on such a split does not measure generalization.
 
 ## Compare two models
 

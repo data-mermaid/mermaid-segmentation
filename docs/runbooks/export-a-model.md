@@ -6,6 +6,7 @@ This runbook turns a training checkpoint into a bundle: `model.json`, `weights.s
 - [Export the checkpoint](#export-the-checkpoint)
 - [When the export refuses a checkpoint](#when-the-export-refuses-a-checkpoint)
 - [The attested model](#the-attested-model)
+- [Data lineage](#data-lineage)
 
 ## Before you start
 
@@ -23,6 +24,8 @@ uv run python scripts/export.py \
     --checkpoint outputs/model_checkpoints/<run>/<checkpoint> \
     --output-dir /path/to/bundle
 ```
+
+`<checkpoint>` is `model_final` or a `model_step*` file in the run directory, which must have `model.json` and `label_space/` beside it. For a SageMaker run, use the directory you downloaded in [Get the checkpoints](train-on-sagemaker.md#get-the-checkpoints).
 
 The script prints the bundle path.
 

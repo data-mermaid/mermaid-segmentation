@@ -96,11 +96,13 @@ MERMAIDSEG_ENV_FILE=/path/to/other.env bash slurm/launch_final.sh --skip-sync
    bash slurm/launch_final.sh
    ```
 
+   It prints a `submitted <jobid>: sbatch …` line per run and ends with `submitted N job(s)`.
+
 To submit only some runs, name them: `bash slurm/launch_final.sh cbm_final`.
 
 The 768 px run waits for the 256 px run:
 
-- If `cbm_final` is not in the same submission, the launcher submits `cbm_final_res768` only when `outputs/model_checkpoints/cbm_final/model_final` exists and has not changed for 10 minutes. Otherwise it prints `waiting : cbm_final_res768` and submits nothing for it. Run the launcher again later.
+- If `cbm_final` is not in the same submission, the launcher submits `cbm_final_res768` only when `outputs/model_checkpoints/cbm_final/model_final` exists and has not changed for 10 minutes. Otherwise it prints `waiting : cbm_final_res768 (needs …)` and submits nothing for it. Run the launcher again later.
 
 The run settings are in `configs/training_config_cbm_final.yaml`, `configs/training_config_cbm_final_hires.yaml` and the header comment of `slurm/launch_final.sh`.
 

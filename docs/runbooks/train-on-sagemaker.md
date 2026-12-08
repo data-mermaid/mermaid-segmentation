@@ -23,7 +23,7 @@ Each job start downloads the channel again, also on a resume. The download is bi
 - Complete [Set up a development environment](set-up-dev-environment.md), with the AWS CLI.
 - Make sure the account has the IAM grants, the Hugging Face secret and the GitHub environment. They are listed under Prerequisites in [docker/jobs/README.md](../../docker/jobs/README.md#prerequisites).
 - Make sure the account quota "Longest run time for a training job" is at least 480 h (1,728,000 s) in the region you launch in. The account has 480 h in us-east-1 and us-west-2. To raise it elsewhere, open Service Quotas in that region, select Amazon SageMaker, open "Longest run time for a training job", and request an increase at account level.
-- Set the SageMaker variables in `.env`. They are in the "SageMaker launcher" block of `.env.example`:
+- Set the SageMaker variables in `.env`. They are in the "SageMaker launcher" block of `.env.example`.
 
 - Load `.env` into your shell. The Makefile reads these variables from the environment:
 
@@ -33,13 +33,15 @@ Each job start downloads the channel again, also on a resume. The download is bi
 
 ## Build the training image
 
-A job runs the code and `configs/` that are in its image. Only the run YAML, and for an init run the init checkpoint, travel with the job. Merge every code and config change to `main` before you build.
+A job runs the code and `configs/` that are in its image. What else travels with the job is in [docker/jobs/README.md](../../docker/jobs/README.md#build). Merge every code and config change to `main` before you build.
 
 1. Open the repository on GitHub and go to **Actions**.
 2. Select the `sagemaker-image` workflow.
 3. Click **Run workflow** on `main`. The `sagemaker-image` environment allows only `main`, so a run from another branch fails.
 
 Each workflow run pushes the tag `training-<sha>` and moves `training-latest`. See [docker/jobs/README.md](../../docker/jobs/README.md#build) for how the image is built.
+
+The build worked when the workflow run passes and the ECR repository `mermaid-segmentation-jobs` in us-east-1 lists `training-<full sha>` and `training-latest` on the same digest.
 
 To check the image locally before you merge, run `make sm-smoke`.
 
@@ -61,15 +63,15 @@ To check the image locally before you merge, run `make sm-smoke`.
 
 ## Test with dev runs
 
-The run YAMLs in `sagemaker/runs/dev/` run the same trainer for minutes instead of weeks. Use them to check a new image before a final run.
+The run YAMLs in `sagemaker/runs/dev/` run the same trainer for minutes to a few hours instead of weeks. Use them to check a new image before a final run.
 
-Launch them as in the sections below, with `SM_RUN_CONFIG=sagemaker/runs/dev/<file>`. The two 768 px YAMLs also need `INIT_FROM_JOB=<the 256 px dev job name>`.
+Launch them as in the sections below, with `SM_RUN_CONFIG=sagemaker/runs/dev/<file>`. `dev/smoke_res768.yaml` also needs `INIT_FROM_JOB=<a Completed dev/smoke.yaml job>`, and `dev/probe_res768.yaml` needs `INIT_FROM_JOB=<a Completed dev/probe.yaml job>`.
 
 ## Build or refresh the data cache
 
 Build a new prefix when `configs/data_config.yaml` changes a pin.
 
-1. On an EC2 instance with enough local disk for the cache, fill a cache directory:
+1. On an EC2 instance, fill a cache directory. The instance needs a checkout with its uv environment, AWS credentials that read `mermaid-ic-datasets`, and about 800 GB of disk:
 
    ```bash
    uv run python scripts/sync_data.py --data-config configs/data_config.yaml --cache-dir /data/cache
@@ -83,9 +85,9 @@ Build a new prefix when `configs/data_config.yaml` changes a pin.
    uv run python scripts/check_cache.py --data-config configs/data_config.yaml --cache-dir /data/cache
    ```
 
-3. Upload the directory to a new prefix that names the date and the commit, for example `s3://$SM_DATA_CACHE_BUCKET/segmentation-cache/<YYYYMMDD>-<sha>/cache/`.
-4. After the upload completes, write an empty `_COMPLETE` object next to `cache/`. The marker is for people: no tool reads it, so check it before you point a run YAML at a prefix.
-5. Set `job.data_cache` in `cbm_final.yaml` and `cbm_final_res768.yaml` to the new prefix (`segmentation-cache/<YYYYMMDD>-<sha>/cache/`, with no bucket), and merge that change before you build the image.
+3. Upload the directory to a new prefix that names the date and the short commit of the checkout that ran the sync, for example `s3://$SM_DATA_CACHE_BUCKET/segmentation-cache/<YYYYMMDD>-<sha>/cache/`.
+4. Set `job.data_cache` in `cbm_final.yaml` and `cbm_final_res768.yaml` to the new prefix (`segmentation-cache/<YYYYMMDD>-<sha>/cache/`, with no bucket), and merge that change before you build the image.
+5. Copy the new prefix to the `SM_DATA_CACHE_BUCKET` of every region you launch in, before you launch there. The launcher does not check that the prefix exists, so a missing prefix fails at job start.
 
 If a pin changes but its images do not, start from a copy of the current cache.
 
@@ -101,7 +103,7 @@ If a pin changes but its images do not, start from a copy of the current cache.
 
 ## Launch the 768 px fine-tune
 
-The 768 px run YAML sets `train.init_weights`, so every command for it needs `SM_RUN_CONFIG` and `INIT_FROM_JOB`.
+The 768 px run YAML sets `train.init_weights`, so `sm-validate`, `sm-dry-run` and `sm-launch` for it need `SM_RUN_CONFIG` and `INIT_FROM_JOB`. A resume takes `RESUME_FROM_JOB` instead, and the launcher refuses both together.
 
 1. Wait for the `cbm_final` job to be `Completed`.
 2. Check the run YAML:
@@ -157,7 +159,7 @@ Before the first launch in a region, it needs:
 | A copy of the data cache prefix in a bucket there | A File-mode channel must be in the job's region. Copy the prefix that `job.data_cache` names, with `aws s3 sync s3://<home cache bucket>/<prefix> s3://<new cache bucket>/<prefix> --source-region <home region> --region <region>`. A run with `job.data_cache: null` syncs across regions instead, which fits only a small data config |
 | The training image in an ECR repository `mermaid-segmentation-jobs` there | SageMaker pulls only from ECR in the job's region. An ECR replication rule from the home region copies each later `sagemaker-image` push, with its tags. It does not copy images pushed before the rule exists, and the workflow cannot push the same commit again (the `training-<sha>` tag is immutable). Copy the current image once, after `docker login` to both registries: `docker buildx imagetools create --tag <new registry>/mermaid-segmentation-jobs:training-<sha> --tag <new registry>/mermaid-segmentation-jobs:training-latest <home registry>/mermaid-segmentation-jobs:training-<sha>` |
 | A replica of the Hugging Face token secret | The entrypoint reads `HF_TOKEN_SECRET_ID` in the job's region |
-| Grants on the job role and the launcher's profile | The role needs the new staging bucket, cache bucket, ECR repository, log group and secret replica. The profile needs `CreateTrainingJob`, `DescribeTrainingJob` and `DescribeImages` there. See [docker/jobs/README.md](../../docker/jobs/README.md#prerequisites) |
+| Grants on the job role and the launcher's profile | Grant both in the new region. The list is under Prerequisites in [docker/jobs/README.md](../../docker/jobs/README.md#prerequisites) |
 | The training-job quotas | Instance-type and "Longest run time for a training job" quotas are per region |
 
 Then put the region's values in a second env file, and source it after `.env`:
@@ -187,4 +189,4 @@ s3://$SM_STAGING_BUCKET/runs/<job>/checkpoints/model_checkpoints/<run>/
 
 A resumed job writes to the prefix of the first job of the run, not to its own `runs/<job>/`.
 
-Download the checkpoint you want together with `model.json` and `label_space/`, then [export it](export-a-model.md).
+Pick `model_final` for a Completed job. Otherwise pick the `model_step*` or `model_preempt*` file with the highest step. Download it together with `model.json` and `label_space/`, then [export it](export-a-model.md).
