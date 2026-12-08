@@ -20,7 +20,7 @@ This runbook takes you from an empty bucket, or an older scrape, to published Co
   ```
 
   See the scraper's [environment variables](../../packages/coralnet-scraper/README.md#environment-variables) and the build's [environment variables](../../packages/segdata-etl/README.md#environment-variables).
-- **Bucket.** Set `MERMAID_CORALNET_BUCKET` to the bucket that holds the scrape. The scraper and the build also read the dataset pool in `mermaid-ic-datasets`, so the credentials must read that bucket too.
+- **Bucket.** Set `MERMAID_CORALNET_BUCKET` to the bucket that holds the scrape. The name is a site value; get it from a maintainer. The scraper and the build also read the dataset pool in `mermaid-ic-datasets`, so the credentials must read that bucket too.
 - **Request rate.** The scraper sends requests without a rate limit unless you set one. To choose a limit, see [Tune the request rate](#tune-the-request-rate).
 
 Run every command from the repository root.
@@ -36,7 +36,7 @@ Run every command from the repository root.
    ```
 
 2. Read the failure summary at the end of the log. It lists the failed sources by error kind.
-3. Check the exit code. 0 means every source downloaded or was skipped. 1 means a login failure, a failed source, or an uncaught error.
+3. Check the exit code. 0 means every source downloaded or was skipped. 1 means a login failure, a failed source, an uncaught error, the circuit breaker stopping the run, or a source listing that is empty or under 95% of the previous run's.
 
 See [Run](../../packages/coralnet-scraper/README.md#run) for the flags, the failure kinds and the exit codes. If a source failed, go to [When something fails](#when-something-fails).
 
@@ -103,7 +103,7 @@ Then [publish new dataset versions](#publish-coralnet-dataset-versions) from the
 
 Find the highest request rate at which CoralNet answers without 429s, retries or transport failures.
 
-1. Pick about 10 public sources of mid size (a few hundred to a few thousand images each) as a test set. Run the scraper on them into a scratch prefix with the default settings (no rate limit, default workers):
+1. Pick about 10 public sources of mid size (a few hundred to a few thousand images each) as a test set, with no objects under `s3://mermaid-ic-datasets/images/coralnet/s<id>/`. The scraper does not fetch pooled images, so a source that is already in the pool measures only page and export requests. Run the scraper on them into a scratch prefix with the default settings (no rate limit, default workers):
 
    ```bash
    MERMAID_CORALNET_PREFIX=scratch/rate-tuning uv run --package coralnet-scraper coralnet-scrape --source-ids <id>,<id>,...
@@ -112,7 +112,7 @@ Find the highest request rate at which CoralNet answers without 429s, retries or
    Before each further iteration, delete the scratch prefix from the bucket: a source with a marker is skipped, so deleting the prefix makes each run download the same sources again.
 2. Read the [run report](../../packages/coralnet-scraper/README.md#run-report) at `s3://<bucket>/scratch/rate-tuning/_runs/<UTC time>-<short id>.json`. Note the `429` and 5xx counts, the `timeout` and `connection` counts under `transport.retries`, the failed sources, and `transport.mean_rate_per_s`.
 3. If there is any 429, if retried requests exceed 1% of `transport.requests`, or if any source failed for a transport reason, set `--requests-per-second` to half the observed `transport.mean_rate_per_s`, which counts retries too. If timeouts dominate, also halve `--scraper-workers`. Repeat from step 1.
-4. Stop at the first setting with no 429, retries under 1% of requests and no transport failures. Record it in the table below, and set the values in `.env`: `MERMAID_CORALNET_REQUESTS_PER_SECOND`, `MERMAID_CORALNET_SCRAPER_WORKERS` and, if you changed it, `MERMAID_CORALNET_EXPORT_WORKERS`.
+4. Stop at the first setting with no 429, retries under 1% of requests and no transport failures. The run report's `settings` records the values. Set them in `.env`: `MERMAID_CORALNET_REQUESTS_PER_SECOND`, `MERMAID_CORALNET_SCRAPER_WORKERS` and, if you changed it, `MERMAID_CORALNET_EXPORT_WORKERS`.
 5. Run this procedure again if a later run reports 429s or the circuit breaker stops it.
 
 ## Train on a published version
@@ -218,7 +218,7 @@ See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
 
 ### Build and publish the curated version
 
-1. Write the label-mapping snapshot `configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json` and the curated selection `configs/datasets/coralnet.yaml`, which names it, then commit and push both. The steps and the YAML are in [Write the curated selection](../../packages/segdata-etl/README.md#write-the-curated-selection). To reuse a selection that is already committed with a snapshot that still maps every label you need, skip this step.
+1. Write the label-mapping snapshot `configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json` and the curated selection `configs/datasets/coralnet.yaml`, which names it, then commit and push both. The steps and the YAML are in [Write the curated selection](../../packages/segdata-etl/README.md#write-the-curated-selection).
 2. Stage the curated version from the same published pool state as the raw version:
 
    ```bash
@@ -232,7 +232,7 @@ See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
 
 ### Find the published versions
 
-`coralnet@20261124-cfc389d` holds the labels the `cleaned_up_rerun` model trained on. To reproduce that training set, pin that version.
+`coralnet@20261124-cfc389d` holds the labels the `final_nov16_2026` model trained on, which was trained from the `cleaned_up_rerun` branch. To reproduce that training set, pin that version. The model's record is [`configs/attestations/final_nov16_2026.yaml`](../../configs/attestations/final_nov16_2026.yaml).
 
 ### When a publish fails
 
@@ -280,7 +280,7 @@ See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
 | Scraper exit 1: a source failed with `verification_failed` | The log lists the [verification codes](../../packages/coralnet-scraper/README.md#verification). The source has no marker and its `_partial/` is discarded. Run the scraper again without flags. If the same codes repeat, check the source on CoralNet. |
 | Scraper exit 1: a source failed with `pool_listing_failed` | The scraper could not list the source's images in `mermaid-ic-datasets`. Check that the credentials read that bucket, then run the same command again. The failure does not stop the run. |
 | Scraper exit 1: a source failed with `overview_total_missing` | The source's overview page showed no "Total images" count. Check the source page on CoralNet, then run again. The source is retried on each run until it verifies. |
-| Scraper stopped because CoralNet listed fewer sources than the previous run (exit 1, no run report) | Check that CoralNet lists the public sources. If the drop is real, run the scraper with `--allow-source-drop`. |
+| Scraper stopped because CoralNet listed under 95% of the sources the previous run listed, or none (exit 1, no run report) | Check that CoralNet lists the public sources. If the drop is real, run the scraper with `--allow-source-drop`. |
 | Scraper run was killed or the machine stopped | Run the same command again. Finished stages and pages are kept in `_partial/`. |
 | `build-annotations` excluded a source with `annotations_missing` | Run the scraper again without flags, then rebuild. If the source has a marker, run `invalidate --source-ids <id>` first. |
 | `build-annotations` excluded a source with `image_list_missing` | Run `invalidate --source-ids <id>`, run the scraper without flags, then rebuild. |

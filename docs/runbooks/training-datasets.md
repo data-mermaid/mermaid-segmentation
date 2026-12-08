@@ -41,10 +41,12 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
 2. Map its labels to the MERMAID taxonomy. External and dense datasets use a curated CSV in `packages/segdata-etl/src/segdata_etl/label_maps/curated/<name>.csv`. The CSV has one key for the whole file, set by the ingest path rather than by masks versus points: lowercased `name` for a dataset ingested from an ingest prefix (`benthos_yuval` included), `label_id` for a Hugging Face dense ingest (`coralscapes_v2`, `ucsd_mosaics`).
 3. Register the module in `_EXTERNAL_POOL_INGESTS` in `packages/segdata-etl/src/segdata_etl/cli.py` so that `segdata pool ingest <name>` runs it. A dataset ingested from an ingest prefix also needs an ingest module in `segdata_etl/ingest/`, listed in `DATASET_MODULES`; a Hugging Face dataset does not.
 4. If the taxonomy pin that the dataset maps to is not yet published, stage it with `segdata taxonomy --stage-dir <stage>` and publish it with `segdata promote --stage-dir <stage> --taxonomy mermaid-benthic --version <tax>`. See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
-5. Ingest the dataset into the pool, publish the parts, then build and publish a version. Write the selection YAML that `version build` reads, for example at `configs/datasets/<name>.yaml`. Commit and push first, because staging refuses a dirty or unpushed tree and a selection that git does not track. Record the `version` and `manifest_sha256` that `version build` prints.
+5. Ingest the dataset into the pool, publish the parts, then build and publish a version. For a dataset ingested from an ingest prefix, load the raw release first with `segdata ingest`; it worked when `manifest.json` exists at `s3://<bucket>/external_validation_datasets/<name>/manifest.json`, where `<bucket>` is the `--bucket` default and the key prefix is the `--prefix` default. `<raw dir>` is the downloaded release (`catlin_seaview` downloads it when you omit `--data-dir`). The taxonomy pin flags take the pin values from the taxonomy published in step 4. The `taxonomy` block of any existing `configs/datasets/*.yaml` (for example `configs/datasets/benthos_yuval.yaml`) shows the current pin. Write the selection YAML that `version build` reads, for example at `configs/datasets/<name>.yaml`. Commit and push first, because staging refuses a dirty or unpushed tree and a selection that git does not track. Record the `version` and `manifest_sha256` that `version build` prints.
 
    ```bash
-   uv run --package segdata-etl segdata pool ingest <name> --stage-dir <stage> ...
+   uv run --package segdata-etl segdata ingest <name> --data-dir <raw dir>
+   uv run --package segdata-etl segdata pool ingest <name> --stage-dir <stage> \
+     --taxonomy-version <tv> --taxonomy-manifest-sha256 <tsha>
    uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <name>
    uv run --package segdata-etl segdata version build --selection <selection.yaml> --stage-dir <stage>
    uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <name> --version <version>
@@ -68,14 +70,14 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
      --taxonomy-version <version> --taxonomy-manifest-sha256 <sha256>
    ```
 
-   The pin is a published `mermaid-benthic` taxonomy: the ingest refuses a label whose benthic attribute or growth form id the taxonomy lacks, and records the pin on the label registry. Run `segdata pool ingest mermaid --help` for the flags.
+   `<version>` and `<sha256>` are the `version` and `manifest_sha256` of the `taxonomy` block of `configs/datasets/mermaid.yaml`. The pin is a published `mermaid-benthic` taxonomy: the ingest refuses a label whose benthic attribute or growth form id the taxonomy lacks, and records the pin on the label registry. Run `segdata pool ingest mermaid --help` for the flags.
 
 2. Publish the part and the registry with `segdata promote --stage-dir <stage> --pool mermaid`. Get approval first: a published part cannot be changed. If promote stops, run it again: it skips what is already published. See [Promote pool parts](../../packages/segdata-etl/README.md#promote-pool-parts).
-3. Commit a selection YAML for the version, with `family: mermaid`, `kind: points` and `label_mode: identity`. The keys are the fields of `SelectionConfig` (`packages/segdata-etl/src/segdata_etl/pool/selection.py`). Then stage the version from the published parts:
+3. `configs/datasets/mermaid.yaml` (`policy: latest`) is reused unchanged. Edit its `taxonomy` block only when step 1 used a new taxonomy, then commit and push. Stage the version from the published parts:
 
    ```bash
    uv run --package segdata-etl segdata version build \
-     --selection <selection.yaml> --stage-dir <stage>
+     --selection configs/datasets/mermaid.yaml --stage-dir <stage>
    ```
 
    Record the `version` and `manifest_sha256` that it prints.
@@ -90,6 +92,8 @@ A new data source adds an ETL module that publishes a version. `mermaidseg` does
      --extractor-spec <spec.json> --family <family> --stage-dir <stage>
    uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset mermaid --version <version>
    ```
+
+   `<version>` and `<sha>` are the pin from step 3. `<family>` is the feature family, the `features/<store>/<family>/` key segment. `<spec.json>` is a JSON file with `class_path`, `crop_size`, `feature_dim` and `weights_sha256`, which must match the family's `_extractor_spec.json`. The repository commits no `<family>` value and no extractor spec JSON.
 
    See [MERMAID feature set](../../packages/segdata-etl/README.md#mermaid-feature-set) and [Attach a feature set](../../packages/segdata-etl/README.md#attach-a-feature-set).
 

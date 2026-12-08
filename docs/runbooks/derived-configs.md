@@ -14,9 +14,9 @@ Three committed configs are built by scripts from `configs/data_config.yaml`, th
 
 | Derived config | Built by | Inputs | Rebuild after a change to |
 |---|---|---|---|
-| `configs/concept_removals/min_coverage_trainval.csv` | `scripts/build_concept_removal.py` | The data config, the `stats/label_counts.parquet` of each dataset it pins, `configs/class_to_concepts.csv` | A pin or a split selection in the data config, or `class_to_concepts.csv` |
+| `configs/concept_removals/min_coverage_trainval.csv` | `scripts/build_concept_removal.py` | The data config, the `stats/label_counts.parquet` of each dataset it pins, `configs/class_to_concepts.csv` | A pin or a split selection in the data config, a split file such as `configs/splits/coralnet.csv`, or `class_to_concepts.csv` |
 | `configs/concept_source_masks/coralnet_only_false.csv` | `scripts/build_concept_source_mask.py` | The data config, the `points.parquet` of the pinned `coralnet` version, `configs/class_to_concepts.csv` | The `coralnet` pin or its split selection, `configs/splits/coralnet.csv`, or `class_to_concepts.csv` |
-| `configs/label_spaces/<name>/` (`cbm_final`) | `scripts/build_label_space.py` | The data config, the schema config, the tables and taxonomy of each pinned dataset, the label keys of the training config (`class_subset`, `label_roll_up`, concept paths), `configs/class_to_concepts.csv`, the removal list, the source mask and each dataset's `split_file` (for example `configs/splits/coralnet.csv`) | A change to `class_subset`, `label_roll_up`, `class_to_concepts.csv`, the removal list or the source mask, or a new dataset or taxonomy pin. Rebuild it after the other two. |
+| `configs/label_spaces/<name>/` (`cbm_final`) | `scripts/build_label_space.py` | The data config, the schema config, the tables and taxonomy of each pinned dataset, the label keys of the training config (`class_subset`, `label_roll_up`, concept paths), `configs/class_to_concepts.csv`, the removal list, the source mask and each dataset's `split_file` (for example `configs/splits/coralnet.csv`) | A change to `class_subset`, `label_roll_up`, `class_to_concepts.csv`, the removal list or the source mask, a split file or split selection, or any dataset or taxonomy pin. Rebuild it after the other two. |
 
 Each CSV has a `.meta.yaml` sidecar beside it. To see whether a CSV is stale, compare its recorded inputs with the current files.
 
@@ -27,10 +27,7 @@ The CoralscapesV2 probe point sets are derived too. They belong to evaluation; s
 ## Before you start
 
 - Complete [Set up a development environment](set-up-dev-environment.md).
-- Fill the cache from the data config that the builders read. Both builders read only the synced cache and make no S3 call:
-
-  See [Get the data](training-datasets.md#get-the-data).
-- Load the env file: `set -a; source .env; set +a`.
+- Fill the cache from the data config that the builders read. The three builders read only the synced cache and make no S3 call. To sync, load `.env` if it holds `AWS_PROFILE` (`set -a; source .env; set +a`). See [Get the data](training-datasets.md#get-the-data).
 
 Rebuild in the order of this page.
 
@@ -109,7 +106,7 @@ A change to the derived configs changes model outputs. Run the evaluation and pu
 |---|---|---|
 | `NotSynced` from a builder | `--cache-dir` has no sync marker for a version that the data config selects. | Run `scripts/sync_data.py` with the same data config and `--cache-dir`. |
 | `FileNotFoundError` for a manifest or table | The cache is empty, or was synced from a different data config. | Run `scripts/sync_data.py` with the same data config and `--cache-dir`. |
-| `DirtyTree` from a builder | Tracked files differ from `HEAD`, or a `--data-config` or `--schema-config` is not a git-tracked file. | Commit or stash the changes, then build again. If the dirt is the first config's output, commit it before you build the second. For an untracked input, commit the input or pass a tracked file. The label space also needs the training config, concept table, removal list, source mask, `acknowledged.csv` and each dataset's split file tracked. |
-| `tests/configs/test_derived_configs.py` fails in CI | `configs/class_to_concepts.csv` changed after a sidecar was built, so its `concepts_csv_sha1` no longer matches. | Rebuild both derived configs, in the order of this page. |
+| `DirtyTree` from a builder | Tracked files differ from `HEAD`, or a `--data-config` or `--schema-config` is not a git-tracked file. | Commit or stash the changes, then build again. If the dirt is the first config's output, commit it before you build the second. For an untracked input, commit the input or pass a tracked file. Every builder needs its concept table, data config and split files tracked. The label space also needs the training config, removal list, source mask and `acknowledged.csv` tracked. |
+| `tests/configs/test_derived_configs.py` fails in CI | `configs/class_to_concepts.csv` changed after a sidecar was built, so its `concepts_csv_sha1` no longer matches. | Rebuild all three, in the order of this page. |
 | At training start, `ValueError: label space ... does not match this run; rebuild it with scripts/build_label_space.py` | The dataset or taxonomy pins differ from those the label space was built from. The error lists each mismatch. | Rebuild the label space. |
 | `tests/configs/test_derived_configs.py` fails in CI on a label space | The label keys, concept table, removal list or source mask changed after the label space was built, or its pins differ from `configs/data_config.yaml`. | Rebuild the label space last, from a clean tree. |
