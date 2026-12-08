@@ -19,16 +19,17 @@ from datasets.conftest import (
     publish_fixture_taxonomy,
 )
 from datasets.test_catlin_seaview import PREFIX, _ingested
-from kedro.framework.session import KedroSession
-from kedro.framework.startup import bootstrap_project
+from kedro_run import run_pipeline, unwrapped
 from pool.test_seed import publish_pool
 from s3_fake import FakeS3
 from taxonomy_fixtures import TAXONOMY_VERSION
 
 from segdata_etl.pipelines.catlin_seaview_pool_ingest.nodes import EmptiedGroups
+from segdata_spec.errors import PublishRefused
+from segdata_spec.git import GitState
 
-PROJECT = Path(__file__).resolve().parents[2]
 PIPELINE = "catlin_seaview_pool_ingest"
+DIRTY_GIT = GitState(sha="abc1234", dirty=True, pushed=True)
 
 
 @pytest.fixture
@@ -40,7 +41,6 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def s3(monkeypatch: pytest.MonkeyPatch) -> FakeS3:
     client = FakeS3()
     monkeypatch.setattr("segdata_etl.catalog_datasets.make_s3_client", lambda workers=None: client)
-    monkeypatch.setenv("KEDRO_DISABLE_TELEMETRY", "1")
     return client
 
 
@@ -51,7 +51,6 @@ def _segdata(s3: FakeS3, stage: Path, taxonomy_sha: str) -> int:
 
 
 def _kedro(stage: Path, taxonomy_sha: str) -> None:
-    bootstrap_project(PROJECT)
     params = {
         "stage_dir": str(stage),
         "cache_dir": str(stage.parent / "cache"),
@@ -59,8 +58,7 @@ def _kedro(stage: Path, taxonomy_sha: str) -> None:
         "taxonomy_manifest_sha256": taxonomy_sha,
         "workers": 2,
     }
-    with KedroSession.create(project_path=PROJECT, runtime_params=params) as session:
-        session.run(pipeline_names=[PIPELINE])
+    run_pipeline(PIPELINE, params)
 
 
 def _normalised(path: Path) -> bytes | dict[str, Any]:
@@ -145,3 +143,17 @@ def test_kedro_fails_after_staging_when_a_region_loses_every_image(
         _kedro(stage, taxonomy_sha)
 
     assert _tree(stage) == _tree(tmp_path / "old" / "stage")
+
+
+def test_kedro_refuses_an_unpublishable_tree_before_probing_any_image(
+    s3: FakeS3, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ingested(s3)
+    taxonomy_sha = publish_fixture_taxonomy(s3, repo)
+    monkeypatch.setattr("segdata_spec.git.probe_git", lambda _dir: DIRTY_GIT)
+
+    with pytest.raises(Exception) as caught:  # noqa: PT011 - Kedro wraps the dataset error
+        _kedro(tmp_path / "stage", taxonomy_sha)
+
+    assert isinstance(unwrapped(caught.value), PublishRefused)
+    assert [key for _, _, key, _ in s3.ops("get") if "/images/" in key] == []

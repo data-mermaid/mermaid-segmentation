@@ -1,16 +1,25 @@
-# Runtime params, given as `kedro run --params=...`:
-#   stage_dir, cache_dir: local directories, as segdata's --stage-dir and --cache-dir
+# Runtime params, given as `kedro run --params=...`. Each resolves to null when not given, and a
+# dataset the run reads refuses a null it needs, naming its argument.
+#   cache_dir: local segdata cache (default outputs/segdata-cache)
+#   stage_dir: local stage directory
 #   taxonomy_version, taxonomy_manifest_sha256: the mermaid-benthic pin
 #   workers: threads for the S3 client and the probes (default 16)
+#   coralnet_*, raw_*, old_*, new_* version and manifest_sha256: dataset version pins
+#   dataset: the dataset of verify_republish's old and new versions
+#   near_dup_labels, metadata, test_sources, exclude_sources, training_config, split_file: input files
+#   out_dir: local output directory
 
 repo:
   type: segdata_etl.catalog_datasets.PublishableRepoDataset
 
 taxonomy:
-  type: segdata_etl.catalog_datasets.PinnedTaxonomyDataset
-  taxonomy_version: ${runtime_params:taxonomy_version}
-  taxonomy_manifest_sha256: ${runtime_params:taxonomy_manifest_sha256}
-  cache_dir: ${runtime_params:cache_dir}
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.PinnedTaxonomyDataset
+    taxonomy_version: ${runtime_params:taxonomy_version,null}
+    taxonomy_manifest_sha256: ${runtime_params:taxonomy_manifest_sha256,null}
+    cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
 
 ingested:
   type: segdata_etl.catalog_datasets.IngestedPrefixDataset
@@ -23,8 +32,8 @@ curated:
 pool_state:
   type: segdata_etl.catalog_datasets.PoolFamilyStateDataset
   family: catlin_seaview
-  stage_dir: ${runtime_params:stage_dir}
-  cache_dir: ${runtime_params:cache_dir}
+  stage_dir: ${runtime_params:stage_dir,null}
+  cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
 
 s3_client:
   type: segdata_etl.catalog_datasets.S3ClientDataset
@@ -32,8 +41,101 @@ s3_client:
 
 staged_ingest:
   type: segdata_etl.catalog_datasets.StagedIngestDataset
-  stage_dir: ${runtime_params:stage_dir}
-  cache_dir: ${runtime_params:cache_dir}
+  stage_dir: ${runtime_params:stage_dir,null}
+  cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
+
+# split_build and split_leakage
+
+coralnet_tables:
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.PinnedVersionTablesDataset
+    dataset: coralnet
+    dataset_version: ${runtime_params:coralnet_version,null}
+    manifest_sha256: ${runtime_params:coralnet_manifest_sha256,null}
+    cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
+
+# split_build
+
+coralnet_raw_tables:
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.PinnedVersionTablesDataset
+    dataset: coralnet-raw
+    dataset_version: ${runtime_params:raw_version,null}
+    manifest_sha256: ${runtime_params:raw_manifest_sha256,null}
+    cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
+
+git_state:
+  type: segdata_etl.catalog_datasets.CleanGitDataset
+
+near_dup_labels:
+  type: segdata_etl.catalog_datasets.NearDupLabelsDataset
+  path: ${runtime_params:near_dup_labels,null}
+
+source_metadata:
+  type: segdata_etl.catalog_datasets.CsvFrameDataset
+  path: ${runtime_params:metadata,null}
+
+test_sources:
+  type: segdata_etl.catalog_datasets.SourceListDataset
+  path: ${runtime_params:test_sources,null}
+
+exclude_sources:
+  type: segdata_etl.catalog_datasets.SourceListDataset
+  path: ${runtime_params:exclude_sources,null}
+
+training_config:
+  type: segdata_etl.catalog_datasets.YamlDataset
+  path: ${runtime_params:training_config,null}
+
+split_input_digests:
+  type: segdata_etl.catalog_datasets.InputDigestsDataset
+  paths:
+    near_dup_labels: ${runtime_params:near_dup_labels,null}
+    metadata: ${runtime_params:metadata,null}
+    test_sources: ${runtime_params:test_sources,null}
+    exclude_sources: ${runtime_params:exclude_sources,null}
+    training_config: ${runtime_params:training_config,null}
+
+split_outputs:
+  type: segdata_etl.catalog_datasets.SplitOutputsDataset
+  out_dir: ${runtime_params:out_dir,null}
+
+# split_leakage
+
+leakage_split_table:
+  type: segdata_etl.catalog_datasets.SplitFileDataset
+  path: ${runtime_params:split_file,null}
+
+leakage_report:
+  type: segdata_etl.catalog_datasets.LeakageCsvsDataset
+  out_dir: ${runtime_params:out_dir,null}
+
+# split_leakage and verify_republish
+
+console:
+  type: segdata_etl.catalog_datasets.ConsoleDataset
+
+# verify_republish
+
+republish_old_tables:
+  type: segdata_etl.catalog_datasets.StagedOrPublishedVersionDataset
+  dataset: ${runtime_params:dataset,null}
+  dataset_version: ${runtime_params:old_version,null}
+  manifest_sha256: ${runtime_params:old_manifest_sha256,null}
+  stage_dir: ${runtime_params:stage_dir,null}
+  cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
+
+republish_new_tables:
+  type: segdata_etl.catalog_datasets.StagedOrPublishedVersionDataset
+  dataset: ${runtime_params:dataset,null}
+  dataset_version: ${runtime_params:new_version,null}
+  manifest_sha256: ${runtime_params:new_manifest_sha256,null}
+  stage_dir: ${runtime_params:stage_dir,null}
+  cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
 
 # Intermediates are handed on as is: pyarrow tables and probe results are never deep-copied.
 "{name}":

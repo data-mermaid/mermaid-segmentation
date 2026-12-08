@@ -1,4 +1,4 @@
-"""``segdata pool verify-republish``: compare an old version's tables with its republished version.
+"""Compare an old version's tables with its republished version.
 
 Each table is ``identical`` (same bytes), ``logically equal`` (same schema and rows once both sides
 are sorted canonically) or ``differs``, with the count of distinct rows only on each side. The
@@ -8,19 +8,12 @@ and so ``stats.dropped``, are not compared.
 
 from __future__ import annotations
 
-import argparse
 import io
-from pathlib import Path
-from typing import Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from segdata_etl.common.cli_flags import pin_flags, pin_values
-from segdata_etl.common.stage import DEFAULT_CACHE_DIR
-from segdata_etl.pool.seed import read_version
-from segdata_spec.manifest import Pin
 from segdata_spec.schema import IMAGES_TABLE, LABEL_COUNTS_TABLE, LABELS_TABLE, POINTS_TABLE
 
 # Each table's canonical sort keys; points then sort by their remaining columns.
@@ -30,23 +23,8 @@ _SORT_KEYS: dict[str, tuple[str, ...]] = {
     LABELS_TABLE: ("label_id",),
     LABEL_COUNTS_TABLE: ("image_id", "label_id"),
 }
-
-
-def add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add the ``segdata pool verify-republish`` options."""
-    parser.add_argument("--dataset", required=True, help="Dataset of both versions")
-    pin_flags(parser, "old-", "the published version")
-    pin_flags(parser, "new-", "the republished version")
-    parser.add_argument(
-        "--stage-dir", type=Path, required=True, help="Local stage directory, read first"
-    )
-    parser.add_argument(
-        "--cache-dir",
-        type=Path,
-        default=DEFAULT_CACHE_DIR,
-        help="Local cache for versions that are not staged (default: %(default)s)",
-    )
-    parser.add_argument("-v", "--verbose", action="store_true")
+# The tables compared, in report order.
+TABLES = tuple(_SORT_KEYS)
 
 
 def _canonical(table: pa.Table, name: str) -> pa.Table:
@@ -104,7 +82,7 @@ def _read(data: bytes | None) -> pa.Table | None:
     return None if data is None else pq.read_table(io.BytesIO(data))
 
 
-def _compare_table(name: str, old: bytes | None, new: bytes | None) -> str:
+def compare_table(name: str, old: bytes | None, new: bytes | None) -> str:
     """Return the verdict on one table: ``identical``, ``logically equal`` or ``differs (...)``.
 
     ``None`` is a table the version does not hold.
@@ -121,32 +99,3 @@ def _compare_table(name: str, old: bytes | None, new: bytes | None) -> str:
         return "logically equal"
     only_old, only_new = _mismatch_counts(old_table, new_table)
     return f"differs (only_old={only_old} only_new={only_new})"
-
-
-def _pin(args: argparse.Namespace, prefix: str) -> Pin:
-    version, sha = pin_values(args, prefix)
-    return Pin.model_validate({"name": args.dataset, "version": version, "manifest_sha256": sha})
-
-
-def run(args: argparse.Namespace, client: Any) -> int:
-    """Print one verdict line per table of the old and new versions.
-
-    Returns:
-        0 when no table differs, 1 otherwise.
-
-    Raises:
-        ManifestNotFound: A version is neither staged nor published.
-        PinMismatch: A version's manifest differs from its pin.
-        ChecksumMismatch: A table differs from its manifest entry.
-    """
-    tables = tuple(_SORT_KEYS)
-    _, old = read_version(client, args.stage_dir, args.cache_dir, _pin(args, "old-"), tables)
-    _, new = read_version(client, args.stage_dir, args.cache_dir, _pin(args, "new-"), tables)
-    differs = False
-    for name in tables:
-        if name not in old and name not in new:
-            continue
-        verdict = _compare_table(name, old.get(name), new.get(name))
-        differs = differs or verdict.startswith("differs")
-        print(f"{name}: {verdict}")
-    return 1 if differs else 0

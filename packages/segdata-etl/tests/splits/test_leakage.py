@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import pandas as pd
 import pytest
 
-from segdata_etl import cli
+from segdata_etl.pipelines.split_leakage.nodes import check
 from segdata_etl.splits.leakage import check_leakage
 
-from .conftest import BUCKET, FixtureCache, images_table
+from .conftest import images_table
 
 IMAGE_ROWS: list[tuple[str, str, str | None, int]] = [
     ("t1", "s1", "K=", 10),
@@ -78,54 +76,22 @@ def test_excluded_group_is_ignored_by_every_check():
     assert not report.has_leakage
 
 
-def _leakage_argv(
-    fixture_cache: FixtureCache,
-    split_file: Path,
-    out_dir: Path,
-    rows: list[tuple[str, str, str | None, int]] = IMAGE_ROWS,
-) -> list[str]:
-    pin = fixture_cache.dataset("coralnet", "20261120-aaaaaaa", images=images_table(rows))
-    return [
-        "split",
-        "leakage",
-        "--split-file",
-        str(split_file),
-        "--version",
-        pin.version,
-        "--manifest-sha256",
-        pin.manifest_sha256,
-        "--cache-dir",
-        str(fixture_cache.cache_dir),
-        "--bucket",
-        BUCKET,
-        "--out-dir",
-        str(out_dir),
-    ]
+# check: the CRC64NVME refusal covers only the groups the split file lists.
+
+CLEAN = _split(
+    [("s1", "0", "train"), ("s2", "0", "train"), ("s3", "0", "train"), ("s4", "1", "test")]
+)
 
 
-def test_cli_exits_1_on_leakage(tmp_path, fixture_cache):
-    split_file = tmp_path / "coralnet.csv"
-    split_file.write_text("group,split\ns1,train\ns2,val\ns3,val\ns4,test\n")
-    assert cli.main(_leakage_argv(fixture_cache, split_file, tmp_path / "out")) == 1
-
-
-def test_cli_refuses_a_listed_source_with_a_null_crc(tmp_path, fixture_cache):
-    split_file = tmp_path / "coralnet.csv"
-    split_file.write_text("group,split\ns1,train\ns2,train\ns3,train\ns4,test\n")
+def test_check_refuses_a_listed_source_with_a_null_crc(fixture_cache):
     rows = [*IMAGE_ROWS, ("x2", "s4", None, 1), ("x3", "s2", None, 1)]
-    argv = _leakage_argv(fixture_cache, split_file, tmp_path / "out", rows)
+    pin = fixture_cache.dataset("coralnet", "20261120-aaaaaaa", images=images_table(rows))
     with pytest.raises(ValueError, match=r"2 images.*\['s2', 's4'\]"):
-        cli.main(argv)
+        check(CLEAN, fixture_cache.tables(pin))
 
 
-def test_cli_ignores_a_null_crc_in_a_source_the_split_file_does_not_list(tmp_path, fixture_cache):
-    split_file = tmp_path / "coralnet.csv"
-    split_file.write_text("group,split\ns1,train\ns2,train\ns3,train\ns4,test\n")
+def test_check_ignores_a_null_crc_in_a_source_the_split_file_does_not_list(fixture_cache):
     rows = [*IMAGE_ROWS, ("y1", "s9", None, 1)]
-    assert cli.main(_leakage_argv(fixture_cache, split_file, tmp_path / "out", rows)) == 0
-
-
-def test_cli_exits_0_when_clean(tmp_path, fixture_cache):
-    split_file = tmp_path / "coralnet.csv"
-    split_file.write_text("group,split\ns1,train\ns2,train\ns3,train\ns4,test\n")
-    assert cli.main(_leakage_argv(fixture_cache, split_file, tmp_path / "out")) == 0
+    pin = fixture_cache.dataset("coralnet", "20261120-aaaaaaa", images=images_table(rows))
+    report, _ = check(CLEAN, fixture_cache.tables(pin))
+    assert not report.has_leakage

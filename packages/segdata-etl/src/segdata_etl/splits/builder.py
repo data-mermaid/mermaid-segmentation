@@ -2,12 +2,12 @@
 
 1. Counts. Per source, images and points per training class. Labels map through
    ``labels.parquet`` ``mermaid_benthic_attribute`` and roll up through the MERMAID benthic
-   hierarchy into the ``class_subset`` of ``--training-config``; points outside it are not counted.
+   hierarchy into the ``class_subset`` of the ``training_config`` param; points outside it are not counted.
 2. Groups. Connected components of sources that share a byte-identical image in the raw parent
    version, sources with a near-duplicate pair labelled ``dup`` or ``unsure``, and sources of one
    project (a shared admin, and IDs at most ``max_id_gap`` apart in rank or locations at most
    ``max_km`` apart).
-3. Eligibility. The groups of ``--test-sources`` are fixed to test. Any other group may go to
+3. Eligibility. The groups of the ``test_sources`` param are fixed to test. Any other group may go to
    val/test only if none of its sources shares an image with another source and it has at most
    ``max_group_frac`` of an eval split's target size. Everything else is train.
 4. Assignment. Simulated annealing (``anneal``) over the eligible groups, best of ``restarts``.
@@ -15,8 +15,6 @@
 
 from __future__ import annotations
 
-import argparse
-import hashlib
 import json
 import logging
 from dataclasses import asdict, dataclass
@@ -30,31 +28,19 @@ import yaml
 from segdata_etl.splits.anneal import anneal
 from segdata_etl.splits.grouping import (
     components,
-    load_labels,
     near_dup_edges,
     project_edges,
     shared_image_edges,
 )
-from segdata_etl.splits.inputs import (
-    class_counts,
-    image_keys,
-    images_per_source,
-    read_source_list,
-    require_crc64nvme,
-)
 from segdata_spec import CORALNET_RAW_DATASET
-from segdata_spec.git import GitState, clean_git_state
+from segdata_spec.git import GitState
 from segdata_spec.manifest import Manifest, Pin
-from segdata_spec.read import open_tables, open_taxonomy
 from segdata_spec.splits import read_split_file
-from segdata_spec.sync import require_published_taxonomy, sync_tables
-from segdata_spec.taxonomy import TAXONOMY_NAME, hierarchy_from_table, taxonomy_pin
 
 logger = logging.getLogger(__name__)
 
 SPLITS = ("train", "val", "test")
 DATASET = "coralnet"
-INPUT_FILES = ("near_dup_labels", "metadata", "test_sources", "exclude_sources", "training_config")
 
 
 @dataclass(frozen=True)
@@ -287,7 +273,7 @@ def build_split(
     if not (grp["eligible"] & (grp["fixed"] < 0)).any():
         raise ValueError(
             "no group is both eligible and free to move: every eligible group holds a "
-            "--test-sources source, none passes --max-group-frac, or every remaining group "
+            "test_sources source, none passes split_params.max_group_frac, or every remaining group "
             "shares an image with another source"
         )
     P = X.sum(0)
@@ -346,42 +332,26 @@ def write_outputs(
     return split_file
 
 
-def _pins(args: argparse.Namespace) -> tuple[dict[str, Pin], Pin]:
-    datasets = {
-        DATASET: Pin(name=DATASET, version=args.version, manifest_sha256=args.manifest_sha256),
-        CORALNET_RAW_DATASET: Pin(
-            name=CORALNET_RAW_DATASET,
-            version=args.raw_version,
-            manifest_sha256=args.raw_manifest_sha256,
-        ),
-    }
-    taxonomy = taxonomy_pin(args.taxonomy_version, args.taxonomy_manifest_sha256)
-    return datasets, taxonomy
-
-
 def _meta(
-    args: argparse.Namespace,
+    *,
+    bucket: str,
     pins: dict[str, Pin],
+    inputs: dict[str, dict[str, str]],
     excluded: set[int],
     params: SplitParams,
     summary: dict[str, Any],
     git: GitState,
 ) -> dict[str, Any]:
+    """Return the split meta: the pins, the ``{path, sha256}`` of each input file and the parameters."""
     return {
         "dataset": DATASET,
         "file": f"{DATASET}.csv",
-        "bucket": args.bucket,
+        "bucket": bucket,
         "pins": {
             name: {"version": pin.version, "manifest_sha256": pin.manifest_sha256}
             for name, pin in pins.items()
         },
-        "inputs": {
-            name: {
-                "path": str(getattr(args, name)),
-                "sha256": hashlib.sha256(getattr(args, name).read_bytes()).hexdigest(),
-            }
-            for name in INPUT_FILES
-        },
+        "inputs": inputs,
         "excluded_sources": sorted(excluded),
         "parameters": asdict(params),
         "git": {"sha": git.sha},
@@ -445,57 +415,3 @@ def _with_excluded(split_table: pd.DataFrame, excluded: set[int]) -> pd.DataFram
         }
     )
     return pd.concat([split_table.astype({"split_group": "Int64"}), rows], ignore_index=True)
-
-
-def run(args: argparse.Namespace, client: Any) -> int:
-    """Sync the pinned tables, build the split and write it to ``args.out_dir``.
-
-    Raises:
-        ValueError: The raw version is not the one the curated version was built from, or a raw image of a
-            universe source has no CRC64NVME.
-    """
-    git = clean_git_state(Path(__file__).resolve().parent)
-    datasets, taxonomy = _pins(args)
-    require_published_taxonomy(client, args.bucket, taxonomy)
-    sync_tables(client, datasets, args.cache_dir, bucket=args.bucket, taxonomy=taxonomy)
-    versions = {
-        name: open_tables(args.cache_dir, args.bucket, pin) for name, pin in datasets.items()
-    }
-    curated = versions[DATASET]
-    require_same_ingests(
-        curated.manifest,
-        versions[CORALNET_RAW_DATASET].manifest,
-        datasets[CORALNET_RAW_DATASET],
-    )
-    tax = open_taxonomy(args.cache_dir, args.bucket, taxonomy)
-    excluded = read_source_list(args.exclude_sources)
-    n_images = images_per_source(curated.images)
-    sources = sorted(set(n_images.index) - excluded)
-    raw_keys = image_keys(versions[CORALNET_RAW_DATASET].images)
-    universe_keys = raw_keys[raw_keys["source_id"].isin(sources)]
-    require_crc64nvme(universe_keys["source_id"], universe_keys["crc64nvme"])
-    config: dict[str, Any] = yaml.safe_load(args.training_config.read_text())
-    subset = {c.lower() for c in config["training"]["class_subset"]}
-    params = SplitParams(**{name: getattr(args, name) for name in SplitParams.__dataclass_fields__})
-    split_table, summary, dist = build_split(
-        sources=sources,
-        n_images=n_images,
-        counts=class_counts(
-            curated.label_counts,
-            curated.labels,
-            curated.images,
-            hierarchy_from_table(tax.benthic_attributes),
-            subset,
-        ),
-        image_keys=raw_keys,
-        near_labels=load_labels(args.near_dup_labels),
-        metadata=pd.read_csv(args.metadata),
-        test_sources=read_source_list(args.test_sources),
-        subset=subset,
-        params=params,
-    )
-    split_table = _with_excluded(split_table, excluded & set(n_images.index))
-    meta = _meta(args, {**datasets, TAXONOMY_NAME: taxonomy}, excluded, params, summary, git)
-    split_file = write_outputs(args.out_dir, split_table, summary, dist, meta)
-    logger.info("wrote %s", split_file)
-    return 0

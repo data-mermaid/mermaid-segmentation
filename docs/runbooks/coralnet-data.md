@@ -154,10 +154,10 @@ The split file `configs/splits/coralnet.csv` assigns each CoralNet group (`s<sou
 
 1. Publish a `coralnet` version that holds them, and pin it.
 2. Append rows to `configs/splits/coralnet.csv` by hand. This keeps existing train, val and test membership. Each row has `group` `s<id>`, the `source_id`, its `split`, and a `split_group` that is either a new id not used elsewhere or blank.
-3. Run `segdata split leakage` on the file against the new version. The full command is in [CoralNet split](../../packages/segdata-etl/README.md#coralnet-split).
+3. Run the `split_leakage` pipeline on the file against the new version. The full command is in [CoralNet split](../../packages/segdata-etl/README.md#coralnet-split).
 4. Regenerate the derived configs. See [Regenerate the derived configs](derived-configs.md).
 
-`segdata split build` assigns every source again, so existing train, val and test membership changes, the test set included. Use it only to re-split on purpose. That changes model inputs, so it needs review. If you rebuild, copy `<out-dir>/coralnet.csv` and its meta over the committed files.
+The `split_build` pipeline assigns every source again, so existing train, val and test membership changes, the test set included. Use it only to re-split on purpose. That changes model inputs, so it needs review. If you rebuild, copy `<out_dir>/coralnet.csv` and its meta over the committed files.
 
 ### Map new labels
 
@@ -273,7 +273,7 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --taxonomy merm
 
 `coralnet@20261124-cfc389d` holds the labels the `cleaned_up_rerun` model trained on. Its manifest records `label_mapping.source = cleaned_up_rerun_json`. `configs/data_config.yaml` holds its pins. To reproduce that training set, pin that version.
 
-Each version folder holds `manifest.json` and the tables. `segdata split build` takes the `coralnet` and `coralnet-raw` pins, and requires both to list the same ingests; see [CoralNet split](../../packages/segdata-etl/README.md#coralnet-split).
+Each version folder holds `manifest.json` and the tables. The `split_build` pipeline takes the `coralnet` and `coralnet-raw` pins, and requires both to list the same ingests; see [CoralNet split](../../packages/segdata-etl/README.md#coralnet-split).
 
 ### When a publish fails
 
@@ -308,7 +308,7 @@ Each version folder holds `manifest.json` and the tables. `segdata split build` 
 | `PinMismatch` | A pin's sha256 does not match the manifest in the store. Copy the pin again from the output of the command that published it. |
 | `pool snapshot-mappings coralnet` stops on a connection error or an HTTP error from `api.datamermaid.org` | The label mapping could not be fetched. No snapshot was written. Check network access, then run again. |
 | HTTP or connection error from `api.datamermaid.org` (taxonomy) | Run again when the API answers. |
-| `segdata split build` raises `ValueError: ... resolve from different ingests` | The curated and raw versions were built from different pool states. Build both again from the same published parts. |
+| `split_build` raises `ValueError: ... resolve from different ingests` | The curated and raw versions were built from different pool states. Build both again from the same published parts. |
 
 ## When something fails
 

@@ -29,10 +29,10 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 | `segdata pool snapshot-mappings coralnet` | Writes the live MERMAID LabelMapping API's CoralNet rows as a snapshot JSON (see [Write the curated selection](#write-the-curated-selection)). |
 | `segdata pool seed` | Splits a dataset version into per-group pool parts and a label registry (see [Seed the pool from a version](#seed-the-pool-from-a-version)). |
 | `segdata version build` | Stages a schema version 3 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
-| `segdata pool verify-republish` | Compares an old version's tables with its republished version (see [Compare a republished version](#compare-a-republished-version)). |
+| `kedro run --pipelines=verify_republish` | Compares an old version's tables with its republished version (see [Compare a republished version](#compare-a-republished-version)). |
 | `segdata features attach` | Stages existing feature vectors as a feature set of a published version, for `segdata promote` (see [Attach a feature set](#attach-a-feature-set)). |
 | `segdata taxonomy` | Stages the MERMAID benthic taxonomy as a version (see [Taxonomy snapshot](#taxonomy-snapshot)). |
-| `segdata split build`, `segdata split leakage` | Builds and checks the CoralNet split (see [CoralNet split](#coralnet-split)). |
+| `kedro run --pipelines=split_build`, `kedro run --pipelines=split_leakage` | Builds and checks the CoralNet split (see [CoralNet split](#coralnet-split)). |
 
 ## Scope
 
@@ -181,7 +181,7 @@ A part staged before the deletion still plans copies from the scrape, so promote
 
 The command, its flags, the selection keys and the exclusion rules are in [Build a version from a selection](#build-a-version-from-a-selection).
 
-`coralnet-raw.yaml` takes the `latest` policy and the `exclusions` file `packages/segdata-etl/src/segdata_etl/datasets/coralnet/data/known_exclusions.csv`. Give the curated selection the same policy and exclusions, and build both from the same published pool state: `segdata split build` requires the curated and raw versions to list the same ingests.
+`coralnet-raw.yaml` takes the `latest` policy and the `exclusions` file `packages/segdata-etl/src/segdata_etl/datasets/coralnet/data/known_exclusions.csv`. Give the curated selection the same policy and exclusions, and build both from the same published pool state: the `split_build` pipeline requires the curated and raw versions to list the same ingests.
 
 ```bash
 uv run --package segdata-etl segdata version build --selection configs/datasets/coralnet-raw.yaml --stage-dir <stage>
@@ -237,29 +237,32 @@ The curated selection names its curation inputs and a label-mapping snapshot, bo
 
 ## CoralNet split
 
-The committed result is `configs/splits/coralnet.csv` with its provenance in `configs/splits/coralnet.meta.yaml`. The committed `coralnet.meta.yaml` records the provenance of the committed split (whitelists, builder commit, manual overrides), not the `pins` and `inputs` layout that `build` writes. The file format and coverage check are in [segdata-spec](../segdata-spec/README.md#splits).
+The committed result is `configs/splits/coralnet.csv` with its provenance in `configs/splits/coralnet.meta.yaml`. The committed `coralnet.meta.yaml` records the provenance of the committed split (whitelists, builder commit, manual overrides), not the `pins` and `inputs` layout that `split_build` writes. The file format and coverage check are in [segdata-spec](../segdata-spec/README.md#splits).
 
 ### Build a split
 
-Run `segdata split build --help` for the defaults.
+The split tuning parameters and their defaults are the fields of `SplitParams` in `src/segdata_etl/splits/builder.py`. Override one as `split_params.<field>=<value>` in `--params`.
 
-`build` refuses a tree where tracked files differ from `HEAD` before it writes anything, and needs no push. Point `--out-dir` at a scratch directory, not `configs/splits/`, then copy the reviewed output in by hand.
+`split_build` refuses a tree where tracked files differ from `HEAD` before it writes anything, and needs no push. Point `out_dir` at a scratch directory, not `configs/splits/`, then copy the reviewed output in by hand.
 
 ```bash
-uv run --package segdata-etl segdata split build \
-  --version <curated> --manifest-sha256 <curated-sha> \
-  --raw-version <raw> --raw-manifest-sha256 <raw-sha> \
-  --taxonomy-version <tax> --taxonomy-manifest-sha256 <tax-sha> \
-  --cache-dir <cache> \
-  --near-dup-labels <labels.csv> --metadata <metadata.csv> \
-  --test-sources <test.txt> --exclude-sources <exclude.txt> \
-  --training-config <training.yaml> \
-  --out-dir <scratch-dir>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=split_build \
+  --params=coralnet_version=<curated>,coralnet_manifest_sha256=<curated-sha>,\
+raw_version=<raw>,raw_manifest_sha256=<raw-sha>,\
+taxonomy_version=<tax>,taxonomy_manifest_sha256=<tax-sha>,\
+cache_dir=<cache>,\
+near_dup_labels=<labels.csv>,metadata=<metadata.csv>,\
+test_sources=<test.txt>,exclude_sources=<exclude.txt>,\
+training_config=<training.yaml>,\
+out_dir=<scratch-dir>
 ```
 
-The pins are the published `coralnet`, `coralnet-raw` and `mermaid-benthic` versions. The command refuses a taxonomy that is not published, and a raw version that does not resolve from the same ingests as the curated one. `<cache>` is a local directory that the pinned tables are synced into. `--near-dup-labels` is a CSV of `image_a`, `image_b`, `source_a`, `source_b`, `label`; the last row per pair wins, and `dup` or `unsure` links the two sources. `--metadata` is a CSV of `source_id`, `admins` (separated by `;`), `latitude`, `longitude`. `--test-sources` and `--exclude-sources` list one source id per line, and `#` starts a comment. `--training-config`'s `training.class_subset` is the class space. None of these input files is committed, and no source for them is recorded.
+Every param except `cache_dir` and `split_params.<field>` is required. A param that is left out fails the run with an error naming the missing `--params` key. The bucket is the dataset bucket.
 
-On success it writes `coralnet.csv`, `coralnet.meta.yaml`, `class_distribution.csv` and `summary.json` to `--out-dir`, and logs `wrote <out-dir>/coralnet.csv`. Run the leakage check on the new file before you copy it in. Copy only `coralnet.csv` into `configs/splits/`. The committed `coralnet.meta.yaml` records the manual overrides that `tests/configs/test_coralnet_split.py` checks, and it is edited by hand.
+The pins are the published `coralnet`, `coralnet-raw` and `mermaid-benthic` versions. The command refuses a taxonomy that is not published, and a raw version that does not resolve from the same ingests as the curated one. `<cache>` is a local directory that the pinned tables are synced into; it defaults to `outputs/segdata-cache`, relative to `packages/segdata-etl`. `near_dup_labels` is a CSV of `image_a`, `image_b`, `source_a`, `source_b`, `label`; the last row per pair wins, and `dup` or `unsure` links the two sources. `metadata` is a CSV of `source_id`, `admins` (separated by `;`), `latitude`, `longitude`. `test_sources` and `exclude_sources` list one source id per line, and `#` starts a comment. `training_config`'s `training.class_subset` is the class space. None of these input files is committed, and no source for them is recorded.
+
+On success it writes `coralnet.csv`, `coralnet.meta.yaml`, `class_distribution.csv` and `summary.json` to `out_dir`. Run the leakage check on the new file before you copy it in. Copy only `coralnet.csv` into `configs/splits/`. The committed `coralnet.meta.yaml` records the manual overrides that `tests/configs/test_coralnet_split.py` checks, and it is edited by hand.
 
 ### Check a split for leakage
 
@@ -267,16 +270,17 @@ The check reports:
 - images of val that also appear in train, and images of test that also appear in train or val, per group;
 - pairs of groups in different splits that share an image.
 
-The command prints the report. With `--out-dir` it also writes `leakage_per_source.csv`, `leakage_pairs.csv` and `leakage_split_groups.csv`. It exits 1 when an image of val or test is also in an earlier split or two groups in different splits share an image, and 0 otherwise. The split-file reader refuses a file whose `split_group` spans splits, counting `excluded` as a split, with `SplitFileInvalid` before any check runs. Rows marked `excluded` are left out of the checks. Groups the file does not list are left out.
+The pipeline prints the report and writes `leakage_per_source.csv`, `leakage_pairs.csv` and `leakage_split_groups.csv` to `out_dir`. It fails with `LeakageFound`, a non-zero exit, when an image of val or test is also in an earlier split or two groups in different splits share an image, and exits 0 otherwise. The split-file reader refuses a file whose `split_group` spans splits, counting `excluded` as a split, with `SplitFileInvalid` before any check runs. Rows marked `excluded` are left out of the checks. Groups the file does not list are left out.
 
 ```bash
-uv run --package segdata-etl segdata split leakage \
-  --split-file configs/splits/coralnet.csv \
-  --version <v> --manifest-sha256 <sha> \
-  --cache-dir <cache> --out-dir <report-dir>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=split_leakage \
+  --params=split_file=../../configs/splits/coralnet.csv,\
+coralnet_version=<v>,coralnet_manifest_sha256=<sha>,\
+cache_dir=<cache>,out_dir=<report-dir>
 ```
 
-`<v>` and `<sha>` are the published `coralnet` pin, for example the one in `configs/data_config.yaml`. A clean split prints `<split> images also in <other split>: 0/<n>` for each pair of splits, `cross-split group pairs: 0` and `split_groups spanning splits: 0`.
+Every param except `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) is required; a missing one fails the run with an error naming it. `<v>` and `<sha>` are the published `coralnet` pin, for example the one in `configs/data_config.yaml`. A clean split prints `<split> images also in <other split>: 0/<n>` for each pair of splits, `cross-split group pairs: 0` and `split_groups spanning splits: 0`.
 
 ## Stage and publish a dataset
 
@@ -376,7 +380,7 @@ The flow:
 2. `segdata promote --pool <family>` publishes them.
 3. `segdata version build` stages a version from the parts that a committed selection names.
 4. `segdata promote --dataset` publishes that version.
-5. `segdata pool verify-republish` compares its tables with the old version's.
+5. The `verify_republish` pipeline compares its tables with the old version's.
 
 ### Seed the pool from a version
 
@@ -423,10 +427,15 @@ If the registry was ingested with a new taxonomy pin, set the selection's `taxon
 ### Compare a republished version
 
 ```bash
-uv run --package segdata-etl segdata pool verify-republish --dataset <dataset> \
-  --old-version <v> --old-manifest-sha256 <sha> \
-  --new-version <v2> --new-manifest-sha256 <sha2> --stage-dir <stage>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=verify_republish \
+  --params=dataset=<dataset>,\
+old_version=<v>,old_manifest_sha256=<sha>,\
+new_version=<v2>,new_manifest_sha256=<sha2>,\
+stage_dir=<stage>,cache_dir=<cache>
 ```
+
+Every param except `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) is required; a missing one fails the run with an error naming it.
 
 It prints one line per table that either version holds, out of `images.parquet`, `points.parquet`, `labels.parquet` and `stats/label_counts.parquet`:
 
@@ -436,7 +445,7 @@ It prints one line per table that either version holds, out of `images.parquet`,
 | `logically equal` | Same schema, and the same rows once both sides are sorted by the table's keys. |
 | `differs (only_old=N only_new=M)` | `N` distinct rows are only in the old table and `M` only in the new one. Nulls compare equal. Tables of different schemas share no row. |
 
-It exits 1 when a table differs, else 0. It does not compare the manifests, so `stats.dropped` is not checked.
+The run fails with `TablesDiffer`, a non-zero exit, when a table differs. It does not compare the manifests, so `stats.dropped` is not checked.
 
 ## Ingest an external dataset
 
@@ -696,7 +705,7 @@ Point-annotated images confirmed by users of the [MERMAID platform](https://data
 
 ## Taxonomy snapshot
 
-`segdata taxonomy` stages the MERMAID benthic hierarchy, from `/v1/benthicattributes/` and the growth forms in `/v1/choices/`, as `taxonomy/mermaid-benthic/<version>/` under `<stage>/mermaid-ic-datasets/`. The command prints the version and its manifest sha256, which are the taxonomy pin for every `segdata pool ingest` except `coralnet`, for `segdata split build`, and for the `taxonomy` key of a selection.
+`segdata taxonomy` stages the MERMAID benthic hierarchy, from `/v1/benthicattributes/` and the growth forms in `/v1/choices/`, as `taxonomy/mermaid-benthic/<version>/` under `<stage>/mermaid-ic-datasets/`. The command prints the version and its manifest sha256, which are the taxonomy pin for every `segdata pool ingest` except `coralnet`, for the `split_build` pipeline, and for the `taxonomy` key of a selection.
 
 Run it from a clean, pushed checkout. It needs network access to `api.datamermaid.org` and S3 read access to `mermaid-ic-datasets`, where it checks that the version name is free. `<version>` in the promote command is the `version:` it prints.
 
@@ -707,7 +716,7 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --taxonomy merm
 
 Publishing is irreversible: get approval first, as for [Promote a version](#promote-a-version).
 
-A taxonomy pin that is only staged or cached is refused by every `segdata pool ingest` except `coralnet`, by `segdata version build` of a `mapped` selection, by `segdata split build`, and by `promote` of a dataset version that pins it.
+A taxonomy pin that is only staged or cached is refused by every `segdata pool ingest` except `coralnet`, by `segdata version build` of a `mapped` selection, by the `split_build` pipeline, and by `promote` of a dataset version that pins it.
 
 ## Tests
 

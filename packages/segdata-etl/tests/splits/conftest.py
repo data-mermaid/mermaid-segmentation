@@ -1,13 +1,12 @@
 """Shared fixtures for the split builder and leakage tests.
 
-``FixtureCache`` stages tiny dataset and taxonomy versions through ``segdata_spec.stage`` into a local
-cache laid out as ``sync`` writes it, so ``sync`` then finds every table cached and never calls S3.
+``FixtureCache`` stages tiny dataset versions through ``segdata_spec.stage`` into a local cache laid
+out as ``sync`` writes it, so ``sync`` then finds every table cached and never calls S3.
 """
 
 from __future__ import annotations
 
-import hashlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -16,6 +15,8 @@ import pytest
 from s3_fake import FakeS3
 from v1_fixture import stage_v1_version
 
+from segdata_etl.catalog_datasets import PinnedTables
+from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import (
     ImageStore,
@@ -26,10 +27,12 @@ from segdata_spec.manifest import (
     Selection,
     SourceInfo,
 )
-from segdata_spec.schema import DatasetTables, TaxonomyTables
-from segdata_spec.stage import stage_dataset, stage_taxonomy
+from segdata_spec.read import open_tables
+from segdata_spec.schema import DatasetTables
+from segdata_spec.stage import stage_dataset
+from segdata_spec.sync import sync_tables
 
-BUCKET = "seg-bucket"
+BUCKET = DATASET_BUCKET
 CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
 STORE = ImageStore(bucket="img-bucket", prefix="images/", owner="segdata")
 SOURCE = SourceInfo(type="test", uri="s3://src/", revision="r1")
@@ -112,11 +115,10 @@ def benthic_attributes_table(rows: list[tuple[str, str, str | None]]) -> pa.Tabl
 
 @dataclass
 class FixtureCache:
-    """Stages versions into ``cache_dir`` under ``BUCKET``; ``published`` holds each taxonomy manifest."""
+    """Stages versions into ``cache_dir`` under ``BUCKET``."""
 
     cache_dir: Path
     repo_dir: Path
-    published: FakeS3 = field(default_factory=FakeS3)
 
     def dataset(
         self,
@@ -164,27 +166,10 @@ class FixtureCache:
         )
         return Pin(name=name, version=version, manifest_sha256=sha)
 
-    def taxonomy(self, version: str, benthic_attributes: pa.Table) -> Pin:
-        _, sha = stage_taxonomy(
-            self.cache_dir,
-            bucket=BUCKET,
-            name="mermaid-benthic",
-            version=version,
-            tables=TaxonomyTables(
-                benthic_attributes=benthic_attributes,
-                growth_forms=pa.table({"id": ["9"], "name": ["Branching"]}),
-            ),
-            etl_package="segdata-etl",
-            etl_command="test",
-            source=SOURCE,
-            repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
-        )
-        pin = Pin(name="mermaid-benthic", version=version, manifest_sha256=sha)
-        manifest = self.cache_dir / BUCKET / "taxonomy" / pin.name / version / "manifest.json"
-        self.published.put(
-            BUCKET, f"taxonomy/{pin.name}/{version}/manifest.json", manifest.read_bytes()
-        )
-        return pin
+    def tables(self, pin: Pin) -> PinnedTables:
+        """Sync a staged version's tables from the cache and open them, as the catalog does."""
+        sync_tables(FakeS3(), {pin.name: pin}, self.cache_dir)
+        return PinnedTables(pin, open_tables(self.cache_dir, BUCKET, pin))
 
 
 @pytest.fixture
@@ -193,7 +178,3 @@ def fixture_cache(tmp_path: Path) -> FixtureCache:
     repo.mkdir()
     (repo / "uv.lock").write_bytes(b"lock-bytes")
     return FixtureCache(cache_dir=tmp_path / "cache", repo_dir=repo)
-
-
-def sha256_of(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()

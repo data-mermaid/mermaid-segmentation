@@ -3,15 +3,21 @@
 Every dataset builds its S3 client with ``make_s3_client`` at load or save time, so a test swaps
 in a fake by patching this module's ``make_s3_client``. Kedro wraps any error raised here in a
 ``DatasetError`` whose ``__cause__`` is the original exception.
+
+Every runtime param in the catalog resolves to null when ``--params`` omits it, so each dataset
+refuses, through ``_required``, a null value it needs.
 """
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
+import pandas as pd
 import pyarrow as pa
+import yaml
 from kedro.io import AbstractDataset, DatasetError
 
 from segdata_etl.common.ingested import IngestedDataset, read_ingested
@@ -21,13 +27,37 @@ from segdata_etl.common.s3_objects import make_s3_client
 from segdata_etl.label_maps.curated import CuratedSource, curated_source, load_curated
 from segdata_etl.pool.index import PoolIndex, group_index, stored_ids
 from segdata_etl.pool.ingest import GroupTables, StagedIngest, stage_ingest
+from segdata_etl.pool.seed import read_version
 from segdata_etl.pool.stage import held_groups
+from segdata_etl.pool.verify import TABLES
+from segdata_etl.splits.builder import write_outputs
+from segdata_etl.splits.grouping import load_labels
+from segdata_etl.splits.inputs import read_source_list
+from segdata_etl.splits.leakage import LeakageReport
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.git import Publishable, publishable_repo
+from segdata_spec.git import GitState, Publishable, clean_git_state, publishable_repo
 from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import ImageStore, LabelMapping, Pin, SourceInfo
-from segdata_spec.read import Taxonomy
+from segdata_spec.read import Taxonomy, VersionTables, open_tables
+from segdata_spec.splits import read_split_file
+from segdata_spec.sync import sync_tables
 from segdata_spec.taxonomy import taxonomy_pin
+
+_T = TypeVar("_T")
+
+
+def _required(owner: object, name: str, value: _T | None) -> _T:
+    """Return ``value``, refusing the null its runtime param resolves to when not given.
+
+    Raises:
+        ValueError: ``value`` is None; the message names the ``owner`` class and its argument ``name``.
+    """
+    if value is None:
+        raise ValueError(
+            f"{type(owner).__name__} needs `{name}`; set its runtime param with "
+            "kedro run --params (see conf/base/catalog.yml)"
+        )
+    return value
 
 
 class _LoadOnly(AbstractDataset[None, Any]):
@@ -60,10 +90,17 @@ class PinnedTaxonomyDataset(_LoadOnly):
     """The pinned ``mermaid-benthic`` taxonomy, checked as published and synced into ``cache_dir``."""
 
     def __init__(
-        self, *, taxonomy_version: str, taxonomy_manifest_sha256: str, cache_dir: str
+        self,
+        *,
+        taxonomy_version: str | None,
+        taxonomy_manifest_sha256: str | None,
+        cache_dir: str,
     ) -> None:
         """Pin ``mermaid-benthic`` at ``taxonomy_version``, synced into ``cache_dir``."""
-        self._pin = taxonomy_pin(taxonomy_version, taxonomy_manifest_sha256)
+        self._pin = taxonomy_pin(
+            _required(self, "taxonomy_version", taxonomy_version),
+            _required(self, "taxonomy_manifest_sha256", taxonomy_manifest_sha256),
+        )
         self._cache_dir = Path(cache_dir)
 
     def load(self) -> PinnedTaxonomy:
@@ -122,10 +159,10 @@ class PoolFamilyState:
 class PoolFamilyStateDataset(_LoadOnly):
     """The pool index of every staged or published group of ``family`` and its image store's stems."""
 
-    def __init__(self, *, family: str, stage_dir: str, cache_dir: str) -> None:
+    def __init__(self, *, family: str, stage_dir: str | None, cache_dir: str) -> None:
         """Read ``family`` from ``stage_dir`` first, then the bucket, syncing into ``cache_dir``."""
         self._family = family
-        self._stage_dir = Path(stage_dir)
+        self._stage_dir = Path(_required(self, "stage_dir", stage_dir))
         self._cache_dir = Path(cache_dir)
 
     def load(self) -> PoolFamilyState:
@@ -177,9 +214,9 @@ class StagedIngestDataset(AbstractDataset[StagingRequest, StagedIngest]):
     the emptied groups.
     """
 
-    def __init__(self, *, stage_dir: str, cache_dir: str) -> None:
+    def __init__(self, *, stage_dir: str | None, cache_dir: str) -> None:
         """Stage under ``stage_dir``; read earlier parts through ``cache_dir``."""
-        self._stage_dir = Path(stage_dir)
+        self._stage_dir = Path(_required(self, "stage_dir", stage_dir))
         self._cache_dir = Path(cache_dir)
         self._staged: StagedIngest | None = None
 
@@ -200,3 +237,220 @@ class StagedIngestDataset(AbstractDataset[StagingRequest, StagedIngest]):
 
     def _describe(self) -> dict[str, Any]:
         return {"stage_dir": str(self._stage_dir)}
+
+
+class CleanGitDataset(_LoadOnly):
+    """The git state of the repo this package is in, refused unless its tracked files match HEAD."""
+
+    def load(self) -> GitState:
+        """Return the git state; raise ``DirtyTree`` when the tree is dirty."""
+        return clean_git_state(Path(__file__).resolve().parent)
+
+
+@dataclass(frozen=True)
+class PinnedTables:
+    """A dataset version's tables, synced without images, and the pin they were synced by."""
+
+    pin: Pin
+    version: VersionTables
+
+
+class PinnedVersionTablesDataset(_LoadOnly):
+    """The tables of ``dataset`` at the pinned version and manifest sha256."""
+
+    def __init__(
+        self,
+        *,
+        dataset: str,
+        dataset_version: str | None,
+        manifest_sha256: str | None,
+        cache_dir: str,
+    ) -> None:
+        """Pin ``dataset`` at ``dataset_version``, synced into ``cache_dir``."""
+        self._pin = Pin(
+            name=dataset,
+            version=_required(self, "dataset_version", dataset_version),
+            manifest_sha256=_required(self, "manifest_sha256", manifest_sha256),
+        )
+        self._cache_dir = Path(cache_dir)
+
+    def load(self) -> PinnedTables:
+        """Sync the version's manifest and tables, and no image, then open them."""
+        sync_tables(make_s3_client(), {self._pin.name: self._pin}, self._cache_dir)
+        return PinnedTables(self._pin, open_tables(self._cache_dir, DATASET_BUCKET, self._pin))
+
+
+class StagedOrPublishedVersionDataset(_LoadOnly):
+    """The table bytes of a version read from ``stage_dir``, else synced from the bucket."""
+
+    def __init__(
+        self,
+        *,
+        dataset: str | None,
+        dataset_version: str | None,
+        manifest_sha256: str | None,
+        stage_dir: str | None,
+        cache_dir: str,
+    ) -> None:
+        """Pin ``dataset`` at ``dataset_version``; read ``stage_dir`` first, then sync into ``cache_dir``."""
+        self._pin = Pin(
+            name=_required(self, "dataset", dataset),
+            version=_required(self, "dataset_version", dataset_version),
+            manifest_sha256=_required(self, "manifest_sha256", manifest_sha256),
+        )
+        self._stage_dir = Path(_required(self, "stage_dir", stage_dir))
+        self._cache_dir = Path(cache_dir)
+
+    def load(self) -> dict[str, bytes]:
+        """Return the bytes of each table of ``TABLES`` the version holds, by table name.
+
+        Raises:
+            ManifestNotFound: The version is neither staged nor published.
+            PinMismatch: The manifest differs from the pin.
+            ChecksumMismatch: A table differs from its manifest entry.
+        """
+        client = make_s3_client()
+        _, tables = read_version(client, self._stage_dir, self._cache_dir, self._pin, TABLES)
+        return tables
+
+
+class _LocalFile(_LoadOnly):
+    """A local file."""
+
+    def __init__(self, *, path: str | None) -> None:
+        """Read the file at ``path``."""
+        self._path = Path(_required(self, "path", path))
+
+    def _describe(self) -> dict[str, Any]:
+        return {"path": str(self._path)}
+
+
+class SourceListDataset(_LocalFile):
+    """A list of source ids, one per line."""
+
+    def load(self) -> set[int]:
+        """Read the source ids; ``#`` starts a comment."""
+        return read_source_list(self._path)
+
+
+class NearDupLabelsDataset(_LocalFile):
+    """The append-only near-duplicate pair labels CSV."""
+
+    def load(self) -> pd.DataFrame:
+        """Return the latest label per image pair."""
+        return load_labels(self._path)
+
+
+class CsvFrameDataset(_LocalFile):
+    """A CSV read as a frame."""
+
+    def load(self) -> pd.DataFrame:
+        """Read the CSV."""
+        return pd.read_csv(self._path)
+
+
+class YamlDataset(_LocalFile):
+    """A YAML file."""
+
+    def load(self) -> Any:
+        """Parse the YAML."""
+        return yaml.safe_load(self._path.read_text())
+
+
+class SplitFileDataset(_LocalFile):
+    """A split file, validated by ``read_split_file``."""
+
+    def load(self) -> pd.DataFrame:
+        """Read and validate the split file."""
+        return read_split_file(self._path).to_pandas()
+
+
+class InputDigestsDataset(_LoadOnly):
+    """The path and sha256 of each input file, keyed by the runtime param that names it."""
+
+    def __init__(self, *, paths: dict[str, str | None]) -> None:
+        """Hash each file of ``paths``, keyed by its runtime param."""
+        self._paths = {name: _required(self, name, path) for name, path in paths.items()}
+
+    def load(self) -> dict[str, dict[str, str]]:
+        """Return ``{param: {path, sha256}}`` for each input file."""
+        return {
+            name: {"path": path, "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+            for name, path in self._paths.items()
+        }
+
+
+@dataclass(frozen=True)
+class SplitOutputs:
+    """A built split: its table, summary, per-class distribution and meta."""
+
+    split_table: pd.DataFrame
+    summary: dict[str, Any]
+    class_distribution: pd.DataFrame
+    meta: dict[str, Any]
+
+
+class SplitOutputsDataset(AbstractDataset[SplitOutputs, None]):
+    """The split file, its meta, the class distribution and the summary, written to ``out_dir``."""
+
+    def __init__(self, *, out_dir: str | None) -> None:
+        """Write under ``out_dir``."""
+        self._out_dir = Path(_required(self, "out_dir", out_dir))
+
+    def save(self, data: SplitOutputs) -> None:
+        """Write the outputs; raise ``ValueError`` when the written split file is invalid."""
+        write_outputs(
+            self._out_dir, data.split_table, data.summary, data.class_distribution, data.meta
+        )
+
+    def load(self) -> None:
+        """Refuse: the outputs are only written."""
+        raise DatasetError(f"{type(self).__name__} is write-only")
+
+    def _describe(self) -> dict[str, Any]:
+        return {"out_dir": str(self._out_dir)}
+
+
+class LeakageCsvsDataset(AbstractDataset[LeakageReport, LeakageReport]):
+    """A leakage report's three CSVs under ``out_dir``.
+
+    Saving writes the CSVs; loading returns what this run saved, so a later node runs only once
+    they exist.
+    """
+
+    def __init__(self, *, out_dir: str | None) -> None:
+        """Write under ``out_dir``."""
+        self._out_dir = Path(_required(self, "out_dir", out_dir))
+        self._report: LeakageReport | None = None
+
+    def save(self, data: LeakageReport) -> None:
+        """Write the per-source, pair and spanning split_group CSVs."""
+        self._out_dir.mkdir(parents=True, exist_ok=True)
+        data.per_source.to_csv(self._out_dir / "leakage_per_source.csv", index=False)
+        data.source_pairs.to_csv(self._out_dir / "leakage_pairs.csv", index=False)
+        data.spanning_split_groups.to_csv(self._out_dir / "leakage_split_groups.csv", index=False)
+        self._report = data
+
+    def load(self) -> LeakageReport:
+        """Return the report this run saved."""
+        if self._report is None:
+            raise DatasetError("no leakage report was saved in this run")
+        return self._report
+
+    def _describe(self) -> dict[str, Any]:
+        return {"out_dir": str(self._out_dir)}
+
+
+class ConsoleDataset(AbstractDataset[str, None]):
+    """Standard output: saving prints the text."""
+
+    def save(self, data: str) -> None:
+        """Print ``data``."""
+        print(data)
+
+    def load(self) -> None:
+        """Refuse: standard output is only written."""
+        raise DatasetError(f"{type(self).__name__} is write-only")
+
+    def _describe(self) -> dict[str, Any]:
+        return {}

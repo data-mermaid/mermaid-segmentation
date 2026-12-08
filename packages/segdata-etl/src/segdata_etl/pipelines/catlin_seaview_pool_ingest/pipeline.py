@@ -17,7 +17,11 @@ def create_pipeline() -> Pipeline:
     """Return the pipeline that stages the ``catlin_seaview`` registry and one part per region."""
     return Pipeline(
         [
-            node(nodes.build_labels, ["ingested", "curated", "taxonomy"], "labels"),
+            node(
+                nodes.build_labels,
+                ["ingested", "curated", "taxonomy", "repo"],
+                ["labels", "checked_repo"],
+            ),
             node(
                 nodes.build_points_and_images,
                 ["ingested", "labels"],
@@ -52,7 +56,7 @@ def create_pipeline() -> Pipeline:
                     "labels": "labels",
                     "curated": "curated",
                     "taxonomy": "taxonomy",
-                    "repo": "repo",
+                    "repo": "checked_repo",
                     "run_command": "run_command",
                 },
                 "staged_ingest",

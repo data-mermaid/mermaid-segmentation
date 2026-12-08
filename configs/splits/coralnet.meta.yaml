@@ -49,7 +49,7 @@ builder:
     restarts: 8
     seed: 0
 
-# The leakage check (`segdata split leakage`) run against a published coralnet version.
+# The leakage check (the `split_leakage` pipeline) run against a published coralnet version.
 checked_against:
   dataset: coralnet
   version: 20261124-cfc389d

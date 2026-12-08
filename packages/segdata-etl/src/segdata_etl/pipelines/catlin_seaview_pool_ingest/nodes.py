@@ -45,12 +45,17 @@ class EmptiedGroups(RuntimeError):
 
 
 def build_labels(
-    ingested: IngestedDataset, curated: CuratedMap, taxonomy: PinnedTaxonomy
-) -> pa.Table:
-    """Build ``labels.parquet`` from ``classes.json``, the curated map and the taxonomy."""
-    return external.build_labels(
+    ingested: IngestedDataset, curated: CuratedMap, taxonomy: PinnedTaxonomy, repo: Publishable
+) -> tuple[pa.Table, Publishable]:
+    """Build ``labels.parquet`` from ``classes.json``, the curated map and the taxonomy.
+
+    ``repo`` passes through: loading it as this node's input refuses an unpublishable tree before
+    any image is read.
+    """
+    labels = external.build_labels(
         ingested.classes, curated.table, taxonomy.taxonomy.benthic_attributes
     )
+    return labels, repo
 
 
 def build_points_and_images(

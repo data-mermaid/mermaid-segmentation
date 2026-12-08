@@ -1,24 +1,15 @@
 """Check a split file against a dataset version for images shared across splits.
 
-Two images are the same when their ``(crc64nvme, size)`` match; ``run`` refuses images without a
-CRC64NVME in listed sources. Groups the split file does not list are ignored.
+Two images are the same when their ``(crc64nvme, size)`` match. Groups the split file does not
+list are ignored.
 """
 
 from __future__ import annotations
 
-import argparse
 from dataclasses import dataclass
-from typing import Any
 
 import pandas as pd
 
-from segdata_etl.splits.inputs import require_crc64nvme
-from segdata_spec.manifest import Pin
-from segdata_spec.read import open_tables
-from segdata_spec.splits import read_split_file
-from segdata_spec.sync import sync_tables
-
-DATASET = "coralnet"
 IMAGE_KEY = ["crc64nvme", "size"]
 # (eval split, other split): each eval split is compared with every split ahead of it.
 EVAL_PAIRS = (("val", "train"), ("test", "train"), ("test", "val"))
@@ -118,26 +109,3 @@ def format_report(report: LeakageReport) -> str:
     if len(report.spanning_split_groups):
         lines.append(report.spanning_split_groups.to_string(index=False))
     return "\n".join(lines)
-
-
-def run(args: argparse.Namespace, client: Any) -> int:
-    """Check ``args.split_file`` against the pinned version; return 1 on leakage, else 0.
-
-    Raises:
-        ValueError: A listed group holds an image without a CRC64NVME.
-    """
-    split_table = read_split_file(args.split_file).to_pandas()
-    pin = Pin(name=DATASET, version=args.version, manifest_sha256=args.manifest_sha256)
-    sync_tables(client, {DATASET: pin}, args.cache_dir, bucket=args.bucket)
-    version = open_tables(args.cache_dir, args.bucket, pin)
-    images = version.images.to_pandas()
-    listed = images[images["group"].isin(split_table["group"])]
-    require_crc64nvme(listed["group"], listed["crc64nvme"])
-    report = check_leakage(split_table, images)
-    print(format_report(report))
-    if args.out_dir is not None:
-        args.out_dir.mkdir(parents=True, exist_ok=True)
-        report.per_source.to_csv(args.out_dir / "leakage_per_source.csv", index=False)
-        report.source_pairs.to_csv(args.out_dir / "leakage_pairs.csv", index=False)
-        report.spanning_split_groups.to_csv(args.out_dir / "leakage_split_groups.csv", index=False)
-    return 1 if report.has_leakage else 0

@@ -5,44 +5,27 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-import yaml
-from s3_fake import FakeS3
 
-from segdata_etl import cli
-from segdata_etl.splits import builder
+from segdata_etl.pipelines.split_build.nodes import build, check_inputs
 from segdata_etl.splits.anneal import anneal
 from segdata_etl.splits.builder import SplitParams, _best_assignment, build_split
-from segdata_spec.errors import DirtyTree, PublishRefused
 from segdata_spec.git import GitState
-from segdata_spec.manifest import IngestRef, ParentRef
-from segdata_spec.splits import check_coverage
+from segdata_spec.manifest import IngestRef, ParentRef, Pin
 
 from .conftest import (
-    BUCKET,
     FixtureCache,
-    benthic_attributes_table,
     images_table,
     label_counts_table,
     labels_table,
-    sha256_of,
 )
 
 SOURCES = [10, 11, 12, 13, 14, 15, 16, 17, 99]
+CURATED_VERSION = "20261120-aaaaaaa"
+RAW_VERSION = "20261119-bbbbbbb"
 
 
-@pytest.fixture(autouse=True)
-def _published_taxonomy(monkeypatch: pytest.MonkeyPatch, fixture_cache: FixtureCache) -> None:
-    """Hand the CLI the fake bucket that holds the fixture taxonomy's manifest."""
-    monkeypatch.setattr(cli, "_client_for", lambda _args: fixture_cache.published)
-
-
-@pytest.fixture(autouse=True)
-def _clean_tree(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The builder records the sha of a clean tree; the test checkout may be dirty."""
-    monkeypatch.setattr(builder, "clean_git_state", lambda _start: GitState("abc1234", False, True))
-
-
-def _write_inputs(tmp_path: Path) -> dict[str, Path]:
+def write_inputs(tmp_path: Path) -> dict[str, Path]:
+    """Write the five split input files; return their paths by runtime param."""
     paths = {
         "near_dup_labels": tmp_path / "near_dup_labels.csv",
         "metadata": tmp_path / "metadata.csv",
@@ -63,14 +46,15 @@ def _write_inputs(tmp_path: Path) -> dict[str, Path]:
     return paths
 
 
-def _publish(
+def publish_versions(
     cache: FixtureCache,
     *,
     raw_extra: list[tuple[str, str, str | None, int]] = (),
     declare_parent: bool = True,
     curated_ingests: tuple[IngestRef, ...] = (),
     raw_ingests: tuple[IngestRef, ...] = (),
-) -> dict[str, str]:
+) -> tuple[Pin, Pin]:
+    """Stage the curated ``coralnet`` and the ``coralnet-raw`` versions; return their pins."""
     curated_rows = [(f"i{s}{c}", f"s{s}", f"C{s}{c}=", 100) for s in SOURCES for c in "ab"]
     counts = [(image_id, 1 + 2 * (i % 2), 10) for i, (image_id, *_) in enumerate(curated_rows)]
     # In the raw parent, s10 and s11 hold a byte-identical image.
@@ -81,10 +65,7 @@ def _publish(
         *raw_extra,
     ]
     raw = cache.dataset(
-        "coralnet-raw",
-        "20261119-bbbbbbb",
-        images=images_table(raw_rows),
-        ingests=raw_ingests,
+        "coralnet-raw", RAW_VERSION, images=images_table(raw_rows), ingests=raw_ingests
     )
     parents = (
         (
@@ -97,146 +78,56 @@ def _publish(
     )
     curated = cache.dataset(
         "coralnet",
-        "20261120-aaaaaaa",
+        CURATED_VERSION,
         images=images_table(curated_rows),
         labels=labels_table([(1, "Acropora"), (3, "Sand")]),
         label_counts=label_counts_table(counts),
         parents=parents,
         ingests=curated_ingests,
     )
-    taxonomy = cache.taxonomy(
-        "20261120-1234567",
-        benthic_attributes_table(
-            [("1", "Hard coral", None), ("2", "Acropora", "1"), ("3", "Sand", None)]
-        ),
+    return curated, raw
+
+
+# check_inputs: the raw version must be the curated version's, and universe images need a CRC.
+
+
+def _check(cache: FixtureCache, curated: Pin, raw: Pin) -> list[int]:
+    sources, *_ = check_inputs(
+        cache.tables(curated),
+        cache.tables(raw),
+        {99},
+        GitState("abc1234", False, True),
+        {},
     )
-    return {
-        "--version": curated.version,
-        "--manifest-sha256": curated.manifest_sha256,
-        "--raw-version": raw.version,
-        "--raw-manifest-sha256": raw.manifest_sha256,
-        "--taxonomy-version": taxonomy.version,
-        "--taxonomy-manifest-sha256": taxonomy.manifest_sha256,
-    }
+    return sources
 
 
-def _argv(
-    tmp_path: Path, cache: FixtureCache, pins: dict[str, str]
-) -> tuple[list[str], Path, dict[str, Path]]:
-    inputs = _write_inputs(tmp_path)
-    out_dir = tmp_path / "out"
-    argv = ["split", "build", "--cache-dir", str(cache.cache_dir), "--bucket", BUCKET]
-    for flag, value in pins.items():
-        argv += [flag, value]
-    for name, path in inputs.items():
-        argv += [f"--{name.replace('_', '-')}", str(path)]
-    argv += ["--out-dir", str(out_dir), "--iters", "300", "--restarts", "2"]
-    argv += ["--max-group-frac", "10", "--min-class-points", "1"]
-    return argv, out_dir, inputs
-
-
-@pytest.fixture
-def built(tmp_path: Path, fixture_cache: FixtureCache) -> tuple[Path, dict[str, Path]]:
-    argv, out_dir, inputs = _argv(tmp_path, fixture_cache, _publish(fixture_cache))
-    assert cli.main(argv) == 0
-    return out_dir, inputs
-
-
-def _table(out_dir: Path) -> pd.DataFrame:
-    return pd.read_csv(out_dir / "coralnet.csv", dtype=str, keep_default_na=False)
-
-
-def test_split_file_has_exactly_the_four_columns(built):
-    assert list(_table(built[0]).columns) == ["group", "source_id", "split_group", "split"]
-
-
-def test_test_source_component_goes_to_test(built):
-    table = _table(built[0]).set_index("source_id")
-    assert table.loc[["10", "11"], "split"].tolist() == ["test", "test"]
-
-
-def test_excluded_source_is_listed_with_the_excluded_split(built):
-    row = _table(built[0]).set_index("source_id").loc["99"]
-    assert row.to_dict() == {"group": "s99", "split_group": "", "split": "excluded"}
-
-
-def test_split_file_covers_every_group_of_the_curated_version(built):
-    check_coverage(built[0] / "coralnet.csv", "coralnet", {f"s{s}" for s in SOURCES})
-
-
-def test_exclude_source_outside_the_version_writes_no_row(tmp_path, fixture_cache):
-    argv, out_dir, inputs = _argv(tmp_path, fixture_cache, _publish(fixture_cache))
-    inputs["exclude_sources"].write_text("99\n555\n")
-    assert cli.main(argv) == 0
-    assert "555" not in _table(out_dir)["source_id"].tolist()
-
-
-def test_meta_records_each_input_sha256(built):
-    out_dir, inputs = built
-    meta = yaml.safe_load((out_dir / "coralnet.meta.yaml").read_text())
-    recorded = {name: entry["sha256"] for name, entry in meta["inputs"].items()}
-    assert recorded == {name: sha256_of(path) for name, path in inputs.items()}
-
-
-def test_meta_records_the_git_sha_and_no_dirty_flag(built):
-    meta = yaml.safe_load((built[0] / "coralnet.meta.yaml").read_text())
-    assert meta["git"] == {"sha": "abc1234"}
-
-
-def test_a_dirty_tree_stops_the_build_before_any_output(tmp_path, fixture_cache, monkeypatch):
-    def refuse(_start):
-        raise DirtyTree("dirty")
-
-    monkeypatch.setattr(builder, "clean_git_state", refuse)
-    argv, out_dir, _ = _argv(tmp_path, fixture_cache, _publish(fixture_cache))
-    with pytest.raises(DirtyTree):
-        cli.main(argv)
-    assert not out_dir.exists()
-
-
-def test_null_crc_in_a_universe_source_stops_the_build(tmp_path, fixture_cache):
-    pins = _publish(fixture_cache, raw_extra=[("r12", "s12", None, 7), ("r14", "s14", None, 7)])
-    argv, _, _ = _argv(tmp_path, fixture_cache, pins)
+def test_null_crc_in_a_universe_source_stops_the_build(fixture_cache):
+    curated, raw = publish_versions(
+        fixture_cache, raw_extra=[("r12", "s12", None, 7), ("r14", "s14", None, 7)]
+    )
     with pytest.raises(ValueError, match=r"2 images.*\[12, 14\]"):
-        cli.main(argv)
+        _check(fixture_cache, curated, raw)
 
 
-def test_null_crc_in_an_excluded_source_does_not_stop_the_build(tmp_path, fixture_cache):
-    pins = _publish(fixture_cache, raw_extra=[("r99", "s99", None, 7)])
-    argv, _, _ = _argv(tmp_path, fixture_cache, pins)
-    assert cli.main(argv) == 0
+def test_null_crc_in_an_excluded_source_does_not_stop_the_build(fixture_cache):
+    curated, raw = publish_versions(fixture_cache, raw_extra=[("r99", "s99", None, 7)])
+    assert _check(fixture_cache, curated, raw) == [10, 11, 12, 13, 14, 15, 16, 17]
 
 
-def test_curated_version_without_the_raw_parent_stops_the_build(tmp_path, fixture_cache):
-    pins = _publish(fixture_cache, declare_parent=False)
-    argv, _, _ = _argv(tmp_path, fixture_cache, pins)
+def test_curated_version_without_the_raw_parent_stops_the_build(fixture_cache):
+    curated, raw = publish_versions(fixture_cache, declare_parent=False)
     with pytest.raises(ValueError, match="coralnet-raw"):
-        cli.main(argv)
+        _check(fixture_cache, curated, raw)
 
 
-def test_a_taxonomy_cached_but_not_published_stops_the_build_before_any_put(
-    tmp_path, fixture_cache
-):
-    argv, out_dir, _ = _argv(tmp_path, fixture_cache, _publish(fixture_cache))
-    fixture_cache.published = FakeS3()
-
-    with pytest.raises(PublishRefused, match="not published"):
-        cli.main(argv)
-
-    assert fixture_cache.published.ops("put") == []
-    assert not out_dir.exists()
-
-
-def test_raw_pin_that_is_not_the_curated_parent_stops_the_build(tmp_path, fixture_cache):
-    pins = _publish(fixture_cache)
+def test_raw_pin_that_is_not_the_curated_parent_stops_the_build(fixture_cache):
+    curated, _ = publish_versions(fixture_cache)
     other_raw = fixture_cache.dataset(
         "coralnet-raw", "20261118-ccccccc", images=images_table([("z1", "s10", "Z=", 1)])
     )
-    pins["--raw-version"] = other_raw.version
-    pins["--raw-manifest-sha256"] = other_raw.manifest_sha256
-    argv, _, _ = _argv(tmp_path, fixture_cache, pins)
     with pytest.raises(ValueError, match="20261118-ccccccc"):
-        cli.main(argv)
+        _check(fixture_cache, curated, other_raw)
 
 
 def _ingests(*ids: str) -> tuple[IngestRef, ...]:
@@ -246,35 +137,75 @@ def _ingests(*ids: str) -> tuple[IngestRef, ...]:
     )
 
 
-def test_pooled_curated_and_raw_versions_with_identical_ingests_build(tmp_path, fixture_cache):
+def test_pooled_curated_and_raw_versions_with_identical_ingests_build(fixture_cache):
     ingests = _ingests("20261201-1111111", "20261201-2222222")
-    pins = _publish(fixture_cache, curated_ingests=ingests, raw_ingests=ingests)
-    argv, out_dir, _ = _argv(tmp_path, fixture_cache, pins)
-    assert cli.main(argv) == 0
-    assert (out_dir / "coralnet.csv").exists()
+    curated, raw = publish_versions(fixture_cache, curated_ingests=ingests, raw_ingests=ingests)
+    assert _check(fixture_cache, curated, raw) == [10, 11, 12, 13, 14, 15, 16, 17]
 
 
-def test_pooled_versions_with_different_ingests_stop_the_build(tmp_path, fixture_cache):
-    pins = _publish(
+def test_pooled_versions_with_different_ingests_stop_the_build(fixture_cache):
+    curated, raw = publish_versions(
         fixture_cache,
         curated_ingests=_ingests("20261201-1111111", "20261201-2222222"),
         raw_ingests=_ingests("20261201-1111111", "20261201-3333333"),
     )
-    argv, out_dir, _ = _argv(tmp_path, fixture_cache, pins)
     with pytest.raises(ValueError, match="20261120-aaaaaaa.*20261119-bbbbbbb"):
-        cli.main(argv)
-    assert not out_dir.exists()
+        _check(fixture_cache, curated, raw)
 
 
-def test_pooled_curated_version_with_a_v1_raw_version_stops_the_build(tmp_path, fixture_cache):
-    pins = _publish(fixture_cache, curated_ingests=_ingests("20261201-1111111"))
-    argv, out_dir, _ = _argv(tmp_path, fixture_cache, pins)
+def test_pooled_curated_version_with_a_v1_raw_version_stops_the_build(fixture_cache):
+    curated, raw = publish_versions(fixture_cache, curated_ingests=_ingests("20261201-1111111"))
     with pytest.raises(ValueError, match="schema_version"):
-        cli.main(argv)
-    assert not out_dir.exists()
+        _check(fixture_cache, curated, raw)
 
 
-# build_split: eligibility and grouping, with no CLI and no published versions.
+# build: the split of the universe, and an ``excluded`` row per excluded source of the version.
+
+
+def _build_node(excluded: set[int]) -> pd.DataFrame:
+    universe = [10, 11, 12, 13, 14, 15, 16, 17]
+    keys = [(s, f"C{s}{c}=", 100) for s in SOURCES for c in "ab"]
+    split_table, _, _ = build(
+        sources=universe,
+        n_images=pd.Series(dict.fromkeys(SOURCES, 2)),
+        counts=pd.DataFrame({"hard coral": 10, "sand": 10}, index=universe),
+        subset={"hard coral", "sand"},
+        raw_keys=pd.DataFrame(
+            [*keys, (10, "SHARED=", 7), (11, "SHARED=", 7)],
+            columns=["source_id", "crc64nvme", "size"],
+        ),
+        near_labels=pd.DataFrame(columns=["source_a", "source_b", "label"]),
+        metadata=pd.DataFrame(
+            [(s, f"admin{s}", float(s), 0.0) for s in SOURCES],
+            columns=["source_id", "admins", "latitude", "longitude"],
+        ),
+        test_sources={10},
+        excluded=excluded,
+        split_params={"iters": 300, "restarts": 2, "max_group_frac": 10, "min_class_points": 1},
+    )
+    return split_table
+
+
+def test_split_table_has_exactly_the_four_columns():
+    assert list(_build_node({99}).columns) == ["group", "source_id", "split_group", "split"]
+
+
+def test_test_source_component_goes_to_test():
+    table = _build_node({99}).set_index("source_id")
+    assert table.loc[[10, 11], "split"].tolist() == ["test", "test"]
+
+
+def test_excluded_source_is_listed_with_the_excluded_split_and_no_split_group():
+    row = _build_node({99}).set_index("source_id").loc[99]
+    assert (row["group"], row["split"]) == ("s99", "excluded")
+    assert pd.isna(row["split_group"])
+
+
+def test_exclude_source_outside_the_version_writes_no_row():
+    assert 555 not in _build_node({99, 555})["source_id"].tolist()
+
+
+# build_split: eligibility and grouping, with no published versions.
 
 
 def _build(
@@ -363,7 +294,7 @@ def test_sources_linked_only_by_a_near_duplicate_or_a_project_share_a_split_grou
 
 def test_build_split_without_a_movable_group_names_the_likely_causes():
     n_images = {1: 10, 2: 10, 3: 10}
-    with pytest.raises(ValueError, match="test-sources"):
+    with pytest.raises(ValueError, match="test_sources"):
         _build(n_images, counts=_equal_counts(list(n_images)), test_sources={1, 2, 3})
 
 

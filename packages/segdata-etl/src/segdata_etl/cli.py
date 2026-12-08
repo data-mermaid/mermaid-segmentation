@@ -1,4 +1,4 @@
-"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``promote``, ``features``, ``pool`` and ``version``.
+"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``promote``, ``features``, ``pool`` and ``version``.
 
 ``build coralnet`` builds the CoralNet annotations and images parquets that ``pool ingest coralnet`` reads.
 ``taxonomy`` stages the MERMAID benthic taxonomy.
@@ -9,8 +9,7 @@ source, ``pool ingest mermaid`` stages the part of MERMAID's confirmed annotatio
 ``pool ingest <name>`` stages a part per group of the ``catlin_seaview``,
 ``moorea_labeled_corals``, ``pacific_labeled_corals`` or ``benthos_yuval`` prefix that ``ingest``
 published, ``pool ingest coralscapes_v2`` and ``pool ingest ucsd_mosaics`` stage a dense part per
-group of a pinned Hugging Face revision, ``pool verify-republish``
-compares an old version's tables with its republished version, ``pool snapshot-mappings coralnet``
+group of a pinned Hugging Face revision, ``pool snapshot-mappings coralnet``
 writes a snapshot of the live CoralNet label mappings, and ``version build`` stages a version
 resolved from pool parts by a committed selection.
 """
@@ -21,18 +20,14 @@ import argparse
 import json
 import logging
 import sys
-from dataclasses import fields
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import click
 
-from segdata_spec import DATASET_BUCKET
-
 from . import features, taxonomy
 from . import promote as promote_module
-from .common.cli_flags import pin_flags
 from .common.release import INGEST_BUCKET, ingest_prefix
 from .common.s3_objects import make_s3_client
 from .datasets import benthos_yuval as benthos_yuval_build
@@ -50,10 +45,6 @@ from .ingest import (
 from .label_maps import coralnet_api
 from .pool import build as pool_build
 from .pool import seed as pool_seed
-from .pool import verify as pool_verify
-from .splits import builder as split_builder
-from .splits import leakage as split_leakage
-from .splits.builder import SplitParams
 
 DEFAULT_WORKERS = 16
 
@@ -104,65 +95,6 @@ def _pool_ingest_parser() -> argparse.ArgumentParser:
     parent.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parent.add_argument("-v", "--verbose", action="store_true")
     return parent
-
-
-def _split_cache_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--cache-dir", type=Path, required=True, help="Local segdata cache")
-    parser.add_argument("--bucket", default=DATASET_BUCKET, help="Bucket holding the versions")
-    parser.add_argument("-v", "--verbose", action="store_true")
-
-
-def _split_build_flags(parser: argparse.ArgumentParser) -> None:
-    pin_flags(parser, "", "the curated coralnet dataset")
-    pin_flags(parser, "raw-", "the coralnet-raw version the curated version was built from")
-    pin_flags(parser, "taxonomy-", "the mermaid-benthic taxonomy")
-    _split_cache_flags(parser)
-    inputs = {
-        "--near-dup-labels": "Near-duplicate pair labels CSV; dup / unsure pairs link sources",
-        "--metadata": "Source metadata CSV: source_id, admins, latitude, longitude",
-        "--test-sources": "Source ids whose groups go to test, one per line",
-        "--exclude-sources": "Source ids left out entirely, one per line",
-        "--training-config": "Training config; its training.class_subset is the class space",
-    }
-    for flag, help_text in inputs.items():
-        parser.add_argument(flag, type=Path, required=True, help=help_text)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    defaults = SplitParams()
-    tuning_help = {
-        "val_frac": "Share of images assigned to val",
-        "test_frac": "Share of images assigned to test",
-        "max_group_frac": "Largest group, as a share of the smaller eval split's image target, that may go to val or test",
-        "max_id_gap": "Max source ID gap for two sources to count as one project",
-        "max_km": "Max distance in km for two sources to count as one project",
-        "min_class_points": "Min points a class needs to be counted in the class space",
-        "min_eval_points": "Min points per class that val and test should hold",
-        "w_coverage": "Annealing weight on class coverage of val and test",
-        "w_size": "Annealing weight on split size deviation",
-        "iters": "Annealing iterations per restart",
-        "restarts": "Annealing restarts; the best run wins",
-        "seed": "Random seed for annealing",
-    }
-    for field in fields(SplitParams):
-        parser.add_argument(
-            "--" + field.name.replace("_", "-"),
-            type=type(getattr(defaults, field.name)),
-            default=getattr(defaults, field.name),
-            help=tuning_help[field.name] + " (default: %(default)s)",
-        )
-
-
-def _add_split_subcommands(top: Any) -> None:
-    split = top.add_parser("split", help="Build or check the CoralNet train/val/test split")
-    split_sub = split.add_subparsers(dest="command", required=True)
-    build = split_sub.add_parser("build", help="Build a CoralNet split into --out-dir")
-    _split_build_flags(build)
-    build.set_defaults(run=split_builder.run)
-    leakage = split_sub.add_parser("leakage", help="Check a split file for cross-split images")
-    leakage.add_argument("--split-file", type=Path, required=True)
-    pin_flags(leakage, "", "the coralnet dataset")
-    _split_cache_flags(leakage)
-    leakage.add_argument("--out-dir", type=Path, default=None, help="Write the report CSVs here")
-    leakage.set_defaults(run=split_leakage.run)
 
 
 # Each external pool ingest module exports ``add_arguments``, ``run(args, client)`` and ``DATASET``.
@@ -224,18 +156,13 @@ def _add_features_subcommand(top: Any) -> None:
 
 
 def _add_pool_subcommands(top: Any) -> None:
-    pool = top.add_parser("pool", help="Seed the dataset pool and verify republished versions")
+    pool = top.add_parser("pool", help="Seed, ingest and snapshot the dataset pool")
     pool_sub = pool.add_subparsers(dest="command", required=True)
     seed = pool_sub.add_parser(
         "seed", help="Split a dataset version into per-group pool parts and a label registry"
     )
     pool_seed.add_arguments(seed)
     seed.set_defaults(run=pool_seed.run)
-    verify = pool_sub.add_parser(
-        "verify-republish", help="Compare an old version's tables with its republished version"
-    )
-    pool_verify.add_arguments(verify)
-    verify.set_defaults(run=pool_verify.run)
     ingest = pool_sub.add_parser("ingest", help="Stage pool parts from a source")
     ingest_sub = ingest.add_subparsers(dest="ingest_source", required=True)
     coralnet = ingest_sub.add_parser(
@@ -323,7 +250,7 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``promote``, ``features``, ``pool`` and ``version``.
+    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``promote``, ``features``, ``pool`` and ``version``.
 
     ``build`` holds the CoralNet stages; every other dataset is staged with ``pool ingest <name>``.
     """
@@ -342,7 +269,6 @@ def build_parser() -> argparse.ArgumentParser:
         dataset_parser = ingest_sub.add_parser(name, parents=[_shared_parser(name)])
         module.add_arguments(dataset_parser, workdir=default_workdir(name))
         dataset_parser.set_defaults(run=module.run)
-    _add_split_subcommands(top)
     _add_taxonomy_subcommand(top)
     _add_promote_subcommand(top)
     _add_features_subcommand(top)
