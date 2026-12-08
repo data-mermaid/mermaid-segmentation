@@ -10,6 +10,7 @@ from segdata_etl.pipelines.mermaid_pool_ingest import pipeline as mermaid_pool_i
 from segdata_etl.pipelines.split_build import pipeline as split_build
 from segdata_etl.pipelines.split_leakage import pipeline as split_leakage
 from segdata_etl.pipelines.verify_republish import pipeline as verify_republish
+from segdata_etl.pipelines.version_build import pipeline as version_build
 
 
 def register_pipelines() -> dict[str, Pipeline]:
@@ -27,5 +28,6 @@ def register_pipelines() -> dict[str, Pipeline]:
         "split_build": split_build.create_pipeline(),
         "split_leakage": split_leakage.create_pipeline(),
         "verify_republish": verify_republish.create_pipeline(),
+        "version_build": version_build.create_pipeline(),
         "__default__": Pipeline([]),
     }

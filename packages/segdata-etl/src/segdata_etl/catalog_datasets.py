@@ -28,6 +28,7 @@ from segdata_etl.common.ingested import IngestedDataset, read_ingested
 from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import SourceChanged, make_s3_client
+from segdata_etl.common.stage import stage_version
 from segdata_etl.datasets import coralscapes_v2, hf_dense, mermaid, ucsd_mosaics
 from segdata_etl.datasets.hf_dense import DenseSource
 from segdata_etl.datasets.mermaid import AnnotationsFile
@@ -40,6 +41,7 @@ from segdata_etl.label_maps.curated import (
 from segdata_etl.pool.index import PoolIndex, group_index, stored_ids
 from segdata_etl.pool.ingest import GroupTables, IngestPlan, StagedIngest, write_ingest
 from segdata_etl.pool.seed import read_version
+from segdata_etl.pool.selection import SelectionConfig, read_named_files
 from segdata_etl.pool.stage import FamilySnapshot, family_snapshot, now_utc
 from segdata_etl.pool.verify import TABLES
 from segdata_etl.splits.builder import write_outputs
@@ -47,11 +49,22 @@ from segdata_etl.splits.grouping import load_labels
 from segdata_etl.splits.inputs import read_source_list
 from segdata_etl.splits.leakage import LeakageReport
 from segdata_spec import DATASET_BUCKET
+from segdata_spec import git as spec_git
+from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState, Publishable, clean_git_state, publishable_repo
 from segdata_spec.layout import image_prefix
-from segdata_spec.manifest import ImageStore, LabelMapping, Pin, SourceInfo
+from segdata_spec.manifest import (
+    ImageStore,
+    IngestRef,
+    LabelMapping,
+    Pin,
+    RegistryRef,
+    Selection,
+    SourceInfo,
+)
 from segdata_spec.read import Taxonomy, VersionTables, open_tables
 from segdata_spec.s3 import crc64nvme_b64
+from segdata_spec.schema import DatasetTables
 from segdata_spec.splits import read_split_file
 from segdata_spec.sync import sync_tables
 from segdata_spec.taxonomy import taxonomy_pin
@@ -655,3 +668,113 @@ class ConsoleDataset(AbstractDataset[str, None]):
 
     def _describe(self) -> dict[str, Any]:
         return {}
+
+
+@dataclass(frozen=True)
+class LoadedSelection:
+    """A committed selection: its repo-relative path, bytes and config, and its named files' bytes.
+
+    ``files`` holds the bytes of every file the config names, by repo-relative path.
+    """
+
+    path: str
+    data: bytes
+    config: SelectionConfig
+    files: dict[str, bytes]
+
+
+class SelectionDataset(_LoadOnly):
+    """The selection YAML at ``selection`` relative to the repo root, with the files it names.
+
+    The argument is not named ``path``: Kedro resolves a ``path`` against the project directory.
+    """
+
+    def __init__(self, *, selection: str | None) -> None:
+        """Read the selection at repo-relative ``selection``."""
+        self._path = _required(self, "selection", selection)
+
+    def load(self) -> LoadedSelection:
+        """Read and parse the selection, then read every file it names.
+
+        Raises:
+            FileNotFoundError: No repo root holding ``uv.lock`` is found.
+            PublishRefused: The selection or a file it names is not a tracked file of the repo.
+            pydantic.ValidationError: The selection YAML has an unknown, missing or invalid key.
+        """
+        root = spec_git.find_repo_root(Path(__file__).resolve().parent)
+        path = root / self._path
+        if not spec_git.is_tracked(root, path):
+            raise PublishRefused(f"selection {path} is not committed in {root}")
+        data = path.read_bytes()
+        cfg = SelectionConfig.model_validate(yaml.safe_load(data))
+        return LoadedSelection(
+            path=path.relative_to(root).as_posix(),
+            data=data,
+            config=cfg,
+            files=read_named_files(root, cfg),
+        )
+
+    def _describe(self) -> dict[str, Any]:
+        return {"selection": self._path}
+
+
+@dataclass(frozen=True)
+class VersionPlan:
+    """Everything ``stage_version`` stages a dataset version from, apart from the S3 client."""
+
+    repo: Publishable
+    dataset: str
+    kind: Literal["points", "dense"]
+    tables: DatasetTables
+    image_store: ImageStore
+    etl_command: str
+    source: SourceInfo
+    label_mapping: LabelMapping | None
+    dropped: dict[str, int]
+    taxonomy: Pin | None
+    pool: str
+    ingests: list[IngestRef]
+    labels_ingest: RegistryRef
+    selection: Selection
+
+
+class StagedVersionDataset(AbstractDataset[VersionPlan, None]):
+    """A dataset version staged under ``stage_dir`` by ``stage_version``."""
+
+    def __init__(self, *, stage_dir: str | None) -> None:
+        """Stage under ``stage_dir``."""
+        self._stage_dir = Path(_required(self, "stage_dir", stage_dir))
+
+    def save(self, data: VersionPlan) -> None:
+        """Name the version against the stage dir and the bucket, stage it and print it.
+
+        Raises:
+            SchemaValidationError: A table fails its schema or the cross-table rules.
+            PublishRefused: The version is already staged.
+            ObjectExists: A staged table exists with other bytes.
+        """
+        stage_version(
+            self._stage_dir,
+            repo=data.repo,
+            client=make_s3_client(),
+            dataset=data.dataset,
+            kind=data.kind,
+            tables=data.tables,
+            image_store=data.image_store,
+            etl_command=data.etl_command,
+            source=data.source,
+            label_mapping=data.label_mapping,
+            dropped=data.dropped,
+            taxonomy=data.taxonomy,
+            pool=data.pool,
+            ingests=data.ingests,
+            labels_ingest=data.labels_ingest,
+            selection=data.selection,
+        )
+
+    def load(self) -> None:
+        """Refuse: the version is only written."""
+        raise DatasetError(f"{type(self).__name__} is write-only")
+
+    def _describe(self) -> dict[str, Any]:
+        return {"stage_dir": str(self._stage_dir)}

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 from botocore.exceptions import ClientError
 
 from segdata_etl.catalog_datasets import PoolFamilyState
@@ -21,9 +22,13 @@ from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.s3_objects import SourceChanged
 from segdata_etl.datasets import mermaid
 from segdata_etl.datasets.external import IngestedImage, probe_one
+from segdata_etl.pool.build import PoolPart, pinned_taxonomy_ids, read_pool_parts
 from segdata_etl.pool.index import head_stored
+from segdata_etl.pool.selection import SelectionConfig, resolve_labels_ingest, resolve_refs
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import Publishable
+from segdata_spec.manifest import IngestRef, Selection
+from segdata_spec.pool import LabelRegistry
 from segdata_spec.read import Taxonomy
 from segdata_spec.s3 import is_precondition_failed
 
@@ -129,3 +134,88 @@ def registry_taxonomy(
     return RegistryTaxonomy(
         load_taxonomy(client, DATASET_BUCKET, registry[0].taxonomy, cache_dir=Path(cache_dir))
     )
+
+
+def resolve_parts(
+    checked_repo: Publishable,
+    selection_record: Selection,
+    client: Any,
+    cfg: SelectionConfig,
+    excluded: set[str],
+) -> list[IngestRef]:
+    """Resolve the refs of the published parts ``cfg`` selects, less the ``excluded`` groups.
+
+    ``checked_repo`` and ``selection_record`` are only dependencies: the pool is read after the
+    repo and selection checks, the label-mapping snapshot's sha256 included.
+
+    Raises:
+        ManifestNotFound: A pinned ingest is not published.
+        ValueError: A pinned group is excluded.
+    """
+    return resolve_refs(cfg, client, excluded)
+
+
+def resolve_registry(
+    checked_repo: Publishable, selection_record: Selection, client: Any, cfg: SelectionConfig
+) -> tuple[str, str]:
+    """Resolve the ingest_id and ``ingest.json`` sha256 of the label registry ``cfg`` selects.
+
+    ``checked_repo`` and ``selection_record`` are only dependencies: the pool is read after the
+    repo and selection checks, the label-mapping snapshot's sha256 included.
+
+    Raises:
+        ManifestNotFound: The named registry is not published, or the family has none.
+    """
+    return resolve_labels_ingest(cfg, client)
+
+
+def read_pool(
+    checked_repo: Publishable,
+    client: Any,
+    stage_dir: str | None,
+    cache_dir: str,
+    cfg: SelectionConfig,
+    refs: Sequence[IngestRef],
+    labels_ref: tuple[str, str],
+) -> tuple[list[PoolPart], tuple[LabelRegistry, pa.Table]]:
+    """Fetch and read the parts and the registry, reading ``stage_dir`` first, then ``cache_dir``.
+
+    ``checked_repo`` is only a dependency: the pool is read after the repo and selection checks.
+
+    Raises:
+        ValueError: ``stage_dir`` is None, as its runtime param is not given.
+        PinMismatch: A part's or the registry's ``ingest.json`` differs from its ref.
+        ChecksumMismatch: A part or registry file differs from its ``ingest.json`` entry.
+    """
+    if stage_dir is None:
+        raise ValueError(
+            "read_pool needs `stage_dir`; set its runtime param with kedro run --params "
+            "(see conf/base/parameters.yml)"
+        )
+    return read_pool_parts(client, Path(stage_dir), Path(cache_dir), cfg.family, refs, labels_ref)
+
+
+@dataclass(frozen=True)
+class TaxonomyIds:
+    """The pinned taxonomy's benthic attribute and growth form ids, or None for identity labels.
+
+    A Kedro dataset refuses to hold None, so the absent ids travel in this wrapper.
+    """
+
+    ids: tuple[set[str], set[str]] | None
+
+
+def taxonomy_ids(
+    checked_repo: Publishable, client: Any, cache_dir: str, cfg: SelectionConfig
+) -> TaxonomyIds:
+    """Sync a mapped selection's pinned taxonomy into ``cache_dir`` and read its ids.
+
+    ``checked_repo`` is only a dependency: the taxonomy is read after the repo and selection checks.
+
+    Raises:
+        PublishRefused: The taxonomy pin is not published.
+    """
+    if cfg.label_mode == "identity":
+        return TaxonomyIds(None)
+    assert cfg.taxonomy is not None
+    return TaxonomyIds(pinned_taxonomy_ids(client, Path(cache_dir), cfg.taxonomy))

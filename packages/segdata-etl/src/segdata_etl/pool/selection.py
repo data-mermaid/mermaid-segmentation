@@ -8,6 +8,7 @@ labels; ``mapped`` maps them by a committed label-mapping snapshot onto a pinned
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, Self
 
@@ -101,7 +102,7 @@ def _named_files(cfg: SelectionConfig) -> list[str]:
     return [p for p in paths if p is not None]
 
 
-def _read_named_files(root: Path, cfg: SelectionConfig) -> dict[str, bytes]:
+def read_named_files(root: Path, cfg: SelectionConfig) -> dict[str, bytes]:
     """Return the bytes of each file ``cfg`` names, by its repo-relative path.
 
     Raises:
@@ -133,18 +134,31 @@ def selection_record(
     if not spec_git.is_tracked(root, path):
         raise PublishRefused(f"selection {path} is not committed in {root}")
     relative = path.absolute().relative_to(root.absolute()).as_posix()
-    files = _read_named_files(root, cfg)
+    return record_selection(git.sha, relative, data, read_named_files(root, cfg), cfg)
+
+
+def record_selection(
+    git_sha: str, path: str, data: bytes, files: Mapping[str, bytes], cfg: SelectionConfig
+) -> Selection:
+    """Return the manifest record of the selection at repo-relative ``path``, read at ``git_sha``.
+
+    ``data`` is the selection's bytes and ``files`` the bytes of every file ``cfg`` names, by
+    repo-relative path. The sha256 is over the sorted lines ``<path>:<sha256>``, one per file.
+
+    Raises:
+        PinMismatch: The label-mapping snapshot's bytes differ from its recorded sha256.
+    """
     mapping = cfg.label_mapping
     if mapping is not None and hashlib.sha256(files[mapping.path]).hexdigest() != mapping.sha256:
         raise PinMismatch(f"label mapping {mapping.path} does not match its sha256")
     return Selection(
-        path=relative,
-        git_sha=git.sha,
+        path=path,
+        git_sha=git_sha,
         sha256=hashlib.sha256(
             "".join(
                 sorted(
                     f"{name}:{hashlib.sha256(blob).hexdigest()}\n"
-                    for name, blob in {**files, relative: data}.items()
+                    for name, blob in {**files, path: data}.items()
                 )
             ).encode()
         ).hexdigest(),
@@ -192,7 +206,19 @@ def resolve_selection(cfg: SelectionConfig, client: Any, root: Path) -> list[Ing
         ValueError: The family is not a lowercase key segment or a pinned group not a group
             segment, the exclusions file is malformed, or a pinned group is excluded.
     """
-    excluded = _excluded_groups(root, cfg)
+    return resolve_refs(cfg, client, _excluded_groups(root, cfg))
+
+
+def resolve_refs(cfg: SelectionConfig, client: Any, excluded: set[str]) -> list[IngestRef]:
+    """Return the refs of the published parts ``cfg`` selects, less the ``excluded`` groups.
+
+    The refs are sorted by group.
+
+    Raises:
+        ManifestNotFound: A pinned ingest is not published.
+        ValueError: The family is not a lowercase key segment or a pinned group not a group
+            segment, or a pinned group is excluded.
+    """
     if cfg.policy == "latest":
         refs = latest_ingests(client, DATASET_BUCKET, cfg.family)
         return [ref for ref in refs if ref.group not in excluded]

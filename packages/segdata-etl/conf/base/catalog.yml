@@ -10,6 +10,7 @@
 #   annotation_date_cutoff: YYYY-MM-DD; MERMAID annotations updated through this day (UTC) are kept
 #   near_dup_labels, metadata, test_sources, exclude_sources, training_config, split_file: input files
 #   out_dir: local output directory
+#   selection: version_build's committed selection YAML, relative to the repo root
 
 repo:
   type: segdata_etl.catalog_datasets.PublishableRepoDataset
@@ -183,6 +184,19 @@ republish_new_tables:
   manifest_sha256: ${runtime_params:new_manifest_sha256,null}
   stage_dir: ${runtime_params:stage_dir,null}
   cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
+
+# version_build
+
+version_selection:
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.SelectionDataset
+    selection: ${runtime_params:selection,null}
+
+staged_version:
+  type: segdata_etl.catalog_datasets.StagedVersionDataset
+  stage_dir: ${runtime_params:stage_dir,null}
 
 # Intermediates are handed on as is: pyarrow tables and probe results are never deep-copied.
 "{name}":

@@ -101,11 +101,20 @@ def group_of(source_id: int) -> str:
     return f"s{source_id}"
 
 
+def parse_excluded_groups(data: bytes) -> set[str]:
+    """Return the pool groups of the sources the exclusions file bytes ``data`` leave out.
+
+    Raises:
+        ValueError: The file is malformed; see :func:`parse_known_exclusions`.
+    """
+    known = parse_known_exclusions(data.decode("utf-8"))
+    return {group_of(sid) for sid, row in known.items() if row.kind in LEFT_OUT_KINDS}
+
+
 def excluded_groups(path: Path) -> set[str]:
     """Return the pool groups of the sources the exclusions file at ``path`` leaves out.
 
     Raises:
         ValueError: The file is malformed; see :func:`parse_known_exclusions`.
     """
-    known = load_known_exclusions(path)
-    return {group_of(sid) for sid, row in known.items() if row.kind in LEFT_OUT_KINDS}
+    return parse_excluded_groups(path.read_bytes())

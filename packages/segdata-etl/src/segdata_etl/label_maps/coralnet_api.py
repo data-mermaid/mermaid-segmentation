@@ -156,23 +156,28 @@ def fetch_coralnet_label_mappings(url: str = CORALNET_LABELMAPPINGS_URL) -> Cora
     )
 
 
-def load_coralnet_label_mappings(path: Path) -> CoralNetLabelMappings:
-    """Read a snapshot JSON file (``fetched_at``, ``sha256``, ``records``) as source ``snapshot``.
+def parse_label_mapping_snapshot(data: bytes, name: str) -> CoralNetLabelMappings:
+    """Parse snapshot JSON bytes (``fetched_at``, ``sha256``, ``records``) as source ``snapshot``.
 
     Raises:
         ValueError: The records' digest differs from the recorded ``sha256``, or a record's
-            ``provider_id`` is not an integer or repeats.
+            ``provider_id`` is not an integer or repeats; the message names the snapshot ``name``.
         KeyError: A top-level key is missing.
     """
-    data = json.loads(path.read_text(encoding="utf-8"))
+    snapshot = json.loads(data.decode("utf-8"))
     mappings = CoralNetLabelMappings(
-        records=parse_coralnet_label_mappings(data["records"]),
+        records=parse_coralnet_label_mappings(snapshot["records"]),
         source="snapshot",
-        fetched_at=data["fetched_at"],
+        fetched_at=snapshot["fetched_at"],
     )
-    if mappings.sha256 != data["sha256"]:
-        raise ValueError(f"label mapping snapshot {path}: records do not match its sha256")
+    if mappings.sha256 != snapshot["sha256"]:
+        raise ValueError(f"label mapping snapshot {name}: records do not match its sha256")
     return mappings
+
+
+def load_coralnet_label_mappings(path: Path) -> CoralNetLabelMappings:
+    """Read a snapshot JSON file; see :func:`parse_label_mapping_snapshot`."""
+    return parse_label_mapping_snapshot(path.read_bytes(), str(path))
 
 
 def api_labels(
