@@ -106,9 +106,8 @@ Points that take more than one file to see:
 - **Label space is generated and committed.** `configs/label_spaces/<model>/` records, for every
   source label row, the target class and the concept channels it trains. Training builds its lookups
   from it. Regenerate it, and the concept removal list and source mask, with the `scripts/build_*`
-  scripts when data pins or `configs/class_to_concepts.csv` change (`docs/runbooks/derived-configs.md`).
-  Never hand-edit it. The CoralNet split (`configs/splits/coralnet.csv`) is also committed and is
-  never regenerated at train time.
+  scripts when a data or taxonomy pin, a split file or split selection, `class_subset`/`label_roll_up`, or `configs/class_to_concepts.csv` changes (`docs/runbooks/derived-configs.md`). CI does not catch a stale split.
+  Never hand-edit it. The CoralNet split (`configs/splits/coralnet.csv`) is committed and never regenerated at train time; editing it requires rebuilding the derived configs.
 - **Lineage.** `mermaidseg/lineage.py` records the git SHA, the dirty-tree flag, the resolved
   config, the data versions, the lockfile hash and the seed for every run. Build a deployable bundle
   only from a clean tree. One model, `final_nov16_2026`, trained before lineage existed and is
@@ -177,8 +176,8 @@ Research happens on branches, as configs:
   SafeTensors for anything published, never `trust_remote_code=True`, and always `yaml.safe_load`.
 - **Model APIs.** Pass `forward` inputs by name and return a dataclass, not a dict of tensors. Keep
   `__init__` arguments flat.
-- **Style.** Annotate types (CI runs mypy with `disallow_untyped_defs` over `mermaidseg/`,
-  `scripts/`, `tests/` and the package sources) and write Google-style docstrings without
+- **Style.** Annotate types (CI runs mypy over `mermaidseg/`,
+  `scripts/`, `tests/` and the package sources, with `disallow_untyped_defs` everywhere except `tests/`) and write Google-style docstrings without
   duplicating types. Raise a concise error for unsupported input instead of guessing and correcting
   it. Skip defensive checks for cases
   the types already exclude. Declare all class state, with no dynamic `setattr` or `getattr` fields.
@@ -205,8 +204,8 @@ Research happens on branches, as configs:
 - Get the maintainers' agreement before you add a mandatory dependency. Keep dependencies current,
   and give any pin that holds a package back a tracked follow-up issue.
 - `.github/workflows/` is scanned by actionlint and zizmor. Keep actions pinned and token
-  permissions minimal so the scan passes. The SageMaker image (`docker/`) builds from the locked
-  environment, only in CI.
+  permissions minimal so the scan passes. Images that SageMaker jobs run are built from the locked
+  environment and pushed only by the `sagemaker-image` workflow; `make sm-smoke` builds a local, never-pushed image for checks.
 
 ## Making changes
 
