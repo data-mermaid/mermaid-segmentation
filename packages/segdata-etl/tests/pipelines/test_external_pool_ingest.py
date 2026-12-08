@@ -47,7 +47,6 @@ from ingest.raw_trees import (
     write_pacific_subset,
 )
 from kedro_run import run_pipeline, unwrapped
-from pool.test_build import run_build
 from pool.test_seed import publish_pool
 from s3_fake import FakeS3
 from taxonomy_fixtures import TAXONOMY_VERSION, publish_fixture_taxonomy
@@ -372,7 +371,12 @@ def test_the_release_drops_are_recorded_on_the_registry_and_counted_by_a_latest_
         )
     )
 
-    assert run_build(s3, tmp_path, selection) == 0
+    params = {
+        "selection": "moorea.yaml",
+        "stage_dir": str(moorea.stage),
+        "cache_dir": str(tmp_path / "cache"),
+    }
+    run_pipeline("version_build", params)
 
     assert registry.dropped == {"damaged_images": 2, "off_annotations": 13}
     assert registry.parts == {group: part.path.name for group, part in moorea.parts.items()}

@@ -28,7 +28,7 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 | `segdata pool ingest coralnet` | Stages one pool part per changed CoralNet source of a build run, and the label registry (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)). |
 | `segdata pool snapshot-mappings coralnet` | Writes the live MERMAID LabelMapping API's CoralNet rows as a snapshot JSON (see [Write the curated selection](#write-the-curated-selection)). |
 | `segdata pool seed` | Splits a dataset version into per-group pool parts and a label registry (see [Seed the pool from a version](#seed-the-pool-from-a-version)). |
-| `segdata version build` | Stages a schema version 3 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
+| `kedro run --pipelines=version_build` | Stages a schema version 3 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
 | `kedro run --pipelines=verify_republish` | Compares an old version's tables with its republished version (see [Compare a republished version](#compare-a-republished-version)). |
 | `segdata features attach` | Stages existing feature vectors as a feature set of a published version, for `segdata promote` (see [Attach a feature set](#attach-a-feature-set)). |
 | `segdata taxonomy` | Stages the MERMAID benthic taxonomy as a version (see [Taxonomy snapshot](#taxonomy-snapshot)). |
@@ -132,15 +132,15 @@ Duplicate images (the same photo in several sources) are removed only from the c
 
 ## CoralNet dataset versions
 
-CoralNet reaches training in two steps: `segdata pool ingest coralnet` stages a build run as parts of the `coralnet` [dataset pool](#dataset-pool) family, and `segdata version build` stages the `coralnet-raw` and `coralnet` dataset versions from those parts. `segdata promote` publishes each. For the order to run them in, see [Publish CoralNet dataset versions](../../docs/runbooks/coralnet-data.md#publish-coralnet-dataset-versions).
+CoralNet reaches training in two steps: `segdata pool ingest coralnet` stages a build run as parts of the `coralnet` [dataset pool](#dataset-pool) family, and the `version_build` pipeline stages the `coralnet-raw` and `coralnet` dataset versions from those parts. `segdata promote` publishes each. For the order to run them in, see [Publish CoralNet dataset versions](../../docs/runbooks/coralnet-data.md#publish-coralnet-dataset-versions).
 
 ### Stage directory, version name and publish guard
 
-These rules apply to every `pool ingest`, `version build` and `segdata taxonomy --stage-dir`.
+These rules apply to every `pool ingest`, the `version_build` pipeline and `segdata taxonomy --stage-dir`.
 
-- **Stage.** `--stage-dir` is a local directory. No stage command writes to S3.
+- **Stage.** `--stage-dir`, or `stage_dir` of a pipeline, is a local directory. No stage command writes to S3.
 - **Publish guard.** `segdata_spec.git.publishable_repo` raises `PublishRefused` when tracked files have uncommitted changes, or when no remote branch contains HEAD. It raises `FileNotFoundError` when no directory at or above the package holds both `.git` and `uv.lock`, so run the commands from a git checkout.
-- **Pin.** On success `version build` and `taxonomy` print `version: <version>` and `manifest_sha256: <sha256>`. These two values are the pin that the next command takes. `segdata promote` publishes the staged version under the same name, so the pin of a staged version is the pin of the published one.
+- **Pin.** On success the `version_build` pipeline and `taxonomy` print `version: <version>` and `manifest_sha256: <sha256>`. These two values are the pin that the next command takes. `segdata promote` publishes the staged version under the same name, so the pin of a staged version is the pin of the published one.
 
 ### Ingest CoralNet into the pool
 
@@ -179,15 +179,18 @@ A part staged before the deletion still plans copies from the scrape, so promote
 
 ### Build CoralNet versions
 
-The command, its flags, the selection keys and the exclusion rules are in [Build a version from a selection](#build-a-version-from-a-selection).
+The command, its `--params`, the selection keys and the exclusion rules are in [Build a version from a selection](#build-a-version-from-a-selection).
 
 `coralnet-raw.yaml` takes the `latest` policy and the `exclusions` file `packages/segdata-etl/src/segdata_etl/datasets/coralnet/data/known_exclusions.csv`. Give the curated selection the same policy and exclusions, and build both from the same published pool state: the `split_build` pipeline requires the curated and raw versions to list the same ingests.
 
 ```bash
-uv run --package segdata-etl segdata version build --selection configs/datasets/coralnet-raw.yaml --stage-dir <stage>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=version_build \
+  --params=selection=configs/datasets/coralnet-raw.yaml,stage_dir=<stage>
+cd ../..
 ```
 
-It prints the version's pin. To publish it, see [Build and publish coralnet-raw](../../docs/runbooks/coralnet-data.md#build-and-publish-coralnet-raw).
+`<stage>` must be absolute, and `selection` is relative to the repository root; see [Build a version from a selection](#build-a-version-from-a-selection). It prints the version's pin. To publish it, see [Build and publish coralnet-raw](../../docs/runbooks/coralnet-data.md#build-and-publish-coralnet-raw).
 
 #### Write the curated selection
 
@@ -310,7 +313,7 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <dataset
 
 `stage_dir`, `taxonomy_version` and `taxonomy_manifest_sha256` are required: a missing one fails the run with an error naming it. `mermaid_pool_ingest` also requires `annotation_date_cutoff` (see [MERMAID](#mermaid)), and the run refuses any form other than `YYYY-MM-DD`. Its `annotations_uri` is optional and defaults to `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.parquet`. `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) and `workers` (default 16) are optional. An external pipeline reads only the default ingest bucket, `dev-datamermaid-sm-sources`. A Hugging Face pipeline has no `revision` parameter: it always stages the revision pinned in the dataset's module (`datasets/coralscapes_v2.py`, `datasets/ucsd_mosaics.py`), so a new revision is a code change. The recorded `etl.command` is the `kedro run` line without `cache_dir` and `workers`.
 
-It reads `mermaid-ic-datasets` and the source. For `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, the source is the prefix that [`segdata ingest`](#run-an-ingest) wrote, so that prefix must exist. For `mermaid` it is `coral-reef-training`. `coralscapes_v2` and `ucsd_mosaics` download the pinned revision from Hugging Face, so they need network access; the git-tree check and then the taxonomy pin check run before any download. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` of `configs/datasets/<dataset>.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). If you use a new pin, put the same pin in the selection before `version build`. The log names each group's part as `staged` or `unchanged`. `promote` is irreversible: get approval first ([Promote pool parts](#promote-pool-parts)).
+It reads `mermaid-ic-datasets` and the source. For `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, the source is the prefix that [`segdata ingest`](#run-an-ingest) wrote, so that prefix must exist. For `mermaid` it is `coral-reef-training`. `coralscapes_v2` and `ucsd_mosaics` download the pinned revision from Hugging Face, so they need network access; the git-tree check and then the taxonomy pin check run before any download. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` of `configs/datasets/<dataset>.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). If you use a new pin, put the same pin in the selection before the `version_build` run. The log names each group's part as `staged` or `unchanged`. `promote` is irreversible: get approval first ([Promote pool parts](#promote-pool-parts)).
 
 When a group loses every image, the pipeline stages the other groups, then fails with `EmptiedGroups`, a non-zero exit.
 
@@ -320,7 +323,7 @@ The ingest needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that i
 
 #### MERMAID feature set
 
-Run `segdata features attach` after `promote` has published the `mermaid` version. `<v>` and `<sha>` are the pin that `version build` printed.
+Run `segdata features attach` after `promote` has published the `mermaid` version. `<v>` and `<sha>` are the pin that the `version_build` run printed.
 
 The vectors are the pyspacer feature vectors that the MERMAID platform keeps beside each image, `s3://coral-reef-training/mermaid/<image_id>_featurevector`. Pass that path as the source template:
 
@@ -337,7 +340,7 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset merma
 
 #### Make a version
 
-`version build` reads a selection YAML that you commit, for example at `configs/datasets/<dataset>.yaml`, and stages the version that the published parts resolve to. For these datasets the selection has `label_mode: identity` and `family` equal to the dataset name. Its `kind` is `points` for `mermaid`, `catlin_seaview`, `moorea_labeled_corals` and `pacific_labeled_corals`, and `dense` for `benthos_yuval`, `coralscapes_v2` and `ucsd_mosaics`. For a dataset whose registry records a taxonomy pin, the selection's `taxonomy` must equal that pin. The keys are the fields of `SelectionConfig` (`segdata_etl/pool/selection.py`). The committed selections are `configs/datasets/<dataset>.yaml`. Build and publish it as in [Build a version from a selection](#build-a-version-from-a-selection), after `promote --pool`.
+The `version_build` pipeline reads a selection YAML that you commit, for example at `configs/datasets/<dataset>.yaml`, and stages the version that the published parts resolve to. For these datasets the selection has `label_mode: identity` and `family` equal to the dataset name. Its `kind` is `points` for `mermaid`, `catlin_seaview`, `moorea_labeled_corals` and `pacific_labeled_corals`, and `dense` for `benthos_yuval`, `coralscapes_v2` and `ucsd_mosaics`. For a dataset whose registry records a taxonomy pin, the selection's `taxonomy` must equal that pin. The keys are the fields of `SelectionConfig` (`segdata_etl/pool/selection.py`). The committed selections are `configs/datasets/<dataset>.yaml`. Build and publish it as in [Build a version from a selection](#build-a-version-from-a-selection), after `promote --pool`.
 
 ### Promote a version
 
@@ -387,7 +390,7 @@ The flow:
 
 1. `segdata pool seed` stages the parts and the registry of a published or staged version. A `<dataset>_pool_ingest` pipeline (for `mermaid`, an external dataset or a Hugging Face dense dataset), or `segdata pool ingest coralnet`, stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
 2. `segdata promote --pool <family>` publishes them.
-3. `segdata version build` stages a version from the parts that a committed selection names.
+3. The `version_build` pipeline stages a version from the parts that a committed selection names.
 4. `segdata promote --dataset` publishes that version.
 5. The `verify_republish` pipeline compares its tables with the old version's.
 
@@ -400,7 +403,7 @@ uv run --package segdata-etl segdata pool seed --dataset <dataset> \
 
 It refuses a dirty or unpushed git tree, a family that holds a staged or published part whose source is not a seed, since a seed would hide those parts, and a version of the same dataset dated before the one the family's newest registry was seeded from (`PublishRefused`, comparing the dates of the version names): seed oldest first.
 
-`--selection-out` writes the `pinned` selection that rebuilds the seeded version with `version build`. On success it logs `seeded <dataset> <v> into pool <family>: N parts`.
+`--selection-out` writes the `pinned` selection that rebuilds the seeded version with the `version_build` pipeline. On success it logs `seeded <dataset> <v> into pool <family>: N parts`.
 
 Run `segdata pool seed --help` for the flags.
 
@@ -416,10 +419,17 @@ A unit published with its staged `ingest.json` bytes is skipped, so a rerun writ
 
 ### Build a version from a selection
 
+Run the pipeline from `packages/segdata-etl`, then promote from the repository root.
+
 ```bash
-uv run --package segdata-etl segdata version build --selection <selection.yaml> --stage-dir <stage>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=version_build \
+  --params=selection=<selection.yaml>,stage_dir=<stage>
+cd ../..
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <v>
 ```
+
+`selection` is required. It is relative to the repository root, not to `packages/segdata-etl`, for example `configs/datasets/<dataset>.yaml`. `stage_dir` is required and must be absolute, for the reason given in [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool). `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) is optional.
 
 `<v>` is the `version:` line it prints, and `<dataset>` is the selection's `dataset`.
 
@@ -431,7 +441,7 @@ The selection file is a `SelectionConfig` (`segdata_etl/pool/selection.py`).
 
 - **`exclusions`** leaves out the group `s<source_id>` of each source of kind `rejected` or `content_error`. A source of kind `private`, `deleted` or `no_confirmed` keeps its latest ingest. A `pinned` selection that names an excluded group raises `ValueError`. Only a `coralnet` family selection may name `exclusions`; any other family raises `ValueError`.
 
-If the registry was ingested with a new taxonomy pin, set the selection's `taxonomy` to it and commit before `version build`; otherwise `version build` raises `ValueError`.
+If the registry was ingested with a new taxonomy pin, set the selection's `taxonomy` to it and commit before the `version_build` run; otherwise it raises `ValueError`.
 
 ### Compare a republished version
 
@@ -725,7 +735,7 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --taxonomy merm
 
 Publishing is irreversible: get approval first, as for [Promote a version](#promote-a-version).
 
-A taxonomy pin that is only staged or cached is refused by every pool ingest except `coralnet`, by `segdata version build` of a `mapped` selection, by the `split_build` pipeline, and by `promote` of a dataset version that pins it.
+A taxonomy pin that is only staged or cached is refused by every pool ingest except `coralnet`, by the `version_build` pipeline of a `mapped` selection, by the `split_build` pipeline, and by `promote` of a dataset version that pins it.
 
 ## Tests
 

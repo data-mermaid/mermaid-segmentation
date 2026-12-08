@@ -14,8 +14,8 @@ from segdata_etl.label_maps.coralnet_api import (
     CoralNetLabelMappings,
     api_labels,
     fetch_coralnet_label_mappings,
-    load_coralnet_label_mappings,
     parse_coralnet_label_mappings,
+    parse_label_mapping_snapshot,
 )
 from segdata_spec.schema import LABELS_SCHEMA
 
@@ -198,7 +198,7 @@ def test_snapshot_written_by_the_command_reloads_with_its_digest(
     out = tmp_path / "mappings.json"
     _write_snapshot(monkeypatch, out)
 
-    loaded = load_coralnet_label_mappings(out)
+    loaded = parse_label_mapping_snapshot(out.read_bytes(), str(out))
 
     assert (loaded.sha256, loaded.source) == (MAIN_DIGEST, "snapshot")
     assert loaded.records == _DIGEST_RECORDS
@@ -219,4 +219,4 @@ def test_snapshot_whose_records_disagree_with_its_sha256_is_refused(
     out.write_text(json.dumps(data))
 
     with pytest.raises(ValueError, match="sha256"):
-        load_coralnet_label_mappings(out)
+        parse_label_mapping_snapshot(out.read_bytes(), str(out))

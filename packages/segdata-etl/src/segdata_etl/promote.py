@@ -481,7 +481,7 @@ def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:
     if manifest.schema_version != 3:
         raise PublishRefused(
             f"{manifest.dataset} {manifest.version} is schema_version {manifest.schema_version}; "
-            "only a schema_version 3 version is published: build it with `segdata version build`"
+            "only a schema_version 3 version is published: build it with `kedro run --pipelines=version_build`"
         )
     if manifest.taxonomy is not None:
         require_published_taxonomy(client, DATASET_BUCKET, manifest.taxonomy)

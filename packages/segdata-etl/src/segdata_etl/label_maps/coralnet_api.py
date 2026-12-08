@@ -12,7 +12,6 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Final, Literal, TypedDict
 
 import pyarrow as pa
@@ -173,11 +172,6 @@ def parse_label_mapping_snapshot(data: bytes, name: str) -> CoralNetLabelMapping
     if mappings.sha256 != snapshot["sha256"]:
         raise ValueError(f"label mapping snapshot {name}: records do not match its sha256")
     return mappings
-
-
-def load_coralnet_label_mappings(path: Path) -> CoralNetLabelMappings:
-    """Read a snapshot JSON file; see :func:`parse_label_mapping_snapshot`."""
-    return parse_label_mapping_snapshot(path.read_bytes(), str(path))
 
 
 def api_labels(

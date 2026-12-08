@@ -5,7 +5,7 @@ This runbook takes you from an empty bucket, or an older scrape, to published Co
 1. `coralnet-scraper` downloads the public CoralNet sources to S3.
 2. `segdata build coralnet` builds the annotations table, the images table and the label names from that scrape.
 3. `segdata pool ingest coralnet` stages the changed sources as parts of the dataset pool, and `segdata promote --pool coralnet` publishes them.
-4. `segdata version build` stages the `coralnet-raw` and `coralnet` dataset versions from committed selections, and `segdata promote --dataset` publishes each. `segdata taxonomy` stages the `mermaid-benthic` taxonomy that the curated version pins.
+4. The `version_build` Kedro pipeline stages the `coralnet-raw` and `coralnet` dataset versions from committed selections, and `segdata promote --dataset` publishes each. `segdata taxonomy` stages the `mermaid-benthic` taxonomy that the curated version pins.
 
 The package READMEs are the reference for flags, environment variables, exclusion kinds and exit codes; this page gives the order and links to them.
 
@@ -142,7 +142,7 @@ Training pins a published `coralnet` version in `configs/data_config.yaml`. The 
 ### Pin the version
 
 1. Publish the version. See [Publish CoralNet dataset versions](#publish-coralnet-dataset-versions).
-2. Set `version` and `manifest_sha256` of `datasets.coralnet` in `configs/data_config.yaml` to the pin that `segdata version build` printed for the curated version. The data config selects the groups of each split from `configs/splits/coralnet.csv`: `train: {use: [train, val]}` trains on the train and val groups, and `test: {use: [test]}` selects the test groups.
+2. Set `version` and `manifest_sha256` of `datasets.coralnet` in `configs/data_config.yaml` to the pin that the `version_build` run printed for the curated version. The data config selects the groups of each split from `configs/splits/coralnet.csv`: `train: {use: [train, val]}` trains on the train and val groups, and `test: {use: [test]}` selects the test groups.
 3. Regenerate the derived configs. See [Regenerate the derived configs](derived-configs.md).
 4. Sync the cache. See [Get the data](training-datasets.md#get-the-data).
 
@@ -161,7 +161,7 @@ The `split_build` pipeline assigns every source again, so existing train, val an
 
 ### Map new labels
 
-The labels of a `coralnet` version are in its `labels.parquet`. `segdata version build` fills them from the label-mapping snapshot that the curated selection names, a committed copy of the MERMAID LabelMapping API (`/v1/classification/labelmappings/?provider=CoralNet`). Rows are keyed by CoralNet label id, and the label registry names each id, so a label renamed in CoralNet still maps. A label that has no snapshot record, or a record with no target, has null MERMAID columns in `labels.parquet`, and training ignores their points (label 0 is the ignore index). To map them, add the missing rows in MERMAID and fill in the target of rows that have none. Then write a new snapshot, commit it, and update the selection's `label_mapping`; see [Write the curated selection](../../packages/segdata-etl/README.md#write-the-curated-selection).
+The labels of a `coralnet` version are in its `labels.parquet`. The `version_build` pipeline fills them from the label-mapping snapshot that the curated selection names, a committed copy of the MERMAID LabelMapping API (`/v1/classification/labelmappings/?provider=CoralNet`). Rows are keyed by CoralNet label id, and the label registry names each id, so a label renamed in CoralNet still maps. A label that has no snapshot record, or a record with no target, has null MERMAID columns in `labels.parquet`, and training ignores their points (label 0 is the ignore index). To map them, add the missing rows in MERMAID and fill in the target of rows that have none. Then write a new snapshot, commit it, and update the selection's `label_mapping`; see [Write the curated selection](../../packages/segdata-etl/README.md#write-the-curated-selection).
 
 The version's manifest records the mapping under `label_mapping`: the snapshot's path, commit, records digest and fetch time, the label count and the mapped count. A new snapshot can map differently from an older one, because the API answer changes. Compare the class set of the new run with the baseline run before you compare metrics.
 
@@ -180,9 +180,9 @@ This procedure takes a CoralNet build into the dataset pool in `s3://mermaid-ic-
 - The environment from [Before you start](#before-you-start). `pool ingest coralnet` requires `MERMAID_CORALNET_BUCKET` (it raises `ValueError` when unset) and reads `MERMAID_CORALNET_PREFIX`.
 - AWS credentials that read the scrape bucket and `mermaid-ic-datasets`. `promote` also needs credentials that write `mermaid-ic-datasets`.
 - Network access to `api.datamermaid.org`, for the taxonomy and for `pool snapshot-mappings coralnet`.
-- A local stage directory, `<stage>` below. Every `pool ingest`, `version build` and `taxonomy` command writes there and nothing to S3. Use one stage directory for the whole procedure.
+- A local stage directory, `<stage>` below. Every `pool ingest`, `version_build` and `taxonomy` command writes there and nothing to S3. Use one stage directory for the whole procedure. It must be an absolute path; the `version_build` run takes it as `stage_dir`, and the reason is in [Ingest a dataset into the pool](../../packages/segdata-etl/README.md#ingest-a-dataset-into-the-pool).
 
-`version build` and `taxonomy` print `version:` and `manifest_sha256:`. Record both: they are the pin that the next step takes. `promote` publishes the version you staged, under the same name, so the pin of a staged version is the pin of the published one.
+`version_build` and `taxonomy` print `version:` and `manifest_sha256:`. Record both: they are the pin that the next step takes. `promote` publishes the version you staged, under the same name, so the pin of a staged version is the pin of the published one.
 
 Publishing is irreversible: the bucket denies overwrite and delete. Get approval before each `promote`.
 
@@ -215,8 +215,13 @@ After this step, the scrape originals of the published images can be deleted. Se
 `configs/datasets/coralnet-raw.yaml` is the committed raw selection. Stage the version, and record the pin it prints:
 
 ```bash
-uv run --package segdata-etl segdata version build --selection configs/datasets/coralnet-raw.yaml --stage-dir <stage>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=version_build \
+  --params=selection=configs/datasets/coralnet-raw.yaml,stage_dir=<stage>
+cd ../..
 ```
+
+`selection` is relative to the repository root, although the command runs from `packages/segdata-etl`.
 
 Then publish it:
 
@@ -226,7 +231,7 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset coral
 
 ### Publish the taxonomy
 
-The curated selection pins a `mermaid-benthic` taxonomy version, and `version build` checks each mapped benthic attribute id and growth form id against it, so publish one before you write the selection. A taxonomy that lacks an id the snapshot maps stops `version build`: stage and publish a newer one. Stage it, and record the pin it prints:
+The curated selection pins a `mermaid-benthic` taxonomy version, and the `version_build` pipeline checks each mapped benthic attribute id and growth form id against it, so publish one before you write the selection. A taxonomy that lacks an id the snapshot maps stops the `version_build` run: stage and publish a newer one. Stage it, and record the pin it prints:
 
 ```bash
 uv run --package segdata-etl segdata taxonomy --stage-dir <stage>
@@ -238,7 +243,7 @@ Then publish it under the same name:
 uv run --package segdata-etl segdata promote --stage-dir <stage> --taxonomy mermaid-benthic --version <tax>
 ```
 
-`version build` refuses a taxonomy pin that is only staged. See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
+The `version_build` pipeline refuses a taxonomy pin that is only staged. See [Taxonomy snapshot](../../packages/segdata-etl/README.md#taxonomy-snapshot).
 
 ### Build and publish the curated version
 
@@ -246,7 +251,10 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --taxonomy merm
 2. Stage the curated version from the same published pool state as the raw version:
 
    ```bash
-   uv run --package segdata-etl segdata version build --selection configs/datasets/coralnet.yaml --stage-dir <stage>
+   cd packages/segdata-etl
+   KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=version_build \
+     --params=selection=configs/datasets/coralnet.yaml,stage_dir=<stage>
+   cd ../..
    ```
 
    The build applies `annotation_overrides.parquet`, then `image_blacklist.parquet`, both package data in `packages/segdata-etl/src/segdata_etl/datasets/coralnet/curate/data/`, and maps the labels from the snapshot. It reads no API. Its manifest records the snapshot's path, digest, fetch time and commit, and the taxonomy pin.
@@ -283,7 +291,7 @@ Each version folder holds `manifest.json` and the tables. The `split_build` pipe
 | `FileNotFoundError: no git root holding uv.lock` | Run the command from a git checkout of this repository. |
 | `PublishRefused: HEAD <sha> is not contained in any remote branch` | Push the branch and run again. An ingest rerun probes only the images the checkpoint lacks. |
 | `PublishRefused: working tree has uncommitted changes to tracked files` | Commit or discard the changes and run again. |
-| `PublishRefused: selection ... is not committed` or `selection input ... is not committed` (`version build`) | Commit the selection and every file it names, push, and run again. |
+| `PublishRefused: selection ... is not committed` or `selection input ... is not committed` (`version_build`) | Commit the selection and every file it names, push, and run again. |
 | `PublishRefused: ... is already published in mermaid-ic-datasets` (`promote`) | That version or part is already in the bucket. With other bytes, nothing was written: pin the published version. With the same bytes (a rerun after a successful `promote`), there is nothing left to publish. |
 | `PublishRefused: taxonomy ... is not published` | The taxonomy pin is only staged or cached. [Publish the taxonomy](#publish-the-taxonomy) first. |
 | `RuntimeError: sources ... have no completion marker with a completed_at` (`pool ingest`) | A source in the build run has no `_complete.json`, or its marker has no `completed_at`. Nothing was staged. Get the source marked by the scraper and rebuild, or ingest with `--source-ids` that leave it out. |
@@ -300,11 +308,11 @@ Each version folder holds `manifest.json` and the tables. The `split_build` pipe
 | `PublishRefused: ... is not staged` (`promote`) | The `--stage-dir`, `--dataset` or `--version` is wrong, or a staged file changed after staging. Stage the version again. |
 | `ChecksumMismatch: staged table ... does not match its manifest` or `... is missing` (`promote`) | A staged file changed after staging. Stage the version again. |
 | `PublishRefused: plan keys differ from images.parquet` (`promote`) | `copies.jsonl` names a key that is not in `images.parquet`, or names a key twice. Stage again. |
-| `ManifestNotFound` from `version build` | A pinned part, or the label registry, is not published. Publish it, or fix the selection. |
-| `ValueError: pinned groups ... are excluded` (`version build`) | A `pinned` selection names a group that its exclusions file leaves out. Remove the group from `pinned`. |
-| `ValueError: overrides name images whose bytes changed since` (`version build`) | An overridden image has a `~`-suffixed key: its bytes changed after the overrides were written. Check the image, then update or remove its override. |
-| `PinMismatch: label mapping ... does not match its sha256` (`version build`) | The snapshot's bytes differ from `label_mapping.sha256` in the selection. Recompute the sha256 of the committed snapshot and update the selection. |
-| `ValueError` from `version build` listing benthic attribute or growth form ids missing from the taxonomy | The snapshot maps a label to an attribute or growth form that the pinned taxonomy lacks. Nothing was staged. Stage and publish a newer taxonomy, then pin it in the selection. |
+| `ManifestNotFound` from `version_build` | A pinned part, or the label registry, is not published. Publish it, or fix the selection. |
+| `ValueError: pinned groups ... are excluded` (`version_build`) | A `pinned` selection names a group that its exclusions file leaves out. Remove the group from `pinned`. |
+| `ValueError: overrides name images whose bytes changed since` (`version_build`) | An overridden image has a `~`-suffixed key: its bytes changed after the overrides were written. Check the image, then update or remove its override. |
+| `PinMismatch: label mapping ... does not match its sha256` (`version_build`) | The snapshot's bytes differ from `label_mapping.sha256` in the selection. Recompute the sha256 of the committed snapshot and update the selection. |
+| `ValueError` from `version_build` listing benthic attribute or growth form ids missing from the taxonomy | The snapshot maps a label to an attribute or growth form that the pinned taxonomy lacks. Nothing was staged. Stage and publish a newer taxonomy, then pin it in the selection. |
 | `PinMismatch` | A pin's sha256 does not match the manifest in the store. Copy the pin again from the output of the command that published it. |
 | `pool snapshot-mappings coralnet` stops on a connection error or an HTTP error from `api.datamermaid.org` | The label mapping could not be fetched. No snapshot was written. Check network access, then run again. |
 | HTTP or connection error from `api.datamermaid.org` (taxonomy) | Run again when the API answers. |

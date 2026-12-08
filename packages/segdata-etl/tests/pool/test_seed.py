@@ -17,7 +17,7 @@ from v1_fixture import stage_v1_version
 
 from pool.test_stage import FAMILY, REPO, STORE, labels_table, part_tables, stage_spec_part
 from segdata_etl import cli
-from segdata_etl.pool.selection import SelectionConfig, resolve_selection
+from segdata_etl.pool.selection import SelectionConfig, resolve_refs
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused, SchemaValidationError
 from segdata_spec.manifest import ImageStore, IngestRef, LabelMapping, Pin, SourceInfo
@@ -501,7 +501,7 @@ def test_selection_out_resolves_back_to_the_seeded_refs(repo, tmp_path):
     publish_pool(fake, stage)
     config = SelectionConfig.model_validate(yaml.safe_load(out.read_text()))
     (s1,), (s2,), (labels,) = (ingest_dirs(stage, g) for g in ("s1", "s2", "_labels"))
-    assert resolve_selection(config, fake, tmp_path) == [
+    assert resolve_refs(config, fake, set()) == [
         staged_ref(stage, "s1", s1),
         staged_ref(stage, "s2", s2),
     ]

@@ -19,15 +19,16 @@ from pool.test_stage import (
     _published_registry,
     stage_spec_part,
 )
+from segdata_etl.datasets.coralnet.known_exclusions import parse_excluded_groups
 from segdata_etl.pool.selection import (
     SelectionConfig,
+    read_named_files,
+    record_selection,
     resolve_labels_ingest,
-    resolve_selection,
-    selection_record,
+    resolve_refs,
 )
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ManifestNotFound, PinMismatch, PublishRefused
-from segdata_spec.git import probe_git
 
 
 def config(**overrides: Any) -> dict[str, Any]:
@@ -58,7 +59,7 @@ def test_pinned_policy_resolves_exactly_the_pinned_refs(tmp_path):
     publish_pool(fake, stage)
     cfg = SelectionConfig.model_validate(config(pinned={"s2": s2.ingest_id, "s1": s1.ingest_id}))
 
-    assert resolve_selection(cfg, fake, tmp_path) == [
+    assert resolve_refs(cfg, fake, set()) == [
         staged_ref(stage, "s1", part_dir(stage, "s1", s1.ingest_id)),
         staged_ref(stage, "s2", part_dir(stage, "s2", s2.ingest_id)),
     ]
@@ -74,7 +75,7 @@ def test_pinned_group_absent_from_the_pool_is_not_found(tmp_path):
     )
 
     with pytest.raises(ManifestNotFound, match="s9/20261206-0000000"):
-        resolve_selection(cfg, fake, tmp_path)
+        resolve_refs(cfg, fake, set())
 
 
 def test_latest_policy_resolves_the_newest_part_of_each_group(tmp_path):
@@ -86,7 +87,7 @@ def test_latest_policy_resolves_the_newest_part_of_each_group(tmp_path):
     publish_pool(fake, stage)
     cfg = SelectionConfig.model_validate(config(policy="latest", labels_ingest=None))
 
-    assert resolve_selection(cfg, fake, tmp_path) == [
+    assert resolve_refs(cfg, fake, set()) == [
         staged_ref(stage, "s1", part_dir(stage, "s1", newer.ingest_id)),
         staged_ref(stage, "s2", part_dir(stage, "s2", s2.ingest_id)),
     ]
@@ -153,37 +154,18 @@ def _line_sha(*files: tuple[str, bytes]) -> str:
     return hashlib.sha256("".join(lines).encode()).hexdigest()
 
 
-def test_selection_record_hashes_the_committed_yaml_bytes_at_head(tmp_path):
+def test_selection_record_hashes_the_selection_yaml_bytes_at_the_given_commit():
     first = b"policy: pinned\n"
     second = b"policy: latest\n"
-    root, path = _committed_repo(tmp_path, first)
     pinned = SelectionConfig.model_validate(config())
     latest = SelectionConfig.model_validate(config(policy="latest", labels_ingest=None))
-    before = selection_record(root, probe_git(root), path, first, pinned)
-    path.write_bytes(second)
-    _git(root, "commit", "-am", "two")
-    git = probe_git(root)
 
-    after = selection_record(root, git, path, second, latest)
+    before = record_selection("a" * 40, "configs/sel.yaml", first, {}, pinned)
+    after = record_selection("b" * 40, "configs/sel.yaml", second, {}, latest)
 
     assert before.sha256 == _line_sha(("configs/sel.yaml", first))
     assert after.sha256 == _line_sha(("configs/sel.yaml", second))
-    assert (after.path, after.git_sha, after.policy) == ("configs/sel.yaml", git.sha, "latest")
-
-
-@pytest.mark.parametrize("spoil", ["modified", "untracked"])
-def test_selection_file_not_committed_at_head_is_refused(tmp_path, spoil):
-    root, path = _committed_repo(tmp_path, b"a: 1\n")
-    if spoil == "modified":
-        path.write_bytes(b"a: 2\n")
-    else:
-        path = root / "configs" / "new.yaml"
-        path.write_bytes(b"a: 2\n")
-
-    with pytest.raises(PublishRefused):
-        selection_record(
-            root, probe_git(root), path, path.read_bytes(), SelectionConfig.model_validate(config())
-        )
+    assert (after.path, after.git_sha, after.policy) == ("configs/sel.yaml", "b" * 40, "latest")
 
 
 TAXONOMY = {"name": "mermaid-benthic", "version": "20261101-1111111", "manifest_sha256": "c" * 64}
@@ -205,51 +187,39 @@ def test_label_mode_combination_outside_the_contract_is_refused(overrides, messa
         SelectionConfig.model_validate(config(**overrides))
 
 
-def _commit_named(root: Path, name: str, data: bytes, message: str) -> Path:
-    path = root / name
-    path.write_bytes(data)
-    _git(root, "add", name)
-    _git(root, "commit", "-m", message)
-    return path
-
-
-def test_selection_sha_changes_when_a_named_file_changes_and_the_yaml_does_not(tmp_path):
-    root, path = _committed_repo(tmp_path, b"a: 1\n")
-    _commit_named(root, "excl.csv", b"one", "excl")
+def test_selection_sha_changes_when_a_named_file_changes_and_the_yaml_does_not():
     cfg = SelectionConfig.model_validate(config(exclusions="excl.csv"))
-    before = selection_record(root, probe_git(root), path, b"a: 1\n", cfg)
-    _commit_named(root, "excl.csv", b"two", "excl two")
+    sel = b"a: 1\n"
 
-    after = selection_record(root, probe_git(root), path, b"a: 1\n", cfg)
+    before = record_selection("a" * 40, "configs/sel.yaml", sel, {"excl.csv": b"one"}, cfg)
+    after = record_selection("a" * 40, "configs/sel.yaml", sel, {"excl.csv": b"two"}, cfg)
 
-    assert before.sha256 == _line_sha(("configs/sel.yaml", b"a: 1\n"), ("excl.csv", b"one"))
-    assert after.sha256 == _line_sha(("configs/sel.yaml", b"a: 1\n"), ("excl.csv", b"two"))
+    assert before.sha256 == _line_sha(("configs/sel.yaml", sel), ("excl.csv", b"one"))
+    assert after.sha256 == _line_sha(("configs/sel.yaml", sel), ("excl.csv", b"two"))
 
 
-def test_selection_record_refuses_an_untracked_named_file(tmp_path):
-    root, path = _committed_repo(tmp_path, b"a: 1\n")
+def test_reading_the_named_files_refuses_an_untracked_one(tmp_path):
+    root, _ = _committed_repo(tmp_path, b"a: 1\n")
     (root / "excl.csv").write_bytes(b"one")
     cfg = SelectionConfig.model_validate(config(exclusions="excl.csv"))
 
     with pytest.raises(PublishRefused, match="excl.csv"):
-        selection_record(root, probe_git(root), path, b"a: 1\n", cfg)
+        read_named_files(root, cfg)
 
 
-def test_selection_record_refuses_a_label_mapping_whose_bytes_differ_from_its_sha(tmp_path):
-    root, path = _committed_repo(tmp_path, b"a: 1\n")
-    _commit_named(root, "configs/mappings.json", b"{}", "mapping")
+def test_selection_record_refuses_a_label_mapping_whose_bytes_differ_from_its_sha():
     cfg = SelectionConfig.model_validate(
         config(label_mode="mapped", taxonomy=TAXONOMY, label_mapping=MAPPING_REF)
     )
 
     with pytest.raises(PinMismatch, match="configs/mappings.json"):
-        selection_record(root, probe_git(root), path, b"a: 1\n", cfg)
+        record_selection(
+            "a" * 40, "configs/sel.yaml", b"a: 1\n", {"configs/mappings.json": b"{}"}, cfg
+        )
 
 
-def _exclusions(root: Path, kind: str) -> str:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "excl.csv").write_text(f"source_id,kind,reason\n1,{kind},why\n")
-    return "excl.csv"
+def _exclusions(kind: str) -> bytes:
+    return f"source_id,kind,reason\n1,{kind},why\n".encode()
 
 
 @pytest.mark.parametrize(
@@ -268,38 +238,8 @@ def test_exclusions_leave_out_rejected_and_content_error_groups_only(tmp_path, k
     stage_spec_part(stage, "s2", ["b"])
     fake = FakeS3()
     publish_pool(fake, stage)
-    root = tmp_path / "root"
-    cfg = SelectionConfig.model_validate(
-        config(policy="latest", labels_ingest=None, exclusions=_exclusions(root, kind))
-    )
+    cfg = SelectionConfig.model_validate(config(policy="latest", labels_ingest=None))
 
-    assert [ref.group for ref in resolve_selection(cfg, fake, root)] == groups
+    refs = resolve_refs(cfg, fake, parse_excluded_groups(_exclusions(kind)))
 
-
-def test_exclusions_on_a_non_coralnet_family_are_refused(tmp_path):
-    root = tmp_path / "root"
-    cfg = SelectionConfig.model_validate(
-        config(
-            family="mermaid",
-            policy="latest",
-            labels_ingest=None,
-            exclusions=_exclusions(root, "rejected"),
-        )
-    )
-
-    with pytest.raises(ValueError, match="mermaid"):
-        resolve_selection(cfg, FakeS3(), root)
-
-
-def test_pinned_selection_naming_an_excluded_group_is_refused(tmp_path):
-    stage = tmp_path / "stage"
-    s1 = stage_spec_part(stage, "s1", ["a"])
-    fake = FakeS3()
-    publish_pool(fake, stage)
-    root = tmp_path / "root"
-    cfg = SelectionConfig.model_validate(
-        config(pinned={"s1": s1.ingest_id}, exclusions=_exclusions(root, "rejected"))
-    )
-
-    with pytest.raises(ValueError, match="s1"):
-        resolve_selection(cfg, fake, root)
+    assert [ref.group for ref in refs] == groups

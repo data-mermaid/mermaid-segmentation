@@ -15,7 +15,6 @@ from typing import Any, Literal, Self
 from botocore.exceptions import ClientError
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from segdata_etl.datasets.coralnet.known_exclusions import excluded_groups
 from segdata_etl.pool.stage import latest_ingests, published_ingests
 from segdata_spec import DATASET_BUCKET
 from segdata_spec import git as spec_git
@@ -116,27 +115,6 @@ def read_named_files(root: Path, cfg: SelectionConfig) -> dict[str, bytes]:
     return files
 
 
-def selection_record(
-    root: Path, git: spec_git.GitState, path: Path, data: bytes, cfg: SelectionConfig
-) -> Selection:
-    """Return the manifest record of the selection file at ``path``, whose bytes are ``data``.
-
-    ``path`` is recorded relative to the repo ``root``, with HEAD and a sha256 over the selection
-    and every file ``cfg`` names: of the sorted lines ``<path>:<sha256>``, one per file.
-
-    Raises:
-        PublishRefused: The tree has uncommitted tracked changes, or ``path`` or a named file is
-            not a tracked file of the repo.
-        PinMismatch: The label-mapping snapshot's bytes differ from its recorded sha256.
-    """
-    if git.dirty:
-        raise PublishRefused("working tree has uncommitted changes to tracked files")
-    if not spec_git.is_tracked(root, path):
-        raise PublishRefused(f"selection {path} is not committed in {root}")
-    relative = path.absolute().relative_to(root.absolute()).as_posix()
-    return record_selection(git.sha, relative, data, read_named_files(root, cfg), cfg)
-
-
 def record_selection(
     git_sha: str, path: str, data: bytes, files: Mapping[str, bytes], cfg: SelectionConfig
 ) -> Selection:
@@ -178,35 +156,6 @@ def _ingest_sha256(client: Any, key: str) -> str:
         if is_not_found(exc):
             raise ManifestNotFound(f"s3://{DATASET_BUCKET}/{key}") from exc
         raise
-
-
-def _excluded_groups(root: Path, cfg: SelectionConfig) -> set[str]:
-    """Return the groups ``cfg``'s exclusions file leaves out.
-
-    Raises:
-        ValueError: ``cfg`` names an exclusions file and its family is not ``coralnet``, or the
-            file is malformed.
-    """
-    if cfg.exclusions is None:
-        return set()
-    if cfg.family != "coralnet":
-        raise ValueError(f"family {cfg.family!r} reads no exclusions file; got {cfg.exclusions}")
-    return excluded_groups(root / cfg.exclusions)
-
-
-def resolve_selection(cfg: SelectionConfig, client: Any, root: Path) -> list[IngestRef]:
-    """Return the refs of the published parts ``cfg`` selects, sorted by group.
-
-    With an exclusions file, read relative to the repo ``root``, the groups
-    it names are left out; for CoralNet those are its ``rejected`` and ``content_error`` sources
-    and its other kinds keep their latest ingest.
-
-    Raises:
-        ManifestNotFound: A pinned ingest is not published.
-        ValueError: The family is not a lowercase key segment or a pinned group not a group
-            segment, the exclusions file is malformed, or a pinned group is excluded.
-    """
-    return resolve_refs(cfg, client, _excluded_groups(root, cfg))
 
 
 def resolve_refs(cfg: SelectionConfig, client: Any, excluded: set[str]) -> list[IngestRef]:

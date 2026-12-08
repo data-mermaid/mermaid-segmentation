@@ -1,7 +1,6 @@
-"""``segdata version build``: stage a schema_version 3 dataset version resolved from pool parts.
+"""Resolve a selection's pool parts and label registry into a schema_version 3 version's tables.
 
-The committed selection names the parts and the label registry. They are read from the stage dir,
-else fetched into the cache, and resolved into the version's tables. A selection with ``curate``
+The parts are read from the stage dir, else fetched into the cache. A selection with ``curate``
 then applies its annotation overrides and image blacklist, and a ``mapped`` selection maps the
 registry's labels by its label-mapping snapshot onto its pinned taxonomy. Every image key is
 pooled, so the version stages no copy or upload plan.
@@ -9,9 +8,7 @@ pooled, so the version stages no copy or upload plan.
 
 from __future__ import annotations
 
-import argparse
 import io
-import shlex
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -21,38 +18,27 @@ from typing import Any
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-import yaml
 
-from segdata_etl.common.stage import DEFAULT_CACHE_DIR, stage_version
 from segdata_etl.datasets.coralnet.curate.build import curate_frames
 from segdata_etl.label_maps.coralnet_api import (
     CoralNetLabelMappings,
     api_labels,
-    load_coralnet_label_mappings,
 )
 from segdata_etl.pool.fetch import fetch_pool_objects
 from segdata_etl.pool.selection import (
     SelectionConfig,
-    resolve_labels_ingest,
-    resolve_selection,
-    selection_record,
 )
 from segdata_spec import DATASET_BUCKET
-from segdata_spec import git as spec_git
 from segdata_spec.errors import SchemaValidationError
-from segdata_spec.git import publishable_repo
 from segdata_spec.layout import (
     pool_labels_prefix,
     pool_part_prefix,
-    pool_prefix,
 )
 from segdata_spec.manifest import (
     ImageStore,
     IngestRef,
     LabelMapping,
     Pin,
-    RegistryRef,
-    SourceInfo,
 )
 from segdata_spec.pool import (
     IngestPart,
@@ -65,24 +51,6 @@ from segdata_spec.pool import (
 from segdata_spec.read import open_taxonomy
 from segdata_spec.schema import LABELS_TABLE, DatasetTables, count_labels
 from segdata_spec.sync import require_published_taxonomy, sync_tables
-
-
-def add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add the ``segdata version build`` options."""
-    parser.add_argument(
-        "--selection", type=Path, required=True, help="Committed selection YAML to resolve"
-    )
-    parser.add_argument(
-        "--stage-dir", type=Path, required=True, help="Local directory the version is staged in"
-    )
-    parser.add_argument(
-        "--cache-dir",
-        type=Path,
-        default=DEFAULT_CACHE_DIR,
-        help="Local cache for the fetched pool objects; the stage dir is read first "
-        "(default: %(default)s)",
-    )
-    parser.add_argument("-v", "--verbose", action="store_true")
 
 
 def _read_parquet(data: bytes) -> pa.Table:
@@ -289,87 +257,3 @@ def pinned_taxonomy_ids(client: Any, cache_dir: Path, pin: Pin) -> tuple[set[str
         set(taxonomy.benthic_attributes.column("id").to_pylist()),
         set(taxonomy.growth_forms.column("id").to_pylist()),
     )
-
-
-def run(args: argparse.Namespace, client: Any) -> int:
-    """Stage the version the committed selection resolves; print its version and sha256.
-
-    Raises:
-        FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed, the selection file or a file it names
-            is not committed, or the taxonomy pin is not published; nothing is staged.
-        pydantic.ValidationError: The selection YAML has an unknown, missing or invalid key.
-        ManifestNotFound: A selected part or the label registry is not published.
-        PinMismatch: A part's or the registry's ``ingest.json`` differs from its ref, or the
-            label-mapping snapshot's bytes differ from the selection's sha256.
-        ChecksumMismatch: A part or registry file differs from its ``ingest.json`` entry.
-        SchemaValidationError: The selection resolves no part, the parts disagree, or the tables
-            fail their schema.
-        ValueError: A pinned group is excluded, an identity selection's taxonomy differs from
-            its registry's, an overridden image has a suffixed key, the label-mapping snapshot's
-            records differ from its sha256, or a mapped label is absent from the pinned taxonomy;
-            nothing is staged.
-    """
-    here = Path(__file__).resolve().parent
-    repo = publishable_repo(here)
-    root = spec_git.find_repo_root(here)
-    data = args.selection.read_bytes()
-    cfg = SelectionConfig.model_validate(yaml.safe_load(data))
-    selection = selection_record(root, repo.git, args.selection, data, cfg)
-    refs = require_parts(cfg, resolve_selection(cfg, client, root))
-    labels_ref = resolve_labels_ingest(cfg, client)
-    parts, registry = read_pool_parts(
-        client, args.stage_dir, args.cache_dir, cfg.family, refs, labels_ref
-    )
-    resolved = resolve_version(cfg, parts, registry, refs)
-    if cfg.curate is not None:
-        blacklist = pd.read_parquet(root / cfg.curate.blacklist, columns=["image_id"])
-        resolved = curated(
-            resolved,
-            pd.read_parquet(root / cfg.curate.overrides),
-            set(blacklist["image_id"].astype(str)),
-        )
-    if cfg.label_mode == "mapped":
-        assert cfg.label_mapping is not None and cfg.taxonomy is not None
-        resolved = mapped(
-            resolved,
-            load_coralnet_label_mappings(root / cfg.label_mapping.path),
-            pinned_taxonomy_ids(client, args.cache_dir, cfg.taxonomy),
-            cfg.label_mapping.path,
-            selection.git_sha,
-        )
-    stage_version(
-        args.stage_dir,
-        repo=repo,
-        client=client,
-        dataset=cfg.dataset,
-        kind=cfg.kind,
-        tables=resolved.tables,
-        image_store=resolved.image_store,
-        etl_command=shlex.join(
-            [
-                "segdata",
-                "version",
-                "build",
-                "--selection",
-                str(args.selection),
-                "--stage-dir",
-                str(args.stage_dir),
-            ]
-        ),
-        source=SourceInfo(
-            type=cfg.source.type,
-            uri=f"s3://{DATASET_BUCKET}/{pool_prefix(cfg.family)}",
-            revision=selection.sha256,
-            citation=cfg.source.citation,
-            license=cfg.source.license,
-        ),
-        label_mapping=resolved.label_mapping,
-        dropped=resolved.dropped,
-        taxonomy=cfg.taxonomy,
-        pool=cfg.family,
-        ingests=refs,
-        labels_ingest=RegistryRef(ingest_id=labels_ref[0], sha256=labels_ref[1]),
-        selection=selection,
-    )
-    return 0

@@ -1155,7 +1155,7 @@ def stage_pooled_version(
             images=images, points=points, labels=labels, label_counts=count_labels(points)
         ),
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix=store_prefix, owner="segdata"),
-        etl_command="segdata version build",
+        etl_command="kedro run --pipelines=version_build",
         source=POOL_SOURCE,
         label_mapping=label_mapping,
         dropped=None,

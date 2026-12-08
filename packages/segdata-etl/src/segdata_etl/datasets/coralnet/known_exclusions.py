@@ -109,12 +109,3 @@ def parse_excluded_groups(data: bytes) -> set[str]:
     """
     known = parse_known_exclusions(data.decode("utf-8"))
     return {group_of(sid) for sid, row in known.items() if row.kind in LEFT_OUT_KINDS}
-
-
-def excluded_groups(path: Path) -> set[str]:
-    """Return the pool groups of the sources the exclusions file at ``path`` leaves out.
-
-    Raises:
-        ValueError: The file is malformed; see :func:`parse_known_exclusions`.
-    """
-    return parse_excluded_groups(path.read_bytes())

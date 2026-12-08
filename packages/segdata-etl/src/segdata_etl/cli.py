@@ -1,12 +1,11 @@
-"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``promote``, ``features``, ``pool`` and ``version``.
+"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``promote``, ``features`` and ``pool``.
 
 ``build coralnet`` builds the CoralNet annotations and images parquets that ``pool ingest coralnet`` reads.
 ``taxonomy`` stages the MERMAID benthic taxonomy.
-``promote`` publishes what ``version build`` and ``taxonomy`` staged, and with
+``promote`` publishes what ``kedro run --pipelines=version_build`` and ``taxonomy`` staged, and with
 ``--pool`` a family's staged pool parts. ``pool seed`` splits a dataset version into per-group
 pool parts and a label registry, ``pool ingest coralnet`` stages a part for each changed CoralNet
-source, ``pool snapshot-mappings coralnet`` writes a snapshot of the live CoralNet label mappings, and
-``version build`` stages a version resolved from pool parts by a committed selection.
+source, and ``pool snapshot-mappings coralnet`` writes a snapshot of the live CoralNet label mappings.
 """
 
 from __future__ import annotations
@@ -33,7 +32,6 @@ from .ingest import (
     pacific_labeled_corals,
 )
 from .label_maps import coralnet_api
-from .pool import build as pool_build
 from .pool import seed as pool_seed
 
 DEFAULT_WORKERS = 16
@@ -159,16 +157,6 @@ def _run_coralnet_ingest(args: argparse.Namespace, client: Any) -> int:
     return ingest.run_ingest(args, client=client)
 
 
-def _add_version_subcommands(top: Any) -> None:
-    version = top.add_parser("version", help="Stage a dataset version resolved from the pool")
-    version_sub = version.add_subparsers(dest="command", required=True)
-    build = version_sub.add_parser(
-        "build", help="Stage the version a committed selection resolves from pool parts"
-    )
-    pool_build.add_arguments(build)
-    build.set_defaults(run=pool_build.run)
-
-
 def _promote_usage_error(args: argparse.Namespace) -> str | None:
     """A usage error when ``--version`` is given with ``--pool`` or missing without it, else None."""
     if args.pool is not None and args.version is not None:
@@ -204,7 +192,7 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``promote``, ``features``, ``pool`` and ``version``.
+    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``promote``, ``features`` and ``pool``.
 
     ``build`` holds the CoralNet stages. ``pool ingest <name>`` stages CoralNet and MERMAID; the external
     datasets and the Hugging Face datasets are staged with ``kedro run --pipelines=<name>_pool_ingest``.
@@ -228,7 +216,6 @@ def build_parser() -> argparse.ArgumentParser:
     _add_promote_subcommand(top)
     _add_features_subcommand(top)
     _add_pool_subcommands(top)
-    _add_version_subcommands(top)
     return parser
 
 
