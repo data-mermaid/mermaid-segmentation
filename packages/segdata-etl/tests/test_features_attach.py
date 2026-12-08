@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 import pytest
 from common.test_featurevector import featurevector_bytes
 from s3_fake import FakeS3, client_error, crc64nvme, md5_hex
+from v1_fixture import stage_v1_version
 
 from segdata_etl import cli
 from segdata_etl.common.featurevector import FeatureVectorsInvalid, FeatureVectorsMissing
@@ -22,7 +23,6 @@ from segdata_spec.errors import ExtractorMismatch, PinMismatch, PublishRefused
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import ImageStore, SourceInfo
 from segdata_spec.schema import DatasetTables
-from segdata_spec.stage import stage_dataset
 
 VERSION = "20261120-abcdef1"
 SRC_BUCKET = "vectors"
@@ -112,9 +112,8 @@ def publish_version(
         label_counts=pa.table({"image_id": ["a"], "label_id": [1], "n": [2]}),
     )
     stage_dir = repo.parent / "fixture-stage"
-    _, sha = stage_dataset(
+    _, sha = stage_v1_version(
         stage_dir,
-        parent_dirs=(stage_dir,),
         bucket=DATASET_BUCKET,
         dataset="ds",
         version=VERSION,

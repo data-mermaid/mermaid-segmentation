@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 from s3_fake import FakeS3, crc64nvme, md5_hex
+from v1_fixture import stage_v1_version
 
 from pool.test_stage import FAMILY, REPO, STORE, labels_table, part_tables, stage_spec_part
 from segdata_etl import cli
@@ -21,7 +22,6 @@ from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused, SchemaValidationError
 from segdata_spec.manifest import ImageStore, IngestRef, LabelMapping, Pin, SourceInfo
 from segdata_spec.schema import DatasetTables, count_labels
-from segdata_spec.stage import stage_dataset
 
 DATASET = "coralnet-raw"
 OLD = "20261101-1111111"
@@ -123,9 +123,8 @@ def stage_source(
     label_mapping: LabelMapping = MAPPING,
 ) -> Pin:
     """Stage a v1 points version of ``coralnet-raw`` and return its pin."""
-    _, sha = stage_dataset(
+    _, sha = stage_v1_version(
         stage,
-        parent_dirs=(),
         bucket=DATASET_BUCKET,
         dataset=DATASET,
         version=version,
@@ -152,9 +151,8 @@ TAXONOMY = Pin(name="mermaid-benthic", version="20261101-1111111", manifest_sha2
 
 def stage_dense_source(stage: Path, version: str, images: pa.Table, label_counts: pa.Table) -> Pin:
     """Stage a v1 dense version of ``coralnet-raw`` pinning ``TAXONOMY`` and return its pin."""
-    _, sha = stage_dataset(
+    _, sha = stage_v1_version(
         stage,
-        parent_dirs=(),
         bucket=DATASET_BUCKET,
         dataset=DATASET,
         version=version,

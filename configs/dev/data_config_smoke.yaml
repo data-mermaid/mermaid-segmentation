@@ -32,8 +32,8 @@ data:
       train:
         groups: [s350, s2091, s3172, s3424, s3478, s3922, s5013, s5218, s5411, s6540, s7063, s7104]
     coralscapes_v2:
-      version: 20261124-cfc389d
-      manifest_sha256: ec8c584a21bb71bff0d4894dfb62a9d273f2abf9ce24b9666a59617b4a9d208d
+      version: 20261207-9b3e1d0
+      manifest_sha256: 0e2df9bfdc3cabf03db91cb6c76d98053c7695abb821bfaff835e4c838a3c455
       train:
         groups: [validation]
         transform:
@@ -51,10 +51,10 @@ data:
             saturation: 0.1
             hue: 0.03
     benthos_yuval:
-      version: 20261124-cfc389d
-      manifest_sha256: 66b77129bcdea58706f04c16084146ff3519db1ab4f0b6afdc06c7dcbb33ec38
+      version: 20261207-9b3e1d0
+      manifest_sha256: dbbf4b63b16bdfb36fbee9668f56b5e49a347215ed048dc731d433aa6f3a9c2e
       val: {groups: all}
     pacific_labeled_corals:
-      version: 20261124-cfc389d
-      manifest_sha256: 9b4d482e96a7a6d1fd9266c3a46acce9f0c8a4759bc5222921d200ea9b26cd6a
+      version: 20261207-9b3e1d0
+      manifest_sha256: e26d0a9c7de6fedc7fc3d9e36f93d3be6f1e03db0cff1cd9e94f20ef72f5c071
       val: {groups: all, annotators: [host, archived]}

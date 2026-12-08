@@ -91,23 +91,21 @@ def stage_version(
     label_mapping: LabelMapping | None,
     dropped: Mapping[str, int] | None,
     taxonomy: Pin | None,
-    pool: str | None,
+    pool: str,
     ingests: Sequence[IngestRef],
-    labels_ingest: RegistryRef | None,
-    selection: Selection | None,
+    labels_ingest: RegistryRef,
+    selection: Selection,
 ) -> StagedVersion:
-    """Name, stage and report a dataset version.
+    """Name, stage and report a schema version 3 dataset version.
 
     The version is the first free name against ``stage_dir`` and the bucket (``client``). Prints
     ``version:`` and ``manifest_sha256:``.
-    ``pool``, ``ingests``, ``labels_ingest`` and ``selection`` go to ``stage_dataset``: given any, the
-    manifest is schema version 3 and needs all four.
 
     Raises:
         SchemaValidationError: A table fails its schema or the cross-table rules.
         PublishRefused: The tree is dirty or unpushed, or the version is already staged.
         ObjectExists: A staged table exists with other bytes.
-        pydantic.ValidationError: Some pool fields are given but not all four.
+        pydantic.ValidationError: ``ingests`` is empty.
     """
     version = next_free_version(
         stage_dir,
@@ -118,7 +116,6 @@ def stage_version(
     )
     manifest, sha = stage_dataset(
         stage_dir,
-        parent_dirs=(stage_dir,),
         bucket=DATASET_BUCKET,
         dataset=dataset,
         version=version,

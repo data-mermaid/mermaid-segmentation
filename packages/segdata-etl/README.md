@@ -334,6 +334,8 @@ Publishing is irreversible. `mermaid-ic-datasets` denies overwrite and delete, s
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <version>
 ```
 
+`promote` publishes only a schema version 3 version and refuses a version 1 or 2 version.
+
 If `promote` stops, run it again: it continues from the objects already written. When every staged unit is already published, `promote` refuses the version as already published.
 
 ## Attach a feature set
