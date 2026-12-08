@@ -13,4 +13,4 @@ Use the shape of the existing runbooks:
 5. **When something fails**, as a table of failure and action, where the task has known failures.
 6. **Known gaps**, if any.
 
-Add the runbook to this index and to the Documentation table in the root [README](../../README.md#documentation).
+Add the runbook to the Documentation table in the root [README](../../README.md#documentation).

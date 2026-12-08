@@ -6,6 +6,7 @@ Codebase for the training, evaluation and usage of image segmentation models of 
   - [Quick start](#quick-start)
   - [Running Tests](#running-tests)
   - [Common Commands](#common-commands)
+- [Servers and environments](#servers-and-environments)
 - [Documentation](#documentation)
 
 ## Usage
@@ -23,6 +24,8 @@ You also need AWS credentials for S3 and a Hugging Face token for the gated DINO
 #### Inference only
 
 `uv sync --locked --no-default-groups` installs just what loading an exported bundle and predicting needs. `uv run` syncs the default groups too, so in this env run code with `uv run --no-default-groups ...` (or set `UV_NO_DEFAULT_GROUPS=1`); a plain `uv run` puts the training stack back.
+
+`<bundle dir>` is a directory that `scripts/export.py` wrote. See [Export a model](docs/runbooks/export-a-model.md).
 
 ```python
 from mermaidseg.inference.bundle import load_bundle
@@ -60,11 +63,19 @@ uv run --group lint mypy               # type check
 uv run --group lint pre-commit run --all-files
 ```
 
+## Servers and environments
+
+- Datasets: S3 bucket `mermaid-ic-datasets` (`segdata_spec.DATASET_BUCKET`).
+- MLflow: the SageMaker-managed MLflow app, reached through `SM_MLFLOW_TRACKING_ARN` and the `mlflow` extra. Experiments are `mermaidseg` and `mermaidseg-dev`.
+- Weights & Biases: project `mermaidseg`, for local and Slurm runs.
+- Slurm cluster: site values live in `.env`. See [Set up the Slurm cluster](docs/runbooks/set-up-slurm.md).
+- SageMaker: a job runs in the launching shell's region, and the `SM_*` values live in `.env`. See [Train on SageMaker](docs/runbooks/train-on-sagemaker.md).
+
 ## Documentation
 
 | Document | Covers |
 |---|---|
-| [docs/runbooks/README.md](docs/runbooks/README.md) | Index of the runbooks |
+| [docs/runbooks/README.md](docs/runbooks/README.md) | How to write a runbook |
 | [docs/runbooks/set-up-dev-environment.md](docs/runbooks/set-up-dev-environment.md) | Setting up a development environment |
 | [docs/runbooks/set-up-slurm.md](docs/runbooks/set-up-slurm.md) | Setting up the Slurm cluster |
 | [docs/runbooks/training-datasets.md](docs/runbooks/training-datasets.md) | Pinned dataset versions, filling the data cache, and adding a dataset |

@@ -221,7 +221,7 @@ Research happens on branches, as configs:
 
 | Need | Where |
 |---|---|
-| Setup, data cache, training (Slurm, SageMaker), export, evaluation | `docs/runbooks/` (index in its README) |
+| Setup, data cache, training (Slurm, SageMaker), export, evaluation | `docs/runbooks/` (listed in the README's Documentation table) |
 | Recreate or update the CoralNet data | `docs/runbooks/coralnet-data.md` |
 | Rebuild the label space and derived configs | `docs/runbooks/derived-configs.md` |
 | Scraper, ETL and dataset contract | `packages/*/README.md` |
