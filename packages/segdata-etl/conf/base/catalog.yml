@@ -16,6 +16,9 @@
 #   extractor_spec: features_attach's extractor spec JSON, an absolute path
 #   selection_out: pool_seed's pinned selection YAML, written relative to the repo root
 #   snapshot_out: coralnet_mappings_snapshot's snapshot JSON, written relative to the repo root
+#   output_dir, version_tag: coralnet_build's output directory and version tag; the images stage
+#     run alone reads the annotations parquet under <output_dir>/<version_tag>/, once uploaded
+#   source_ids: coralnet_build's required sources, all or quoted ids joined by ";"
 
 repo:
   type: segdata_etl.catalog_datasets.PublishableRepoDataset
@@ -250,6 +253,26 @@ staged_feature_set:
   type: segdata_etl.catalog_datasets.StagedFeatureSetDataset
   stage_dir: ${runtime_params:stage_dir,null}
   cache_dir: ${runtime_params:cache_dir,outputs/segdata-cache}
+
+# coralnet_build: the scrape location from the environment, the default version tag, the known
+# exclusions, and the annotations parquet the images stage reads
+
+coralnet_build.scrape:
+  type: segdata_etl.catalog_datasets.CoralNetScrapeDataset
+
+coralnet_build.default_version_tag:
+  type: CachedDataset
+  copy_mode: assign
+  dataset:
+    type: segdata_etl.catalog_datasets.DefaultVersionTagDataset
+
+coralnet_build.known_exclusions:
+  type: segdata_etl.catalog_datasets.KnownExclusionsDataset
+
+coralnet_build.checked_annotations:
+  type: segdata_etl.catalog_datasets.CheckedAnnotationsDataset
+  output_dir: ${runtime_params:output_dir,outputs/coralnet-dataset}
+  version_tag: ${runtime_params:version_tag,null}
 
 # Intermediates are handed on as is: pyarrow tables and probe results are never deep-copied.
 "{name}":

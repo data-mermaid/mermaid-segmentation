@@ -16,12 +16,15 @@ from kedro.io import DatasetError
 PROJECT = Path(__file__).resolve().parents[1]
 
 
-def run_pipeline(name: str, params: dict[str, Any]) -> None:
-    """Run pipeline ``name`` with ``params`` as its ``--params``, telemetry off."""
+def run_pipeline(name: str, params: dict[str, Any], namespaces: list[str] | None = None) -> None:
+    """Run pipeline ``name`` with ``params`` as its ``--params``, telemetry off.
+
+    ``namespaces`` runs only those namespaces' nodes, as ``--namespaces`` does.
+    """
     os.environ["KEDRO_DISABLE_TELEMETRY"] = "1"
     bootstrap_project(PROJECT)
     with KedroSession.create(project_path=PROJECT, runtime_params=params) as session:
-        session.run(pipeline_names=[name])
+        session.run(pipeline_names=[name], namespaces=namespaces)
 
 
 def unwrapped(exc: BaseException) -> BaseException:

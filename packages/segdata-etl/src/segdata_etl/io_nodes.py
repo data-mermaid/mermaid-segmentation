@@ -1,27 +1,46 @@
-"""Thin IO nodes: reads whose targets come from an earlier node's output, so no dataset can hold them.
+"""Thin IO nodes: reads and writes whose targets come from an earlier node's output, so no dataset can hold them.
 
-Each takes the ``S3ClientDataset`` client and a request built by a pure node, and returns the
-facts it read. Every decision about those facts is made by a pure node.
+Each takes the ``S3ClientDataset`` client or a run's settings and a request built by a pure node,
+and returns the facts it read or the files it wrote. Every decision about those facts is made by a
+pure node.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import pyarrow as pa
 from botocore.exceptions import ClientError
 
-from segdata_etl.catalog_datasets import PoolFamilyState
+from coralnet_scraper.s3_io import pooled_image_ids
+from segdata_etl.catalog_datasets import CoralNetBuildRun, PoolFamilyState, ScrapeLocation
 from segdata_etl.common.copy_plan import ImageOutcome
 from segdata_etl.common.featurevector import GatheredFeatures, gather_features
 from segdata_etl.common.ingested import IngestedDataset
 from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.s3_objects import SourceChanged
 from segdata_etl.datasets import mermaid
+from segdata_etl.datasets.coralnet.annotations import (
+    AnnotationsBuild,
+    build_annotations,
+    list_source_folders,
+)
+from segdata_etl.datasets.coralnet.images import build_images
+from segdata_etl.datasets.coralnet.io import write_parquet_deterministic
+from segdata_etl.datasets.coralnet.markers import read_markers, skipped_of
+from segdata_etl.datasets.coralnet.schemas import (
+    ANNOTATIONS_PRIMARY_KEY,
+    ANNOTATIONS_SCHEMA,
+    IMAGES_PRIMARY_KEY,
+    IMAGES_SCHEMA,
+)
 from segdata_etl.datasets.external import IngestedImage, probe_one
 from segdata_etl.pool.build import PoolPart, pinned_taxonomy_ids, read_pool_parts
 from segdata_etl.pool.index import head_stored
@@ -42,6 +61,8 @@ from segdata_spec.manifest import ImageStore, IngestRef, Pin, Selection
 from segdata_spec.pool import IngestPart, LabelRegistry
 from segdata_spec.read import Taxonomy, VersionTables
 from segdata_spec.s3 import exists, get_bytes, is_not_found, is_precondition_failed
+
+logger = logging.getLogger(__name__)
 
 
 def probe_ingested_images(
@@ -362,3 +383,81 @@ def gather(
         workers=workers,
         allow_missing=allow_missing,
     )
+
+
+def coralnet_source_ids(client: Any, scrape: ScrapeLocation, run: CoralNetBuildRun) -> list[int]:
+    """Return the run's requested source ids, else every ``s<id>/`` folder under the scrape prefix."""
+    if run.source_ids is not None:
+        return list(run.source_ids)
+    return list_source_folders(client, scrape.bucket, scrape.prefix)
+
+
+def build_coralnet_annotations(
+    scrape: ScrapeLocation, run: CoralNetBuildRun, source_ids: list[int]
+) -> AnnotationsBuild:
+    """Merge the CSVs of ``source_ids`` with ``build_annotations``.
+
+    Raises:
+        ValueError: Two included sources give one Label ID different names.
+    """
+    return build_annotations(source_ids, scrape.bucket, scrape.prefix, workers=run.workers)
+
+
+def write_coralnet_annotations(run: CoralNetBuildRun, build: AnnotationsBuild) -> list[str]:
+    """Write the annotations parquet and the id2name JSON under the run's ``out_dir``; return their paths."""
+    out_path = run.path("annotations")
+    write_parquet_deterministic(
+        build.annotations, out_path, ANNOTATIONS_SCHEMA, ANNOTATIONS_PRIMARY_KEY
+    )
+    logger.info("Wrote annotations parquet: %s (%d rows)", out_path, len(build.annotations))
+    json_path = run.path("id2name", suffix="json")
+    json_path.write_text(json.dumps(build.id2name, sort_keys=True, indent=2) + "\n")
+    logger.info("Wrote id2name: %s (%d labels)", json_path, len(build.id2name))
+    return [str(out_path), str(json_path)]
+
+
+def build_coralnet_images(
+    scrape: ScrapeLocation, run: CoralNetBuildRun, annotations: pd.DataFrame
+) -> pd.DataFrame:
+    """Scan the JPEG header of each annotated image with ``build_images``."""
+    return build_images(annotations, scrape.bucket, scrape.prefix, workers=run.workers)
+
+
+def write_coralnet_images(run: CoralNetBuildRun, images: pd.DataFrame) -> list[str]:
+    """Write the images parquet under the run's ``out_dir``; return its path."""
+    out_path = run.path("images")
+    write_parquet_deterministic(images, out_path, IMAGES_SCHEMA, IMAGES_PRIMARY_KEY)
+    logger.info("Wrote images parquet: %s (%d rows)", out_path, len(images))
+    return [str(out_path)]
+
+
+def read_image_accounting(
+    client: Any,
+    scrape: ScrapeLocation,
+    run: CoralNetBuildRun,
+    marker_sources: list[int],
+    missing_sources: list[int],
+) -> tuple[dict[int, frozenset[str]], dict[int, frozenset[int]]]:
+    """Read the skipped image ids of ``marker_sources`` and the pooled image ids of ``missing_sources``.
+
+    Raises:
+        RuntimeError: A source's completion marker is unreadable or malformed.
+    """
+    markers = read_markers(
+        client, scrape.bucket, scrape.prefix, marker_sources, workers=run.workers
+    )
+    pooled = {sid: pooled_image_ids(client, sid) for sid in missing_sources}
+    return skipped_of(markers), pooled
+
+
+def existing_keys(client: Any, scrape: ScrapeLocation, plan: Mapping[str, str]) -> list[str]:
+    """Return the keys among the upload ``plan``'s (local path to key) that exist in the bucket."""
+    return [key for key in plan.values() if exists(client, scrape.bucket, key)]
+
+
+def upload_files(client: Any, scrape: ScrapeLocation, plan: dict[str, str]) -> dict[str, str]:
+    """Upload each local path of ``plan`` to its key in the scrape bucket; return ``plan``."""
+    for local_path, key in plan.items():
+        logger.info("Uploading %s -> s3://%s/%s", local_path, scrape.bucket, key)
+        client.upload_file(local_path, scrape.bucket, key)
+    return plan

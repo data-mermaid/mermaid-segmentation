@@ -14,3 +14,10 @@ split_params: {}
 feature_family: ${runtime_params:feature_family,null}
 source_template: ${runtime_params:source_template,null}
 allow_missing: ${runtime_params:allow_missing,false}
+# coralnet_build: the version tag, null for YYYYMMDD_<sha>; the required source ids, quoted and
+# joined by ";" (source_ids='3;12'), or all for every s<id>/ folder; the local output directory;
+# and whether existing uploads are replaced.
+version_tag: ${runtime_params:version_tag,null}
+source_ids: ${runtime_params:source_ids,null}
+output_dir: ${runtime_params:output_dir,outputs/coralnet-dataset}
+overwrite: ${runtime_params:overwrite,false}

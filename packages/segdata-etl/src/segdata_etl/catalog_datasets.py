@@ -32,6 +32,9 @@ from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import SourceChanged, make_s3_client
 from segdata_etl.common.stage import ETL_PACKAGE, stage_version
 from segdata_etl.datasets import coralscapes_v2, hf_dense, mermaid, ucsd_mosaics
+from segdata_etl.datasets.coralnet.config import DEFAULT_OUTPUT_S3_PREFIX, get_bucket, get_prefix
+from segdata_etl.datasets.coralnet.io import compute_version_tag
+from segdata_etl.datasets.coralnet.known_exclusions import KnownExclusion, load_known_exclusions
 from segdata_etl.datasets.hf_dense import DenseSource
 from segdata_etl.datasets.mermaid import AnnotationsFile
 from segdata_etl.label_maps.coralnet_api import (
@@ -78,7 +81,7 @@ from segdata_spec.manifest import (
     SourceInfo,
 )
 from segdata_spec.read import Taxonomy, VersionTables, open_tables
-from segdata_spec.s3 import crc64nvme_b64
+from segdata_spec.s3 import crc64nvme_b64, exists
 from segdata_spec.schema import (
     IMAGES_TABLE,
     LABEL_COUNTS_TABLE,
@@ -1027,3 +1030,120 @@ class StagedFeatureSetDataset(AbstractDataset[AttachPlan, None]):
 
     def _describe(self) -> dict[str, Any]:
         return {"stage_dir": str(self._stage_dir), "cache_dir": str(self._cache_dir)}
+
+
+@dataclass(frozen=True)
+class ScrapeLocation:
+    """The bucket and key prefix of the scraped CoralNet sources; build outputs go to the bucket too."""
+
+    bucket: str
+    prefix: str
+
+
+class CoralNetScrapeDataset(_LoadOnly):
+    """The scrape location, from ``MERMAID_CORALNET_BUCKET`` and ``MERMAID_CORALNET_PREFIX``."""
+
+    def load(self) -> ScrapeLocation:
+        """Read the environment.
+
+        Raises:
+            ValueError: The bucket is unset or empty, or the prefix is empty.
+        """
+        return ScrapeLocation(get_bucket(), get_prefix())
+
+
+class DefaultVersionTagDataset(_LoadOnly):
+    """The CoralNet build's default version tag: ``YYYYMMDD_<sha>`` from the UTC date and git HEAD."""
+
+    def load(self) -> str:
+        """Read the clock and git HEAD."""
+        return compute_version_tag(None)
+
+
+class KnownExclusionsDataset(_LoadOnly):
+    """The packaged ``known_exclusions.csv``, keyed by source id."""
+
+    def load(self) -> dict[int, KnownExclusion]:
+        """Read and check the file."""
+        return load_known_exclusions()
+
+
+def coralnet_build_file(out_dir: Path, version: str, kind: str, suffix: str = "parquet") -> Path:
+    """Return the path of a CoralNet build run's ``coralnet_<kind>_<version>.<suffix>`` in ``out_dir``."""
+    return out_dir / f"coralnet_{kind}_{version}.{suffix}"
+
+
+def checked_version_tag(version_tag: Any) -> str | None:
+    """Return the ``version_tag`` param, refusing a value that did not arrive as a string.
+
+    Raises:
+        ValueError: ``version_tag`` is neither None nor a string.
+    """
+    # --params parses a tag such as 20261207_1234567 as the int 202612071234567.
+    if version_tag is not None and not isinstance(version_tag, str):
+        raise ValueError(
+            f"version_tag must be a string, not {version_tag!r}; quote a tag that YAML reads "
+            "as a number, as in version_tag='20261207_1234567'"
+        )
+    return version_tag
+
+
+@dataclass(frozen=True)
+class CoralNetBuildRun:
+    """One CoralNet build run's settings, checked: every stage writes under ``out_dir``."""
+
+    version: str
+    # <output_dir>/<version>
+    out_dir: Path
+    # None builds every s<id>/ folder under the scrape prefix.
+    source_ids: tuple[int, ...] | None
+    overwrite: bool
+    workers: int
+
+    def path(self, kind: str, suffix: str = "parquet") -> Path:
+        """Return this run's local ``coralnet_<kind>_<version>.<suffix>``."""
+        return coralnet_build_file(self.out_dir, self.version, kind, suffix)
+
+
+class CheckedAnnotationsDataset(AbstractDataset[str, pd.DataFrame]):
+    """The annotations parquet the images stage reads.
+
+    The annotations stage saves its parquet's path once its check and upload pass. When that stage
+    is not in the run (``--namespaces=coralnet_build.images``), the parquet is read from
+    ``<output_dir>/<version_tag>/``, so ``version_tag`` is then required, and only once the
+    annotations stage has uploaded it.
+    """
+
+    def __init__(self, *, output_dir: str, version_tag: Any) -> None:
+        """Read from ``output_dir`` when no path is saved in this run."""
+        self._output_dir = Path(output_dir)
+        self._version_tag = version_tag
+        self._checked: str | None = None
+
+    def save(self, data: str) -> None:
+        """Record the path of the parquet this run checked and uploaded."""
+        self._checked = data
+
+    def load(self) -> pd.DataFrame:
+        """Read the recorded parquet, else the one under ``<output_dir>/<version_tag>/``.
+
+        Raises:
+            ValueError: No parquet is recorded, and ``version_tag`` is not given or not a string, or
+                the parquet is not uploaded under ``etl-outputs/coralnet/<version_tag>/``.
+            FileNotFoundError: The local parquet does not exist.
+        """
+        if self._checked is not None:
+            return pd.read_parquet(self._checked)
+        version = _required(self, "version_tag", checked_version_tag(self._version_tag))
+        local = coralnet_build_file(self._output_dir / version, version, "annotations")
+        bucket = get_bucket()
+        key = f"{DEFAULT_OUTPUT_S3_PREFIX}/{version}/{local.name}"
+        if not exists(make_s3_client(), bucket, key):
+            raise ValueError(
+                f"s3://{bucket}/{key} does not exist; the annotations stage must pass before "
+                "the images stage runs alone"
+            )
+        return pd.read_parquet(local)
+
+    def _describe(self) -> dict[str, Any]:
+        return {"output_dir": str(self._output_dir), "version_tag": self._version_tag}
