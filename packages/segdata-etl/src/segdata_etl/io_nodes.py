@@ -20,13 +20,19 @@ import pyarrow as pa
 from botocore.exceptions import ClientError
 
 from coralnet_scraper.s3_io import pooled_image_ids
-from segdata_etl.catalog_datasets import CoralNetBuildRun, PoolFamilyState, ScrapeLocation
+from segdata_etl.catalog_datasets import (
+    CoralNetBuildRun,
+    CoralNetIngestRun,
+    PoolFamilyState,
+    ScrapeLocation,
+)
 from segdata_etl.common.copy_plan import ImageOutcome
 from segdata_etl.common.featurevector import GatheredFeatures, gather_features
 from segdata_etl.common.ingested import IngestedDataset
 from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.s3_objects import SourceChanged
 from segdata_etl.datasets import mermaid
+from segdata_etl.datasets.coralnet import ingest as coralnet_ingest
 from segdata_etl.datasets.coralnet.annotations import (
     AnnotationsBuild,
     build_annotations,
@@ -34,7 +40,7 @@ from segdata_etl.datasets.coralnet.annotations import (
 )
 from segdata_etl.datasets.coralnet.images import build_images
 from segdata_etl.datasets.coralnet.io import write_parquet_deterministic
-from segdata_etl.datasets.coralnet.markers import read_markers, skipped_of
+from segdata_etl.datasets.coralnet.markers import MarkerInfo, read_markers, skipped_of
 from segdata_etl.datasets.coralnet.schemas import (
     ANNOTATIONS_PRIMARY_KEY,
     ANNOTATIONS_SCHEMA,
@@ -461,3 +467,21 @@ def upload_files(client: Any, scrape: ScrapeLocation, plan: dict[str, str]) -> d
         logger.info("Uploading %s -> s3://%s/%s", local_path, scrape.bucket, key)
         client.upload_file(local_path, scrape.bucket, key)
     return plan
+
+
+def read_build(
+    client: Any, scrape: ScrapeLocation, run: CoralNetIngestRun
+) -> coralnet_ingest.BuildTables:
+    """Read the build run's tables from the scrape bucket, kept to the run's source ids when given."""
+    return coralnet_ingest.read_build(client, scrape.bucket, run.build_run, run.source_ids)
+
+
+def read_coralnet_markers(
+    client: Any, scrape: ScrapeLocation, source_ids: list[int], run: CoralNetIngestRun
+) -> dict[int, MarkerInfo]:
+    """Read the completion marker of each of ``source_ids`` that has one.
+
+    Raises:
+        RuntimeError: A source's completion marker is unreadable or malformed.
+    """
+    return read_markers(client, scrape.bucket, scrape.prefix, source_ids, workers=run.workers)

@@ -21,3 +21,6 @@ version_tag: ${runtime_params:version_tag,null}
 source_ids: ${runtime_params:source_ids,null}
 output_dir: ${runtime_params:output_dir,outputs/coralnet-dataset}
 overwrite: ${runtime_params:overwrite,false}
+# coralnet_pool_ingest: the required build run under etl-outputs/coralnet/; it also reads source_ids,
+# workers, stage_dir and cache_dir.
+build_run: ${runtime_params:build_run,null}

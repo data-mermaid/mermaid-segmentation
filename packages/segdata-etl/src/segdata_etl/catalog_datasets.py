@@ -10,6 +10,7 @@ refuses, through ``_required``, a null value it needs.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import logging
 from collections.abc import Iterator, Sequence
@@ -33,7 +34,9 @@ from segdata_etl.common.labels import load_taxonomy
 from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import SourceChanged, make_s3_client
 from segdata_etl.common.stage import ETL_PACKAGE, stage_version
+from segdata_etl.common.versions import image_store
 from segdata_etl.datasets import coralscapes_v2, hf_dense, mermaid, ucsd_mosaics
+from segdata_etl.datasets.coralnet import ingest as coralnet_ingest
 from segdata_etl.datasets.coralnet.config import DEFAULT_OUTPUT_S3_PREFIX, get_bucket, get_prefix
 from segdata_etl.datasets.coralnet.io import compute_version_tag
 from segdata_etl.datasets.coralnet.known_exclusions import KnownExclusion, load_known_exclusions
@@ -50,7 +53,13 @@ from segdata_etl.label_maps.curated import (
     load_curated,
 )
 from segdata_etl.pool.index import PoolIndex, group_index, stored_ids
-from segdata_etl.pool.ingest import GroupTables, IngestPlan, StagedIngest, write_ingest
+from segdata_etl.pool.ingest import (
+    GroupTables,
+    IngestPlan,
+    StagedIngest,
+    stage_ingest,
+    write_ingest,
+)
 from segdata_etl.pool.seed import read_version
 from segdata_etl.pool.selection import SelectionConfig, read_named_files
 from segdata_etl.pool.stage import (
@@ -1153,3 +1162,87 @@ class CheckedAnnotationsDataset(AbstractDataset[str, pd.DataFrame]):
 
     def _describe(self) -> dict[str, Any]:
         return {"version_tag": self._version_tag}
+
+
+@dataclass(frozen=True)
+class CoralNetIngestRun:
+    """One CoralNet pool ingest's params, checked."""
+
+    build_run: str
+    # None ingests every source of the build run.
+    source_ids: tuple[int, ...] | None
+    workers: int
+
+
+@dataclass(frozen=True)
+class CoralNetIngestPlan:
+    """What ``CoralNetStagedIngestDataset`` streams: the build run, its sources and the labels.
+
+    ``revisions`` holds each source's marker ``completed_at``, ``skipped`` the image ids each
+    source's marker lists as skipped, and ``checkpoints`` the directory of the per-source probe
+    checkpoints.
+    """
+
+    build: coralnet_ingest.BuildTables
+    scrape: ScrapeLocation
+    revisions: dict[int, str]
+    skipped: dict[int, frozenset[str]]
+    labels: pa.Table
+    snapshot: FamilySnapshot
+    workers: int
+    cache_dir: Path
+    checkpoints: Path
+    source: SourceInfo
+    command: str
+    repo: Publishable
+
+
+class CoralNetStagedIngestDataset(AbstractDataset[CoralNetIngestPlan, StagedIngest]):
+    """The ``coralnet`` label registry and one pool part per source, staged under ``stage_dir``.
+
+    Saving stages the registry, then streams the sources: each is indexed, probed and staged
+    before the next is read. Loading returns what that save staged, so a later node can act on
+    the emptied groups.
+    """
+
+    def __init__(self, *, stage_dir: str | None) -> None:
+        """Stage under ``stage_dir``."""
+        self._stage_dir = Path(_required(self, "stage_dir", stage_dir))
+        self._staged: StagedIngest | None = None
+
+    def save(self, data: CoralNetIngestPlan) -> None:
+        """Stage the registry, then each source's part as soon as it is probed.
+
+        Raises:
+            SchemaValidationError: The labels do not extend the newest label registry.
+            SourceChanged: An original was replaced between its HEAD and its read.
+        """
+        scrape = coralnet_ingest._Scrape(
+            data.scrape.bucket, data.scrape.prefix, data.workers, data.checkpoints
+        )
+        dirs = argparse.Namespace(stage_dir=self._stage_dir, cache_dir=data.cache_dir)
+        client = make_s3_client(workers=data.workers)
+        self._staged = stage_ingest(
+            data.snapshot,
+            self._stage_dir,
+            kind="points",
+            groups=coralnet_ingest._source_groups(
+                client, dirs, data.build, scrape, data.revisions, data.skipped
+            ),
+            labels=data.labels,
+            label_mapping=None,
+            taxonomy=None,
+            image_store=image_store(DATASET_BUCKET, coralnet_ingest.FAMILY),
+            source=data.source,
+            command=data.command,
+            repo=data.repo,
+        )
+
+    def load(self) -> StagedIngest:
+        """Return what this run's save staged."""
+        if self._staged is None:
+            raise DatasetError("nothing was staged in this run")
+        return self._staged
+
+    def _describe(self) -> dict[str, Any]:
+        return {"stage_dir": str(self._stage_dir)}

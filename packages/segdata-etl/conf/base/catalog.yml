@@ -18,7 +18,9 @@
 #   snapshot_out: coralnet_mappings_snapshot's snapshot JSON, written relative to the repo root
 #   output_dir, version_tag: coralnet_build's output directory and version tag; the images stage
 #     run alone reads the annotations parquet uploaded under etl-outputs/coralnet/<version_tag>/
-#   source_ids: coralnet_build's required sources, all or quoted ids joined by ";"
+#   source_ids: coralnet_build's and coralnet_pool_ingest's required sources, all or quoted ids
+#     joined by ";"
+#   build_run: coralnet_pool_ingest's required build run under etl-outputs/coralnet/
 
 repo:
   type: segdata_etl.catalog_datasets.PublishableRepoDataset
@@ -272,6 +274,16 @@ coralnet_build.known_exclusions:
 coralnet_build.checked_annotations:
   type: segdata_etl.catalog_datasets.CheckedAnnotationsDataset
   version_tag: ${runtime_params:version_tag,null}
+
+# coralnet_pool_ingest: the scrape location from the environment, and the streaming stage that
+# probes and stages one source at a time
+
+coralnet.scrape:
+  type: segdata_etl.catalog_datasets.CoralNetScrapeDataset
+
+coralnet.staged_ingest:
+  type: segdata_etl.catalog_datasets.CoralNetStagedIngestDataset
+  stage_dir: ${runtime_params:stage_dir,null}
 
 # Intermediates are handed on as is: pyarrow tables and probe results are never deep-copied.
 "{name}":

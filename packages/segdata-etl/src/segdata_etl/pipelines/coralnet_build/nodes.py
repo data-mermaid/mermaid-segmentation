@@ -29,16 +29,18 @@ _SOURCE_ID_SEPARATOR = ";"
 _ALL_SOURCES = "all"
 
 
-def _parse_source_ids(raw: Any) -> tuple[int, ...] | None:
+def parse_source_ids(raw: Any, pipeline: str) -> tuple[int, ...] | None:
     """Parse the ``source_ids`` param: ``all``, for every source, or ids joined by ``;``.
+
+    ``pipeline`` names the pipeline that needs the param, in the error for a null ``raw``.
 
     Raises:
         ValueError: ``raw`` is null, not a string, or neither ``all`` nor ids joined by ``;``.
     """
     if raw is None:
         raise ValueError(
-            "coralnet_build needs `source_ids`: pass source_ids=all to build every source, or "
-            "ids joined by ';', such as source_ids='3;12'"
+            f"{pipeline} needs `source_ids`: pass source_ids=all for every source, or ids "
+            "joined by ';', such as source_ids='3;12'"
         )
     # --params reads 12 as an int, but also 012 as 10, 3:12 as 192 and 0x1F as 31.
     if not isinstance(raw, str):
@@ -86,7 +88,7 @@ def resolve_run(
     return CoralNetBuildRun(
         version=version,
         out_dir=Path(output_dir) / version,
-        source_ids=_parse_source_ids(source_ids),
+        source_ids=parse_source_ids(source_ids, "coralnet_build"),
         overwrite=overwrite,
         workers=workers,
     )
