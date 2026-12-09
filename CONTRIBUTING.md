@@ -44,13 +44,14 @@ If you are not sure where to start, open an issue and ask.
 
 ### 4. Train and evaluate
 
-- Train with `scripts/train.py` on any lane: [Slurm](docs/runbooks/train-on-slurm.md), [SageMaker](docs/runbooks/train-on-sagemaker.md) or a local machine. Log to the tracker you use. Runs on SageMaker log to MLflow, which keeps a record that WCS can find later.
+- Train with `scripts/train.py` on any lane: [Slurm](docs/runbooks/train-on-slurm.md), [SageMaker](docs/runbooks/train-on-sagemaker.md) or a local machine. Pick the lane you can access and afford. No lane is preferred.
+- Log to any tracker you like. Runs on SageMaker log to MLflow, which keeps a record that WCS can find later. Other lanes don't share a tracker, so the pull request in step 5 must hold all the evidence itself.
 - [Export a bundle](docs/runbooks/export-a-model.md), then evaluate it against the current `main` bundle on the same data. See [Compare two models](docs/runbooks/evaluate-a-model.md#compare-two-models).
 
 ### 5. Open a pull request if the change is better
 
 - Make a new branch from `main` and bring over only what the model needs: code, tests, configs and regenerated derived configs. Notebooks, analysis and model-comparison code stay on the `exp/` branch.
-- In the pull request, give the metrics, the baseline bundle they compare against, and a link to the `exp/` branch.
+- In the pull request, give the metrics, the baseline bundle and the evaluation data version they compare against, the config and commit you trained from, the lane you used, and where the new bundle is stored. Also link the `exp/` branch.
 - The maintainers review it. A model change needs a clear improvement, shown with newly trained weights.
 - Add the branch to [Experiment branches](#experiment-branches), merged or not.
 
