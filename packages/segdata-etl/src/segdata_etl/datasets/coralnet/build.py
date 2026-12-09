@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import shlex
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -223,7 +222,7 @@ def _source_ids(
 def _command(args: argparse.Namespace) -> str:
     """Reconstruct ``segdata build coralnet`` from the options that shape the version."""
     ids = "all" if args.source_ids is None else ";".join(str(sid) for sid in args.source_ids)
-    return f"{build_command(FAMILY, args)} {shlex.join(['--source-ids', ids])}"
+    return build_command(FAMILY, args, ["--source-ids", ids])
 
 
 def _label_mappings_bytes(mappings: CoralNetLabelMappings) -> bytes:

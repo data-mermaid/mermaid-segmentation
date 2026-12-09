@@ -42,7 +42,7 @@ def _row(label_id: int, name: str, ba_id: str | None, ba: str | None) -> dict[st
         "mermaid_benthic_attribute_id": ba_id,
         "mermaid_benthic_attribute": ba,
         "mermaid_growth_form": None,
-        "mermaid_growth_form_id": None,
+        "mermaid_growth_form_id": None if ba_id is None else "",
         "mapping_source": "curated",
     }
 

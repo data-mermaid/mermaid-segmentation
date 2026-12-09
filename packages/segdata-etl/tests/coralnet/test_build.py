@@ -440,6 +440,12 @@ def test_source_ids_builds_only_the_named_source(s3: FakeS3, repo: Path, tmp_pat
     version = run_build(s3, repo, tmp_path, source_ids="3")
 
     assert _groups(version) == {"s3"}
+    assert version.manifest.taxonomy is not None
+    assert version.manifest.etl.command == (
+        f"segdata build coralnet --stage-dir {tmp_path / 'stage'} --source-ids 3 "
+        f"--taxonomy-version {TAXONOMY_VERSION} "
+        f"--taxonomy-manifest-sha256 {version.manifest.taxonomy.manifest_sha256}"
+    )
 
 
 def test_each_image_is_read_once_by_one_head_and_one_header_get(

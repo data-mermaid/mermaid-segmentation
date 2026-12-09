@@ -180,8 +180,13 @@ def copy_plan(
     return plan
 
 
+def copies_bytes(plan: Sequence[Mapping[str, Any]]) -> bytes:
+    """Return ``copies.jsonl`` of ``plan``: one sorted-key JSON object per line."""
+    return "".join(json.dumps(entry, sort_keys=True) + "\n" for entry in plan).encode()
+
+
 def write_copies(stage_dir: Path, prefix: str, plan: Sequence[Mapping[str, Any]]) -> None:
-    """Write ``copies.jsonl`` under the staged folder ``prefix``, one sorted-key JSON object per line.
+    """Write ``copies.jsonl`` of ``plan`` under the staged folder ``prefix``.
 
     ``prefix`` is a dataset version's prefix, a feature set's under it. The file
     is written through a temporary file, so a reader never sees a partial plan.
@@ -189,7 +194,7 @@ def write_copies(stage_dir: Path, prefix: str, plan: Sequence[Mapping[str, Any]]
     path = cache_path(stage_dir, DATASET_BUCKET, prefix + COPIES_NAME)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("".join(json.dumps(entry, sort_keys=True) + "\n" for entry in plan))
+    tmp.write_bytes(copies_bytes(plan))
     os.replace(tmp, path)
 
 
@@ -218,15 +223,8 @@ def stage_bytes(stage_dir: Path, key: str, data: bytes) -> None:
     path.write_bytes(data)
 
 
-def write_plan_uploads(stage_dir: Path, prefix: str, files: Sequence[StagedFile]) -> None:
-    """Write ``uploads.jsonl`` of ``files`` under the staged folder ``prefix``.
-
-    ``prefix`` is a version's. As with ``write_copies``, the file is written through a temporary
-    file, so a reader never sees a partial plan.
-    """
-    path = cache_path(stage_dir, DATASET_BUCKET, prefix + UPLOADS_NAME)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+def uploads_bytes(files: Sequence[StagedFile]) -> bytes:
+    """Return ``uploads.jsonl`` of ``files`` by key: one sorted-key JSON object per line."""
     entries = [
         {
             "local_path": f"{DATASET_BUCKET}/{f.key}",
@@ -238,5 +236,17 @@ def write_plan_uploads(stage_dir: Path, prefix: str, files: Sequence[StagedFile]
         }
         for f in sorted(files, key=lambda f: f.key)
     ]
-    tmp.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in entries))
+    return "".join(json.dumps(e, sort_keys=True) + "\n" for e in entries).encode()
+
+
+def write_plan_uploads(stage_dir: Path, prefix: str, files: Sequence[StagedFile]) -> None:
+    """Write ``uploads.jsonl`` of ``files`` under the staged folder ``prefix``.
+
+    ``prefix`` is a version's. As with ``write_copies``, the file is written through a temporary
+    file, so a reader never sees a partial plan.
+    """
+    path = cache_path(stage_dir, DATASET_BUCKET, prefix + UPLOADS_NAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(uploads_bytes(files))
     os.replace(tmp, path)

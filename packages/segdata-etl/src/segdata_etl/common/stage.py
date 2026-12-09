@@ -13,7 +13,13 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
-from segdata_etl.common.copy_plan import StagedFile, write_copies, write_plan_uploads
+from segdata_etl.common.copy_plan import (
+    COPIES_NAME,
+    UPLOADS_NAME,
+    StagedFile,
+    copies_bytes,
+    uploads_bytes,
+)
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import RepoState
 from segdata_spec.layout import cache_path, dataset_prefix, taxonomy_prefix
@@ -98,7 +104,7 @@ def stage_version(
     The version is the first free name against ``stage_dir`` and the bucket (``client``). Prints
     ``version:`` and ``manifest_sha256:``. ``tables`` are staged as given: the caller supplies a points version's
     ``label_counts``. ``copies`` and ``uploads`` are written as the
-    version's ``copies.jsonl`` and ``uploads.jsonl``, each when non-empty and before the manifest, so a version with a manifest always has its plan; the bytes of
+    version's ``copies.jsonl`` and ``uploads.jsonl``, each when non-empty, after the tables pass validation and before the manifest, so a version with a manifest always has its plan; the bytes of
     ``uploads`` are already staged by the caller. ``label_mappings`` is staged as
     ``label_mappings.json``.
 
@@ -114,11 +120,10 @@ def stage_version(
         git_sha=repo.git.sha,
         client=client,
     )
-    prefix = dataset_prefix(dataset, version)
-    if copies:
-        write_copies(stage_dir, prefix, copies)
-    if uploads:
-        write_plan_uploads(stage_dir, prefix, uploads)
+    plans = {
+        **({COPIES_NAME: copies_bytes(copies)} if copies else {}),
+        **({UPLOADS_NAME: uploads_bytes(uploads)} if uploads else {}),
+    }
     manifest, sha = stage_dataset(
         stage_dir,
         bucket=DATASET_BUCKET,
@@ -134,6 +139,7 @@ def stage_version(
         dropped=dropped,
         taxonomy=taxonomy,
         label_mappings=label_mappings,
+        unlisted_files=plans,
         repo=repo,
     )
     staged = StagedVersion(dataset=dataset, version=version, manifest=manifest, sha256=sha)

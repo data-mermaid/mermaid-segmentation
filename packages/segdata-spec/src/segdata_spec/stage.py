@@ -223,14 +223,16 @@ def stage_dataset(
     dropped: Mapping[str, int] | None = None,
     taxonomy: Pin | None = None,
     label_mappings: bytes | None = None,
+    unlisted_files: Mapping[str, bytes] | None = None,
     repo: RepoState,
 ) -> tuple[Manifest, str]:
     """Stage a dataset version under ``<stage_dir>/<bucket>/datasets/<dataset>/<version>/``.
 
     Returns the manifest and its sha256. The manifest is schema version 1 with no parents. The
     tables and ``label_mappings`` (written as ``label_mappings.json`` and listed in
-    ``manifest.files`` with ``rows`` 0) are written before the manifest. A rerun after a partial
-    stage adopts files whose bytes are identical. ``repo`` is recorded as found, dirty or not.
+    ``manifest.files`` with ``rows`` 0) are written before the manifest, after the tables pass
+    validation, and so are ``unlisted_files``, by name, which the manifest does not list. A rerun
+    after a partial stage adopts files whose bytes are identical. ``repo`` is recorded as found, dirty or not.
 
     Raises:
         SchemaValidationError: A table fails its schema or the cross-table rules.
@@ -264,7 +266,7 @@ def stage_dataset(
         taxonomy=taxonomy,
     )
     manifest_bytes = dump_manifest(manifest)
-    _write_version(version_dir, blobs, manifest_bytes)
+    _write_version(version_dir, {**blobs, **(unlisted_files or {})}, manifest_bytes)
     return manifest, manifest_sha256(manifest_bytes)
 
 

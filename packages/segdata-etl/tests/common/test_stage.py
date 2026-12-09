@@ -15,6 +15,7 @@ from segdata_etl.common import stage
 from segdata_etl.common.copy_plan import StagedFile, stage_bytes
 from segdata_etl.common.stage import next_free_version, stage_version
 from segdata_spec import DATASET_BUCKET
+from segdata_spec.errors import SchemaValidationError
 from segdata_spec.git import GitState, RepoState
 from segdata_spec.layout import cache_path, dataset_prefix
 from segdata_spec.manifest import ImageStore, SourceInfo
@@ -188,19 +189,23 @@ def test_stage_version_passes_label_mappings_through(tmp_path: Path):
     assert (version_dir / "label_mappings.json").read_bytes() == b"{}"
 
 
-def test_stage_version_writes_the_plan_files_before_the_manifest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    def refuse(*args: Any, **kwargs: Any):
-        raise RuntimeError("crash while staging the manifest")
-
-    monkeypatch.setattr(stage, "stage_dataset", refuse)
+def test_stage_version_writes_no_plan_files_for_tables_that_fail_validation(tmp_path: Path):
+    tables = _tables()
+    bad_points = tables.points.set_column(3, "label_id", pa.array([2]))
     copies = [{"dst_key": "images/ds/a.jpg", "src_key": "a.jpg"}]
     stage_dir = tmp_path / "stage"
 
-    with pytest.raises(RuntimeError, match="crash"):
-        _stage(stage_dir, tmp_path, copies=copies)
+    with pytest.raises(SchemaValidationError):
+        _stage(
+            stage_dir,
+            tmp_path,
+            tables=DatasetTables(
+                images=tables.images,
+                points=bad_points,
+                labels=tables.labels,
+                label_counts=tables.label_counts,
+            ),
+            copies=copies,
+        )
 
-    [version_dir] = (stage_dir / DATASET_BUCKET / "datasets" / "ds").iterdir()
-    assert (version_dir / "copies.jsonl").is_file()
-    assert not (version_dir / "manifest.json").exists()
+    assert not (stage_dir / DATASET_BUCKET / "datasets" / "ds").exists()

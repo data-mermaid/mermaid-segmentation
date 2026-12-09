@@ -246,7 +246,7 @@ def labels_table(vocab: Mapping[int, str], curated: pa.Table, attributes: pa.Tab
             "mermaid_benthic_attribute_id": [attr_id for attr_id, _ in resolved],
             "mermaid_benthic_attribute": [name for _, name in resolved],
             "mermaid_growth_form": [None] * len(ids),
-            "mermaid_growth_form_id": [None] * len(ids),
+            "mermaid_growth_form_id": [None if attr_id is None else "" for attr_id, _ in resolved],
             "mapping_source": ["curated"] * len(ids),
         },
         schema=LABELS_SCHEMA,
@@ -307,32 +307,33 @@ class _Store:
     workers: int
 
 
-def _stage_record(
-    store: _Store, record: dict[str, Any], image: bytes, mask: bytes, out: _Staged
+def _stage_records(
+    store: _Store, records: Sequence[tuple[dict[str, Any], bytes, bytes]], out: _Staged
 ) -> None:
-    """Key ``record`` against the image store, then stage and plan the image and mask it lacks.
+    """Key ``records`` against the image store at once, then stage and plan what the store lacks.
 
-    An image or mask whose unsuffixed key the store holds with the same bytes is neither staged
-    nor uploaded.
+    Each record is ``(row, image bytes, mask bytes)``. An image or mask whose unsuffixed key the
+    store holds with the same bytes is neither staged nor uploaded.
     """
-    (keyed,), image_matches, mask_matches = external.store_keyed_rows(
+    keyed_rows, image_matches, mask_matches = external.store_keyed_rows(
         store.client,
         store.prefix,
         store.stored,
-        [record],
+        [row for row, _, _ in records],
         workers=store.workers,
         suffix_image=_suffixed_image_key,
         suffix_mask=_suffixed_mask_key,
     )
-    image_id = keyed["image_id"]
-    for key, size, crc, data, content_type, present in (
-        (keyed["key"], keyed["size"], keyed["crc64nvme"], image, keyed["media_type"], image_id in image_matches),
-        (keyed["mask_key"], keyed["mask_size"], keyed["mask_crc64nvme"], mask, _PNG, image_id in mask_matches),
-    ):  # fmt: skip
-        if not present:
-            stage_bytes(store.stage_dir, store.prefix + key, data)
-            out.files.append(StagedFile(store.prefix + key, size, crc, content_type))
-    out.rows.append(keyed)
+    for keyed, (_, image, mask) in zip(keyed_rows, records, strict=True):
+        image_id = keyed["image_id"]
+        for key, size, crc, data, content_type, present in (
+            (keyed["key"], keyed["size"], keyed["crc64nvme"], image, keyed["media_type"], image_id in image_matches),
+            (keyed["mask_key"], keyed["mask_size"], keyed["mask_crc64nvme"], mask, _PNG, image_id in mask_matches),
+        ):  # fmt: skip
+            if not present:
+                stage_bytes(store.stage_dir, store.prefix + key, data)
+                out.files.append(StagedFile(store.prefix + key, size, crc, content_type))
+        out.rows.append(keyed)
 
 
 def _stage_shard(
@@ -346,6 +347,7 @@ def _stage_shard(
 ) -> None:
     columns = (*source.meta_columns, "image", "label")
     for rows in _batches(local, columns):
+        records: list[tuple[dict[str, Any], bytes, bytes]] = []
         for row in rows:
             info = source.describe(row, split)
             image_id = ids[(info.group, info.stem)]
@@ -361,8 +363,9 @@ def _stage_shard(
                 logger.warning("dropping image %s: invalid mask: %s", image_id, exc)
                 out.mask_invalid[info.group] += 1
                 continue
-            _stage_record(store, image_row(image_id, info, image, mask, header), image, mask, out)
+            records.append((image_row(image_id, info, image, mask, header), image, mask))
             out.counts.extend((image_id, label, n) for label, n in sorted(label_counts.items()))
+        _stage_records(store, records, out)
 
 
 def build_dense(source: DenseSource, args: argparse.Namespace, client: Any) -> int:

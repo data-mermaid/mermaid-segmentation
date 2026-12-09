@@ -197,7 +197,7 @@ def _images_table(rows: pd.DataFrame) -> pa.Table:
             "mask_size": None,
             "mask_crc64nvme": None,
             "source_fingerprint": rows["source_fingerprint"],
-            "source_name": rows["source_name"].where(rows["source_name"].notna(), None),
+            "source_name": rows["source_name"],
             "attrs": [
                 json.dumps({"source_id": int(sid), "source_key": key})
                 for sid, key in zip(rows["source_id"], rows["s3_key"], strict=True)
