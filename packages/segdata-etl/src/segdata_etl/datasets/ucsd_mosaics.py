@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import re
@@ -10,7 +11,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
-from segdata_etl.datasets.hf_dense import DenseSource, RowInfo
+from segdata_etl.datasets import external
+from segdata_etl.datasets.hf_dense import DenseSource, RowInfo, build_dense
 
 logger = logging.getLogger(__name__)
 
@@ -71,3 +73,17 @@ SOURCE = DenseSource(
     describe=_describe,
     assign_ids=_assign_ids,
 )
+
+
+def add_build_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the shared external-build options; the revision is pinned in ``SOURCE``."""
+    external.add_build_arguments(parser)
+
+
+def build(args: argparse.Namespace, client: Any) -> int:
+    """Stage a ``ucsd_mosaics`` version of the pinned revision.
+
+    Returns:
+        0 once the version is staged.
+    """
+    return build_dense(SOURCE, args, client)

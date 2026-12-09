@@ -1,7 +1,7 @@
 """``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``publish`` and ``features``.
 
 ``build coralnet`` builds the CoralNet annotations and images parquets; ``build <dataset>`` stages a
-version of an external dataset from its ingest prefix.
+version of an external dataset from its ingest prefix, a Hugging Face revision or the MERMAID annotations.
 ``taxonomy`` stages the MERMAID benthic taxonomy.
 ``publish`` publishes a staged dataset or taxonomy version.
 """
@@ -25,8 +25,11 @@ from .common.release import INGEST_BUCKET, ingest_prefix
 from .common.s3_objects import make_s3_client
 from .datasets import benthos_yuval as benthos_yuval_build
 from .datasets import catlin_seaview as catlin_seaview_build
+from .datasets import coralscapes_v2 as coralscapes_v2_build
+from .datasets import mermaid as mermaid_build
 from .datasets import moorea_labeled_corals as moorea_labeled_corals_build
 from .datasets import pacific_labeled_corals as pacific_labeled_corals_build
+from .datasets import ucsd_mosaics as ucsd_mosaics_build
 from .datasets.coralnet import commands as coralnet_commands
 from .ingest import (
     benthos_yuval,
@@ -57,6 +60,9 @@ BUILD_MODULES: tuple[ModuleType, ...] = (
     moorea_labeled_corals_build,
     pacific_labeled_corals_build,
     benthos_yuval_build,
+    coralscapes_v2_build,
+    ucsd_mosaics_build,
+    mermaid_build,
 )
 
 

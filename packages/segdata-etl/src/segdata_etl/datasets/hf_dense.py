@@ -7,6 +7,7 @@ pixel counts.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
 import json
@@ -24,10 +25,13 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfApi, hf_hub_download
 from PIL import Image
 
+from segdata_etl.common import versions
 from segdata_etl.common.copy_plan import ImageHeader, StagedFile, stage_bytes
 from segdata_etl.common.labels import (
+    label_mapping_record,
     resolve_taxonomy_name,
     taxonomy_name_index,
+    taxonomy_pin_from_args,
 )
 from segdata_etl.common.s3_objects import (
     EXTENSIONS,
@@ -35,9 +39,16 @@ from segdata_etl.common.s3_objects import (
     md5_hex,
     sniff_media_type,
 )
+from segdata_etl.common.stage import stage_version
+from segdata_etl.common.store_keys import stored_ids
+from segdata_etl.datasets import external
+from segdata_etl.label_maps.curated import curated_source, load_curated
+from segdata_spec import DATASET_BUCKET
+from segdata_spec.git import probe_repo
 from segdata_spec.layout import image_prefix
+from segdata_spec.manifest import SourceInfo
 from segdata_spec.s3 import crc64nvme_b64
-from segdata_spec.schema import LABEL_COUNTS_SCHEMA, LABELS_SCHEMA
+from segdata_spec.schema import IMAGES_SCHEMA, LABEL_COUNTS_SCHEMA, LABELS_SCHEMA, DatasetTables
 
 logger = logging.getLogger(__name__)
 
@@ -284,22 +295,46 @@ def _suffixed_mask_key(row: Mapping[str, Any], suffix: str) -> str:
     return f"{row['mask_key'].removesuffix(MASK_SUFFIX)}~{suffix}{MASK_SUFFIX}"
 
 
+@dataclass(frozen=True)
+class _Store:
+    """Where records are staged and the image store's key stems, listed once."""
+
+    client: Any
+    stage_dir: Path
+    prefix: str
+    stored: frozenset[str]
+
+
 def _stage_record(
-    stage_dir: Path, prefix: str, record: dict[str, Any], image: bytes, mask: bytes, out: _Staged
+    store: _Store, record: dict[str, Any], image: bytes, mask: bytes, out: _Staged
 ) -> None:
-    """Stage ``record``'s image and mask under ``prefix`` and plan their uploads."""
-    for key, size, crc, data, content_type in (
-        (record["key"], record["size"], record["crc64nvme"], image, record["media_type"]),
-        (record["mask_key"], record["mask_size"], record["mask_crc64nvme"], mask, _PNG),
-    ):
-        stage_bytes(stage_dir, prefix + key, data)
-        out.files.append(StagedFile(prefix + key, size, crc, content_type))
-    out.rows.append(record)
+    """Key ``record`` against the image store, then stage and plan the image and mask it lacks.
+
+    An image or mask whose unsuffixed key the store holds with the same bytes is neither staged
+    nor uploaded.
+    """
+    (keyed,), image_matches, mask_matches = external.store_keyed_rows(
+        store.client,
+        store.prefix,
+        store.stored,
+        [record],
+        suffix_image=_suffixed_image_key,
+        suffix_mask=_suffixed_mask_key,
+    )
+    image_id = keyed["image_id"]
+    for key, size, crc, data, content_type, present in (
+        (keyed["key"], keyed["size"], keyed["crc64nvme"], image, keyed["media_type"], image_id in image_matches),
+        (keyed["mask_key"], keyed["mask_size"], keyed["mask_crc64nvme"], mask, _PNG, image_id in mask_matches),
+    ):  # fmt: skip
+        if not present:
+            stage_bytes(store.stage_dir, store.prefix + key, data)
+            out.files.append(StagedFile(store.prefix + key, size, crc, content_type))
+    out.rows.append(keyed)
 
 
 def _stage_shard(
     source: DenseSource,
-    stage_dir: Path,
+    store: _Store,
     local: str,
     split: str,
     ids: Mapping[tuple[str, str], str],
@@ -323,6 +358,73 @@ def _stage_shard(
                 logger.warning("dropping image %s: invalid mask: %s", image_id, exc)
                 out.mask_invalid[info.group] += 1
                 continue
-            row = image_row(image_id, info, image, mask, header)
-            _stage_record(stage_dir, source.image_prefix, row, image, mask, out)
+            _stage_record(store, image_row(image_id, info, image, mask, header), image, mask, out)
             out.counts.extend((image_id, label, n) for label, n in sorted(label_counts.items()))
+
+
+def build_dense(source: DenseSource, args: argparse.Namespace, client: Any) -> int:
+    """Stage one version of the pinned revision of ``source`` under ``args.stage_dir``.
+
+    Image and mask bytes are staged and planned as uploads, except those the image store holds
+    at the unsuffixed key with the same bytes. Changed bytes get a ``~<crc8>`` key.
+
+    Returns:
+        0 once the version is staged.
+
+    Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
+        PublishRefused: The pinned taxonomy is not published.
+        ValueError: No shard matches, a stray parquet sits in the shard directory, image ids
+            collide, or the curated map disagrees with the vocabulary.
+        AmbiguousTaxonomyName: A curated target matches two taxonomy names that differ only in case.
+        ObjectConflict: A staged file exists with other bytes.
+        SchemaValidationError: A table fails its schema or the cross-table rules.
+    """
+    repo = probe_repo(Path(__file__).resolve().parent)
+    taxonomy = external.load_pinned_taxonomy(args, client)
+    shards = _shards_or_raise(_list_repo_files(source.repo, source.revision), source)
+    vocab_path = hf_hub_download(
+        source.repo, source.vocab_file, repo_type="dataset", revision=source.revision
+    )
+    vocab = source.parse_vocab(Path(vocab_path).read_bytes())
+    labels = labels_table(
+        vocab, load_curated(source.dataset, key="label_id"), taxonomy.benthic_attributes
+    )
+    ids = source.assign_ids(read_infos(source, shards, source.revision))
+    out = _Staged()
+    store = _Store(
+        client, args.stage_dir, source.image_prefix, stored_ids(client, source.image_prefix)
+    )
+    for name, split in shards:
+        local = hf_hub_download(source.repo, name, repo_type="dataset", revision=source.revision)
+        _stage_shard(source, store, local, split, ids, vocab.keys(), out)
+    mapping_file = curated_source(source.dataset)
+    stage_version(
+        args.stage_dir,
+        repo=repo,
+        client=client,
+        dataset=source.dataset,
+        kind="dense",
+        tables=DatasetTables(
+            images=pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
+            labels=labels,
+            label_counts=label_counts_table(out.counts),
+            points=None,
+        ),
+        image_store=versions.image_store(DATASET_BUCKET, source.dataset),
+        etl_command=external.build_command(source.dataset, args),
+        source=SourceInfo(
+            type="huggingface",
+            uri=f"hf://datasets/{source.repo}",
+            revision=source.revision,
+            citation=source.citation,
+            license=source.license,
+        ),
+        label_mapping=label_mapping_record(
+            labels, sha256=mapping_file.sha256, path=mapping_file.path, git_sha=repo.git.sha
+        ),
+        dropped=external.version_drops({}, out.dropped_by_group()),
+        taxonomy=taxonomy_pin_from_args(args),
+        uploads=out.files,
+    )
+    return 0

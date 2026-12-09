@@ -1,17 +1,23 @@
 """MERMAID's confirmed annotations: the annotations parquet, the source image headers and labels.
 
 The annotations are read from the nightly parquet and each image's header from its source object;
-each BA+GF pair becomes a label with an ``identity`` mapping. Feature vectors attach later, with
-``segdata features attach``, once a version is promoted.
+each BA+GF pair becomes a label with an ``identity`` mapping, numbered from 1 in sorted pair
+order. ``segdata build mermaid`` stages one version; feature vectors attach later, with
+``segdata features attach``, once it is published.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import io
 import json
 import logging
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -19,19 +25,32 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
 
+from segdata_etl.common import versions
 from segdata_etl.common.copy_plan import (
     ImageHeader,
     ImageOutcome,
     ObjectFacts,
+    copy_plan,
 )
 from segdata_etl.common.copy_plan import probe_image as probe_source_image
+from segdata_etl.common.labels import taxonomy_pin_from_args
 from segdata_etl.common.s3_objects import EXTENSIONS, split_s3_uri
+from segdata_etl.common.stage import stage_version
+from segdata_etl.common.store_keys import stored_ids
+from segdata_etl.datasets import external
 from segdata_spec import DATASET_BUCKET
+from segdata_spec.git import probe_repo
 from segdata_spec.layout import image_prefix
-from segdata_spec.manifest import ImageStore
+from segdata_spec.manifest import ImageStore, LabelMapping, SourceInfo
 from segdata_spec.read import Taxonomy
 from segdata_spec.s3 import is_not_found, is_precondition_failed, norm_etag
-from segdata_spec.schema import POINTS_SCHEMA
+from segdata_spec.schema import (
+    IMAGES_SCHEMA,
+    LABELS_SCHEMA,
+    POINTS_SCHEMA,
+    DatasetTables,
+    count_labels,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -270,3 +289,133 @@ def _revision(file: AnnotationsFile, cutoff: str) -> str:
         sort_keys=True,
         separators=(",", ":"),
     )
+
+
+def _labels_sha256(labels: pa.Table) -> str:
+    """Hash the labels as compact JSON of ``[label_id, ba_id, growth_form]`` rows, by label_id."""
+    entries = sorted(
+        [row["label_id"], row["mermaid_benthic_attribute_id"], row["mermaid_growth_form"]]
+        for row in labels.to_pylist()
+    )
+    return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+
+
+def _iso_date(value: str) -> str:
+    """Parse ``YYYY-MM-DD`` for argparse, keeping the text.
+
+    Raises:
+        argparse.ArgumentTypeError: ``value`` is not an ISO date.
+    """
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a YYYY-MM-DD date") from exc
+    return value
+
+
+def add_build_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the shared external-build options, ``--annotation-date-cutoff`` and ``--annotations-uri``."""
+    external.add_build_arguments(parser)
+    parser.add_argument(
+        "--annotation-date-cutoff",
+        type=_iso_date,
+        required=True,
+        help="Annotations updated after this day (YYYY-MM-DD, UTC) are left out",
+    )
+    parser.add_argument(
+        "--annotations-uri",
+        default=DEFAULT_ANNOTATIONS_URI,
+        help="s3:// URI of the confirmed-annotations parquet (default: %(default)s)",
+    )
+
+
+def _after_cutoff(table: pd.DataFrame, cutoff: str) -> pd.Series:
+    """Mark the rows updated after the end of the UTC day ``cutoff``."""
+    return table["updated_on"] >= pd.Timestamp(cutoff, tz="UTC") + pd.Timedelta(days=1)
+
+
+def build(args: argparse.Namespace, client: Any) -> int:
+    """Stage one ``mermaid`` points version of the confirmed annotations up to the cutoff.
+
+    Each image is planned as a copy from ``coral-reef-training`` to ``images/mermaid/``, unless the
+    image store holds its bytes at the unsuffixed key; changed bytes get a ``~<crc8>`` key. An
+    image missing at the source or with an unreadable header is dropped with its points.
+
+    Returns:
+        0 once the version is staged.
+
+    Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
+        PublishRefused: The pinned taxonomy is not published.
+        AnnotationsChanged: The annotations parquet was replaced during the read.
+        SourceChanged: A source image was replaced between its HEAD and its read.
+        ValueError: A URI is not ``s3://``, or a label's benthic attribute or growth form id is not
+            in the pinned taxonomy.
+        SchemaValidationError: A table fails its schema or the cross-table rules.
+    """
+    repo = probe_repo(Path(__file__).resolve().parent)
+    taxonomy = external.load_pinned_taxonomy(args, client)
+    source = read_annotations(client, args.annotations_uri)
+    after_cutoff = _after_cutoff(source.table, args.annotation_date_cutoff)
+    annotations = source.table[~after_cutoff]
+    regions = first_regions(annotations)
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        outcomes = list(pool.map(lambda i: probe_image(client, i, regions[i]), sorted(regions)))
+    probed = [o.row for o in outcomes if o.row is not None]
+    keyed, image_matches, _ = external.store_keyed_rows(
+        client,
+        IMAGE_PREFIX,
+        stored_ids(client, IMAGE_PREFIX),
+        probed,
+        suffix_image=_suffixed_key,
+    )
+    kept = annotations[annotations["image_id"].astype(str).isin([r["image_id"] for r in keyed])]
+    labelled, pairs = with_label_ids(kept, {})
+    _require_taxonomy_ids(pairs, taxonomy)
+    labels = pa.Table.from_pylist(_pair_rows(pairs), schema=LABELS_SCHEMA)
+    points = points_table(labelled)
+    points_per_image = annotations["image_id"].astype(str).value_counts().to_dict()
+    stage_version(
+        args.stage_dir,
+        repo=repo,
+        client=client,
+        dataset=FAMILY,
+        kind="points",
+        tables=DatasetTables(
+            images=pa.Table.from_pylist(keyed, schema=IMAGES_SCHEMA),
+            labels=labels,
+            label_counts=count_labels(points),
+            points=points,
+        ),
+        image_store=versions.image_store(DATASET_BUCKET, FAMILY),
+        etl_command=external.build_command(
+            FAMILY,
+            args,
+            [
+                "--annotations-uri",
+                args.annotations_uri,
+                "--annotation-date-cutoff",
+                args.annotation_date_cutoff,
+            ],
+        ),
+        source=SourceInfo(
+            type="mermaid-confirmed-annotations",
+            uri=args.annotations_uri,
+            revision=_revision(source, args.annotation_date_cutoff),
+        ),
+        label_mapping=LabelMapping(
+            source="identity",
+            sha256=_labels_sha256(labels),
+            n_labels=labels.num_rows,
+            n_mapped=labels.num_rows,
+        ),
+        dropped=_dropped_counts(int(after_cutoff.sum()), outcomes, points_per_image),
+        taxonomy=taxonomy_pin_from_args(args),
+        copies=copy_plan(
+            [row for row in keyed if row["image_id"] not in image_matches],
+            src_bucket=SOURCE_BUCKET,
+            src_key=_source_key,
+            dst_prefix=IMAGE_PREFIX,
+        ),
+    )
+    return 0

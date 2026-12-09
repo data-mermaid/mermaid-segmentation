@@ -436,6 +436,20 @@ class ExternalInputs:
     labels: pa.Table
 
 
+def load_pinned_taxonomy(args: argparse.Namespace, client: Any) -> Taxonomy:
+    """Load the taxonomy the ``--taxonomy-*`` flags pin, syncing it into ``<stage-dir>/cache``.
+
+    Raises:
+        PublishRefused: The pinned taxonomy is not published.
+    """
+    return load_taxonomy(
+        client,
+        DATASET_BUCKET,
+        taxonomy_pin_from_args(args),
+        cache_dir=args.stage_dir / _TAXONOMY_CACHE,
+    )
+
+
 def read_external_inputs(args: argparse.Namespace, client: Any, dataset: str) -> ExternalInputs:
     """Probe the repo state, then read the taxonomy, ingest prefix and curated labels.
 
@@ -446,12 +460,7 @@ def read_external_inputs(args: argparse.Namespace, client: Any, dataset: str) ->
         PublishRefused: The pinned taxonomy is not published.
     """
     repo = probe_repo(Path(__file__).resolve().parent)
-    taxonomy = load_taxonomy(
-        client,
-        DATASET_BUCKET,
-        taxonomy_pin_from_args(args),
-        cache_dir=args.stage_dir / _TAXONOMY_CACHE,
-    )
+    taxonomy = load_pinned_taxonomy(args, client)
     ingested = read_ingested(client, dataset, bucket=INGEST_BUCKET)
     curated = load_curated(dataset, key="name")
     return ExternalInputs(
@@ -489,36 +498,43 @@ def add_build_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-v", "--verbose", action="store_true")
 
 
-def build_command(dataset: str, args: argparse.Namespace) -> str:
-    """Reconstruct ``segdata build <dataset>`` from the options that shape the version."""
-    parts = ["segdata", "build", dataset, "--stage-dir", str(args.stage_dir)]
+def build_command(dataset: str, args: argparse.Namespace, extra: Sequence[str] = ()) -> str:
+    """Reconstruct ``segdata build <dataset>`` from the options that shape the version.
+
+    ``extra`` holds the dataset's own options, as command-line words, placed before the taxonomy pin.
+    """
+    parts = ["segdata", "build", dataset, "--stage-dir", str(args.stage_dir), *extra]
     return shlex.join(parts + pin_command_parts(args, "taxonomy-"))
 
 
-def _store_keyed_rows(
-    client: Any, dataset: str, rows: Sequence[Mapping[str, Any]]
+def store_keyed_rows(
+    client: Any,
+    prefix: str,
+    stored: frozenset[str],
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    suffix_image: Callable[[Mapping[str, Any], str], str] = _suffixed_image_key,
+    suffix_mask: Callable[[Mapping[str, Any], str], str] = _suffixed_mask_key,
 ) -> tuple[list[dict[str, Any]], frozenset[str], frozenset[str]]:
     """Key each row's image, and its mask when it has one, so no published object is replaced.
 
+    ``prefix`` is the dataset's image store prefix and ``stored`` its ``stored_ids``;
+    ``suffix_image`` and ``suffix_mask`` build the ``~<crc8>`` key of changed bytes.
     Returns the keyed rows in input order, and the ids whose image, and whose mask, the image
     store already holds at the unsuffixed key with the same bytes.
     """
-    prefix = image_prefix(dataset)
-    stored = stored_ids(client, prefix)
     image_matches = stored_matches(client, rows, stored, prefix)
-    keys = assign_store_keys(rows, stored, image_matches, _suffixed_image_key)
+    keys = assign_store_keys(rows, stored, image_matches, suffix_image)
     keyed = [{**row, "key": key} for row, key in zip(rows, keys, strict=True)]
     masked = [row for row in keyed if row["mask_key"] is not None]
     mask_matches = stored_matches(client, masked, stored, prefix, columns=MASK_COLUMNS)
-    mask_keys = assign_store_keys(
-        masked, stored, mask_matches, _suffixed_mask_key, columns=MASK_COLUMNS
-    )
+    mask_keys = assign_store_keys(masked, stored, mask_matches, suffix_mask, columns=MASK_COLUMNS)
     for row, key in zip(masked, mask_keys, strict=True):
         row["mask_key"] = key
     return keyed, image_matches, mask_matches
 
 
-def _version_drops(
+def version_drops(
     release: Mapping[str, int], by_group: Mapping[str, Mapping[str, int]]
 ) -> dict[str, int]:
     """Sum the ingest release's drops and every group's drops by reason, sorted by reason."""
@@ -554,8 +570,9 @@ def stage_external_version(
         ObjectConflict: A staged mask file exists with other bytes.
         SchemaValidationError: A table fails its schema or the cross-table rules.
     """
-    rows, image_matches, mask_matches = _store_keyed_rows(
-        client, dataset, _image_rows(probe, masks)
+    prefix = image_prefix(dataset)
+    rows, image_matches, mask_matches = store_keyed_rows(
+        client, prefix, stored_ids(client, prefix), _image_rows(probe, masks)
     )
     uploads: list[StagedFile] = []
     if masks is not None:
@@ -585,7 +602,7 @@ def stage_external_version(
             path=mapping_file.path,
             git_sha=inputs.repo.git.sha,
         ),
-        dropped=_version_drops(ingested.manifest.ingestion.dropped, dropped_by_group),
+        dropped=version_drops(ingested.manifest.ingestion.dropped, dropped_by_group),
         taxonomy=taxonomy_pin_from_args(args),
         copies=copy_plan(
             [row for row in rows if row["image_id"] not in image_matches],
