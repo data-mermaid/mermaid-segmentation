@@ -14,7 +14,6 @@ from segdata_etl.splits.anneal import anneal
 from segdata_etl.splits.builder import SplitParams, _best_assignment, build_split
 from segdata_spec.errors import DirtyTree, PublishRefused
 from segdata_spec.git import GitState
-from segdata_spec.manifest import IngestRef, ParentRef
 from segdata_spec.splits import check_coverage
 
 from .conftest import (
@@ -37,9 +36,25 @@ def _published_taxonomy(monkeypatch: pytest.MonkeyPatch, fixture_cache: FixtureC
 
 
 @pytest.fixture(autouse=True)
+def _empty_blacklist(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The committed blacklist names real sources; the fixture universe gets an empty one."""
+    path = tmp_path / "image_blacklist.parquet"
+    _blacklist([]).to_parquet(path)
+    monkeypatch.setattr(builder, "BLACKLIST_PATH", path)
+
+
+@pytest.fixture(autouse=True)
 def _clean_tree(monkeypatch: pytest.MonkeyPatch) -> None:
     """The builder records the sha of a clean tree; the test checkout may be dirty."""
     monkeypatch.setattr(builder, "clean_git_state", lambda _start: GitState("abc1234", False, True))
+
+
+def _blacklist(rows: list[tuple[int, int, str]]) -> pd.DataFrame:
+    """A curation blacklist from ``(source_id, kept_source_id, reason)`` rows."""
+    return pd.DataFrame(
+        [(s, f"i{s}", "h", k, f"k{k}", reason) for s, k, reason in rows],
+        columns=["source_id", "image_id", "hash", "kept_source_id", "kept_image_id", "reason"],
+    ).astype({"source_id": "int32", "kept_source_id": "int32"})
 
 
 def _write_inputs(tmp_path: Path) -> dict[str, Path]:
@@ -64,45 +79,18 @@ def _write_inputs(tmp_path: Path) -> dict[str, Path]:
 
 
 def _publish(
-    cache: FixtureCache,
-    *,
-    raw_extra: list[tuple[str, str, str | None, int]] = (),
-    declare_parent: bool = True,
-    curated_ingests: tuple[IngestRef, ...] = (),
-    raw_ingests: tuple[IngestRef, ...] = (),
+    cache: FixtureCache, *, extra: list[tuple[str, str, str | None, int]] = ()
 ) -> dict[str, str]:
     curated_rows = [(f"i{s}{c}", f"s{s}", f"C{s}{c}=", 100) for s in SOURCES for c in "ab"]
     counts = [(image_id, 1 + 2 * (i % 2), 10) for i, (image_id, *_) in enumerate(curated_rows)]
-    # In the raw parent, s10 and s11 hold a byte-identical image.
-    raw_rows = [
-        *curated_rows,
-        ("r10", "s10", "SHARED=", 7),
-        ("r11", "s11", "SHARED=", 7),
-        *raw_extra,
-    ]
-    raw = cache.dataset(
-        "coralnet-raw",
-        "20261119-bbbbbbb",
-        images=images_table(raw_rows),
-        ingests=raw_ingests,
-    )
-    parents = (
-        (
-            ParentRef(
-                dataset="coralnet-raw", version=raw.version, manifest_sha256=raw.manifest_sha256
-            ),
-        )
-        if declare_parent and not curated_ingests
-        else ()
-    )
+    # s10 and s11 hold a byte-identical image.
+    rows = [*curated_rows, ("r10", "s10", "SHARED=", 7), ("r11", "s11", "SHARED=", 7), *extra]
     curated = cache.dataset(
         "coralnet",
         "20261120-aaaaaaa",
-        images=images_table(curated_rows),
+        images=images_table(rows),
         labels=labels_table([(1, "Acropora"), (3, "Sand")]),
         label_counts=label_counts_table(counts),
-        parents=parents,
-        ingests=curated_ingests,
     )
     taxonomy = cache.taxonomy(
         "20261120-1234567",
@@ -113,8 +101,6 @@ def _publish(
     return {
         "--version": curated.version,
         "--manifest-sha256": curated.manifest_sha256,
-        "--raw-version": raw.version,
-        "--raw-manifest-sha256": raw.manifest_sha256,
         "--taxonomy-version": taxonomy.version,
         "--taxonomy-manifest-sha256": taxonomy.manifest_sha256,
     }
@@ -175,7 +161,9 @@ def test_meta_records_each_input_sha256(built):
     out_dir, inputs = built
     meta = yaml.safe_load((out_dir / "coralnet.meta.yaml").read_text())
     recorded = {name: entry["sha256"] for name, entry in meta["inputs"].items()}
-    assert recorded == {name: sha256_of(path) for name, path in inputs.items()}
+    expected = {name: sha256_of(path) for name, path in inputs.items()}
+    expected["image_blacklist"] = sha256_of(builder.BLACKLIST_PATH)
+    assert recorded == expected
 
 
 def test_meta_records_the_git_sha_and_no_dirty_flag(built):
@@ -195,23 +183,16 @@ def test_a_dirty_tree_stops_the_build_before_any_output(tmp_path, fixture_cache,
 
 
 def test_null_crc_in_a_universe_source_stops_the_build(tmp_path, fixture_cache):
-    pins = _publish(fixture_cache, raw_extra=[("r12", "s12", None, 7), ("r14", "s14", None, 7)])
+    pins = _publish(fixture_cache, extra=[("r12", "s12", None, 7), ("r14", "s14", None, 7)])
     argv, _, _ = _argv(tmp_path, fixture_cache, pins)
     with pytest.raises(ValueError, match=r"2 images.*\[12, 14\]"):
         cli.main(argv)
 
 
 def test_null_crc_in_an_excluded_source_does_not_stop_the_build(tmp_path, fixture_cache):
-    pins = _publish(fixture_cache, raw_extra=[("r99", "s99", None, 7)])
+    pins = _publish(fixture_cache, extra=[("r99", "s99", None, 7)])
     argv, _, _ = _argv(tmp_path, fixture_cache, pins)
     assert cli.main(argv) == 0
-
-
-def test_curated_version_without_the_raw_parent_stops_the_build(tmp_path, fixture_cache):
-    pins = _publish(fixture_cache, declare_parent=False)
-    argv, _, _ = _argv(tmp_path, fixture_cache, pins)
-    with pytest.raises(ValueError, match="coralnet-raw"):
-        cli.main(argv)
 
 
 def test_a_taxonomy_cached_but_not_published_stops_the_build_before_any_put(
@@ -227,53 +208,6 @@ def test_a_taxonomy_cached_but_not_published_stops_the_build_before_any_put(
     assert not out_dir.exists()
 
 
-def test_raw_pin_that_is_not_the_curated_parent_stops_the_build(tmp_path, fixture_cache):
-    pins = _publish(fixture_cache)
-    other_raw = fixture_cache.dataset(
-        "coralnet-raw", "20261118-ccccccc", images=images_table([("z1", "s10", "Z=", 1)])
-    )
-    pins["--raw-version"] = other_raw.version
-    pins["--raw-manifest-sha256"] = other_raw.manifest_sha256
-    argv, _, _ = _argv(tmp_path, fixture_cache, pins)
-    with pytest.raises(ValueError, match="20261118-ccccccc"):
-        cli.main(argv)
-
-
-def _ingests(*ids: str) -> tuple[IngestRef, ...]:
-    return tuple(
-        IngestRef(group=f"g{i}", ingest_id=ingest_id, sha256="a" * 64)
-        for i, ingest_id in enumerate(ids)
-    )
-
-
-def test_pooled_curated_and_raw_versions_with_identical_ingests_build(tmp_path, fixture_cache):
-    ingests = _ingests("20261201-1111111", "20261201-2222222")
-    pins = _publish(fixture_cache, curated_ingests=ingests, raw_ingests=ingests)
-    argv, out_dir, _ = _argv(tmp_path, fixture_cache, pins)
-    assert cli.main(argv) == 0
-    assert (out_dir / "coralnet.csv").exists()
-
-
-def test_pooled_versions_with_different_ingests_stop_the_build(tmp_path, fixture_cache):
-    pins = _publish(
-        fixture_cache,
-        curated_ingests=_ingests("20261201-1111111", "20261201-2222222"),
-        raw_ingests=_ingests("20261201-1111111", "20261201-3333333"),
-    )
-    argv, out_dir, _ = _argv(tmp_path, fixture_cache, pins)
-    with pytest.raises(ValueError, match="20261120-aaaaaaa.*20261119-bbbbbbb"):
-        cli.main(argv)
-    assert not out_dir.exists()
-
-
-def test_pooled_curated_version_with_a_v1_raw_version_stops_the_build(tmp_path, fixture_cache):
-    pins = _publish(fixture_cache, curated_ingests=_ingests("20261201-1111111"))
-    argv, out_dir, _ = _argv(tmp_path, fixture_cache, pins)
-    with pytest.raises(ValueError, match="schema_version"):
-        cli.main(argv)
-    assert not out_dir.exists()
-
-
 # build_split: eligibility and grouping, with no CLI and no published versions.
 
 
@@ -282,6 +216,7 @@ def _build(
     *,
     counts: dict[int, dict[str, int]],
     keys: list[tuple[int, str, int]] = (),
+    blacklist: list[tuple[int, int, str]] = (),
     near: list[tuple[int, int]] = (),
     metadata: list[tuple[int, str, float, float]] = (),
     test_sources: set[int] = frozenset(),
@@ -293,6 +228,7 @@ def _build(
         n_images=pd.Series(n_images),
         counts=pd.DataFrame.from_dict(counts, orient="index").fillna(0),
         image_keys=pd.DataFrame(keys, columns=["source_id", "crc64nvme", "size"]),
+        blacklist=_blacklist(list(blacklist)),
         near_labels=pd.DataFrame(
             [(a, b, "dup") for a, b in near], columns=["source_a", "source_b", "label"]
         ),
@@ -322,13 +258,21 @@ def _equal_counts(sources: list[int]) -> dict[int, dict[str, int]]:
 SMALL = dict.fromkeys(range(3, 16), 7)
 
 
-def test_group_sharing_a_raw_image_stays_in_train_even_when_it_would_fit_an_eval_split():
+def test_group_sharing_an_image_stays_in_train_even_when_it_would_fit_an_eval_split():
     n_images = {1: 5, 2: 5, **SMALL}
     table = _build(
         n_images,
         counts=_equal_counts(list(n_images)),
         keys=[(1, "SHARED=", 7), (2, "SHARED=", 7)],
     )
+    assert table.loc[[1, 2], "split"].tolist() == ["train", "train"]
+
+
+def test_sources_linked_by_an_exact_blacklist_row_share_a_group_and_stay_in_train():
+    # No shared crc in the keys, and 5 + 5 images would fit an eval split if the link were missing.
+    n_images = {1: 5, 2: 5, **SMALL}
+    table = _build(n_images, counts=_equal_counts(list(n_images)), blacklist=[(1, 2, "exact")])
+    assert table.loc[1, "split_group"] == table.loc[2, "split_group"]
     assert table.loc[[1, 2], "split"].tolist() == ["train", "train"]
 
 

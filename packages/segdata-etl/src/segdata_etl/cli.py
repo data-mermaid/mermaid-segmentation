@@ -78,7 +78,6 @@ def _split_cache_flags(parser: argparse.ArgumentParser) -> None:
 
 def _split_build_flags(parser: argparse.ArgumentParser) -> None:
     pin_flags(parser, "", "the curated coralnet dataset")
-    pin_flags(parser, "raw-", "the coralnet-raw version the curated version was built from")
     pin_flags(parser, "taxonomy-", "the mermaid-benthic taxonomy")
     _split_cache_flags(parser)
     inputs = {

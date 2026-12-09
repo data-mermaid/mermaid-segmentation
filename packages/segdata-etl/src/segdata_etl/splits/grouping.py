@@ -1,6 +1,7 @@
 """Source links that keep sources on one side of the split, and the groups they form.
 
-Sources are linked when they share a byte-identical image (same ``(crc64nvme, size)``), when a
+Sources are linked when they share a byte-identical image (same ``(crc64nvme, size)``) or the
+curation blacklist removed an exact duplicate of one's image in favour of the other, when a
 pair of their images is labelled ``dup`` or ``unsure`` in the near-duplicate review, or when they
 belong to one project (a shared admin, and close in ID rank or in location).
 """
@@ -80,6 +81,30 @@ def shared_image_edges(keys: pd.DataFrame, sources: Iterable[int]) -> tuple[set[
         for a, b in zip(ids.iloc[:-1], ids.iloc[1:], strict=True)
     }
     return edges, {int(s) for s in cross}
+
+
+def blacklist_edges(blacklist: pd.DataFrame, sources: Iterable[int]) -> tuple[set[Edge], set[int]]:
+    """Link the removed and the kept source of every ``exact`` curation blacklist row.
+
+    ``near_dup`` rows, rows within one source and rows with a source outside ``sources`` are ignored.
+
+    Args:
+        blacklist: ``source_id``, ``kept_source_id`` and ``reason`` per removed image.
+        sources: The universe.
+
+    Returns:
+        The edges, and the sources at either end of one.
+    """
+    universe = set(sources)
+    exact = blacklist[
+        (blacklist["reason"] == "exact")
+        & (blacklist["source_id"] != blacklist["kept_source_id"])
+        & blacklist["source_id"].isin(universe)
+        & blacklist["kept_source_id"].isin(universe)
+    ]
+    pairs = exact[["source_id", "kept_source_id"]].to_numpy().tolist()
+    edges = {(int(min(a, b)), int(max(a, b))) for a, b in pairs}
+    return edges, {s for e in edges for s in e}
 
 
 def load_labels(path: Path | str) -> pd.DataFrame:
