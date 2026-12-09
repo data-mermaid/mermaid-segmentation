@@ -1,6 +1,7 @@
 """``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``publish`` and ``features``.
 
-``build coralnet`` builds the CoralNet annotations and images parquets.
+``build coralnet`` builds the CoralNet annotations and images parquets; ``build <dataset>`` stages a
+version of an external dataset from its ingest prefix.
 ``taxonomy`` stages the MERMAID benthic taxonomy.
 ``publish`` publishes a staged dataset or taxonomy version.
 """
@@ -22,6 +23,10 @@ from . import publish as publish_module
 from .common.cli_flags import pin_flags
 from .common.release import INGEST_BUCKET, ingest_prefix
 from .common.s3_objects import make_s3_client
+from .datasets import benthos_yuval as benthos_yuval_build
+from .datasets import catlin_seaview as catlin_seaview_build
+from .datasets import moorea_labeled_corals as moorea_labeled_corals_build
+from .datasets import pacific_labeled_corals as pacific_labeled_corals_build
 from .datasets.coralnet import commands as coralnet_commands
 from .ingest import (
     benthos_yuval,
@@ -43,6 +48,15 @@ DATASET_MODULES: tuple[ModuleType, ...] = (
     moorea_labeled_corals,
     pacific_labeled_corals,
     benthos_yuval,
+)
+
+# Each build module exports ``add_build_arguments(parser)`` and ``build(args, client) -> int``; its
+# module name is the ``segdata build`` subcommand.
+BUILD_MODULES: tuple[ModuleType, ...] = (
+    catlin_seaview_build,
+    moorea_labeled_corals_build,
+    pacific_labeled_corals_build,
+    benthos_yuval_build,
 )
 
 
@@ -194,7 +208,7 @@ def _run_publish(args: argparse.Namespace, client: Any) -> int:
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``publish`` and ``features``.
 
-    ``build`` holds the CoralNet stages.
+    ``build`` holds the CoralNet stages and one entry per external dataset.
     """
     parser = argparse.ArgumentParser(prog="segdata", description=__doc__)
     top = parser.add_subparsers(dest="action", required=True)
@@ -204,6 +218,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build_sub = build.add_subparsers(dest="dataset", required=True)
     coralnet_commands.add_subcommands(build_sub)
+    for module in BUILD_MODULES:
+        name = module.__name__.rsplit(".", 1)[-1]
+        dataset_parser = build_sub.add_parser(name, help=f"Stage a {name} version for publish")
+        module.add_build_arguments(dataset_parser)
+        dataset_parser.set_defaults(run=module.build)
     ingest = top.add_parser("ingest", help="Validate and load an external dataset's raw release")
     ingest_sub = ingest.add_subparsers(dest="dataset", required=True)
     for module in DATASET_MODULES:

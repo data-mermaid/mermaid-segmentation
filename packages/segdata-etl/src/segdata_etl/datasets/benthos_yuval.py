@@ -1,9 +1,11 @@
-"""The Benthos Yuval dataset: dense tiles per site, each with its mask under ``labels/``."""
+"""``segdata build benthos_yuval``: dense tiles per site, each with its mask under ``labels/``."""
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -19,6 +21,12 @@ from segdata_spec.s3 import is_precondition_failed
 from segdata_spec.schema import LABEL_COUNTS_SCHEMA
 
 DATASET = "benthos_yuval"
+CITATION = (
+    "Yuval, M., Alonso, I., Murillo, A. C., Treibitz, T. (2021). Repeatable semantic "
+    "reef-mapping through photogrammetry and label-augmentation. Dryad. "
+    "doi:10.5061/dryad.8cz8w9gm3"
+)
+LICENSE = "CC0 1.0 (Dryad)"
 _IMAGES_FOLDER = "images"
 _MASKS_FOLDER = "labels"
 _UNLABELED = 0
@@ -134,3 +142,59 @@ def _mask_label_counts(stats: Mapping[str, Mapping[int, int]]) -> pa.Table:
         for label_id, n in sorted(stats[image_id].items())
     ]
     return pa.Table.from_pylist(rows, schema=LABEL_COUNTS_SCHEMA)
+
+
+def add_build_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the shared external-build options; Benthos needs no others."""
+    external.add_build_arguments(parser)
+
+
+def build(args: argparse.Namespace, client: Any) -> int:
+    """Stage a dense ``benthos_yuval`` version, one group per site.
+
+    Every kept tile's mask is downloaded and checked before anything is staged; the masks are
+    staged for upload and the tiles planned as copies.
+
+    Returns:
+        0 once the version is staged.
+
+    Raises:
+        PublishRefused: The pinned taxonomy is not published.
+        ValueError: The tiles, masks and annotations disagree, or a mask fails its checks.
+    """
+    inputs = external.read_external_inputs(args, client, DATASET)
+    ingested = inputs.ingested
+    images = [
+        replace(image, mask_key=f"{_MASKS_FOLDER}/{image.group}/{PurePosixPath(image.key).name}")
+        for image in external.ingested_images(ingested.objects, benthos_identity)
+    ]
+    external.require_same_ids(
+        {image.image_id for image in images},
+        set(_tile_ids(ingested.annotations)),
+        what="benthos tiles",
+    )
+    external.require_same_ids(
+        {key for key in ingested.objects if PurePosixPath(key).parts[0] == _MASKS_FOLDER},
+        {str(image.mask_key) for image in images},
+        what="benthos masks",
+    )
+    tile_labels = _tile_labels(ingested.annotations, ingested.classes)
+    probe = external.probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
+    masks = _read_masks(client, probe.images, ingested=ingested, workers=args.workers)
+    label_ids = inputs.labels.column("label_id").to_pylist()
+    stats = _checked_counts(probe.images, probe.sniffed, masks, tile_labels, label_ids)
+    external.stage_external_version(
+        args,
+        client,
+        dataset=DATASET,
+        kind="dense",
+        inputs=inputs,
+        citation=CITATION,
+        source_license=LICENSE,
+        points=None,
+        label_counts=_mask_label_counts(stats),
+        probe=probe,
+        dropped_by_group=external.drops_by_group(images, probe.unreadable, {}, ()),
+        masks=masks,
+    )
+    return 0
