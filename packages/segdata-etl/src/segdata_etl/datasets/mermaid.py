@@ -167,7 +167,6 @@ def probe_image(client: Any, image_id: str, region: tuple[Any, Any]) -> ImageOut
         image_id,
         source_key,
         head,
-        {},
         lambda facts, header: _image_row(image_id, source_key, facts, header, region),
         found_as_jpg=source_key.endswith(".jpg"),
     )

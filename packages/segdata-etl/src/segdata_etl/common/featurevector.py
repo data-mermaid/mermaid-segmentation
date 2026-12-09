@@ -10,7 +10,7 @@ missing when no template is given. Every vector is
 HEADed, then read and checked to cover each of its image's points, one ``images.parquet`` group at
 a time so only that group's points are held as Python objects. Nothing is written to S3;
 ``stage_features`` stages the index, the set manifest and the ``copies.jsonl`` that ``segdata
-promote`` runs.
+publish`` runs.
 """
 
 from __future__ import annotations
@@ -478,7 +478,7 @@ def gather_features(
 
     An image whose family file already exists in the dataset bucket adopts it, and its template
     source is never resolved. Every other image's vector is ``template`` filled from its
-    ``images.parquet`` row, copied into the family by promote. With no ``template``, no source is
+    ``images.parquet`` row, copied into the family by publish. With no ``template``, no source is
     resolved and every image that adopts no file counts as missing. Each vector, adopted or not,
     must be readable, ``feature_dim`` wide and cover its image's points; an adopted file must also
     carry the ETag, size and CRC64NVME of its bytes.

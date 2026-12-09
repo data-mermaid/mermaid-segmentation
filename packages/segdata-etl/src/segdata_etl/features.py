@@ -2,7 +2,7 @@
 
 ``common.featurevector.gather_features`` adopts the files already in the family and verifies the
 template sources for the rest, if ``--source-template`` is given; the set and its
-``copies.jsonl`` are staged under ``--stage-dir``, and ``segdata promote`` publishes them. Nothing
+``copies.jsonl`` are staged under ``--stage-dir``, and ``segdata publish`` publishes them. Nothing
 here writes to S3.
 """
 
@@ -89,7 +89,7 @@ def attach(
     with ``None``, no source is resolved and every such image counts as missing.
 
     Returns:
-        The pin of the staged set, which ``segdata promote`` publishes.
+        The pin of the staged set, which ``segdata publish`` publishes.
 
     Raises:
         PinMismatch: The published manifest differs from ``pin``.

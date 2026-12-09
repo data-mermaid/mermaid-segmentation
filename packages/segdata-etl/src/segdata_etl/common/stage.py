@@ -1,6 +1,6 @@
 """Local staging of uniform-format dataset versions: where they live and what they are named.
 
-``segdata_spec.stage`` writes a version to disk; ``segdata promote`` uploads the staged tree write-once.
+``segdata_spec.stage`` writes a version to disk; ``segdata publish`` uploads the staged tree write-once.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ def next_free_version(
 
     ``prefix_for(version)`` is the version's folder prefix, e.g. ``datasets/<ds>/<version>/``. A version is
     taken when its staged dir exists under ``stage_root`` or when any object exists under its prefix in
-    ``bucket``, which includes a half-promoted version. The date is the current UTC date.
+    ``bucket``, which includes a half-published version. The date is the current UTC date.
     """
     base = f"{datetime.now(UTC).date():%Y%m%d}-{git_sha[:_SHA_LENGTH]}"
 

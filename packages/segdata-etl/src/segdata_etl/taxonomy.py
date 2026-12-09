@@ -1,6 +1,6 @@
 """``segdata taxonomy``: fetch the MERMAID benthic taxonomy and stage a version on disk.
 
-The version is named against S3, so the staged name is the published name; ``segdata promote --taxonomy``
+The version is named against S3, so the staged name is the published name; ``segdata publish --taxonomy``
 uploads the staged tables write-once.
 """
 
@@ -102,7 +102,7 @@ def run_taxonomy(
     """Fetch the taxonomy and stage it under ``--stage-dir``; print the version and manifest sha256.
 
     The version is the first free name against the staged folders and the versions in S3
-    (``source_client``), so the staged name is the name ``segdata promote --taxonomy`` publishes.
+    (``source_client``), so the staged name is the name ``segdata publish --taxonomy`` publishes.
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.

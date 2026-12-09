@@ -13,7 +13,7 @@ import json
 import logging
 import shlex
 from collections.abc import Mapping, Sequence
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -48,6 +48,7 @@ from .ingest import (
     _revisions,
     _source_key,
     labels_table,
+    refuse_suffixed_keys,
     scrape_tables,
     stored_by_stem,
 )
@@ -187,6 +188,10 @@ def _store_keyed(
     return table, matches | from_store
 
 
+def _override_ids(overrides: pd.DataFrame) -> frozenset[str]:
+    return frozenset(overrides["image_id"].astype(str))
+
+
 def _curated(
     images: pa.Table, points: pa.Table, overrides: pd.DataFrame, blacklist_ids: set[str]
 ) -> CuratedTables:
@@ -196,10 +201,8 @@ def _curated(
         ValueError: An overridden image has a suffixed key.
     """
     frame = images.to_pandas()
-    overridden = frame[frame["image_id"].isin(set(overrides["image_id"].astype(str)))]
-    suffixed = sorted(k for k in overridden["key"] if "~" in PurePosixPath(k).stem)
-    if suffixed:
-        raise ValueError(f"overrides name images whose bytes changed since: {suffixed}")
+    overridden = frame[frame["image_id"].isin(_override_ids(overrides))]
+    refuse_suffixed_keys(overridden["key"])
     return curate_frames(frame, points.to_pandas(), overrides, blacklist_ids)
 
 
@@ -251,6 +254,7 @@ def build(args: argparse.Namespace, client: Any) -> int:
     mappings = fetch_coralnet_label_mappings()
     labels, label_mapping = _mapped_labels(annotations.id2name, mappings, taxonomy)
     stored = stored_by_stem(list_keys(client, DATASET_BUCKET, IMAGE_PREFIX))
+    overrides = pd.read_parquet(OVERRIDES_PATH)
     scrape = scrape_tables(
         client,
         bucket,
@@ -259,12 +263,13 @@ def build(args: argparse.Namespace, client: Any) -> int:
         skipped_of(markers),
         stored,
         workers=args.workers,
+        override_ids=_override_ids(overrides),
     )
     images, matches = _store_keyed(client, scrape.images, frozenset(stored), scrape.from_store)
     curated = _curated(
         images,
         scrape.points,
-        pd.read_parquet(OVERRIDES_PATH),
+        overrides,
         set(pd.read_parquet(BLACKLIST_PATH, columns=["image_id"])["image_id"].astype(str)),
     )
     stage_version(

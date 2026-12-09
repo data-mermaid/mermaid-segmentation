@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 import pandas as pd
@@ -291,7 +292,6 @@ def _probe_one(client: Any, image: Mapping[str, Any]) -> ImageOutcome:
         image_id,
         key,
         head,
-        {},
         lambda facts, header: _object_row(source_id, image_id, facts, header, stored_key),
     )
 
@@ -342,6 +342,17 @@ def _store_targets(
         probe_bucket=DATASET_BUCKET, probe_key=[IMAGE_PREFIX + k for k in keys], stored_key=keys
     )
     return targets.merge(names, on="image_id", how="left"), missing[~held]
+
+
+def refuse_suffixed_keys(keys: Iterable[str]) -> None:
+    """Refuse overrides that name images keyed with a ``~<crc8>`` suffix.
+
+    Raises:
+        ValueError: A key in ``keys`` is suffixed, so its bytes changed since an override was made.
+    """
+    suffixed = sorted(k for k in keys if "~" in PurePosixPath(k).stem)
+    if suffixed:
+        raise ValueError(f"overrides name images whose bytes changed since: {suffixed}")
 
 
 def _record_drops(outcomes: Sequence[ImageOutcome], dropped: Counter[str]) -> None:
@@ -405,18 +416,20 @@ def scrape_tables(
     stored: Mapping[str, list[str]],
     *,
     workers: int,
+    override_ids: frozenset[str] = frozenset(),
 ) -> ScrapeTables:
     """Probe each annotated image of ``annotations`` once and build its images and points rows.
 
     An image the scrape listing lacks is probed in the image store when ``stored``, the store's
     keys by stem (see ``stored_by_stem``), holds it, and keeps its stored key. An image neither
     holds, or whose header is unreadable, is dropped with its points; so are points outside their
-    image and an image left with none.
+    image and an image left with none. No image is probed before the ``override_ids`` images held
+    in the store are checked for a suffixed key.
 
     Raises:
         RuntimeError: A source has no image_list.csv.
-        ValueError: An image_list names an image twice, or the store holds more than one key for
-            an image the scrape lacks.
+        ValueError: An image_list names an image twice, the store holds more than one key for
+            an image the scrape lacks, or an ``override_ids`` image is held under a suffixed key.
         SourceChanged: An original was replaced between its HEAD and its read.
     """
     annotated = _annotated_images(annotations, prefix)
@@ -425,6 +438,7 @@ def scrape_tables(
     rows, absent = _attach_sources(annotated, etags, names)
     in_store, lost = _store_targets(annotated[annotated["image_id"].isin(absent)], names, stored)
     dropped: Counter[str] = Counter()
+    refuse_suffixed_keys(in_store.loc[in_store["image_id"].isin(override_ids), "stored_key"])
     _record_missing(lost, skipped, dropped)
     targets = pd.concat([_scrape_targets(rows, bucket), in_store], ignore_index=True)
     outcomes = _probe_pending(client, targets, workers=workers)

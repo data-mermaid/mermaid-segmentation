@@ -1,7 +1,7 @@
 """``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``publish`` and ``features``.
 
-``build coralnet`` builds the CoralNet annotations and images parquets; ``build <dataset>`` stages a
-version of an external dataset from its ingest prefix, a Hugging Face revision or the MERMAID annotations.
+``build <dataset>`` stages a version of a dataset (CoralNet, an ingested external dataset, a Hugging
+Face revision or the MERMAID annotations) for ``publish``.
 ``taxonomy`` stages the MERMAID benthic taxonomy.
 ``publish`` publishes a staged dataset or taxonomy version.
 """
@@ -214,7 +214,7 @@ def _run_publish(args: argparse.Namespace, client: Any) -> int:
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``publish`` and ``features``.
 
-    ``build`` holds the CoralNet stages and one entry per external dataset.
+    ``build`` holds one entry per dataset, each staging a version for ``publish``.
     """
     parser = argparse.ArgumentParser(prog="segdata", description=__doc__)
     top = parser.add_subparsers(dest="action", required=True)

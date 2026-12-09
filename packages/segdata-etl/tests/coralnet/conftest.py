@@ -76,11 +76,6 @@ def _csv_bytes(headers: list[str], rows: list[list]) -> bytes:
 
 
 @pytest.fixture
-def jpeg_small_bytes() -> bytes:
-    return _make_jpeg_bytes(1024, 768)
-
-
-@pytest.fixture
 def jpeg_extended_bytes() -> bytes:
     """JPEG whose SOF is past the first 64 KB so it triggers the extended-read path."""
     return _make_jpeg_bytes(640, 480, padding=80_000)

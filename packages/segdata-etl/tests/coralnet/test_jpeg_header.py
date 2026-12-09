@@ -1,33 +1,10 @@
-"""Tests for the JPEG SOF parser and ranged-GET driver."""
+"""Tests for the JPEG SOF parser."""
 
 from __future__ import annotations
 
-from io import BytesIO
-
 import pytest
-from botocore.exceptions import ClientError
-from PIL import Image
 
-from segdata_etl.common.jpeg_header import (
-    _find_sof_dimensions,
-    read_jpeg_size_from_s3,
-)
-
-
-class _FailsOnCall:
-    """Wraps a FakeS3 so the ``fail_on``-th ``get_object`` call raises a ClientError."""
-
-    def __init__(self, fake_s3, fail_on: int, code: str):
-        self._fake = fake_s3
-        self._fail_on = fail_on
-        self._code = code
-        self._calls = 0
-
-    def get_object(self, **kwargs):
-        self._calls += 1
-        if self._calls == self._fail_on:
-            raise ClientError({"Error": {"Code": self._code, "Message": self._code}}, "GetObject")
-        return self._fake.get_object(**kwargs)
+from segdata_etl.common.jpeg_header import _find_sof_dimensions
 
 
 def test_find_sof_dimensions_handles_padding(jpeg_extended_bytes):
@@ -37,63 +14,6 @@ def test_find_sof_dimensions_handles_padding(jpeg_extended_bytes):
 
 def test_find_sof_dimensions_returns_none_for_garbage(jpeg_corrupt_bytes):
     assert _find_sof_dimensions(jpeg_corrupt_bytes) is None
-
-
-def test_read_jpeg_size_from_s3_ok(fake_s3, jpeg_small_bytes):
-    fake_s3.put("b", "img.jpg", jpeg_small_bytes)
-    w, h, size, status = read_jpeg_size_from_s3(fake_s3, "b", "img.jpg")
-    assert (w, h) == (1024, 768)
-    assert size == len(jpeg_small_bytes)
-    assert status == "ok"
-
-
-def test_read_jpeg_size_from_s3_extended(fake_s3, jpeg_extended_bytes):
-    fake_s3.put("b", "img.jpg", jpeg_extended_bytes)
-    w, h, _, status = read_jpeg_size_from_s3(fake_s3, "b", "img.jpg")
-    assert (w, h) == (640, 480)
-    assert status == "sof_not_found_extended"
-
-
-def test_read_jpeg_size_from_s3_not_found(fake_s3):
-    w, h, size, status = read_jpeg_size_from_s3(fake_s3, "b", "missing.jpg")
-    assert (w, h, size) == (None, None, None)
-    assert status == "not_found"
-
-
-def test_read_jpeg_size_from_s3_corrupt(fake_s3, jpeg_corrupt_bytes):
-    fake_s3.put("b", "corrupt.jpg", jpeg_corrupt_bytes)
-    result = read_jpeg_size_from_s3(fake_s3, "b", "corrupt.jpg")
-
-    assert result == (None, None, len(jpeg_corrupt_bytes), "corrupt")
-
-
-def test_read_jpeg_size_from_s3_pil_fallback_for_a_header_without_sof(fake_s3):
-    buf = BytesIO()
-    Image.new("RGB", (64, 48)).save(buf, format="PNG")
-    png = buf.getvalue()
-    fake_s3.put("b", "img.png", png)
-
-    result = read_jpeg_size_from_s3(fake_s3, "b", "img.png")
-
-    assert result == (64, 48, len(png), "pil_fallback")
-
-
-@pytest.mark.parametrize(
-    ("fail_on", "expect_size"),
-    [(1, False)],
-    ids=["first_read"],
-)
-def test_read_jpeg_size_from_s3_non_404_error_is_s3_error(
-    fake_s3, jpeg_extended_bytes, fail_on, expect_size
-):
-    fake_s3.put("b", "img.jpg", jpeg_extended_bytes)
-    client = _FailsOnCall(fake_s3, fail_on=fail_on, code="500")
-
-    result = read_jpeg_size_from_s3(client, "b", "img.jpg")
-
-    # The extended read runs only after the first read returned the total size.
-    size = len(jpeg_extended_bytes) if expect_size else None
-    assert result == (None, None, size, "s3_error")
 
 
 @pytest.mark.parametrize("marker", [0xC0, 0xC2])

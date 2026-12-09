@@ -1,6 +1,6 @@
 """Feature sets: write-once pyspacer feature files shared across versions, indexed per version.
 
-``stage.stage_feature_set`` stages a version's index and set manifest; ``segdata promote`` publishes
+``stage.stage_feature_set`` stages a version's index and set manifest; ``segdata publish`` publishes
 them. ``claim_extractor`` is the one write here: it claims a family for its extractor before any
 feature file is written into it.
 """
@@ -179,7 +179,7 @@ def claim_extractor(
     """Write the family's extractor spec once, or check the stored one has the same identity.
 
     Every writer of ``.featurevector`` files calls this before writing any file into the family,
-    and puts feature files with ``If-None-Match: *``. ``segdata promote`` calls it before it copies
+    and puts feature files with ``If-None-Match: *``. ``segdata publish`` calls it before it copies
     a staged feature set's vectors; an extraction job outside this repo calls it before it writes
     vectors into a family directly.
 

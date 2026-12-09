@@ -35,7 +35,6 @@ from segdata_spec.schema import (
     LABEL_COUNTS_TABLE,
     LABELS_TABLE,
     POINTS_TABLE,
-    count_labels,
 )
 
 SCRAPE = "scrape"
@@ -94,9 +93,18 @@ def scrape_key(image: ScrapedImage) -> str:
 
 
 def put_source(
-    s3: FakeS3, source_id: int, images: list[ScrapedImage], *, objects: bool = True
+    s3: FakeS3,
+    source_id: int,
+    images: list[ScrapedImage],
+    *,
+    objects: bool = True,
+    completed_at: str = COMPLETED,
+    skipped: tuple[int, ...] = (),
 ) -> None:
-    """Write a source's CSVs and marker, and its image objects unless ``objects`` is False."""
+    """Write a source's CSVs and marker, and its image objects unless ``objects`` is False.
+
+    The marker records ``completed_at`` and the ``skipped`` image ids.
+    """
     base = f"{PREFIX}/s{source_id}/"
     annotation_rows = [
         f"{image.name},{row},{col},{label},Confirmed"
@@ -107,7 +115,9 @@ def put_source(
     files = {
         "annotations.csv": "\n".join(["Name,Row,Column,Label ID,Status", *annotation_rows]) + "\n",
         "image_list.csv": "\n".join(["Name,Image Page", *image_rows]) + "\n",
-        "_complete.json": json.dumps({"completed_at": COMPLETED}),
+        "_complete.json": json.dumps(
+            {"completed_at": completed_at, "skipped_image_ids": list(skipped)}
+        ),
     }
     for name, text in files.items():
         s3.put(SCRAPE, base + name, text.encode())
@@ -254,7 +264,11 @@ def test_build_stages_a_points_version_of_the_scraped_sources(
         {"image_id": "201", "row": 0, "col": 0, "label_id": 10, "annotator": "default"},
     ]
     assert version.copies == [copy_entry(IMAGE_101), copy_entry(IMAGE_201)]
-    assert version.label_counts.to_pylist() == count_labels(version.points).to_pylist()
+    assert version.label_counts.to_pylist() == [
+        {"image_id": "101", "label_id": 10, "n": 1},
+        {"image_id": "101", "label_id": 20, "n": 1},
+        {"image_id": "201", "label_id": 10, "n": 1},
+    ]
     source = version.manifest.source
     assert (source.type, source.uri) == ("coralnet-scrape", f"s3://{SCRAPE}/{PREFIX}/")
     assert (source.citation, source.license) == (None, None)
@@ -301,6 +315,10 @@ def test_a_blacklisted_image_is_dropped_with_its_points_and_counted(
     assert version.images.column("image_id").to_pylist() == ["101"]
     assert set(version.points.column("image_id").to_pylist()) == {"101"}
     assert version.manifest.stats.dropped["blacklisted_images"] == 1
+    assert version.label_counts.to_pylist() == [
+        {"image_id": "101", "label_id": 10, "n": 1},
+        {"image_id": "101", "label_id": 20, "n": 1},
+    ]
 
 
 def test_an_annotation_override_replaces_the_points_of_its_image(
@@ -455,6 +473,7 @@ def test_an_image_absent_from_the_scrape_but_stored_is_kept_under_its_stored_key
     assert (row["key"], row["width"], row["height"]) == ("s2/201~abcdef01.jpg", 7, 3)
     assert (row["etag"], row["size"]) == (_md5(stored), len(stored))
     assert version.copies == [copy_entry(IMAGE_101)]
+    assert version.manifest.stats.dropped["source_missing"] == 0
 
 
 def test_a_stored_image_absent_from_the_scrape_is_read_once_by_one_head_and_one_header_get(
@@ -483,3 +502,130 @@ def test_an_unpublished_taxonomy_pin_is_refused_before_the_scrape_is_read(
         args.run(args, scrape)
 
     assert not [call for call in scrape.calls if call[1] == SCRAPE]
+
+
+def _override_of(image_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    overrides = pd.DataFrame(
+        {
+            "image_id": [image_id],
+            "row": pd.array([0], dtype="int16"),
+            "col": pd.array([0], dtype="int16"),
+            "coralnet_id": pd.array([20], dtype="int32"),
+        }
+    )
+    monkeypatch.setattr(
+        build, "OVERRIDES_PATH", _write_parquet(tmp_path / "overrides.parquet", overrides)
+    )
+
+
+def _image_reads(s3: FakeS3) -> list[tuple[str, str, str]]:
+    """The HEAD and GET calls on image objects of any bucket."""
+    return [
+        (op, bucket, key)
+        for op, bucket, key, _ in s3.calls
+        if key.endswith(".jpg") and op in ("head", "get")
+    ]
+
+
+def test_an_override_of_an_image_held_only_under_a_suffixed_key_is_refused_before_any_probe(
+    s3: FakeS3, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scrape_without_201(s3).put(
+        DATASET_BUCKET, "images/coralnet/s2/201~abcdef01.jpg", IMAGE_201.data
+    )
+    _override_of("201", tmp_path, monkeypatch)
+    args = build_args(tmp_path / "stage", publish_fixture_taxonomy(s3, repo))
+
+    with pytest.raises(ValueError, match="201~abcdef01"):
+        args.run(args, s3)
+
+    assert _image_reads(s3) == []
+
+
+def test_an_override_of_a_scraped_image_whose_bytes_differ_from_the_store_is_refused(
+    scrape: FakeS3, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scrape.put(DATASET_BUCKET, "images/coralnet/s2/201.jpg", _jpeg(9, 9))
+    _override_of("201", tmp_path, monkeypatch)
+    args = build_args(tmp_path / "stage", publish_fixture_taxonomy(scrape, repo))
+
+    with pytest.raises(ValueError, match="bytes changed"):
+        args.run(args, scrape)
+
+
+def test_more_than_one_stored_key_for_an_absent_image_is_refused(
+    s3: FakeS3, repo: Path, tmp_path: Path
+) -> None:
+    _scrape_without_201(s3)
+    s3.put(DATASET_BUCKET, "images/coralnet/s2/201.jpg", IMAGE_201.data)
+    s3.put(DATASET_BUCKET, "images/coralnet/s2/201~abcdef01.jpg", IMAGE_201.data)
+    args = build_args(tmp_path / "stage", publish_fixture_taxonomy(s3, repo))
+
+    with pytest.raises(ValueError, match="more than one key"):
+        args.run(args, s3)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("2026-12-02T00:00:00+00:00", COMPLETED), (COMPLETED, "2026-12-02T00:00:00+00:00")],
+)
+def test_the_source_revision_is_the_latest_completion_time(
+    s3: FakeS3, repo: Path, tmp_path: Path, first: str, second: str
+) -> None:
+    put_source(s3, 1, [IMAGE_101], completed_at=first)
+    put_source(s3, 2, [IMAGE_201], completed_at=second)
+
+    version = run_build(s3, repo, tmp_path)
+
+    assert version.manifest.source.revision == "2026-12-02T00:00:00+00:00"
+
+
+def test_an_absent_image_its_marker_lists_as_skipped_is_counted_apart_from_missing(
+    s3: FakeS3, repo: Path, tmp_path: Path
+) -> None:
+    put_source(s3, 1, [IMAGE_101])
+    put_source(s3, 2, [IMAGE_201], objects=False, skipped=(201,))
+
+    version = run_build(s3, repo, tmp_path)
+
+    dropped = version.manifest.stats.dropped
+    assert (dropped["skipped_by_scraper"], dropped["source_missing"]) == (1, 0)
+
+
+def test_a_source_excluded_without_a_known_exclusions_row_fails_the_build(
+    scrape: FakeS3, repo: Path, tmp_path: Path
+) -> None:
+    del scrape.objects[(SCRAPE, f"{PREFIX}/s2/_complete.json")]
+    args = build_args(tmp_path / "stage", publish_fixture_taxonomy(scrape, repo))
+
+    with pytest.raises(RuntimeError, match="not listed in known_exclusions.csv"):
+        args.run(args, scrape)
+
+
+def test_a_build_with_no_annotation_rows_fails(
+    s3: FakeS3, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put_source(s3, 1, [IMAGE_101])
+    del s3.objects[(SCRAPE, f"{PREFIX}/s1/_complete.json")]
+    monkeypatch.setattr(
+        build, "load_known_exclusions", lambda: {1: KnownExclusion(1, "private", "r")}
+    )
+    args = build_args(tmp_path / "stage", publish_fixture_taxonomy(s3, repo))
+
+    with pytest.raises(RuntimeError, match="no annotation rows"):
+        args.run(args, s3)
+
+
+def test_points_outside_their_image_and_images_left_with_none_are_dropped_and_counted(
+    s3: FakeS3, repo: Path, tmp_path: Path
+) -> None:
+    straddling = replace(IMAGE_101, points=((1, 2, 10), (50, 50, 10)))
+    outside = ScrapedImage(1, "104", "oob.jpg", _jpeg(4, 4), ((9, 9, 10),))
+    put_source(s3, 1, [straddling, outside])
+
+    version = run_build(s3, repo, tmp_path)
+
+    assert version.images.column("image_id").to_pylist() == ["101"]
+    assert version.points.num_rows == 1
+    dropped = version.manifest.stats.dropped
+    assert (dropped["points_out_of_bounds"], dropped["all_points_out_of_bounds"]) == (2, 1)

@@ -2,7 +2,7 @@
 
 A version's tables are written before ``manifest.json``.
 
-``segdata promote`` is the only code that uploads a staged version to S3.
+``segdata publish`` is the only code that uploads a staged version to S3.
 """
 
 from __future__ import annotations
@@ -329,11 +329,11 @@ def stage_feature_set(
     The dataset version is read from the first of ``dataset_dirs`` that holds its manifest: the
     stage directory for a version staged alongside, or the cache that ``sync_tables`` filled for a
     published one. ``index.parquet`` is written before ``manifest.json``. The set manifest pins
-    ``dataset`` and records ``extractor``, from which promote writes the family's
+    ``dataset`` and records ``extractor``, from which publish writes the family's
     ``_extractor_spec.json``.
 
     Returns:
-        The feature-set pin of the staged manifest, which promote publishes unchanged.
+        The feature-set pin of the staged manifest, which publish publishes unchanged.
 
     Raises:
         ValueError: ``extractor`` lacks an identity key, ``family`` is not a key segment, or the

@@ -337,7 +337,6 @@ def _probe_one(client: Any, ingested: IngestedDataset, image: IngestedImage) -> 
         image.image_id,
         ingested.prefix + image.key,
         _head_listed(client, ingested, image),
-        {},
         lambda facts, header: _image_row(image, facts, header),
     )
 

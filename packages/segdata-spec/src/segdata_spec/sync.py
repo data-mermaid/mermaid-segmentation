@@ -540,8 +540,8 @@ def require_published_taxonomy(client: Any, bucket: str, pin: Pin) -> None:
 
     ``sync`` trusts a cached manifest, so without this check a staged, unpublished taxonomy in
     ``--cache-dir`` would pass. ``segdata taxonomy`` names a staged version with its final published
-    name, so a staged pin equals the published pin once ``segdata promote --taxonomy`` has run; this
-    build-time check and that promote are the guard.
+    name, so a staged pin equals the published pin once ``segdata publish --taxonomy`` has run; this
+    build-time check and that publish are the guard.
 
     Raises:
         PublishRefused: The manifest is absent from ``bucket`` or does not match the pin.
