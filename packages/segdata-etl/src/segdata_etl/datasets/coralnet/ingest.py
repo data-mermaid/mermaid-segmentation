@@ -1,4 +1,4 @@
-"""``segdata pool ingest coralnet``: stage one pool part per changed CoralNet source, and the labels.
+"""The per-source steps of the ``coralnet_pool_ingest`` pipeline: one pool part per CoralNet source.
 
 Each source of a frozen build run is group ``s<id>`` of the ``coralnet`` pool family. Its kept images
 are compared with the group's pool index, built from its staged and published parts: an image
@@ -8,18 +8,15 @@ the values its server-side copy will carry. Bytes equal to the pool row's keep i
 of a pooled image get a key suffixed with their CRC64NVME, so a published object is never replaced.
 A part whose tables differ from every staged or published part of its group is staged with a
 ``copies.jsonl`` for its new keys; nothing is written to S3. Probed rows are checkpointed per
-source under the stage dir so a rerun probes only the rest. The label registry extends the newest
-one with the build's id2name and is staged when it changes.
+source under the stage dir so a rerun probes only the rest.
 """
 
 from __future__ import annotations
 
-import argparse
 import io
 import json
 import logging
 import os
-import shlex
 from collections import Counter
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -33,7 +30,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from coralnet_scraper.config import get_bucket, get_prefix, validate_workers
 from coralnet_scraper.s3_io import (
     images_prefix,
     object_key_image_list_csv,
@@ -57,7 +53,6 @@ from segdata_etl.common.s3_objects import (
     md5_hex,
     sniff_media_type,
 )
-from segdata_etl.common.versions import image_store
 from segdata_etl.datasets.coralnet.known_exclusions import group_of
 from segdata_etl.pool.index import (
     PoolIndex,
@@ -65,25 +60,21 @@ from segdata_etl.pool.index import (
     group_index,
     stored_matches,
 )
-from segdata_etl.pool.ingest import GroupTables, stage_ingest
-from segdata_etl.pool.stage import family_snapshot
-from segdata_spec import DATASET_BUCKET
-from segdata_spec.git import publishable_repo
+from segdata_etl.pool.ingest import GroupTables
 from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import SourceInfo
 from segdata_spec.s3 import crc64nvme_b64, get_bytes, norm_etag
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
     IMAGES_TABLE,
-    LABELS_SCHEMA,
     POINTS_SCHEMA,
     POINTS_TABLE,
 )
 
 from .annotations import _IMAGE_LIST_NAME, derive_image_id
-from .config import DEFAULT_OUTPUT_S3_PREFIX, get_workers
+from .config import DEFAULT_OUTPUT_S3_PREFIX
 from .io import CsvReader
-from .markers import MarkerInfo, read_markers, skipped_mask, skipped_of
+from .markers import skipped_mask
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +84,6 @@ SOURCE_TYPE = "coralnet-scrape"
 ANNOTATOR = "default"
 # Hex digits of the commit sha in a checkpoint name, as in a version name.
 _SHA_LENGTH = 7
-# CoralNet label 2474 is named the literal string "None", which pandas read as NaN into id2name.
-_NONE_NAMED_LABEL = "2474"
 # Probes per batch, the unit of progress between checkpoint writes.
 _CHECKPOINT_BATCH = 1000
 # Batches per checkpoint write: a crash loses at most this many batches of finished probes.
@@ -136,22 +125,6 @@ class BuildTables:
     annotations: pd.DataFrame
     images: pd.DataFrame
     id2name: dict[str, Any]
-
-
-def labels_table(id2name: dict[str, Any]) -> pa.Table:
-    """One identity-mapped label row per id2name entry, sorted by id."""
-    rows = [
-        {
-            "label_id": int(label_id),
-            "name": "None" if label_id == _NONE_NAMED_LABEL else value,
-            "mermaid_benthic_attribute_id": None,
-            "mermaid_benthic_attribute": None,
-            "mermaid_growth_form": None,
-            "mapping_source": "identity",
-        }
-        for label_id, value in sorted(id2name.items(), key=lambda item: int(item[0]))
-    ]
-    return pa.Table.from_pylist(rows, schema=LABELS_SCHEMA)
 
 
 def _warn_unindexed(image_ids: Sequence[str]) -> None:
@@ -565,14 +538,6 @@ def _source_key(row: Mapping[str, Any]) -> str:
     return source_key
 
 
-def _command_line(args: argparse.Namespace) -> str:
-    parts = ["segdata", "pool", "ingest", "coralnet", "--stage-dir", str(args.stage_dir)]
-    parts += ["--build-run", args.build_run]
-    if args.source_ids is not None:
-        parts += ["--source-ids", ",".join(str(sid) for sid in args.source_ids)]
-    return shlex.join(parts)
-
-
 @dataclass(frozen=True)
 class _SourcePart:
     """One source's part tables, its dropped counts by reason, and the copies its new keys need."""
@@ -761,66 +726,24 @@ def _ingest_source(
     )
 
 
-def _merge_registry(prev: pa.Table | None, id2name: dict[str, Any]) -> pa.Table:
-    """Return ``prev`` with the build's names over its ids and the build's new ids, in id order.
-
-    An id of ``prev`` that ``id2name`` lacks keeps its row; None starts from no row.
-    """
-    built = labels_table(id2name).to_pylist()
-    names = {row["label_id"]: row["name"] for row in built}
-    rows = (
-        []
-        if prev is None
-        else [{**r, "name": names.get(r["label_id"], r["name"])} for r in prev.to_pylist()]
-    )
-    held = {row["label_id"] for row in rows}
-    rows += [row for row in built if row["label_id"] not in held]
-    return pa.Table.from_pylist(sorted(rows, key=lambda row: row["label_id"]), schema=LABELS_SCHEMA)
-
-
-def _revisions(markers: Mapping[int, MarkerInfo], source_ids: Sequence[int]) -> dict[int, str]:
-    """Map each source id to its marker's ``completed_at``.
-
-    Raises:
-        RuntimeError: A source has no marker, or its marker has no ``completed_at``.
-    """
-    revisions = {
-        sid: completed
-        for sid in source_ids
-        if sid in markers and (completed := markers[sid].completed_at) is not None
-    }
-    lacking = [sid for sid in source_ids if sid not in revisions]
-    if lacking:
-        named = ", ".join(group_of(sid) for sid in lacking)
-        raise RuntimeError(f"sources {named} have no completion marker with a completed_at")
-    return revisions
-
-
-@dataclass(frozen=True)
-class _Scrape:
-    """Where the build run's originals are read from, and how."""
-
-    bucket: str
-    prefix: str
-    workers: int
-    checkpoints: Path
-
-    @property
-    def uri(self) -> str:
-        return f"s3://{self.bucket}/{self.prefix}/"
-
-
 def _source_groups(
     client: Any,
-    args: argparse.Namespace,
     build: BuildTables,
-    scrape: _Scrape,
     revisions: Mapping[int, str],
     skipped: Mapping[int, frozenset[str]],
+    *,
+    stage_dir: Path,
+    cache_dir: Path,
+    bucket: str,
+    prefix: str,
+    workers: int,
+    checkpoints: Path,
 ) -> Iterator[GroupTables]:
     """Yield each source's part tables as soon as its images are classified and probed.
 
     Each source is indexed when it is reached, so a part staged for an earlier source is in view.
+    The originals are read from ``s3://<bucket>/<prefix>/`` and each source's probes are
+    checkpointed under ``checkpoints``.
     """
     for sid in sorted(revisions):
         group = group_of(sid)
@@ -828,11 +751,11 @@ def _source_groups(
             client,
             build,
             sid,
-            pool=group_index(client, args.stage_dir, args.cache_dir, FAMILY, group),
-            source_bucket=scrape.bucket,
-            prefix=scrape.prefix,
-            workers=scrape.workers,
-            checkpoint=scrape.checkpoints / f"{group}.parquet",
+            pool=group_index(client, stage_dir, cache_dir, FAMILY, group),
+            source_bucket=bucket,
+            prefix=prefix,
+            workers=workers,
+            checkpoint=checkpoints / f"{group}.parquet",
             skipped=skipped.get(sid, frozenset()),
         )
         yield GroupTables(
@@ -840,56 +763,7 @@ def _source_groups(
             tables={IMAGES_TABLE: part.images, POINTS_TABLE: part.points},
             dropped=part.dropped,
             copies=part.copies,
-            source=SourceInfo(type=SOURCE_TYPE, uri=scrape.uri, revision=revisions[sid]),
+            source=SourceInfo(
+                type=SOURCE_TYPE, uri=f"s3://{bucket}/{prefix}/", revision=revisions[sid]
+            ),
         )
-
-
-def run_ingest(args: argparse.Namespace, *, client: Any) -> int:
-    """Stage a pool part for each source of the build run whose content changed, and the labels.
-
-    The label registry is staged before any part, so a run that stops partway never leaves parts
-    without their labels; each source's part is staged as soon as the source is probed. A source
-    left with no image or no point stages no part; its drop counts are logged and the other
-    sources go on.
-
-    Returns:
-        0 when every source has a part, 1 when some source has no image or no point left.
-
-    Raises:
-        FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed.
-        ValueError: ``MERMAID_CORALNET_BUCKET`` is unset.
-        RuntimeError: A source's completion marker is missing, unreadable or has no
-            ``completed_at``.
-        SchemaValidationError: The build's labels do not extend the newest label registry.
-        SourceChanged: An original was replaced between its HEAD and its read.
-    """
-    repo = publishable_repo(Path(__file__).resolve().parent)
-    workers = get_workers() if args.workers is None else validate_workers(args.workers)
-    source_bucket, prefix = get_bucket(), get_prefix()
-    build = read_build(client, source_bucket, args.build_run, args.source_ids)
-    source_ids = sorted(int(sid) for sid in build.images["source_id"].unique())
-    markers = read_markers(client, source_bucket, prefix, source_ids, workers=workers)
-    revisions = _revisions(markers, source_ids)
-    checkpoints = checkpoint_dir(args.stage_dir, args.build_run, repo.git.sha)
-    scrape = _Scrape(source_bucket, prefix, workers, checkpoints)
-    snapshot = family_snapshot(client, args.stage_dir, args.cache_dir, FAMILY)
-    staged = stage_ingest(
-        snapshot,
-        args.stage_dir,
-        kind="points",
-        groups=_source_groups(client, args, build, scrape, revisions, skipped_of(markers)),
-        labels=_merge_registry(
-            snapshot.previous_labels,
-            build.id2name,
-        ),
-        label_mapping=None,
-        taxonomy=None,
-        image_store=image_store(DATASET_BUCKET, FAMILY),
-        source=SourceInfo(type=SOURCE_TYPE, uri=scrape.uri, revision=args.build_run),
-        command=_command_line(args),
-        repo=repo,
-    )
-    for group, counts in staged.emptied.items():
-        logger.error("source %s: no image or no point left, no part staged: %s", group, counts)
-    return 1 if staged.emptied else 0

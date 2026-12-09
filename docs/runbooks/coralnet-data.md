@@ -4,7 +4,7 @@ This runbook takes you from an empty bucket, or an older scrape, to published Co
 
 1. `coralnet-scraper` downloads the public CoralNet sources to S3.
 2. The `coralnet_build` Kedro pipeline builds the annotations table, the images table and the label names from that scrape.
-3. `segdata pool ingest coralnet` stages the changed sources as parts of the dataset pool, and `segdata promote --pool coralnet` publishes them.
+3. The `coralnet_pool_ingest` Kedro pipeline stages the changed sources as parts of the dataset pool, and `segdata promote --pool coralnet` publishes them.
 4. The `version_build` Kedro pipeline stages the `coralnet-raw` and `coralnet` dataset versions from committed selections, and `segdata promote --dataset` publishes each. `segdata taxonomy` stages the `mermaid-benthic` taxonomy that the curated version pins.
 
 The package READMEs are the reference for flags, environment variables, exclusion kinds and exit codes; this page gives the order and links to them.
@@ -179,12 +179,12 @@ This procedure takes a CoralNet build into the dataset pool in `s3://mermaid-ic-
 
 ### Preconditions
 
-- A build run in `etl-outputs/coralnet/<run>/`. See [Build the dataset](#build-the-dataset). `pool ingest coralnet` ingests `20260623_nogit` unless you pass `--build-run`.
-- A git checkout of this repository. Commit and push before you stage: every stage command refuses a tree with uncommitted changes to tracked files, and a HEAD that no remote branch contains. `promote` does not check the tree; it publishes what was staged. `pool ingest coralnet` checks this before it probes any image.
-- The environment from [Before you start](#before-you-start). `pool ingest coralnet` requires `MERMAID_CORALNET_BUCKET` (it raises `ValueError` when unset) and reads `MERMAID_CORALNET_PREFIX`.
+- A build run in `etl-outputs/coralnet/<run>/`. See [Build the dataset](#build-the-dataset). `coralnet_pool_ingest` takes it as the required `build_run`.
+- A git checkout of this repository. Commit and push before you stage: every stage command refuses a tree with uncommitted changes to tracked files, and a HEAD that no remote branch contains. `promote` does not check the tree; it publishes what was staged. `coralnet_pool_ingest` checks this before it probes any image.
+- The environment from [Before you start](#before-you-start). `coralnet_pool_ingest` requires `MERMAID_CORALNET_BUCKET` (it raises `ValueError` when unset) and reads `MERMAID_CORALNET_PREFIX`.
 - AWS credentials that read the scrape bucket and `mermaid-ic-datasets`. `promote` also needs credentials that write `mermaid-ic-datasets`.
 - Network access to `api.datamermaid.org`, for the taxonomy and for `kedro run --pipelines=coralnet_mappings_snapshot`.
-- A local stage directory, `<stage>` below. Every `pool ingest`, `version_build` and `taxonomy` command writes there and nothing to S3. Use one stage directory for the whole procedure. It must be an absolute path; the `version_build` run takes it as `stage_dir`, and the reason is in [Ingest a dataset into the pool](../../packages/segdata-etl/README.md#ingest-a-dataset-into-the-pool).
+- A local stage directory, `<stage>` below. Every pool ingest, `version_build` and `taxonomy` command writes there and nothing to S3. Use one stage directory for the whole procedure. It must be an absolute path; the `version_build` run takes it as `stage_dir`, and the reason is in [Ingest a dataset into the pool](../../packages/segdata-etl/README.md#ingest-a-dataset-into-the-pool).
 
 `version_build` and `taxonomy` print `version:` and `manifest_sha256:`. Record both: they are the pin that the next step takes. `promote` publishes the version you staged, under the same name, so the pin of a staged version is the pin of the published one.
 
@@ -192,17 +192,21 @@ Publishing is irreversible: the bucket denies overwrite and delete. Get approval
 
 ### Ingest the build into the pool
 
-Run this step on an EC2 host in `us-east-1`, not a laptop. A full corpus reads far more than a laptop link carries. Run it from the repository root of a checkout on that host:
+Run this step on an EC2 host in `us-east-1`, not a laptop. A full corpus reads far more than a laptop link carries. Run it from `packages/segdata-etl` in a checkout on that host:
 
 ```bash
-uv run --package segdata-etl segdata pool ingest coralnet --stage-dir <stage> --build-run <run>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=coralnet_pool_ingest --params=build_run=<run>,source_ids=all,stage_dir=<stage>
+cd ../..
 ```
 
-The command compares each source with its group's pool index, which holds every staged and published part of the group. It reuses each index row whose image is unchanged or gone from the scrape, and probes the rest with a HEAD, plus a full read of each original that is multipart or has no CRC checksum. It stages one part, with `copies.jsonl`, for each source whose content changed, and the label registry when it changed. No image is copied and nothing is written to S3. `--workers N` sets the concurrency.
+`build_run` and `source_ids` are required; `source_ids` takes `all` or a quoted `;`-joined list. See [Ingest CoralNet into the pool](../../packages/segdata-etl/README.md#ingest-coralnet-into-the-pool).
 
-Check the log: it names each source's part as `staged` or `unchanged`. Exit code 1 means at least one source was left with no image or no point; the log lists its drop counts. No new part is staged for it. A group with an earlier published part keeps that part as its latest, so `latest` selections still resolve it. The other sources are staged.
+The pipeline compares each source with its group's pool index, which holds every staged and published part of the group. It reuses each index row whose image is unchanged or gone from the scrape, and probes the rest with a HEAD, plus a full read of each original that is multipart or has no CRC checksum. It stages one part, with `copies.jsonl`, for each source whose content changed, and the label registry when it changed. No image is copied and nothing is written to S3. `workers` sets the concurrency.
 
-The probe results are checkpointed under `<stage>/checkpoints/`. If the run stops, run the same command again with the same `--stage-dir`: it probes only the images the checkpoint lacks. See [Resume an ingest](../../packages/segdata-etl/README.md#resume-an-ingest).
+Check the log: it names each source's part as `staged` or `unchanged`. An `EmptiedGroups` error means at least one source was left with no image or no point; it names the source and its drop counts. No new part is staged for it. A group with an earlier published part keeps that part as its latest, so `latest` selections still resolve it. The other sources are staged.
+
+The probe results are checkpointed under `<stage>/checkpoints/`. If the run stops, run the same command again with the same `stage_dir`: it probes only the images the checkpoint lacks. See [Resume an ingest](../../packages/segdata-etl/README.md#resume-an-ingest).
 
 ### Publish the pool parts
 
@@ -298,17 +302,17 @@ Each version folder holds `manifest.json` and the tables. The `split_build` pipe
 | `PublishRefused: selection ... is not committed` or `selection input ... is not committed` (`version_build`) | Commit the selection and every file it names, push, and run again. |
 | `PublishRefused: ... is already published in mermaid-ic-datasets` (`promote`) | That version or part is already in the bucket. With other bytes, nothing was written: pin the published version. With the same bytes (a rerun after a successful `promote`), there is nothing left to publish. |
 | `PublishRefused: taxonomy ... is not published` | The taxonomy pin is only staged or cached. [Publish the taxonomy](#publish-the-taxonomy) first. |
-| `RuntimeError: sources ... have no completion marker with a completed_at` (`pool ingest`) | A source in the build run has no `_complete.json`, or its marker has no `completed_at`. Nothing was staged. Get the source marked by the scraper and rebuild, or ingest with `--source-ids` that leave it out. |
-| `pool ingest` exits 1 and logs `no image or no point left, no part staged` | No new part is staged for the source. A group with an earlier published part keeps that part as its latest, so `latest` selections still resolve it. The other sources are staged. Read the logged drop counts; for `source_missing`, rescrape the source (`invalidate --source-ids <id>`, then the scraper), rebuild, and ingest again. |
-| `ObjectExists` from `pool ingest` | The ingest stops. The label registry and the sources before this one are staged; the later sources are not. If the message names a reused ingest_id, the source's content reverted on the same UTC day to an older part of its group, or the new label registry took the ingest_id of an older registry: run the ingest again on a later UTC day with the same `--stage-dir`, before you promote. Otherwise a staged file differs from what the run would write: stage again into a fresh `--stage-dir`. |
-| `SchemaValidationError` from `pool ingest` | The merged labels fail the label registry rule against the newest registry. Nothing was staged. Check the build's `coralnet_id2name_<run>.json` against the registry. |
-| `SourceChanged` (`pool ingest`, or `promote --pool`) | An original was replaced between its HEAD and its read or copy. Run the ingest again, then promote. |
+| `RuntimeError: sources ... have no completion marker with a completed_at` (`coralnet_pool_ingest`) | A source in the build run has no `_complete.json`, or its marker has no `completed_at`. Nothing was staged. Get the source marked by the scraper and rebuild, or ingest with a `source_ids` list that leaves it out. |
+| `coralnet_pool_ingest` raises `EmptiedGroups` | No new part is staged for the source. A group with an earlier published part keeps that part as its latest, so `latest` selections still resolve it. The other sources are staged. Read the logged drop counts; for `source_missing`, rescrape the source (`invalidate --source-ids <id>`, then the scraper), rebuild, and ingest again. |
+| `ObjectExists` from `coralnet_pool_ingest` | The ingest stops. The label registry and the sources before this one are staged; the later sources are not. If the message names a reused ingest_id, the source's content reverted on the same UTC day to an older part of its group, or the new label registry took the ingest_id of an older registry: run the ingest again on a later UTC day with the same `stage_dir`, before you promote. Otherwise a staged file differs from what the run would write: stage again into a fresh `stage_dir`. |
+| `SchemaValidationError` from `coralnet_pool_ingest` | The merged labels fail the label registry rule against the newest registry. Nothing was staged. Check the build's `coralnet_id2name_<run>.json` against the registry. |
+| `SourceChanged` (`coralnet_pool_ingest`, or `promote --pool`) | An original was replaced between its HEAD and its read or copy. Run the ingest again, then promote. |
 | `ObjectConflict` from `promote --pool` | A destination key under `images/coralnet/` holds an object with a different ETag, size or CRC64NVME than the plan. Find out what wrote it; `promote` does not replace it. |
 | `PublishRefused: ... planned keys already hold other content` (`promote --pool`) | As for `ObjectConflict`, found in preflight. Nothing was written. |
 | `PublishRefused: ... carried keys are absent ... or hold other content` (`promote`) | A reused image is not in the image store as its row records. Nothing was written. Publish the parts it comes from first. |
 | `PublishRefused: ... is not published` (`promote --dataset`) | A part or the label registry the version names is not published. [Publish the pool parts](#publish-the-pool-parts) first. Nothing was written. |
 | `PublishRefused: ... does not match its ref` (`promote --dataset`) | A part or the label registry in the bucket holds other `ingest.json` bytes than the manifest pins. Nothing was written. Build the version again from the published parts and registry. |
-| `pool ingest` warns that images were dropped as `pooled_unindexed` | The image store holds those images but no part describes them, as when a `promote --pool` stopped after it copied images. Run `promote --pool` again, then `pool ingest` again. |
+| `coralnet_pool_ingest` warns that images were dropped as `pooled_unindexed` | The image store holds those images but no part describes them, as when a `promote --pool` stopped after it copied images. Run `promote --pool` again, then `coralnet_pool_ingest` again. |
 | `PublishRefused: ... is not staged` (`promote`) | The `--stage-dir`, `--dataset` or `--version` is wrong, or a staged file changed after staging. Stage the version again. |
 | `ChecksumMismatch: staged table ... does not match its manifest` or `... is missing` (`promote`) | A staged file changed after staging. Stage the version again. |
 | `PublishRefused: plan keys differ from images.parquet` (`promote`) | `copies.jsonl` names a key that is not in `images.parquet`, or names a key twice. Stage again. |
@@ -343,8 +347,8 @@ Each version folder holds `manifest.json` and the tables. The `split_build` pipe
 | The annotations stage excluded a source with `image_list_incomplete` or `label_unnamed` | The source CSVs do not agree with each other. Run `invalidate --source-ids <id>`, run the scraper without flags, then rebuild. |
 | The images stage reports `not_found` images that are neither pooled nor skipped by the scraper | The image object is in neither the scrape nor the dataset pool. Run `invalidate --source-ids <id>` for its source and run the scraper without flags to upload it, then rebuild. |
 | A source fails `images_upload_failed` or `image_objects_missing` on every run, for the same few images | Check those image pages on CoralNet. If CoralNet cannot serve them, mark the source without them: `coralnet-scrape --skip-images <sid>:<id>,... --skip-reason "<why>" verify-existing --source-ids <sid>`. The marker records the images, and the build drops only them. |
-| The images stage reports `s3_error` or `worker_exception` | Rebuild. `segdata pool ingest coralnet` keeps such an image that the group's pool index holds, and drops it otherwise. |
-| The images stage reports `corrupt` | The object on S3 is bad. Delete the corrupt image objects, run `coralnet-scrape invalidate --source-ids <id>`, then run `coralnet-scrape`. `invalidate` deletes the marker and `_partial/`, so the scraper runs the walk and the export again. Only the deleted images download again, because the image stage skips non-empty objects. `segdata pool ingest coralnet` drops a `corrupt` image even when the pool index holds it, so fix the object and rebuild first. |
+| The images stage reports `s3_error` or `worker_exception` | Rebuild. `coralnet_pool_ingest` keeps such an image that the group's pool index holds, and drops it otherwise. |
+| The images stage reports `corrupt` | The object on S3 is bad. Delete the corrupt image objects, run `coralnet-scrape invalidate --source-ids <id>`, then run `coralnet-scrape`. `invalidate` deletes the marker and `_partial/`, so the scraper runs the walk and the export again. Only the deleted images download again, because the image stage skips non-empty objects. `coralnet_pool_ingest` drops a `corrupt` image even when the pool index holds it, so fix the object and rebuild first. |
 
 After a scrape, always rebuild under a new version tag.
 

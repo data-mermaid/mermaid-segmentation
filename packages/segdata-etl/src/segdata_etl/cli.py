@@ -1,9 +1,8 @@
-"""``segdata`` console script: ``ingest``, ``taxonomy``, ``promote`` and ``pool``.
+"""``segdata`` console script: ``ingest``, ``taxonomy`` and ``promote``.
 
 ``taxonomy`` stages the MERMAID benthic taxonomy.
 ``promote`` publishes what ``kedro run --pipelines=version_build`` and ``taxonomy`` staged, and with
-``--pool`` a family's staged pool parts. ``pool ingest coralnet`` stages a part for each changed
-CoralNet source.
+``--pool`` a family's staged pool parts.
 """
 
 from __future__ import annotations
@@ -21,7 +20,6 @@ from . import promote as promote_module
 from . import taxonomy
 from .common.release import INGEST_BUCKET, ingest_prefix
 from .common.s3_objects import make_s3_client
-from .datasets.coralnet import commands as coralnet_commands
 from .ingest import (
     benthos_yuval,
     catlin_seaview,
@@ -98,26 +96,6 @@ def _add_promote_subcommand(top: Any) -> None:
     promote.set_defaults(run=_run_promote)
 
 
-def _add_pool_subcommands(top: Any) -> None:
-    pool = top.add_parser("pool", help="Ingest into the dataset pool")
-    pool_sub = pool.add_subparsers(dest="command", required=True)
-    ingest = pool_sub.add_parser("ingest", help="Stage pool parts from a source")
-    ingest_sub = ingest.add_subparsers(dest="ingest_source", required=True)
-    coralnet = ingest_sub.add_parser(
-        "coralnet",
-        help="Stage a part for each CoralNet source of a build run that changed, and the labels",
-    )
-    coralnet_commands.add_ingest_arguments(coralnet)
-    coralnet.set_defaults(run=_run_coralnet_ingest)
-
-
-def _run_coralnet_ingest(args: argparse.Namespace, client: Any) -> int:
-    """Run ``ingest.run_ingest``, importing the CoralNet ingest on first call."""
-    from .datasets.coralnet import ingest
-
-    return ingest.run_ingest(args, client=client)
-
-
 def _promote_usage_error(args: argparse.Namespace) -> str | None:
     """A usage error when ``--version`` is given with ``--pool`` or missing without it, else None."""
     if args.pool is not None and args.version is not None:
@@ -153,10 +131,9 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level parser: one ``ingest`` entry per dataset, ``taxonomy``, ``promote`` and ``pool``.
+    """Build the top-level parser: one ``ingest`` entry per dataset, ``taxonomy`` and ``promote``.
 
-    ``pool ingest <name>`` stages CoralNet and MERMAID; the external
-    datasets and the Hugging Face datasets are staged with ``kedro run --pipelines=<name>_pool_ingest``.
+    Every pool family is staged with ``kedro run --pipelines=<name>_pool_ingest``.
     """
     parser = argparse.ArgumentParser(prog="segdata", description=__doc__)
     top = parser.add_subparsers(dest="action", required=True)
@@ -169,7 +146,6 @@ def build_parser() -> argparse.ArgumentParser:
         dataset_parser.set_defaults(run=module.run)
     _add_taxonomy_subcommand(top)
     _add_promote_subcommand(top)
-    _add_pool_subcommands(top)
     return parser
 
 

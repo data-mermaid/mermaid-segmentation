@@ -17,7 +17,6 @@ from segdata_etl.datasets.coralnet.ingest import (
     SOURCE_TYPE,
     BuildTables,
     checkpoint_dir,
-    labels_table,
 )
 from segdata_etl.datasets.coralnet.known_exclusions import group_of
 from segdata_etl.datasets.coralnet.markers import MarkerInfo, skipped_of
@@ -26,6 +25,9 @@ from segdata_etl.pool.stage import FamilySnapshot
 from segdata_spec.git import Publishable
 from segdata_spec.manifest import SourceInfo
 from segdata_spec.schema import LABELS_SCHEMA
+
+# CoralNet label 2474 is named the literal string "None", which pandas read as NaN into id2name.
+_NONE_NAMED_LABEL = "2474"
 
 
 def check_inputs(
@@ -71,6 +73,22 @@ def revisions(markers: Mapping[int, MarkerInfo], source_ids: Sequence[int]) -> d
         named = ", ".join(group_of(sid) for sid in lacking)
         raise RuntimeError(f"sources {named} have no completion marker with a completed_at")
     return found
+
+
+def labels_table(id2name: dict[str, Any]) -> pa.Table:
+    """One identity-mapped label row per id2name entry, sorted by id."""
+    rows = [
+        {
+            "label_id": int(label_id),
+            "name": "None" if label_id == _NONE_NAMED_LABEL else value,
+            "mermaid_benthic_attribute_id": None,
+            "mermaid_benthic_attribute": None,
+            "mermaid_growth_form": None,
+            "mapping_source": "identity",
+        }
+        for label_id, value in sorted(id2name.items(), key=lambda item: int(item[0]))
+    ]
+    return pa.Table.from_pylist(rows, schema=LABELS_SCHEMA)
 
 
 def merge_registry(snapshot: FamilySnapshot, build: BuildTables) -> pa.Table:

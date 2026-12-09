@@ -21,11 +21,11 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 | Command | Does |
 |---|---|
 | `kedro run --pipelines=coralnet_build` | Builds the CoralNet annotations and images tables from a scrape, and uploads them (see [CoralNet](#coralnet)). |
-| `segdata ingest <name>` | Loads a raw external release into the `external_validation_datasets/<name>/` prefix. It is not `segdata pool ingest` (see [Ingest an external dataset](#ingest-an-external-dataset)). |
+| `segdata ingest <name>` | Loads a raw external release into the `external_validation_datasets/<name>/` prefix. It is not a pool ingest (see [Ingest an external dataset](#ingest-an-external-dataset)). |
 | `kedro run --pipelines=<dataset>_pool_ingest` | Stages one pool part per group and the label registry of `mermaid`, an ingested external dataset (`catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`) or a Hugging Face dense dataset (`coralscapes_v2` or `ucsd_mosaics`) (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
 | `segdata promote` | Uploads a staged dataset or taxonomy version to `mermaid-ic-datasets` (see [Promote a version](#promote-a-version)). |
 | `segdata promote --pool <family>` | Uploads a family's staged pool parts and label registries (see [Promote pool parts](#promote-pool-parts)). |
-| `segdata pool ingest coralnet` | Stages one pool part per changed CoralNet source of a build run, and the label registry (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)). |
+| `kedro run --pipelines=coralnet_pool_ingest` | Stages one pool part per changed CoralNet source of a build run, and the label registry (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)). |
 | `kedro run --pipelines=coralnet_mappings_snapshot` | Writes the live MERMAID LabelMapping API's CoralNet rows as a snapshot JSON (see [Write the curated selection](#write-the-curated-selection)). |
 | `kedro run --pipelines=pool_seed` | Splits a dataset version into per-group pool parts and a label registry (see [Seed the pool from a version](#seed-the-pool-from-a-version)). |
 | `kedro run --pipelines=version_build` | Stages a schema version 3 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
@@ -80,11 +80,11 @@ Parameters, set with `--params`:
 |---|---|---|
 | `source_ids` | none (required) | `all` for every `s<id>/` folder under the prefix, or the sources to read as a quoted `;`-joined list: `source_ids='3;12'`. A bare number is refused, because `--params` would read `012` as 10. Quote the whole option so the shell keeps the inner quotes: `"--params=source_ids='12',version_tag=<run>"`. |
 | `version_tag` | `YYYYMMDD_<sha>` | Run version tag. It names the run only. Quote it if it could read as a number, and quote the whole option so the shell keeps the inner quotes: `"--params=source_ids='12',version_tag='20261207_1234567'"`. |
-| `overwrite` | `false` | Let an upload replace an existing key under `etl-outputs/coralnet/<version>/`. Without it, an upload to an existing key raises `RuntimeError`. A `pool ingest coralnet` that reads this run then reads different data. |
+| `overwrite` | `false` | Let an upload replace an existing key under `etl-outputs/coralnet/<version>/`. Without it, an upload to an existing key raises `RuntimeError`. A `coralnet_pool_ingest` run that reads this run then reads different data. |
 | `output_dir` | `outputs/coralnet-dataset` | Base of the local output directory. |
 | `workers` | `16` | Concurrent S3 workers. |
 
-Every run uploads each output file to `etl-outputs/coralnet/<version>/` in `MERMAID_CORALNET_BUCKET`. There is no flag to skip the upload. `pool ingest coralnet` reads the run only from S3.
+Every run uploads each output file to `etl-outputs/coralnet/<version>/` in `MERMAID_CORALNET_BUCKET`. There is no flag to skip the upload. `coralnet_pool_ingest` reads the run only from S3.
 
 Without `version_tag`, the default tag is computed per run. Pass the same `version_tag` to a re-run so its outputs share one run directory.
 
@@ -134,9 +134,9 @@ Nothing loads `.env` for you: neither the package nor `uv run`. Copy the variabl
 set -a; source .env; set +a
 ```
 
-`coralnet_build` and `pool ingest coralnet` require `MERMAID_CORALNET_BUCKET`, the scrape bucket.
+`coralnet_build` and `coralnet_pool_ingest` require `MERMAID_CORALNET_BUCKET`, the scrape bucket.
 
-`MERMAID_CORALNET_ETL_WORKERS` sets the default worker count of `pool ingest coralnet` only. The build takes `workers` from `--params`.
+Both pipelines take `workers` from `--params`.
 
 S3 access uses the default boto3 credential chain, for example `AWS_PROFILE`. The credentials must read `MERMAID_CORALNET_BUCKET` and `mermaid-ic-datasets`. `coralnet_build` also writes to `MERMAID_CORALNET_BUCKET`.
 
@@ -146,11 +146,11 @@ Duplicate images (the same photo in several sources) are removed only from the c
 
 ## CoralNet dataset versions
 
-CoralNet reaches training in two steps: `segdata pool ingest coralnet` stages a build run as parts of the `coralnet` [dataset pool](#dataset-pool) family, and the `version_build` pipeline stages the `coralnet-raw` and `coralnet` dataset versions from those parts. `segdata promote` publishes each. For the order to run them in, see [Publish CoralNet dataset versions](../../docs/runbooks/coralnet-data.md#publish-coralnet-dataset-versions).
+CoralNet reaches training in two steps: the `coralnet_pool_ingest` pipeline stages a build run as parts of the `coralnet` [dataset pool](#dataset-pool) family, and the `version_build` pipeline stages the `coralnet-raw` and `coralnet` dataset versions from those parts. `segdata promote` publishes each. For the order to run them in, see [Publish CoralNet dataset versions](../../docs/runbooks/coralnet-data.md#publish-coralnet-dataset-versions).
 
 ### Stage directory, version name and publish guard
 
-These rules apply to every `pool ingest`, the `version_build` pipeline and `segdata taxonomy --stage-dir`.
+These rules apply to every pool ingest, the `version_build` pipeline and `segdata taxonomy --stage-dir`.
 
 - **Stage.** `--stage-dir`, or `stage_dir` of a pipeline, is a local directory. No stage command writes to S3.
 - **Publish guard.** `segdata_spec.git.publishable_repo` raises `PublishRefused` when tracked files have uncommitted changes, or when no remote branch contains HEAD. It raises `FileNotFoundError` when no directory at or above the package holds both `.git` and `uv.lock`, so run the commands from a git checkout.
@@ -158,19 +158,27 @@ These rules apply to every `pool ingest`, the `version_build` pipeline and `segd
 
 ### Ingest CoralNet into the pool
 
-The build run must be on S3, which every `coralnet_build` run ensures. Every source needs its `_complete.json`, with `completed_at`, and its `image_list.csv`; otherwise the command raises `RuntimeError`.
+The build run must be on S3, which every `coralnet_build` run ensures. Every source needs its `_complete.json`, with `completed_at`, and its `image_list.csv`; otherwise the run raises `RuntimeError`.
+
+Run the pipeline from `packages/segdata-etl`:
 
 ```bash
-uv run --package segdata-etl segdata pool ingest coralnet --stage-dir <stage> --build-run <run>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=coralnet_pool_ingest --params=build_run=<run>,source_ids=all,stage_dir=<stage>
+cd ../..
 ```
 
-| Flag | Default | Effect |
+| Parameter | Default | Effect |
 |---|---|---|
-| `--build-run` | `20260623_nogit` | Build run under `etl-outputs/coralnet/` to ingest. |
+| `build_run` | none (required) | Build run under `etl-outputs/coralnet/` to ingest. Quote it if it could read as a number, and quote the whole option so the shell keeps the inner quotes: `"--params=build_run='20261207_1234567',source_ids=all,stage_dir=<stage>"`. |
+| `source_ids` | none (required) | `all`, or the sources to ingest as a quoted `;`-joined list, with the whole option quoted: `"--params=build_run=<run>,source_ids='3;12',stage_dir=<stage>"`. The quoting rule is in the `source_ids` row of [Run](#run). |
+| `stage_dir` | none (required) | Local stage directory. It must be absolute, for the reason given in [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool). |
+| `cache_dir` | `outputs/segdata-cache` | Local cache, relative to `packages/segdata-etl`. Optional. |
+| `workers` | `16` | Concurrent S3 workers. Optional. |
 
-The command reads `coralnet_annotations_<run>.parquet`, `coralnet_images_<run>.parquet` and `coralnet_id2name_<run>.json` from `etl-outputs/coralnet/<run>/` in `MERMAID_CORALNET_BUCKET`, which is required: the command raises `ValueError` when it is unset. It reads each source's `image_list.csv` and lists its `images/` folder under `MERMAID_CORALNET_PREFIX`. See [Environment variables](#environment-variables).
+The run reads `coralnet_annotations_<run>.parquet`, `coralnet_images_<run>.parquet` and `coralnet_id2name_<run>.json` from `etl-outputs/coralnet/<run>/` in `MERMAID_CORALNET_BUCKET`, which is required: the run raises `ValueError` when it is unset. It reads each source's `image_list.csv` and lists its `images/` folder under `MERMAID_CORALNET_PREFIX`. See [Environment variables](#environment-variables).
 
-A part is staged only when its tables, drop counts, kind or image store differ from the group's newest part, staged or published. A staged part logs `group s<id>: part <ingest_id> staged`. A source whose tables equal it logs `group s<id>: part <ingest_id> unchanged`. A source left with no image or no point stages no new part: the command logs its drop counts, goes on with the other sources, and exits 1.
+A part is staged only when its tables, drop counts, kind or image store differ from the group's newest part, staged or published. A staged part logs `group s<id>: part <ingest_id> staged`. A source whose tables equal it logs `group s<id>: part <ingest_id> unchanged`. A source left with no image or no point stages no new part: the other sources are still staged, then the run raises `EmptiedGroups`, which names that source and its drop counts.
 
 Run a full corpus on an EC2 host in `us-east-1`.
 
@@ -178,7 +186,7 @@ Publish the parts and the registry with `segdata promote --stage-dir <stage> --p
 
 #### Resume an ingest
 
-The probe results are checkpointed per source in `<stage>/checkpoints/coralnet-<build-run>-<sha7>/s<source-id>.parquet`, where `<sha7>` is the first 7 characters of the HEAD commit. A rerun of the same command with the same `--stage-dir` and commit probes only the images that the checkpoint lacks.
+The probe results are checkpointed per source in `<stage>/checkpoints/coralnet-<build_run>-<sha7>/s<source-id>.parquet`, where `<sha7>` is the first 7 characters of the HEAD commit. A rerun of the same command with the same `stage_dir` and commit probes only the images that the checkpoint lacks.
 
 #### Delete scrape originals
 
@@ -187,7 +195,7 @@ To delete originals safely:
 1. Ingest the build run and publish the parts with `promote --pool coralnet`.
 2. Delete only the originals whose `image_id` the group's latest published part holds.
 
-No command deletes originals. The part is `s3://mermaid-ic-datasets/pool/coralnet/s<source-id>/<ingest_id>/`, and the latest is the published part with the newest `created_at` in its `ingest.json` (see [segdata-spec Pool](../segdata-spec/README.md#pool)). Each row of its `images.parquet` holds the original's key as `source_key` in `attrs`. The credentials need delete on `MERMAID_CORALNET_BUCKET`. Keep each source's `image_list.csv` and `_complete.json`: `pool ingest coralnet` needs them.
+No command deletes originals. The part is `s3://mermaid-ic-datasets/pool/coralnet/s<source-id>/<ingest_id>/`, and the latest is the published part with the newest `created_at` in its `ingest.json` (see [segdata-spec Pool](../segdata-spec/README.md#pool)). Each row of its `images.parquet` holds the original's key as `source_key` in `attrs`. The credentials need delete on `MERMAID_CORALNET_BUCKET`. Keep each source's `image_list.csv` and `_complete.json`: `coralnet_pool_ingest` needs them.
 
 A part staged before the deletion still plans copies from the scrape, so promote it before you delete.
 
@@ -312,7 +320,7 @@ Every param except `cache_dir` (default `outputs/segdata-cache`, relative to `pa
 
 `segdata ingest` and the pool ingest are different steps. `segdata ingest <name>` loads a raw release into `s3://<bucket>/external_validation_datasets/<name>/` (see [Ingest an external dataset](#ingest-an-external-dataset)). The pool ingest reads that prefix and stages pool parts under the stage directory. The Hugging Face datasets and MERMAID have no `segdata ingest` step.
 
-The four external datasets run as Kedro pipelines, `catlin_seaview_pool_ingest`, `moorea_labeled_corals_pool_ingest`, `pacific_labeled_corals_pool_ingest` and `benthos_yuval_pool_ingest`. The two Hugging Face dense datasets run as Kedro pipelines too, `coralscapes_v2_pool_ingest` and `ucsd_mosaics_pool_ingest`. `mermaid` runs as the Kedro pipeline `mermaid_pool_ingest`. `segdata pool ingest` holds only `coralnet`.
+The four external datasets run as Kedro pipelines, `catlin_seaview_pool_ingest`, `moorea_labeled_corals_pool_ingest`, `pacific_labeled_corals_pool_ingest` and `benthos_yuval_pool_ingest`. The two Hugging Face dense datasets run as Kedro pipelines too, `coralscapes_v2_pool_ingest` and `ucsd_mosaics_pool_ingest`. `mermaid` runs as the Kedro pipeline `mermaid_pool_ingest`. `coralnet` runs as the Kedro pipeline `coralnet_pool_ingest` (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)).
 
 S3 access uses the default boto3 credential chain. Each ingest refuses a dirty or unpushed git tree before any S3 call, and writes nothing to S3.
 
@@ -407,7 +415,7 @@ The layout, the `ingest.json` models and the rules are in the [segdata-spec READ
 
 The flow:
 
-1. The `pool_seed` pipeline stages the parts and the registry of a published or staged version. A `<dataset>_pool_ingest` pipeline (for `mermaid`, an external dataset or a Hugging Face dense dataset), or `segdata pool ingest coralnet`, stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
+1. The `pool_seed` pipeline stages the parts and the registry of a published or staged version. A `<dataset>_pool_ingest` pipeline (for `mermaid`, an external dataset or a Hugging Face dense dataset), or `coralnet_pool_ingest`, stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
 2. `segdata promote --pool <family>` publishes them.
 3. The `version_build` pipeline stages a version from the parts that a committed selection names.
 4. `segdata promote --dataset` publishes that version.

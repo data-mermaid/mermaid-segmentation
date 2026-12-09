@@ -10,7 +10,6 @@ refuses, through ``_required``, a null value it needs.
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import logging
 from collections.abc import Iterator, Sequence
@@ -1217,17 +1216,22 @@ class CoralNetStagedIngestDataset(AbstractDataset[CoralNetIngestPlan, StagedInge
             SchemaValidationError: The labels do not extend the newest label registry.
             SourceChanged: An original was replaced between its HEAD and its read.
         """
-        scrape = coralnet_ingest._Scrape(
-            data.scrape.bucket, data.scrape.prefix, data.workers, data.checkpoints
-        )
-        dirs = argparse.Namespace(stage_dir=self._stage_dir, cache_dir=data.cache_dir)
         client = make_s3_client(workers=data.workers)
         self._staged = stage_ingest(
             data.snapshot,
             self._stage_dir,
             kind="points",
             groups=coralnet_ingest._source_groups(
-                client, dirs, data.build, scrape, data.revisions, data.skipped
+                client,
+                data.build,
+                data.revisions,
+                data.skipped,
+                stage_dir=self._stage_dir,
+                cache_dir=data.cache_dir,
+                bucket=data.scrape.bucket,
+                prefix=data.scrape.prefix,
+                workers=data.workers,
+                checkpoints=data.checkpoints,
             ),
             labels=data.labels,
             label_mapping=None,
