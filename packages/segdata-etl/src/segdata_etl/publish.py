@@ -508,8 +508,9 @@ def _refuse_unreviewable(repo_dir: Path, units: Iterable[tuple[str, EtlInfo]]) -
 def _preflight(client: Any, stage_dir: Path, dataset: str, version: str, workers: int) -> _Plan:
     """Check every staged unit before the first write; return the units still to publish.
 
-    Every staged file is checked before the first S3 call. A unit published with its staged
-    manifest bytes is dropped from the plan.
+    A unit published with its staged manifest bytes is dropped from the plan. Each unit left is
+    refused when staged from a dirty tree or at a git sha on no remote branch, before its staged
+    files are checked against S3.
 
     Raises:
         PublishRefused: A unit is inconsistent or published with other bytes, a
@@ -524,16 +525,6 @@ def _preflight(client: Any, stage_dir: Path, dataset: str, version: str, workers
     )
     family_dirs = _staged_family_dirs(version_dir)
     families = [_staged_family(stage_dir, d) for d in family_dirs]
-    _refuse_unreviewable(
-        git.find_repo_root(Path(__file__).resolve().parent),
-        [
-            *([(f"dataset {dataset} {version}", staged.manifest.etl)] if staged else []),
-            *(
-                (f"feature set {u.manifest.family} of {dataset} {version}", u.manifest.etl)
-                for u in families
-            ),
-        ],
-    )
     if staged is None:
         manifest_bytes = _published_dataset(client, version_dir, dataset, version)
         manifest = Manifest.model_validate_json(manifest_bytes)
@@ -553,19 +544,38 @@ def _preflight(client: Any, stage_dir: Path, dataset: str, version: str, workers
         manifest_bytes,
         f"{dataset} {version}",
     )
-    if write_dataset and staged is not None:
-        _check_dataset(client, staged, workers)
-    pending: list[_FamilyUnit] = []
-    for unit in families:
-        family = unit.manifest.family
-        key = feature_set_prefix(dataset, version, family) + MANIFEST_NAME
-        what = f"feature set {family} of {dataset} {version}"
-        if not _published_status(client, key, unit.manifest_bytes, what):
-            _check_family(client, unit, manifest.image_store, workers)
-            pending.append(unit)
+    pending = [
+        unit
+        for unit in families
+        if not _published_status(
+            client,
+            feature_set_prefix(dataset, version, unit.manifest.family) + MANIFEST_NAME,
+            unit.manifest_bytes,
+            f"feature set {unit.manifest.family} of {dataset} {version}",
+        )
+    ]
     if not write_dataset and not pending:
         raise PublishRefused(f"{dataset} {version} is already published in {DATASET_BUCKET}")
-    return _Plan(manifest.image_store, staged if write_dataset else None, tuple(pending))
+    dataset_unit = staged if write_dataset else None
+    _refuse_unreviewable(
+        git.find_repo_root(Path(__file__).resolve().parent),
+        [
+            *(
+                [(f"dataset {dataset} {version}", dataset_unit.manifest.etl)]
+                if dataset_unit
+                else []
+            ),
+            *(
+                (f"feature set {u.manifest.family} of {dataset} {version}", u.manifest.etl)
+                for u in pending
+            ),
+        ],
+    )
+    if dataset_unit is not None:
+        _check_dataset(client, dataset_unit, workers)
+    for unit in pending:
+        _check_family(client, unit, manifest.image_store, workers)
+    return _Plan(manifest.image_store, dataset_unit, tuple(pending))
 
 
 def _run_copy(client: Any, step: _Copy) -> bool:

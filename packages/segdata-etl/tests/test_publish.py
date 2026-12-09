@@ -1058,28 +1058,47 @@ def _unit_manifest(stage: Path, version: str, unit: str) -> Path:
 
 
 @pytest.mark.parametrize("unit", ["dataset", "feature set"])
-def test_a_unit_staged_from_a_dirty_tree_refuses_before_any_s3_call(repo, tmp_path, unit):  # noqa: F811
-    fake, stage, version = stage_mermaid(tmp_path, features=True)
+def test_a_unit_staged_from_a_dirty_tree_refuses_before_any_write(repo, tmp_path, unit):  # noqa: F811
+    fake, stage, version = stage_mermaid(tmp_path, features=unit == "feature set")
     set_etl(_unit_manifest(stage, version, unit), git_dirty=True)
 
     with pytest.raises(PublishRefused, match=f"{unit}.*{version}.*dirty"):
         run_publish(fake, stage, version)
 
-    assert fake.calls == []
+    assert writes(fake) == []
 
 
 @pytest.mark.parametrize("unit", ["dataset", "feature set"])
-def test_a_unit_staged_at_a_sha_on_no_remote_branch_refuses_before_any_s3_call(
+def test_a_unit_staged_at_a_sha_on_no_remote_branch_refuses_before_any_write(
     repo,  # noqa: F811
     tmp_path,
     monkeypatch,
     unit,
 ):
-    fake, stage, version = stage_mermaid(tmp_path, features=True)
+    fake, stage, version = stage_mermaid(tmp_path, features=unit == "feature set")
     set_etl(_unit_manifest(stage, version, unit), git_sha="deadbee")
     monkeypatch.setattr("segdata_spec.git.on_remote", lambda _repo, sha: sha != "deadbee")
 
     with pytest.raises(PublishRefused, match=f"{unit}.*deadbee.*remote"):
         run_publish(fake, stage, version)
 
-    assert fake.calls == []
+    assert writes(fake) == []
+
+
+def test_a_published_dataset_at_a_sha_on_no_remote_branch_does_not_block_its_feature_set(
+    repo,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    fake, stage, version = stage_mermaid(tmp_path, features=True)
+    family_dir = _unit_manifest(stage, version, "feature set").parent
+    parked = family_dir.rename(tmp_path / "parked")
+    run_publish(fake, stage, version)
+    parked.rename(family_dir)
+    set_etl(_unit_manifest(stage, version, "feature set"), git_sha="feedbee")
+    monkeypatch.setattr("segdata_spec.git.on_remote", lambda _repo, sha: sha == "feedbee")
+
+    run_publish(fake, stage, version)
+
+    set_manifest = f"datasets/mermaid/{version}/features/{FEATURE_FAMILY}/manifest.json"
+    assert (DATASET_BUCKET, set_manifest) in fake.objects

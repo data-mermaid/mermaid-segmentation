@@ -45,7 +45,7 @@ Each dataset goes from its source to a published version in two commands: `segda
 - **Version name.** A staged version is named `YYYYMMDD-<sha7>`: the UTC date and the first 7 characters of the HEAD commit. When the stage directory or the bucket already holds that name, `-2`, `-3` and so on are added.
 - **Pin.** On success `build` and `taxonomy` print `version: <version>` and `manifest_sha256: <sha256>`. These two values are the pin that the next command takes. `segdata publish` publishes the staged version under the same name, so the pin of a staged version is the pin of the published one.
 - **Git state.** Each stage command records the HEAD commit and whether tracked files had uncommitted changes in the manifest's `etl`. It stages from any tree. It raises `FileNotFoundError` when no directory at or above the package holds both `.git` and `uv.lock`, so run the commands from a git checkout.
-- **Publish guard.** `segdata publish` refuses a staged dataset, feature set or taxonomy that was staged from a dirty tree, or whose commit no remote branch contains (`PublishRefused`). To publish, commit and push, then stage again.
+- **Publish guard.** `segdata publish` refuses a staged dataset, feature set or taxonomy that was staged from a dirty tree, or whose commit no remote branch contains (`PublishRefused`). To publish, commit and push, then stage again. The guard applies only to what the command writes: a dataset already published with its staged manifest does not block a feature set staged under it.
 
 ### Build a version
 
@@ -138,10 +138,10 @@ The build raises `RuntimeError`, and stages nothing, when a source that `known_e
 After a published `coralnet` version holds an image, `images/coralnet/s<source-id>/` in `mermaid-ic-datasets` holds a copy, and a later build reads the image there. No command deletes originals. To delete one safely:
 
 1. Publish a `coralnet` version whose `images.parquet` holds the image.
-2. Skip every row whose `key` has a `~<crc8>` suffix.
+2. List `images/coralnet/s<source-id>/<image-id>~*` and `images/coralnet/s<source-id>/<image-id>.*` in `mermaid-ic-datasets`. Go on only when the image store holds exactly one key for the image.
 3. Delete the original at the `source_key` in the row's `attrs`.
 
-Keep the original of a `~<crc8>` row: the image store then holds that image under two keys, and with the original gone every later `build coralnet` that includes the source raises `ValueError`, because the scraper does not download an id it has already stored.
+Check the image store itself, not a version's rows: an older version can name one key of an image that a newer version holds under a `~<crc8>` key. With two keys and no original, every later `build coralnet` that includes the source raises `ValueError`, because the build cannot tell which key is current and the scraper does not download an id it has already stored. The image store has no deletes, so the source can then never be built again.
 
 Keep each source's CSVs, `image_list.csv` and `_complete.json`: the build reads them. The credentials need delete on `MERMAID_CORALNET_BUCKET`.
 
