@@ -43,8 +43,8 @@ def _parse_source_ids(raw: Any) -> tuple[int, ...] | None:
     # --params reads 12 as an int, but also 012 as 10, 3:12 as 192 and 0x1F as 31.
     if not isinstance(raw, str):
         raise ValueError(
-            f"source_ids must arrive as a string, not {raw!r}; quote it, as in "
-            "source_ids='12' or source_ids='3;12'"
+            f"source_ids must arrive as a string, not {raw!r}; quote the whole option so the "
+            "shell keeps the inner quotes, as in \"--params=source_ids='12',version_tag=<run>\""
         )
     if raw == _ALL_SOURCES:
         return None

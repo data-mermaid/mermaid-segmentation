@@ -20,7 +20,7 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 
 | Command | Does |
 |---|---|
-| `segdata build coralnet <stage>` | Builds the CoralNet annotations and images tables from a scrape (see [CoralNet](#coralnet)). |
+| `kedro run --pipelines=coralnet_build` | Builds the CoralNet annotations and images tables from a scrape, and uploads them (see [CoralNet](#coralnet)). |
 | `segdata ingest <name>` | Loads a raw external release into the `external_validation_datasets/<name>/` prefix. It is not `segdata pool ingest` (see [Ingest an external dataset](#ingest-an-external-dataset)). |
 | `kedro run --pipelines=<dataset>_pool_ingest` | Stages one pool part per group and the label registry of `mermaid`, an ingested external dataset (`catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`) or a Hugging Face dense dataset (`coralscapes_v2` or `ucsd_mosaics`) (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
 | `segdata promote` | Uploads a staged dataset or taxonomy version to `mermaid-ic-datasets` (see [Promote a version](#promote-a-version)). |
@@ -49,41 +49,54 @@ uv run --package segdata-etl segdata <command> ...
 
 ### Outputs
 
-Files are written locally to `outputs/coralnet-dataset/<version>/` (change the base with `--output-dir`):
+Files are written locally to `outputs/coralnet-dataset/<version>/` (change the base with `output_dir`):
 
 | File | Written by |
 |---|---|
-| `coralnet_annotations_<version>.parquet` | `build-annotations` |
-| `coralnet_id2name_<version>.json` | `build-annotations` |
-| `coralnet_images_<version>.parquet` | `build-images` |
+| `coralnet_annotations_<version>.parquet` | annotations stage |
+| `coralnet_id2name_<version>.json` | annotations stage |
+| `coralnet_images_<version>.parquet` | images stage |
 
 ### Run
 
-Run from the repository root.
+Export the environment first; see [Environment variables](#environment-variables). Then run the `coralnet_build` pipeline from `packages/segdata-etl`:
 
 ```bash
-uv run --package segdata-etl segdata build coralnet <stage>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=coralnet_build --params=source_ids=all,version_tag=<run>
+cd ../..
 ```
 
-Run the stages in this order, or run `all` to do both in one invocation with one version tag:
+The pipeline runs two stages in order, `coralnet_build.annotations` and `coralnet_build.images`. Each writes its files under `<output_dir>/<version>/`, checks them, then uploads them. A failed annotations stage stops the images stage.
 
-| Stage | Reads | Flags in addition to the common ones |
+| Stage | Reads |
+|---|---|
+| `annotations` | The source CSVs on S3 |
+| `images` | The annotations parquet, and the image headers on S3 |
+
+Parameters, set with `--params`:
+
+| Parameter | Default | Effect |
 |---|---|---|
-| `build-annotations` | The source CSVs on S3 | `--source-ids 1,2,3`: the sources to read. Default: every `s<id>/` folder under the prefix. |
-| `build-images` | The annotations parquet, and the image headers on S3 | `--annotations <path>` (required) |
-| `all` | As above | `--source-ids` |
+| `source_ids` | none (required) | `all` for every `s<id>/` folder under the prefix, or the sources to read as a quoted `;`-joined list: `source_ids='3;12'`. A bare number is refused, because `--params` would read `012` as 10. Quote the whole option so the shell keeps the inner quotes: `"--params=source_ids='12',version_tag=<run>"`. |
+| `version_tag` | `YYYYMMDD_<sha>` | Run version tag. It names the run only. Quote it if it could read as a number, and quote the whole option so the shell keeps the inner quotes: `"--params=source_ids='12',version_tag='20261207_1234567'"`. |
+| `overwrite` | `false` | Let an upload replace an existing key under `etl-outputs/coralnet/<version>/`. Without it, an upload to an existing key raises `RuntimeError`. A `pool ingest coralnet` that reads this run then reads different data. |
+| `output_dir` | `outputs/coralnet-dataset` | Base of the local output directory. |
+| `workers` | `16` | Concurrent S3 workers. |
 
-Export the environment first; see [Environment variables](#environment-variables). `build-images --annotations` takes the parquet that `build-annotations` wrote: `outputs/coralnet-dataset/<version>/coralnet_annotations_<version>.parquet`. `pool ingest coralnet` reads the run only from S3, so pass `--upload-to-s3` to every stage.
+Every run uploads each output file to `etl-outputs/coralnet/<version>/` in `MERMAID_CORALNET_BUCKET`. There is no flag to skip the upload. `pool ingest coralnet` reads the run only from S3.
 
-Common flags, on every stage:
+Without `version_tag`, the default tag is computed per run. Pass the same `version_tag` to a re-run so its outputs share one run directory.
 
-| Flag | Default | Effect |
-|---|---|---|
-| `--version-tag` | `YYYYMMDD_<sha>` | Run version tag. It names the run only. |
-| `--overwrite` | off | Let an upload replace an existing key under `etl-outputs/coralnet/<version>/`. Without it, an upload to an existing key raises `RuntimeError`. A `pool ingest coralnet` that reads this run then reads different data. |
-| `--upload-to-s3` | off | Upload each output file to `etl-outputs/coralnet/<version>/`. |
+To re-run the images stage alone:
 
-Each invocation computes its own default version tag. If you run the stages one at a time, pass the same `--version-tag` to each so the outputs share one run directory.
+```bash
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=coralnet_build --namespaces=coralnet_build.images --params=version_tag=<run>,source_ids=all,overwrite=true
+cd ../..
+```
+
+The images stage reads the annotations parquet for that tag from S3. It is refused until the annotations stage has uploaded it, which happens only when that stage passed.
 
 ### Check a build for completeness
 
@@ -97,22 +110,21 @@ A source folder without a marker is excluded as `not_complete`. To mark such sou
 
 `rejected` keeps a complete source out of the build until someone checks its data. Put the issue that tracks the check in the reason. To let the source back in, delete its row.
 
-At the end, `build-annotations` logs two summaries.
+At the end, the annotations stage logs two summaries.
 
 - At INFO level, the excluded sources that the file lists.
 - At ERROR level, the excluded sources that it does not list. Rows ready to paste follow, as `<source_id>,<kind>,<exclusion kind>`. Replace `<kind>` with one of the kinds above, and the exclusion kind, which lands in `reason`, with why the source is excluded, before you add a row.
 
 A listed source that the build included is logged at WARNING as a stale entry. Remove its row.
 
-Exit codes:
+Failures: each stage writes its local files, then raises before it uploads.
 
-| Stage | Exit code 1 when |
+| Stage | Raises when |
 |---|---|
-| `build-annotations` | A source that `known_exclusions.csv` does not list is excluded, or no annotation rows are built. |
-| `build-images` | Any image has no dimensions, except a `not_found` image that the pool holds or that its marker lists as skipped. |
-| `all` | Any step returns 1. Every step runs. |
+| `annotations` | A source that `known_exclusions.csv` does not list is excluded, or no annotation rows are built. |
+| `images` | An image has no dimensions, except a `not_found` image that the pool holds or that its marker lists as skipped. |
 
-The output files are written before the exit code is set, so a run with exit code 1 still leaves its outputs. With `--upload-to-s3` it also uploads them.
+A run that raises still leaves its local files under `<output_dir>/<version>/`, and uploads nothing from the failed stage.
 
 #### Environment variables
 
@@ -122,9 +134,11 @@ Nothing loads `.env` for you: neither the package nor `uv run`. Copy the variabl
 set -a; source .env; set +a
 ```
 
-`build coralnet` and `pool ingest coralnet` require `MERMAID_CORALNET_BUCKET`, the scrape bucket.
+`coralnet_build` and `pool ingest coralnet` require `MERMAID_CORALNET_BUCKET`, the scrape bucket.
 
-S3 access uses the default boto3 credential chain, for example `AWS_PROFILE`. The credentials must read `MERMAID_CORALNET_BUCKET` and `mermaid-ic-datasets`. `--upload-to-s3` also writes to `MERMAID_CORALNET_BUCKET`.
+`MERMAID_CORALNET_ETL_WORKERS` sets the default worker count of `pool ingest coralnet` only. The build takes `workers` from `--params`.
+
+S3 access uses the default boto3 credential chain, for example `AWS_PROFILE`. The credentials must read `MERMAID_CORALNET_BUCKET` and `mermaid-ic-datasets`. `coralnet_build` also writes to `MERMAID_CORALNET_BUCKET`.
 
 ### Known gaps
 
@@ -144,7 +158,7 @@ These rules apply to every `pool ingest`, the `version_build` pipeline and `segd
 
 ### Ingest CoralNet into the pool
 
-The build run must be on S3: run its stages with `--upload-to-s3`. Every source needs its `_complete.json`, with `completed_at`, and its `image_list.csv`; otherwise the command raises `RuntimeError`.
+The build run must be on S3, which every `coralnet_build` run ensures. Every source needs its `_complete.json`, with `completed_at`, and its `image_list.csv`; otherwise the command raises `RuntimeError`.
 
 ```bash
 uv run --package segdata-etl segdata pool ingest coralnet --stage-dir <stage> --build-run <run>

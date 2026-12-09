@@ -3,7 +3,7 @@
 This runbook takes you from an empty bucket, or an older scrape, to published CoralNet dataset versions that training pins. It has four stages:
 
 1. `coralnet-scraper` downloads the public CoralNet sources to S3.
-2. `segdata build coralnet` builds the annotations table, the images table and the label names from that scrape.
+2. The `coralnet_build` Kedro pipeline builds the annotations table, the images table and the label names from that scrape.
 3. `segdata pool ingest coralnet` stages the changed sources as parts of the dataset pool, and `segdata promote --pool coralnet` publishes them.
 4. The `version_build` Kedro pipeline stages the `coralnet-raw` and `coralnet` dataset versions from committed selections, and `segdata promote --dataset` publishes each. `segdata taxonomy` stages the `mermaid-benthic` taxonomy that the curated version pins.
 
@@ -55,17 +55,19 @@ See [Run](../../packages/coralnet-scraper/README.md#run) for the flags, the fail
 Pick a version tag for the run, for example `20261118_coralnet`. Then run both stages in one invocation:
 
 ```bash
-uv run --package segdata-etl segdata build coralnet all --version-tag <run> --upload-to-s3
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=coralnet_build --params=source_ids=all,version_tag=<run>
+cd ../..
 ```
 
-To run the stages one at a time, pass the same `--version-tag` to each. Each invocation computes its own default tag, so without it the outputs land in different run directories. The step order and the flags of each step are in [Run](../../packages/segdata-etl/README.md#run).
+The run uploads its files to `etl-outputs/coralnet/<run>/` and refuses an existing key. To re-run one stage, or to build only some sources, see [Run](../../packages/segdata-etl/README.md#run).
 
 Use an unused tag; see [Run](../../packages/segdata-etl/README.md#run).
 
 ### Check the build
 
-1. Read the summary that each stage logs: the excluded sources from `build-annotations` (it excludes a source with no `_complete.json` as `not_complete`), and the count per `header_status` from `build-images`. Exclusions that [`known_exclusions.csv`](../../packages/segdata-etl/README.md#known-exclusions) lists are expected. Any other exclusion sets exit code 1 and prints rows to paste; add a row only when the exclusion is permanent, for example a source that is now private or deleted on CoralNet. To keep a complete source out until its data is checked, add it as `rejected` with the tracking issue in the reason.
-2. Check the exit code. Exit code 1 from `all` means at least one stage reported failures. Every stage still runs and writes its outputs.
+1. Read the summary that each stage logs: the excluded sources from the annotations stage (it excludes a source with no `_complete.json` as `not_complete`), and the count per `header_status` from the images stage. Exclusions that [`known_exclusions.csv`](../../packages/segdata-etl/README.md#known-exclusions) lists are expected. Any other exclusion fails the run before it uploads, and the log prints rows to paste; add a row only when the exclusion is permanent, for example a source that is now private or deleted on CoralNet. To keep a complete source out until its data is checked, add it as `rejected` with the tracking issue in the reason.
+2. Check that the run finished. A failed annotations stage stops the images stage. A failed stage leaves its local files under `outputs/coralnet-dataset/<run>/` and uploads nothing.
 3. Confirm that `etl-outputs/coralnet/<run>/` in the bucket holds three files:
    - `coralnet_annotations_<run>.parquet`
    - `coralnet_id2name_<run>.json`
@@ -106,10 +108,12 @@ The scraper skips complete sources, so it does not see changes to them. To pick 
 After any scrape, build again with a version tag that you have not used before:
 
 ```bash
-uv run --package segdata-etl segdata build coralnet all --version-tag <new-run> --upload-to-s3
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=coralnet_build --params=source_ids=all,version_tag=<new-run>
+cd ../..
 ```
 
-`build-annotations` and `build-images` read every source and every annotated image again. Then [publish new dataset versions](#publish-coralnet-dataset-versions) from the new run.
+The annotations and images stages read every source and every annotated image again. Then [publish new dataset versions](#publish-coralnet-dataset-versions) from the new run.
 
 Use an unused tag; see [Run](../../packages/segdata-etl/README.md#run).
 
@@ -331,16 +335,16 @@ Each version folder holds `manifest.json` and the tables. The `split_build` pipe
 | Scraper exit 1: a source failed with `overview_total_missing` | The source's overview page showed no "Total images" count. Check the source page on CoralNet, then run again. The source is retried on each run until it verifies. |
 | Scraper stopped because CoralNet listed fewer sources than the previous run (exit 1, no run report) | Check that CoralNet lists the public sources. If the drop is real, run the scraper with `--allow-source-drop`. |
 | Scraper run was killed or the machine stopped | Run the same command again. Finished stages and pages are kept in `_partial/`. |
-| `build-annotations` excluded a source with `annotations_missing` | Run the scraper again without flags, then rebuild. If the source has a marker, run `invalidate --source-ids <id>` first. |
-| `build-annotations` excluded a source with `image_list_missing` | Run `invalidate --source-ids <id>`, run the scraper without flags, then rebuild. |
-| `build-annotations` excluded a source with `labelset_missing` | Check the source on CoralNet. If it has no labels, the scraper writes no `labelset.csv` and the exclusion is expected. If it has labels, the labelset step failed (`labelset_failed` in the scraper summary): run `invalidate --source-ids <id>`, run the scraper without flags, then rebuild. |
-| `build-annotations` excluded a source with `csv_read_failed` | Rebuild first. If it repeats, run `invalidate --source-ids <id>`, run the scraper without flags, then rebuild. |
-| `build-annotations` excluded a source with `columns_missing` or `annotations_empty` | The CSV on S3 is bad, or, for `annotations_empty`, the source may have no annotations. Run `invalidate --source-ids <id>`, run the scraper without flags to export it again, then rebuild. |
-| `build-annotations` excluded a source with `image_list_incomplete` or `label_unnamed` | The source CSVs do not agree with each other. Run `invalidate --source-ids <id>`, run the scraper without flags, then rebuild. |
-| `build-images` reports `not_found` images that are neither pooled nor skipped by the scraper | The image object is in neither the scrape nor the dataset pool. Run `invalidate --source-ids <id>` for its source and run the scraper without flags to upload it, then rebuild. |
+| The annotations stage excluded a source with `annotations_missing` | Run the scraper again without flags, then rebuild. If the source has a marker, run `invalidate --source-ids <id>` first. |
+| The annotations stage excluded a source with `image_list_missing` | Run `invalidate --source-ids <id>`, run the scraper without flags, then rebuild. |
+| The annotations stage excluded a source with `labelset_missing` | Check the source on CoralNet. If it has no labels, the scraper writes no `labelset.csv` and the exclusion is expected. If it has labels, the labelset step failed (`labelset_failed` in the scraper summary): run `invalidate --source-ids <id>`, run the scraper without flags, then rebuild. |
+| The annotations stage excluded a source with `csv_read_failed` | Rebuild first. If it repeats, run `invalidate --source-ids <id>`, run the scraper without flags, then rebuild. |
+| The annotations stage excluded a source with `columns_missing` or `annotations_empty` | The CSV on S3 is bad, or, for `annotations_empty`, the source may have no annotations. Run `invalidate --source-ids <id>`, run the scraper without flags to export it again, then rebuild. |
+| The annotations stage excluded a source with `image_list_incomplete` or `label_unnamed` | The source CSVs do not agree with each other. Run `invalidate --source-ids <id>`, run the scraper without flags, then rebuild. |
+| The images stage reports `not_found` images that are neither pooled nor skipped by the scraper | The image object is in neither the scrape nor the dataset pool. Run `invalidate --source-ids <id>` for its source and run the scraper without flags to upload it, then rebuild. |
 | A source fails `images_upload_failed` or `image_objects_missing` on every run, for the same few images | Check those image pages on CoralNet. If CoralNet cannot serve them, mark the source without them: `coralnet-scrape --skip-images <sid>:<id>,... --skip-reason "<why>" verify-existing --source-ids <sid>`. The marker records the images, and the build drops only them. |
-| `build-images` reports `s3_error` or `worker_exception` | Rebuild. `segdata pool ingest coralnet` keeps such an image that the group's pool index holds, and drops it otherwise. |
-| `build-images` reports `corrupt` | The object on S3 is bad. Delete the corrupt image objects, run `coralnet-scrape invalidate --source-ids <id>`, then run `coralnet-scrape`. `invalidate` deletes the marker and `_partial/`, so the scraper runs the walk and the export again. Only the deleted images download again, because the image stage skips non-empty objects. `segdata pool ingest coralnet` drops a `corrupt` image even when the pool index holds it, so fix the object and rebuild first. |
+| The images stage reports `s3_error` or `worker_exception` | Rebuild. `segdata pool ingest coralnet` keeps such an image that the group's pool index holds, and drops it otherwise. |
+| The images stage reports `corrupt` | The object on S3 is bad. Delete the corrupt image objects, run `coralnet-scrape invalidate --source-ids <id>`, then run `coralnet-scrape`. `invalidate` deletes the marker and `_partial/`, so the scraper runs the walk and the export again. Only the deleted images download again, because the image stage skips non-empty objects. `segdata pool ingest coralnet` drops a `corrupt` image even when the pool index holds it, so fix the object and rebuild first. |
 
 After a scrape, always rebuild under a new version tag.
 

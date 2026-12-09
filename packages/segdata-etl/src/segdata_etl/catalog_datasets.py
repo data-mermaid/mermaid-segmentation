@@ -15,12 +15,14 @@ import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 import pandas as pd
 import pyarrow as pa
 import yaml
+from botocore.exceptions import ClientError
 from huggingface_hub import hf_hub_download
 from kedro.io import AbstractDataset, DatasetError
 
@@ -81,7 +83,7 @@ from segdata_spec.manifest import (
     SourceInfo,
 )
 from segdata_spec.read import Taxonomy, VersionTables, open_tables
-from segdata_spec.s3 import crc64nvme_b64, exists
+from segdata_spec.s3 import crc64nvme_b64, get_bytes, is_not_found
 from segdata_spec.schema import (
     IMAGES_TABLE,
     LABEL_COUNTS_TABLE,
@@ -1082,8 +1084,9 @@ def checked_version_tag(version_tag: Any) -> str | None:
     # --params parses a tag such as 20261207_1234567 as the int 202612071234567.
     if version_tag is not None and not isinstance(version_tag, str):
         raise ValueError(
-            f"version_tag must be a string, not {version_tag!r}; quote a tag that YAML reads "
-            "as a number, as in version_tag='20261207_1234567'"
+            f"version_tag must be a string, not {version_tag!r}; quote a tag that YAML reads as "
+            "a number, and quote the whole option so the shell keeps the inner quotes, as in "
+            "\"--params=source_ids='12',version_tag='20261207_1234567'\""
         )
     return version_tag
 
@@ -1109,14 +1112,13 @@ class CheckedAnnotationsDataset(AbstractDataset[str, pd.DataFrame]):
     """The annotations parquet the images stage reads.
 
     The annotations stage saves its parquet's path once its check and upload pass. When that stage
-    is not in the run (``--namespaces=coralnet_build.images``), the parquet is read from
-    ``<output_dir>/<version_tag>/``, so ``version_tag`` is then required, and only once the
-    annotations stage has uploaded it.
+    is not in the run (``--namespaces=coralnet_build.images``), the parquet is read from its upload
+    under ``etl-outputs/coralnet/<version_tag>/`` in the scrape bucket, so ``version_tag`` is then
+    required. Only a passed annotations stage uploads, so the local file is not read.
     """
 
-    def __init__(self, *, output_dir: str, version_tag: Any) -> None:
-        """Read from ``output_dir`` when no path is saved in this run."""
-        self._output_dir = Path(output_dir)
+    def __init__(self, *, version_tag: Any) -> None:
+        """Read the upload for ``version_tag`` when no path is saved in this run."""
         self._version_tag = version_tag
         self._checked: str | None = None
 
@@ -1125,25 +1127,29 @@ class CheckedAnnotationsDataset(AbstractDataset[str, pd.DataFrame]):
         self._checked = data
 
     def load(self) -> pd.DataFrame:
-        """Read the recorded parquet, else the one under ``<output_dir>/<version_tag>/``.
+        """Read the recorded parquet, else the one uploaded under ``etl-outputs/coralnet/<version_tag>/``.
 
         Raises:
             ValueError: No parquet is recorded, and ``version_tag`` is not given or not a string, or
                 the parquet is not uploaded under ``etl-outputs/coralnet/<version_tag>/``.
-            FileNotFoundError: The local parquet does not exist.
+            botocore.exceptions.ClientError: The GET failed other than for a missing object.
         """
         if self._checked is not None:
             return pd.read_parquet(self._checked)
         version = _required(self, "version_tag", checked_version_tag(self._version_tag))
-        local = coralnet_build_file(self._output_dir / version, version, "annotations")
+        name = coralnet_build_file(Path(), version, "annotations").name
         bucket = get_bucket()
-        key = f"{DEFAULT_OUTPUT_S3_PREFIX}/{version}/{local.name}"
-        if not exists(make_s3_client(), bucket, key):
+        key = f"{DEFAULT_OUTPUT_S3_PREFIX}/{version}/{name}"
+        try:
+            body = get_bytes(make_s3_client(), bucket, key)
+        except ClientError as exc:
+            if not is_not_found(exc):
+                raise
             raise ValueError(
                 f"s3://{bucket}/{key} does not exist; the annotations stage must pass before "
                 "the images stage runs alone"
-            )
-        return pd.read_parquet(local)
+            ) from exc
+        return pd.read_parquet(BytesIO(body))
 
     def _describe(self) -> dict[str, Any]:
-        return {"output_dir": str(self._output_dir), "version_tag": self._version_tag}
+        return {"version_tag": self._version_tag}

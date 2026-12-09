@@ -1,6 +1,5 @@
-"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``promote`` and ``pool``.
+"""``segdata`` console script: ``ingest``, ``taxonomy``, ``promote`` and ``pool``.
 
-``build coralnet`` builds the CoralNet annotations and images parquets that ``pool ingest coralnet`` reads.
 ``taxonomy`` stages the MERMAID benthic taxonomy.
 ``promote`` publishes what ``kedro run --pipelines=version_build`` and ``taxonomy`` staged, and with
 ``--pool`` a family's staged pool parts. ``pool ingest coralnet`` stages a part for each changed
@@ -154,19 +153,13 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``promote`` and ``pool``.
+    """Build the top-level parser: one ``ingest`` entry per dataset, ``taxonomy``, ``promote`` and ``pool``.
 
-    ``build`` holds the CoralNet stages. ``pool ingest <name>`` stages CoralNet and MERMAID; the external
+    ``pool ingest <name>`` stages CoralNet and MERMAID; the external
     datasets and the Hugging Face datasets are staged with ``kedro run --pipelines=<name>_pool_ingest``.
     """
     parser = argparse.ArgumentParser(prog="segdata", description=__doc__)
     top = parser.add_subparsers(dest="action", required=True)
-    build = top.add_parser(
-        "build",
-        help="Build dataset tables for the pool ingests; the raw loaders are 'segdata ingest'",
-    )
-    build_sub = build.add_subparsers(dest="dataset", required=True)
-    coralnet_commands.add_subcommands(build_sub)
     ingest = top.add_parser("ingest", help="Validate and load an external dataset's raw release")
     ingest_sub = ingest.add_subparsers(dest="dataset", required=True)
     for module in DATASET_MODULES:
@@ -190,10 +183,10 @@ def _configure_logging(verbose: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Parse ``argv`` and run the chosen CoralNet stage or external dataset pipeline.
+    """Parse ``argv`` and run the chosen subcommand.
 
     Returns:
-        The exit code of the chosen pipeline.
+        The exit code of the chosen subcommand.
     """
     parser = build_parser()
     args = parser.parse_args(argv)

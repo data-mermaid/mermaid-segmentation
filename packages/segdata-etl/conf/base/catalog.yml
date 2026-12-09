@@ -17,7 +17,7 @@
 #   selection_out: pool_seed's pinned selection YAML, written relative to the repo root
 #   snapshot_out: coralnet_mappings_snapshot's snapshot JSON, written relative to the repo root
 #   output_dir, version_tag: coralnet_build's output directory and version tag; the images stage
-#     run alone reads the annotations parquet under <output_dir>/<version_tag>/, once uploaded
+#     run alone reads the annotations parquet uploaded under etl-outputs/coralnet/<version_tag>/
 #   source_ids: coralnet_build's required sources, all or quoted ids joined by ";"
 
 repo:
@@ -271,7 +271,6 @@ coralnet_build.known_exclusions:
 
 coralnet_build.checked_annotations:
   type: segdata_etl.catalog_datasets.CheckedAnnotationsDataset
-  output_dir: ${runtime_params:output_dir,outputs/coralnet-dataset}
   version_tag: ${runtime_params:version_tag,null}
 
 # Intermediates are handed on as is: pyarrow tables and probe results are never deep-copied.

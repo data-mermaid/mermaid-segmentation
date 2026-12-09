@@ -1,9 +1,9 @@
 """CoralNet sources that are excluded from the build on purpose, read from a committed CSV.
 
 ``data/known_exclusions.csv`` lists one source per row: ``source_id``, ``kind`` (one of
-:data:`KINDS`) and ``reason``, sorted by ``source_id``. ``build-annotations`` treats the exclusion
-of a listed source as expected. A source of kind ``rejected`` is complete but kept out of the build
-until someone checks its data; ``build-annotations`` drops it without reading it. People edit the
+:data:`KINDS`) and ``reason``, sorted by ``source_id``. The annotations stage of ``coralnet_build``
+treats the exclusion of a listed source as expected. A source of kind ``rejected`` is complete but
+kept out of the build until someone checks its data; that stage drops it without reading it. People edit the
 file by hand; the build prints rows to paste for any source it excludes that the file does not
 list.
 """
