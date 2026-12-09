@@ -123,7 +123,7 @@ def _mermaid_tables(fake: FakeS3, rows: list[dict[str, Any]]) -> DatasetTables:
     regions = mermaid.first_regions(annotations)
     outcomes = [mermaid.probe_image(fake, i, regions[i]) for i in sorted(regions)]
     images = pa.Table.from_pylist([o.row for o in outcomes], schema=IMAGES_SCHEMA)
-    labelled, pairs = mermaid.with_label_ids(annotations, {})
+    labelled, pairs = mermaid.with_label_ids(annotations)
     points = mermaid.points_table(labelled)
     labels = pa.Table.from_pylist(mermaid._pair_rows(pairs), schema=LABELS_SCHEMA)
     return DatasetTables(

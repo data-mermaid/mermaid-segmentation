@@ -82,26 +82,6 @@ def ann(
     }
 
 
-def label_ids_by_pair(
-    labels: list[tuple[str, str, str | None, str | None]],
-    known: dict[tuple[str, str], int],
-) -> dict[tuple[str, str | None], int]:
-    rows = [ann("i1", f"p{n}", n, n, label) for n, label in enumerate(labels)]
-    labelled, _ = mermaid.with_label_ids(pd.DataFrame(rows), known)
-    return {
-        (r.benthic_attribute_id, r.growth_form_name): int(r.label_id)
-        for r in labelled.itertuples(index=False)
-    }
-
-
-def test_earlier_label_id_gaps_are_kept_and_new_pairs_number_from_the_maximum():
-    labels = [(ba, ba, None, None) for ba in ("a", "b", "c", "d")]
-
-    ids = label_ids_by_pair(labels, {("a", ""): 1, ("c", ""): 5})
-
-    assert ids == {("a", None): 1, ("c", None): 5, ("b", None): 6, ("d", None): 7}
-
-
 def test_annotations_replaced_between_their_head_and_get_raise_annotations_changed(monkeypatch):
     fake = FakeS3()
     fake.put("bucket", "annotations.parquet", b"replaced")
@@ -304,7 +284,7 @@ def test_build_keeps_the_key_of_stored_identical_bytes_and_suffixes_changed_ones
 
 def test_pair_rows_name_each_pair_and_keep_the_trailing_separator_without_a_growth_form() -> None:
     frame = pd.DataFrame([ann("i1", "p1", 0, 0, RUBBLE), ann("i1", "p2", 1, 1, ENCRUSTING)])
-    _, pairs = mermaid.with_label_ids(frame, {})
+    _, pairs = mermaid.with_label_ids(frame)
 
     assert mermaid._pair_rows(pairs) == [
         {

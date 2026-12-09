@@ -180,25 +180,10 @@ def first_regions(annotations: pd.DataFrame) -> dict[str, tuple[Any, Any]]:
     }
 
 
-def _assign_label_ids(pairs: pd.DataFrame, known: Mapping[tuple[str, str], int]) -> list[int]:
-    """Reuse the earlier id for each matching pair; number the rest upward from its maximum."""
-    next_id = max(known.values(), default=0) + 1
-    ids = []
-    for ba_id, gf_id in zip(pairs["benthic_attribute_id"], pairs["_gf"], strict=True):
-        label_id = known.get((ba_id, gf_id))
-        if label_id is None:
-            label_id, next_id = next_id, next_id + 1
-        ids.append(label_id)
-    return ids
-
-
-def with_label_ids(
-    annotations: pd.DataFrame, known: Mapping[tuple[str, str], int]
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+def with_label_ids(annotations: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Give each BA+GF pair a ``label_id``, in ``(benthic_attribute_id, growth_form_id or '')`` order.
 
-    A pair in ``known`` keeps its id; the other pairs are numbered
-    upward from the largest known id, from 1 when ``known`` is empty.
+    The ids run 1..N within one version and are not stable across versions.
 
     Returns the annotations with a ``label_id`` column and the labels frame.
     """
@@ -209,7 +194,7 @@ def with_label_ids(
         .sort_values(["benthic_attribute_id", "_gf"])
         .reset_index(drop=True)
     )
-    pairs["label_id"] = _assign_label_ids(pairs, known)
+    pairs["label_id"] = range(1, len(pairs) + 1)
     ids = pairs.set_index(["benthic_attribute_id", "_gf"])["label_id"]
     keyed = frame.set_index(["benthic_attribute_id", "_gf"]).index
     labelled = annotations.assign(label_id=ids.reindex(keyed).to_numpy())
@@ -394,7 +379,7 @@ def build(args: argparse.Namespace, client: Any) -> int:
         suffix_image=_suffixed_key,
     )
     kept = annotations[annotations["image_id"].astype(str).isin([r["image_id"] for r in keyed])]
-    labelled, pairs = with_label_ids(kept, {})
+    labelled, pairs = with_label_ids(kept)
     _require_taxonomy_ids(pairs, taxonomy)
     labels = pa.Table.from_pylist(_pair_rows(pairs), schema=LABELS_SCHEMA)
     points, out_of_bounds, emptied = drop_points_outside(
