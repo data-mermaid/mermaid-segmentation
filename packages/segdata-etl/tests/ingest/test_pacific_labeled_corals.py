@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-import argparse
 import io
 import json
+import shutil
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
+from kedro_run import run_pipeline
 
-from segdata_etl.ingest import pacific_labeled_corals as plc
+from segdata_etl.common.release import INGEST_BUCKET, ingest_prefix
 
 from .raw_trees import (
     PACIFIC_EVAL_ANN,
@@ -20,22 +22,20 @@ from .raw_trees import (
     write_pacific_tree,
 )
 
-B = "bkt"
-P = "ds"
+B = INGEST_BUCKET
+P = ingest_prefix("pacific_labeled_corals")
 
 
-def _args(data_dir: Path, **overrides) -> argparse.Namespace:
-    values = {
-        "bucket": B,
-        "prefix": P,
-        "workers": 2,
-        "dry_run": False,
-        "skip_existing_s3": True,
-        "overwrite": False,
-        "data_dir": data_dir,
-    }
-    values.update(overrides)
-    return argparse.Namespace(**values)
+@pytest.fixture(autouse=True)
+def _catalog_client(monkeypatch: pytest.MonkeyPatch, fake_s3) -> None:
+    monkeypatch.setattr("segdata_etl.catalog_datasets.make_s3_client", lambda workers=None: fake_s3)
+
+
+def _run(data_dir: Path, **params: Any) -> None:
+    """Run ``pacific_labeled_corals_raw_ingest`` on ``data_dir``."""
+    run_pipeline(
+        "pacific_labeled_corals_raw_ingest", {"data_dir": str(data_dir), "workers": 2, **params}
+    )
 
 
 def _parquet(fake_s3) -> pd.DataFrame:
@@ -47,7 +47,7 @@ def test_pa1_three_sites_publish_parquet_images_classes_and_manifest(tmp_path, f
     root = write_pacific_tree(tmp_path / "raw")
     fake_s3.put(B, f"{P}/images/heron_reef/evaluation/img1.JPG", b"already-there")
 
-    assert plc.run(_args(root), fake_s3) == 0
+    _run(root)
 
     df = _parquet(fake_s3)
     assert list(df.columns) == [
@@ -108,7 +108,7 @@ def test_pa2_undecodable_image_raises_and_writes_nothing(tmp_path, fake_s3):
     write_jpg(root / "nanwan_bay" / "evaluation" / "imgs" / "img1.JPG", valid=False)
 
     with pytest.raises(RuntimeError, match="img1.JPG"):
-        plc.run(_args(root), fake_s3)
+        _run(root)
 
     assert fake_s3.objects == {}
 
@@ -118,7 +118,7 @@ def test_pa3_differing_labelmaps_raise_value_error(tmp_path, fake_s3):
     (root / "nanwan_bay" / "labelmap.txt").write_text("labelid,name\n1,Sand\n2,Coral\n")
 
     with pytest.raises(ValueError, match="nanwan_bay"):
-        plc.run(_args(root), fake_s3)
+        _run(root)
 
 
 def test_pa4_unknown_archived_id_drops_row_and_empty_visitor_is_na(tmp_path, fake_s3, caplog):
@@ -127,7 +127,7 @@ def test_pa4_unknown_archived_id_drops_row_and_empty_visitor_is_na(tmp_path, fak
     write_pacific_subset(root, "heron_reef", "evaluation", annotations=ann)
 
     with caplog.at_level("WARNING"):
-        plc.run(_args(root), fake_s3)
+        _run(root)
 
     df = _parquet(fake_s3)
     kept = df[(df["site"] == "heron_reef") & (df["subset"] == "evaluation")]
@@ -148,13 +148,13 @@ def test_pa4_unknown_visitor_id_raises(tmp_path, fake_s3):
     write_pacific_subset(root, "heron_reef", "evaluation", annotations=ann)
 
     with pytest.raises(ValueError, match="label id 99 is not in the label map"):
-        plc.run(_args(root), fake_s3)
+        _run(root)
 
 
 def test_pa5_image_column_is_accepted(tmp_path, fake_s3):
     root = write_pacific_tree(tmp_path / "raw")
     write_pacific_subset(root, "heron_reef", "reference", imagemap="imageid,image\n1,img1.JPG\n")
-    plc.run(_args(root), fake_s3)
+    _run(root)
     assert f"{P}/images/heron_reef/reference/img1.JPG" in {k for (_, k) in fake_s3.objects}
 
 
@@ -163,18 +163,16 @@ def test_pa5_imagemap_without_filename_column_raises(tmp_path, fake_s3):
     write_pacific_subset(root, "heron_reef", "reference", imagemap="imageid,other\n1,img1.JPG\n")
 
     with pytest.raises(KeyError, match="image"):
-        plc.run(_args(root), fake_s3)
+        _run(root)
 
 
 @pytest.mark.parametrize("missing", ["heron_reef"])
 def test_pa6_missing_site_or_subset_directory_raises(tmp_path, fake_s3, missing):
-    import shutil
-
     root = write_pacific_tree(tmp_path / "raw")
     shutil.rmtree(root / missing)
 
     with pytest.raises(FileNotFoundError):
-        plc.run(_args(root), fake_s3)
+        _run(root)
 
 
 def test_pa7_annotation_for_unmapped_imageid_is_skipped(tmp_path, fake_s3, caplog):
@@ -183,7 +181,7 @@ def test_pa7_annotation_for_unmapped_imageid_is_skipped(tmp_path, fake_s3, caplo
     write_pacific_subset(root, "line_islands", "reference", annotations=ann)
 
     with caplog.at_level("WARNING"):
-        plc.run(_args(root), fake_s3)
+        _run(root)
 
     df = _parquet(fake_s3)
     sub = df[(df["site"] == "line_islands") & (df["subset"] == "reference")]
@@ -194,13 +192,3 @@ def test_pa7_annotation_for_unmapped_imageid_is_skipped(tmp_path, fake_s3, caplo
         "annotations_unmapped_imageid": 1,
     }
     assert "unmapped imageid" in caplog.text
-
-
-def test_existing_manifest_without_overwrite_raises_before_any_write(tmp_path, fake_s3):
-    root = write_pacific_tree(tmp_path / "raw")
-    fake_s3.put(B, f"{P}/manifest.json", b"{}")
-
-    with pytest.raises(FileExistsError):
-        plc.run(_args(root), fake_s3)
-
-    assert list(fake_s3.objects) == [(B, f"{P}/manifest.json")]

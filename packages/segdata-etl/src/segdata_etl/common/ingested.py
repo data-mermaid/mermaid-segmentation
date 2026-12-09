@@ -1,4 +1,4 @@
-"""Reader for the S3 prefix ``segdata ingest`` writes: tables, typed manifest and object listing."""
+"""Reader for the S3 prefix ``<name>_raw_ingest`` writes: tables, typed manifest and object listing."""
 
 from __future__ import annotations
 
@@ -61,8 +61,8 @@ def _parse_manifest(manifest_raw: bytes, name: str, bucket: str) -> IngestManife
         manifest = IngestManifest.model_validate_json(manifest_raw)
     except ValidationError as exc:
         raise ValueError(
-            f"{manifest_uri} is not the manifest shape `segdata ingest` writes; "
-            f"re-run `segdata ingest {name}` for this prefix."
+            f"{manifest_uri} is not the manifest shape `<name>_raw_ingest` writes; "
+            f"re-run `kedro run --pipelines={name}_raw_ingest` for this prefix."
         ) from exc
     if manifest.dataset_name != name:
         raise ValueError(
@@ -80,7 +80,7 @@ def read_ingested(client: BaseClient, name: str, *, bucket: str) -> IngestedData
     """Read the annotations, classes, manifest and object listing of an ingested dataset.
 
     Raises:
-        ValueError: The manifest is not the shape ``segdata ingest`` writes, or it names a
+        ValueError: The manifest is not the shape ``<name>_raw_ingest`` writes, or it names a
             different dataset or prefix than ``name``.
     """
     prefix = f"{ingest_prefix(name)}/"

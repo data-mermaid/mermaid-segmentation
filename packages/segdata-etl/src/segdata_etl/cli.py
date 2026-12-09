@@ -1,4 +1,4 @@
-"""``segdata`` console script: ``ingest``, ``taxonomy`` and ``promote``.
+"""``segdata`` console script: ``taxonomy`` and ``promote``.
 
 ``taxonomy`` stages the MERMAID benthic taxonomy.
 ``promote`` publishes what ``kedro run --pipelines=version_build`` and ``taxonomy`` staged, and with
@@ -11,61 +11,23 @@ import argparse
 import logging
 import sys
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import click
 
 from . import promote as promote_module
 from . import taxonomy
-from .common.release import INGEST_BUCKET, ingest_prefix
 from .common.s3_objects import make_s3_client
-from .ingest import (
-    benthos_yuval,
-    catlin_seaview,
-    moorea_labeled_corals,
-    pacific_labeled_corals,
-)
 
 DEFAULT_WORKERS = 16
 
 # Kedro loads ``<package>.cli.cli`` as the project's extra ``kedro`` commands; segdata adds none.
 cli = click.Group()
-WORKDIR_ROOT = Path("outputs") / "external-datasets"
-
-# Each ingest module exports ``add_arguments(parser, *, workdir)`` and ``run(args, client) -> int``; its
-# module name is the ``segdata ingest`` subcommand. A pooled ingest dataset also needs a family in
-# ``pipelines/external_pool_ingest``.
-DATASET_MODULES: tuple[ModuleType, ...] = (
-    catlin_seaview,
-    moorea_labeled_corals,
-    pacific_labeled_corals,
-    benthos_yuval,
-)
-
-
-def default_workdir(dataset: str) -> Path:
-    """Return the default local working directory for ``dataset``."""
-    return WORKDIR_ROOT / dataset
 
 
 def _client_for(args: argparse.Namespace) -> Any:
     """Build the S3 client, pooled for ``--workers`` threads when the subcommand has the flag."""
     return make_s3_client(workers=getattr(args, "workers", None))
-
-
-def _shared_parser(dataset: str) -> argparse.ArgumentParser:
-    parent = argparse.ArgumentParser(add_help=False)
-    parent.add_argument("--bucket", default=INGEST_BUCKET)
-    parent.add_argument("--prefix", default=ingest_prefix(dataset))
-    parent.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
-    parent.add_argument("--dry-run", action="store_true")
-    parent.add_argument(
-        "--no-skip-existing-s3", dest="skip_existing_s3", action="store_false", default=True
-    )
-    parent.add_argument("--overwrite", action="store_true")
-    parent.add_argument("-v", "--verbose", action="store_true")
-    return parent
 
 
 def _add_taxonomy_subcommand(top: Any) -> None:
@@ -131,19 +93,13 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level parser: one ``ingest`` entry per dataset, ``taxonomy`` and ``promote``.
+    """Build the top-level parser: ``taxonomy`` and ``promote``.
 
-    Every pool family is staged with ``kedro run --pipelines=<name>_pool_ingest``.
+    Every raw release is published with ``kedro run --pipelines=<name>_raw_ingest``, and every pool
+    family is staged with ``kedro run --pipelines=<name>_pool_ingest``.
     """
     parser = argparse.ArgumentParser(prog="segdata", description=__doc__)
     top = parser.add_subparsers(dest="action", required=True)
-    ingest = top.add_parser("ingest", help="Validate and load an external dataset's raw release")
-    ingest_sub = ingest.add_subparsers(dest="dataset", required=True)
-    for module in DATASET_MODULES:
-        name = module.__name__.rsplit(".", 1)[-1]
-        dataset_parser = ingest_sub.add_parser(name, parents=[_shared_parser(name)])
-        module.add_arguments(dataset_parser, workdir=default_workdir(name))
-        dataset_parser.set_defaults(run=module.run)
     _add_taxonomy_subcommand(top)
     _add_promote_subcommand(top)
     return parser

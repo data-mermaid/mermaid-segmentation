@@ -1,40 +1,40 @@
 from __future__ import annotations
 
-import argparse
 import importlib
 import io
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
+from kedro_run import run_pipeline
 from PIL import Image
 
 from segdata_etl.common import images
+from segdata_etl.common.release import INGEST_BUCKET, ingest_prefix
 from segdata_etl.ingest import benthos_yuval
 
 from .raw_trees import rgb, save_png, write_benthos_raw
 
-B = "bkt"
-P = "ds"
+B = INGEST_BUCKET
+P = ingest_prefix("benthos_yuval")
 # RS24 uses the default dictionary, CR_DoubleWreck the alt one; ids differ per variant.
 
 
-def _args(tmp_path: Path, data_dir: Path, **overrides) -> argparse.Namespace:
-    values = {
-        "bucket": B,
-        "prefix": P,
-        "workers": 2,
-        "dry_run": False,
-        "skip_existing_s3": True,
-        "overwrite": False,
-        "data_dir": data_dir,
-        "workdir": tmp_path / "work",
-    }
-    values.update(overrides)
-    return argparse.Namespace(**values)
+@pytest.fixture(autouse=True)
+def _catalog_client(monkeypatch: pytest.MonkeyPatch, fake_s3) -> None:
+    monkeypatch.setattr("segdata_etl.catalog_datasets.make_s3_client", lambda workers=None: fake_s3)
+
+
+def _run(tmp_path: Path, data_dir: Path, **params: Any) -> None:
+    """Run ``benthos_yuval_raw_ingest`` on ``data_dir``, tiling under ``tmp_path/work``."""
+    run_pipeline(
+        "benthos_yuval_raw_ingest",
+        {"data_dir": str(data_dir), "workdir": str(tmp_path / "work"), "workers": 2, **params},
+    )
 
 
 def _parquet(fake_s3) -> pd.DataFrame:
@@ -50,7 +50,7 @@ def test_be1_wide_mosaic_tiles_into_full_and_remainder_tile(tmp_path, fake_s3):
     mask = np.full((2, 2049), 1, dtype=np.uint8)
     root = write_benthos_raw(tmp_path / "raw", rs24_mask=mask)
 
-    assert benthos_yuval.run(_args(tmp_path, root), fake_s3) == 0
+    _run(tmp_path, root)
 
     rs24_keys = {k for (_, k) in fake_s3.objects if "/RS24/" in k}
     assert rs24_keys == {
@@ -62,6 +62,10 @@ def test_be1_wide_mosaic_tiles_into_full_and_remainder_tile(tmp_path, fake_s3):
     ingestion = json.loads(fake_s3.objects[(B, f"{P}/manifest.json")])["ingestion"]
     assert ingestion["dropped"] == {}
     assert ingestion["details"]["num_tiles"] == {"RS24": 2, "CR_DoubleWreck": 1}
+    assert (
+        ingestion["details"]["label_key_template"]
+        == "external_validation_datasets/benthos_yuval/labels/{site}/{image_id}.png"
+    )
     assert ingestion["images_uploaded"] == 3
     assert ingestion["details"]["labels_uploaded"] == 3
     assert _png(fake_s3, f"{P}/images/RS24/0_0.png").size == (2048, 2)
@@ -75,7 +79,7 @@ def test_be2_raw_ids_map_to_global_ids_and_unknown_to_zero(tmp_path, fake_s3):
     dw = np.array([[5, 6]], dtype=np.uint8)
     root = write_benthos_raw(tmp_path / "raw", rs24_mask=mask, dw_mask=dw)
 
-    benthos_yuval.run(_args(tmp_path, root), fake_s3)
+    _run(tmp_path, root)
 
     assert json.loads(fake_s3.objects[(B, f"{P}/classes.json")]) == {
         "unlabeled": 0,
@@ -94,7 +98,7 @@ def test_be3_mismatched_image_and_mask_sizes_raise(tmp_path, fake_s3):
     root = write_benthos_raw(tmp_path / "raw", rs24_mask=mask, rs24_image=rgb(5, 3))
 
     with pytest.raises(ValueError, match="RS24"):
-        benthos_yuval.run(_args(tmp_path, root), fake_s3)
+        _run(tmp_path, root)
 
 
 def test_be3_rgb_mask_raises(tmp_path, fake_s3):
@@ -102,7 +106,7 @@ def test_be3_rgb_mask_raises(tmp_path, fake_s3):
     save_png(root / "ManualRS24.png", rgb(2, 2))
 
     with pytest.raises(ValueError, match="not single-channel"):
-        benthos_yuval.run(_args(tmp_path, root), fake_s3)
+        _run(tmp_path, root)
 
 
 def test_be4_missing_required_file_is_named(tmp_path, fake_s3):
@@ -110,7 +114,7 @@ def test_be4_missing_required_file_is_named(tmp_path, fake_s3):
     (root / "ManualDW.png").unlink()
 
     with pytest.raises(FileNotFoundError, match="ManualDW.png"):
-        benthos_yuval.run(_args(tmp_path, root), fake_s3)
+        _run(tmp_path, root)
 
 
 def test_be5_parquet_has_one_row_per_tile_and_present_class(tmp_path, fake_s3):
@@ -118,7 +122,7 @@ def test_be5_parquet_has_one_row_per_tile_and_present_class(tmp_path, fake_s3):
     dw = np.full((1, 2), 5, dtype=np.uint8)
     root = write_benthos_raw(tmp_path / "raw", rs24_mask=mask, dw_mask=dw)
 
-    benthos_yuval.run(_args(tmp_path, root), fake_s3)
+    _run(tmp_path, root)
 
     df = _parquet(fake_s3)
     assert list(df.columns) == [
@@ -143,7 +147,7 @@ def test_overwrite_replaces_stale_label_tiles_but_not_stale_images(tmp_path, fak
     fake_s3.put(B, f"{P}/labels/RS24/0_0.png", b"stale")
     fake_s3.put(B, f"{P}/images/RS24/0_0.png", b"stale")
 
-    benthos_yuval.run(_args(tmp_path, root, overwrite=True), fake_s3)
+    _run(tmp_path, root, overwrite=True)
 
     ingestion = json.loads(fake_s3.objects[(B, f"{P}/manifest.json")])["ingestion"]
     assert ingestion["images_uploaded"] == 1
@@ -152,22 +156,12 @@ def test_overwrite_replaces_stale_label_tiles_but_not_stale_images(tmp_path, fak
     assert fake_s3.objects[(B, f"{P}/images/RS24/0_0.png")] == b"stale"
 
 
-def test_existing_manifest_without_overwrite_raises_before_any_write(tmp_path, fake_s3):
-    root = write_benthos_raw(tmp_path / "raw", rs24_mask=np.ones((2, 2), dtype=np.uint8))
-    fake_s3.put(B, f"{P}/manifest.json", b"{}")
-
-    with pytest.raises(FileExistsError):
-        benthos_yuval.run(_args(tmp_path, root), fake_s3)
-
-    assert list(fake_s3.objects) == [(B, f"{P}/manifest.json")]
-
-
 def test_run_lifts_pixel_limit_only_while_decoding_mosaics(tmp_path, fake_s3, monkeypatch):
     # A 1-pixel limit makes any mosaic a decompression bomb unless the limit is lifted.
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1)
     root = write_benthos_raw(tmp_path / "raw", rs24_mask=np.full((2, 2), 1, dtype=np.uint8))
 
-    assert benthos_yuval.run(_args(tmp_path, root), fake_s3) == 0
+    _run(tmp_path, root)
     assert Image.MAX_IMAGE_PIXELS == 1
 
 

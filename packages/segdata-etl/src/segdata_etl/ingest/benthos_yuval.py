@@ -1,13 +1,12 @@
 """Benthos (Yuval et al., 2021) ingestion: tile two manually downloaded mosaics, publish to S3.
 
-The Dryad download is OAuth-protected, so ``--data-dir`` must already hold the
+The Dryad download is OAuth-protected, so the ``data_dir`` param must already hold the
 :data:`REQUIRED_FILES`. The coral-reef mosaics ``RS24`` and ``CR_DoubleWreck`` are tiled into
 2048x2048 PNG image and label pairs; the Mediterranean ``MD_spartan`` is excluded.
 """
 
 from __future__ import annotations
 
-import argparse
 import ast
 import logging
 from collections.abc import Iterator
@@ -21,15 +20,8 @@ import pandas as pd
 from PIL import Image
 
 from ..common.labels import build_classes_and_colors
-from ..common.manifest import IngestSource, RawIngestSpec, raw_manifest
-from ..common.release import (
-    RawBuild,
-    S3Target,
-    plan_uploads,
-    preflight,
-    put_raw_release,
-    upload_batches,
-)
+from ..common.manifest import IngestSource, RawIngestSpec
+from ..common.release import RawBuild
 
 logger = logging.getLogger(__name__)
 
@@ -84,25 +76,6 @@ _SORT_KEYS = ["site", "image_id", "source_label_name"]
 _Row = tuple[str, str, str, int, int]
 
 
-def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Register the Benthos Yuval flags."""
-    parser.add_argument(
-        "--data-dir",
-        type=Path,
-        required=True,
-        help=(
-            "Directory with the 6 manually downloaded Dryad files (see REQUIRED_FILES). "
-            f"Download from: {DRYAD_DATASET_URL}"
-        ),
-    )
-    parser.add_argument(
-        "--workdir",
-        type=Path,
-        default=workdir,
-        help="Where the tiles are written locally before upload.",
-    )
-
-
 @contextmanager
 def _decompression_limit_lifted() -> Iterator[None]:
     """Lift Pillow's process-wide decompression-bomb limit, restoring it on exit."""
@@ -135,8 +108,8 @@ def load_label_dictionaries(data_root: Path) -> dict[str, dict[str, int]]:
     if missing:
         raise FileNotFoundError(
             f"Missing required raw files under {data_root}: {missing}. "
-            "Manually download these from the Dryad dataset and pass their "
-            "directory via --data-dir."
+            f"Manually download these from {DRYAD_DATASET_URL} and pass their "
+            "directory as the data_dir param."
         )
     return {
         variant: _load_label_dictionary(data_root / fname)
@@ -297,34 +270,3 @@ SPEC = RawIngestSpec(
     refreshed_on_overwrite=frozenset({"labels"}),
     read_params=("workdir",),
 )
-
-
-def run(args: argparse.Namespace, client: Any) -> int:
-    """Tile the Benthos Yuval mosaics and publish them to S3; return the exit code."""
-    target = S3Target(args.bucket, args.prefix.strip("/"), args.dry_run)
-    preflight(client, target, DATASET_NAME, overwrite=args.overwrite)
-    data_root = args.data_dir.expanduser().resolve()
-    if not data_root.is_dir():
-        raise FileNotFoundError(f"--data-dir does not exist: {data_root}")
-
-    built = build(read(data_root, args.workdir, args.workers))
-    batches = plan_uploads(
-        built,
-        target.prefix,
-        skip_existing=args.skip_existing_s3,
-        overwrite=args.overwrite,
-        refreshed_on_overwrite=SPEC.refreshed_on_overwrite,
-    )
-    uploaded = upload_batches(client, target, batches, workers=args.workers)
-    put_raw_release(
-        client,
-        target,
-        dataset_name=DATASET_NAME,
-        annotations=built.annotations,
-        sort_by=_SORT_KEYS,
-        classes=built.classes,
-        colors=built.colors,
-        manifest=raw_manifest(SPEC, built, target, uploaded),
-        overwrite=args.overwrite,
-    )
-    return 0

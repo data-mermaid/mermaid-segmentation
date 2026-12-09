@@ -1,7 +1,7 @@
 """Moorea Labeled Corals ingestion: validate a manually downloaded tree and publish to S3.
 
 The EDI ``knb-lter-mcr.5006`` package requires authentication, so nothing is downloaded.
-Raw layout (``--data-dir``)::
+Raw layout (``data_dir``)::
 
     <root>/<year>/<image>.<jpg|jpeg|png|tif|tiff>
     <root>/<year>/<image>.<ext>.txt      # one "row;col;label" line per point
@@ -9,7 +9,6 @@ Raw layout (``--data-dir``)::
 
 from __future__ import annotations
 
-import argparse
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,15 +18,8 @@ import pandas as pd
 
 from ..common.images import find_undecodable
 from ..common.labels import build_classes_and_colors, canonicalize
-from ..common.manifest import IngestSource, RawIngestSpec, raw_manifest
-from ..common.release import (
-    RawBuild,
-    S3Target,
-    plan_uploads,
-    preflight,
-    put_raw_release,
-    upload_batches,
-)
+from ..common.manifest import IngestSource, RawIngestSpec
+from ..common.release import RawBuild
 
 logger = logging.getLogger(__name__)
 
@@ -65,17 +57,6 @@ class RawTree:
 
     images: list[_ParsedImage]
     damaged: list[str]
-
-
-def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Register the Moorea Labeled Corals flags; ``workdir`` is unused (manual download)."""
-    del workdir
-    parser.add_argument(
-        "--data-dir",
-        type=Path,
-        required=True,
-        help="Unzipped EDI knb-lter-mcr.5006 package, laid out as <year>/<image> + <image>.txt.",
-    )
 
 
 def collect_pairs(raw_root: Path) -> list[_Pair]:
@@ -178,34 +159,3 @@ SPEC = RawIngestSpec(
     build=build,
     details=details,
 )
-
-
-def run(args: argparse.Namespace, client: Any) -> int:
-    """Ingest Moorea Labeled Corals into S3; return the process exit code."""
-    target = S3Target(args.bucket, args.prefix.strip("/"), args.dry_run)
-    preflight(client, target, DATASET_NAME, overwrite=args.overwrite)
-    data_dir = args.data_dir.expanduser().resolve()
-    if not data_dir.is_dir():
-        raise FileNotFoundError(f"--data-dir does not exist: {data_dir}")
-
-    built = build(read(data_dir, args.workers))
-    batches = plan_uploads(
-        built,
-        target.prefix,
-        skip_existing=args.skip_existing_s3,
-        overwrite=args.overwrite,
-        refreshed_on_overwrite=SPEC.refreshed_on_overwrite,
-    )
-    uploaded = upload_batches(client, target, batches, workers=args.workers)
-    put_raw_release(
-        client,
-        target,
-        dataset_name=DATASET_NAME,
-        annotations=built.annotations,
-        sort_by=_SORT_KEYS,
-        classes=built.classes,
-        colors=built.colors,
-        manifest=raw_manifest(SPEC, built, target, uploaded),
-        overwrite=args.overwrite,
-    )
-    return 0

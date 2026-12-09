@@ -21,7 +21,7 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 | Command | Does |
 |---|---|
 | `kedro run --pipelines=coralnet_build` | Builds the CoralNet annotations and images tables from a scrape, and uploads them (see [CoralNet](#coralnet)). |
-| `segdata ingest <name>` | Loads a raw external release into the `external_validation_datasets/<name>/` prefix. It is not a pool ingest (see [Ingest an external dataset](#ingest-an-external-dataset)). |
+| `kedro run --pipelines=<name>_raw_ingest` | Loads a raw external release (`catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`) into the `external_validation_datasets/<name>/` prefix. It is not a pool ingest (see [Ingest an external dataset](#ingest-an-external-dataset)). |
 | `kedro run --pipelines=<dataset>_pool_ingest` | Stages one pool part per group and the label registry of `mermaid`, an ingested external dataset (`catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`) or a Hugging Face dense dataset (`coralscapes_v2` or `ucsd_mosaics`) (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
 | `segdata promote` | Uploads a staged dataset or taxonomy version to `mermaid-ic-datasets` (see [Promote a version](#promote-a-version)). |
 | `segdata promote --pool <family>` | Uploads a family's staged pool parts and label registries (see [Promote pool parts](#promote-pool-parts)). |
@@ -318,7 +318,7 @@ Every param except `cache_dir` (default `outputs/segdata-cache`, relative to `pa
 
 `<dataset>` is `mermaid`, `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals`, `benthos_yuval`, `coralscapes_v2` or `ucsd_mosaics`. The pool family is the dataset name.
 
-`segdata ingest` and the pool ingest are different steps. `segdata ingest <name>` loads a raw release into `s3://<bucket>/external_validation_datasets/<name>/` (see [Ingest an external dataset](#ingest-an-external-dataset)). The pool ingest reads that prefix and stages pool parts under the stage directory. The Hugging Face datasets and MERMAID have no `segdata ingest` step.
+The raw ingest and the pool ingest are different steps. The `<name>_raw_ingest` pipeline loads a raw release into `s3://<bucket>/external_validation_datasets/<name>/` (see [Ingest an external dataset](#ingest-an-external-dataset)). The pool ingest reads that prefix and stages pool parts under the stage directory. The Hugging Face datasets and MERMAID have no raw ingest.
 
 The four external datasets run as Kedro pipelines, `catlin_seaview_pool_ingest`, `moorea_labeled_corals_pool_ingest`, `pacific_labeled_corals_pool_ingest` and `benthos_yuval_pool_ingest`. The two Hugging Face dense datasets run as Kedro pipelines too, `coralscapes_v2_pool_ingest` and `ucsd_mosaics_pool_ingest`. `mermaid` runs as the Kedro pipeline `mermaid_pool_ingest`. `coralnet` runs as the Kedro pipeline `coralnet_pool_ingest` (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)).
 
@@ -338,7 +338,7 @@ uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <dataset
 
 `stage_dir`, `taxonomy_version` and `taxonomy_manifest_sha256` are required: a missing one fails the run with an error naming it. `mermaid_pool_ingest` also requires `annotation_date_cutoff` (see [MERMAID](#mermaid)), and the run refuses any form other than `YYYY-MM-DD`. Its `annotations_uri` is optional and defaults to `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.parquet`. `cache_dir` (default `outputs/segdata-cache`, relative to `packages/segdata-etl`) and `workers` (default 16) are optional. An external pipeline reads only the default ingest bucket, `dev-datamermaid-sm-sources`. A Hugging Face pipeline has no `revision` parameter: it always stages the revision pinned in the dataset's module (`datasets/coralscapes_v2.py`, `datasets/ucsd_mosaics.py`), so a new revision is a code change. The recorded `etl.command` is the `kedro run` line without `cache_dir` and `workers`.
 
-It reads `mermaid-ic-datasets` and the source. For `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, the source is the prefix that [`segdata ingest`](#run-an-ingest) wrote, so that prefix must exist. For `mermaid` it is `coral-reef-training`. `coralscapes_v2` and `ucsd_mosaics` download the pinned revision from Hugging Face, so they need network access; the git-tree check and then the taxonomy pin check run before any download. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` of `configs/datasets/<dataset>.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). If you use a new pin, put the same pin in the selection before the `version_build` run. The log names each group's part as `staged` or `unchanged`. `promote` is irreversible: get approval first ([Promote pool parts](#promote-pool-parts)).
+It reads `mermaid-ic-datasets` and the source. For `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, the source is the prefix that the [`<name>_raw_ingest` pipeline](#run-an-ingest) wrote, so that prefix must exist. For `mermaid` it is `coral-reef-training`. `coralscapes_v2` and `ucsd_mosaics` download the pinned revision from Hugging Face, so they need network access; the git-tree check and then the taxonomy pin check run before any download. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` of `configs/datasets/<dataset>.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). If you use a new pin, put the same pin in the selection before the `version_build` run. The log names each group's part as `staged` or `unchanged`. `promote` is irreversible: get approval first ([Promote pool parts](#promote-pool-parts)).
 
 When a group loses every image, the pipeline stages the other groups, then fails with `EmptiedGroups`, a non-zero exit.
 
@@ -497,32 +497,40 @@ The run fails with `TablesDiffer`, a non-zero exit, when a table differs. It doe
 
 ## Ingest an external dataset
 
-`segdata ingest <name>` loads the raw release of an external dataset into S3. `<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. The code is in `segdata_etl/ingest/`. It writes the `external_validation_datasets/<name>/` prefix, which training does not read. The `<name>_pool_ingest` pipeline reads that prefix and stages the pool parts that a version resolves from; see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
+The `<name>_raw_ingest` pipeline loads the raw release of an external dataset into S3. `<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. The code is in `segdata_etl/pipelines/raw_ingest/` and `segdata_etl/ingest/`. It writes the `external_validation_datasets/<name>/` prefix, which training does not read. The `<name>_pool_ingest` pipeline reads that prefix and stages the pool parts that a version resolves from; see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
 
 ### Write order and safety
 
 A run writes in this order:
 
-1. Before it reads the raw data, the run checks that the parquet, `classes.json`, `colors.json` and `manifest.json` are not on S3. If one is there, the run stops with `FileExistsError`. Pass `--overwrite` to replace them.
-2. The run reads the raw release. Catlin Seaview and Moorea drop each image that does not decode, and the manifest counts them as `damaged_images`. Pacific stops with `RuntimeError` if any image does not decode. Benthos decodes its two mosaics and writes the tiles to `--workdir`.
-3. The run uploads the images. An image whose key is already on S3 is skipped, whatever its content. Pass `--no-skip-existing-s3` to upload every image again. `--overwrite` does not change how images are uploaded, except for the Benthos `labels/` tiles: with `--overwrite`, Benthos uploads them again even if their keys exist. Label pixel values are the IDs in `classes.json`, so a rewritten `classes.json` must not keep old masks.
+1. Before it reads the raw data, the run checks that the parquet, `classes.json`, `colors.json` and `manifest.json` are not on S3. If one is there, the run stops with `FileExistsError`. Pass `--params=overwrite=true` to replace them.
+2. The run reads the raw release. Catlin Seaview and Moorea drop each image that does not decode, and the manifest counts them as `damaged_images`. Pacific stops with `RuntimeError` if any image does not decode. Benthos decodes its two mosaics and writes the tiles to `workdir`.
+3. The run uploads the images. An image whose key is already on S3 is skipped, whatever its content. Pass `--params=skip_existing=false` to upload every image again. `overwrite` does not change how images are uploaded, except for the Benthos `labels/` tiles: with `overwrite=true`, Benthos uploads them again even if their keys exist. Label pixel values are the IDs in `classes.json`, so a rewritten `classes.json` must not keep old masks.
 4. The run writes the parquet, then `classes.json`, then `colors.json`, then `manifest.json`.
 
-`manifest.json` is written last, so a prefix without it holds an incomplete run. If a run stops before step 4, run it again: the images already on S3 are skipped. If it stops during step 4, run it again with `--overwrite`.
+`manifest.json` is written last, so a prefix without it holds an incomplete run. If a run stops before step 4, run it again: the images already on S3 are skipped. If it stops during step 4, run it again with `overwrite=true`.
 
-`--dry-run` writes nothing to S3. It still reads S3 for the step 1 check and for the list of existing images, so it needs credentials and fails where the real run fails. It does not stop local work: Catlin Seaview still downloads its zips, and Benthos still writes its tiles.
+There is no dry run.
 
 ### Run an ingest
 
-Run from the repository root. `uv run --package segdata-etl` installs the package and its dependencies on first use. S3 access uses the default boto3 credential chain.
+Run from `packages/segdata-etl`. `uv run --package segdata-etl` installs the package and its dependencies on first use. S3 access uses the default boto3 credential chain.
 
 ```bash
-uv run --package segdata-etl segdata ingest <name> --data-dir <raw dir>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=<name>_raw_ingest --params=data_dir=<abs raw tree>
+cd ../..
 ```
 
-It needs write access to the ingest bucket, `dev-datamermaid-sm-sources` by default. Keep the default `--prefix` and `--bucket`: the pool ingest reads only `external_validation_datasets/<name>/` in the default ingest bucket. The run worked when `manifest.json` exists under the prefix; the log ends with `Wrote s3://…/manifest.json`.
+It needs write access to the ingest bucket, `dev-datamermaid-sm-sources`. The bucket and prefix come from the catalog (`conf/base/catalog.yml`) and have no params; the pool ingest reads only `external_validation_datasets/<name>/` in that bucket. For a value the shell could mangle, quote the whole option: `--params="data_dir=<abs raw tree>"`. The run worked when `manifest.json` exists under the prefix.
 
-Run `uv run --package segdata-etl segdata ingest <name> --help` for the flags; they are defined in `segdata_etl/cli.py` and the dataset's module in `segdata_etl/ingest/`.
+| Param | Default | Effect |
+|---|---|---|
+| `data_dir` | none, required | The raw tree, as an absolute path. |
+| `overwrite` | `false` | A YAML bool. Replaces an existing release. Without it, a run whose release files exist refuses before it reads the raw tree. |
+| `skip_existing` | `true` | A YAML bool. Skips images already stored. |
+| `workers` | `16` | Worker count. |
+| `workdir` | `outputs/external-datasets/benthos_yuval` | `benthos_yuval` only: where the tiles are written. |
 
 The raw files to download and their layout are in [External datasets](#external-datasets).
 
@@ -530,7 +538,7 @@ The raw files to download and their layout are in [External datasets](#external-
 
 The source, citation, licence and rebuild steps of each dataset that training reads. [Stage and publish a dataset](#stage-and-publish-a-dataset) stages the published version.
 
-Run the ingest again only when the prefix is lost or the source publishes a new release.
+Run the raw ingest again only when the prefix is lost or the source publishes a new release.
 
 ### Catlin Seaview
 
@@ -556,16 +564,29 @@ The release has 11,387 images. The per-region image counts sum to 11,357.
 
 **Rebuild:**
 
+The run does not download. Download `http://data.qld.edu.au/public/Q1281/tabular-data.zip` and, for each region in the table, `http://data.qld.edu.au/public/Q1281/annotated-images/<region>.zip`. Unzip them into one directory with these commands, once for `tabular-data.zip` and once for each of the nine region zips (`ATL`, `IND_CHA`, `IND_MDV`, `PAC_AUS`, `PAC_IDN_PHL`, `PAC_SLB`, `PAC_TLS`, `PAC_TWN`, `PAC_USA`):
+
 ```bash
-uv run --package segdata-etl segdata ingest catlin_seaview
+unzip -q tabular-data.zip -d <abs raw tree>
+unzip -q <region>.zip -d <abs raw tree>
 ```
 
-Without `--data-dir`, the run downloads `tabular-data.zip` and one zip for each region from `http://data.qld.edu.au/public/Q1281/` into `--workdir` (default `outputs/external-datasets/catlin_seaview/`), and extracts them there. A rerun uses the zips already on disk. To use a raw tree that you downloaded before, pass `--data-dir`:
+The layout is:
 
 ```text
 <data-dir>/tabular-data/annotations_<region>.csv
 <data-dir>/<region>/<quadrat_id>.jpg
 ```
+
+```bash
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=catlin_seaview_raw_ingest --params=data_dir=<abs raw tree>
+cd ../..
+```
+
+Pass that directory as `data_dir`. The run refuses when a region that has annotations has no `<id>.jpg` directly under `data_dir/<region>/`, which catches a missing directory or a zip unzipped one level too deep.
+
+To check the result, read `manifest.json` under the prefix: `images_uploaded` is 11357 and `dropped.damaged_images` is 30, as in the region table.
 
 ### Moorea Labeled Corals
 
@@ -589,8 +610,12 @@ Point-annotated photo-quadrats from the Moorea Coral Reef LTER, 2008 to 2010.
 ```
 
 ```bash
-uv run --package segdata-etl segdata ingest moorea_labeled_corals --data-dir <data-dir>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=moorea_labeled_corals_raw_ingest --params=data_dir=<abs raw tree>
+cd ../..
 ```
+
+Pass the directory as `data_dir`.
 
 ### Pacific Labeled Corals
 
@@ -625,8 +650,12 @@ All images in the Dryad release decode.
 ```
 
 ```bash
-uv run --package segdata-etl segdata ingest pacific_labeled_corals --data-dir <data-dir>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=pacific_labeled_corals_raw_ingest --params=data_dir=<abs raw tree>
+cd ../..
 ```
+
+Pass the directory as `data_dir`.
 
 ### Benthos
 
@@ -655,10 +684,12 @@ Dense label masks over two reef photomosaics, cut into tiles.
 | `dictionary_labelsDW.txt` | `{class_name: mask_value}` for `ManualDW.png`. |
 
 ```bash
-uv run --package segdata-etl segdata ingest benthos_yuval --data-dir <data-dir>
+cd packages/segdata-etl
+KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=benthos_yuval_raw_ingest --params=data_dir=<abs raw tree>
+cd ../..
 ```
 
-The run writes the tiles to `--workdir` (default `outputs/external-datasets/benthos_yuval/`) before it uploads them.
+Pass the directory as `data_dir`. The run writes the tiles to `workdir` (default `outputs/external-datasets/benthos_yuval`) before it uploads them.
 
 ### Coralscapes V2
 
@@ -673,7 +704,7 @@ Dense label masks over 95 classes for video frames of Red Sea reefs.
 | `validation` | 170 | 3 |
 | `test` | 473 | 5 |
 
-**Rebuild:** there is no `segdata ingest` step. The `coralscapes_v2_pool_ingest` pipeline reads the Hugging Face dataset. See [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
+**Rebuild:** there is no raw ingest. The `coralscapes_v2_pool_ingest` pipeline reads the Hugging Face dataset. See [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
 
 ### UCSD Mosaics
 
@@ -735,7 +766,7 @@ Dense label masks over 34 classes, in 512x512 patches cut from reef mosaics of 1
 
 The ingest reads the Hugging Face dataset [`josauder/UCSD-mosaics-mirror`](https://huggingface.co/datasets/josauder/UCSD-mosaics-mirror) at a pinned revision. It has one split for each dive site, named by the lowercased site ID. The columns are `image` (RGB, 512x512), `label` (single channel, 512x512, values 0 to 34), `filename`, `site` and `original_split` (`train` or `test` in GT-Clean). `classes.json` at the top of the repo lists the 34 classes with `id`, `raw_legend_id`, `name`, `description` and `color_rgb`. Label value 0 is the ignore label. It includes the `Unidentified` row of the source legend (raw mosaic ID 34).
 
-**Rebuild:** there is no `segdata ingest` step. The `ucsd_mosaics_pool_ingest` pipeline reads the Hugging Face dataset. See [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool). The mirror was uploaded by hand. The data and the processing are the GT-Clean release, unchanged. No script in this repository builds or uploads it.
+**Rebuild:** there is no raw ingest. The `ucsd_mosaics_pool_ingest` pipeline reads the Hugging Face dataset. See [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool). The mirror was uploaded by hand. The data and the processing are the GT-Clean release, unchanged. No script in this repository builds or uploads it.
 
 ### CoralNet sources
 

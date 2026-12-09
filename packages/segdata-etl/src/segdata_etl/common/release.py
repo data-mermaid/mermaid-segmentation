@@ -35,11 +35,10 @@ def ingest_prefix(dataset_name: str) -> str:
 
 @dataclass(frozen=True)
 class S3Target:
-    """Destination bucket and key prefix; ``dry_run`` suppresses every write."""
+    """Destination bucket and key prefix."""
 
     bucket: str
     prefix: str
-    dry_run: bool
 
 
 @dataclass(frozen=True)
@@ -97,10 +96,7 @@ def annotations_parquet_name(dataset_name: str) -> str:
 
 
 def preflight(client: Any, target: S3Target, dataset_name: str, *, overwrite: bool) -> None:
-    """Raise ``FileExistsError`` if any file ``put_raw_release`` writes already exists.
-
-    Runs on dry-run targets too, so a dry run fails the way the real run would.
-    """
+    """Raise ``FileExistsError`` if any file ``put_raw_release`` writes already exists."""
     names = [
         annotations_parquet_name(dataset_name),
         CLASSES_NAME,
@@ -113,7 +109,8 @@ def preflight(client: Any, target: S3Target, dataset_name: str, *, overwrite: bo
         key = f"{target.prefix}/{name}"
         if exists(client, target.bucket, key):
             raise FileExistsError(
-                f"s3://{target.bucket}/{key} already exists; pass --overwrite to replace it"
+                f"s3://{target.bucket}/{key} already exists; "
+                "pass --params overwrite=true to replace it"
             )
 
 
@@ -122,11 +119,8 @@ def _put_bytes(
 ) -> str:
     key = f"{target.prefix}/{name}"
     uri = f"s3://{target.bucket}/{key}"
-    if target.dry_run:
-        logger.info("[dry-run] would write %s", uri)
-        return uri
     if not overwrite and exists(client, target.bucket, key):
-        raise FileExistsError(f"{uri} already exists; pass --overwrite to replace it")
+        raise FileExistsError(f"{uri} already exists; pass --params overwrite=true to replace it")
     client.put_object(Bucket=target.bucket, Key=key, Body=body, ContentType=content_type)
     logger.info("Wrote %s", uri)
     return uri
@@ -201,15 +195,11 @@ def upload_files(
     workers: int,
     skip_existing: bool,
 ) -> int:
-    """Upload ``(local_path, key)`` pairs concurrently; return how many were (or would be) sent."""
+    """Upload ``(local_path, key)`` pairs concurrently; return how many were sent."""
     pending = files
     if skip_existing:
         existing = list_keys(client, target.bucket, target.prefix)
         pending = [(path, key) for path, key in files if key not in existing]
-    if target.dry_run:
-        logger.info("[dry-run] would upload %d of %d files", len(pending), len(files))
-        return len(pending)
-
     with ThreadPoolExecutor(max_workers=workers) as pool:
         # Draining the iterator re-raises the first worker failure.
         list(

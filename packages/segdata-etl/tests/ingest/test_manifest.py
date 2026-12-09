@@ -7,7 +7,7 @@ from segdata_etl.common.manifest import IngestManifest, IngestSource, build_mani
 from segdata_etl.common.release import S3Target
 
 SOURCE = IngestSource(citation="Doe 2020", raw_data_url="https://x/y", license="CC-BY")
-TARGET = S3Target(bucket="bkt", prefix="ext/demo", dry_run=False)
+TARGET = S3Target(bucket="bkt", prefix="ext/demo")
 
 # The manifest the Catlin ingest wrote before the typed contract: ``paper`` for the citation,
 # no licence, and the damaged ids under ``skipped_damaged_or_missing_image_ids``.

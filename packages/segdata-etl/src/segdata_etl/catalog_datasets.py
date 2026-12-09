@@ -175,7 +175,7 @@ class PinnedTaxonomyDataset(_LoadOnly):
 
 
 class IngestedPrefixDataset(_LoadOnly):
-    """The manifest, annotations, classes and object listing ``segdata ingest`` published."""
+    """The manifest, annotations, classes and object listing ``<name>_raw_ingest`` published."""
 
     def __init__(self, *, dataset: str) -> None:
         """Read ``dataset``'s files."""
@@ -1272,7 +1272,7 @@ class RawTargetDataset(_LoadOnly):
 
     def load(self) -> S3Target:
         """Return the target."""
-        return S3Target(INGEST_BUCKET, ingest_prefix(self._dataset), dry_run=False)
+        return S3Target(INGEST_BUCKET, ingest_prefix(self._dataset))
 
     def _describe(self) -> dict[str, Any]:
         return {"dataset": self._dataset}

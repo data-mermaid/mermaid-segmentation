@@ -1,4 +1,4 @@
-"""Tiny raw source trees, as each ``segdata ingest`` module reads them from ``--data-dir``."""
+"""Tiny raw source trees, as each ``<name>_raw_ingest`` pipeline reads them from ``data_dir``."""
 
 from __future__ import annotations
 

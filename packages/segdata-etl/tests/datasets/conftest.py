@@ -35,7 +35,7 @@ from segdata_spec.schema import IMAGES_TABLE, LABEL_COUNTS_TABLE, LABELS_TABLE, 
 
 
 def ingest_manifest_bytes(dataset: str, dropped: Mapping[str, int] | None = None) -> bytes:
-    """Return the ``manifest.json`` ``segdata ingest`` writes for ``dataset``, via ``build_manifest``."""
+    """Return the ``manifest.json`` ``<name>_raw_ingest`` writes for ``dataset``, via ``build_manifest``."""
     manifest = build_manifest(
         dataset,
         IngestSource(
@@ -43,7 +43,7 @@ def ingest_manifest_bytes(dataset: str, dropped: Mapping[str, int] | None = None
             raw_data_url="https://example.test",
             license="CC BY 4.0",
         ),
-        S3Target(INGEST_BUCKET, ingest_prefix(dataset), dry_run=False),
+        S3Target(INGEST_BUCKET, ingest_prefix(dataset)),
         image_key_template="images/{image_id}",
         parquet_columns={},
         dropped=dict(dropped or {}),

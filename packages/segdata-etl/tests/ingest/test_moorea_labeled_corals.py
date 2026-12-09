@@ -1,34 +1,33 @@
 from __future__ import annotations
 
-import argparse
 import io
 import json
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
+from kedro_run import run_pipeline
 
-from segdata_etl.ingest import moorea_labeled_corals
+from segdata_etl.common.release import INGEST_BUCKET, ingest_prefix
 
 from .raw_trees import add_moorea_image, jpg_bytes
 
-B = "bkt"
-P = "ds"
+B = INGEST_BUCKET
+P = ingest_prefix("moorea_labeled_corals")
 
 
-def _args(data_dir: Path, **overrides) -> argparse.Namespace:
-    values = {
-        "bucket": B,
-        "prefix": P,
-        "workers": 2,
-        "dry_run": False,
-        "skip_existing_s3": True,
-        "overwrite": False,
-        "data_dir": data_dir,
-    }
-    values.update(overrides)
-    return argparse.Namespace(**values)
+@pytest.fixture(autouse=True)
+def _catalog_client(monkeypatch: pytest.MonkeyPatch, fake_s3) -> None:
+    monkeypatch.setattr("segdata_etl.catalog_datasets.make_s3_client", lambda workers=None: fake_s3)
+
+
+def _run(data_dir: Path, **params: Any) -> None:
+    """Run ``moorea_labeled_corals_raw_ingest`` on ``data_dir``."""
+    run_pipeline(
+        "moorea_labeled_corals_raw_ingest", {"data_dir": str(data_dir), "workers": 2, **params}
+    )
 
 
 def _parquet(fake_s3) -> pd.DataFrame:
@@ -50,7 +49,7 @@ def test_mo1_two_years_publish_parquet_and_image_keys(tmp_path, fake_s3):
     add_moorea_image(root, "2009", "b.png", ["5;6;Sand"])
     fake_s3.put(B, f"{P}/images/2008/a.jpg", b"already-there")
 
-    assert moorea_labeled_corals.run(_args(root), fake_s3) == 0
+    _run(root)
 
     df = _parquet(fake_s3)
     assert list(df.columns) == [
@@ -92,7 +91,7 @@ def test_mo1_two_years_publish_parquet_and_image_keys(tmp_path, fake_s3):
         },
     ]
     assert [str(t) for t in df.dtypes] == ["object"] * 3 + ["int64"] * 2 + ["object"] * 2
-    assert _image_keys(fake_s3) == ["ds/images/2008/a.jpg", "ds/images/2009/b.png"]
+    assert _image_keys(fake_s3) == [f"{P}/images/2008/a.jpg", f"{P}/images/2009/b.png"]
     assert _json(fake_s3, "classes.json") == {"unlabeled": 0, "Coral": 1, "Sand": 2}
     manifest = _json(fake_s3, "manifest.json")
     assert manifest["source"] == {
@@ -102,7 +101,7 @@ def test_mo1_two_years_publish_parquet_and_image_keys(tmp_path, fake_s3):
         "?scope=knb-lter-mcr&identifier=5006",
         "license": "CC BY 4.0",
     }
-    assert manifest["s3"]["image_key_template"] == "ds/images/{year}/{image_id}{image_ext}"
+    assert manifest["s3"]["image_key_template"] == f"{P}/images/{{year}}/{{image_id}}{{image_ext}}"
     assert manifest["ingestion"]["images_uploaded"] == 1
     assert manifest["ingestion"]["dropped"] == {"damaged_images": 0, "off_annotations": 0}
 
@@ -119,7 +118,7 @@ def test_mo2_case_variants_merge_to_preferred_spelling(tmp_path, fake_s3, raw, c
     root = tmp_path / "raw"
     add_moorea_image(root, "2008", "a.jpg", [f"{i};{i};{label}" for i, label in enumerate(raw)])
 
-    moorea_labeled_corals.run(_args(root), fake_s3)
+    _run(root)
 
     df = _parquet(fake_s3)
     assert dict(zip(df["raw_label_name"], df["source_label_name"], strict=True)) == canonical
@@ -131,7 +130,7 @@ def test_mo3_off_points_are_dropped_and_counted(tmp_path, fake_s3):
     root = tmp_path / "raw"
     add_moorea_image(root, "2008", "a.jpg", ["1;1;Sand", "2;2;OFF", "3;3;Off", "4;4;off"])
 
-    moorea_labeled_corals.run(_args(root), fake_s3)
+    _run(root)
 
     assert _parquet(fake_s3)["raw_label_name"].tolist() == ["Sand"]
     dropped = _json(fake_s3, "manifest.json")["ingestion"]["dropped"]
@@ -144,13 +143,13 @@ def test_mo4_damaged_image_is_dropped_recorded_and_not_uploaded(tmp_path, fake_s
     add_moorea_image(root, "2008", "good.jpg", ["1;1;Sand"], jpg)
     add_moorea_image(root, "2008", "bad.jpg", ["2;2;Coral"], jpg[: len(jpg) // 2])
 
-    moorea_labeled_corals.run(_args(root), fake_s3)
+    _run(root)
 
     assert _parquet(fake_s3)["image_id"].tolist() == ["good"]
     ingestion = _json(fake_s3, "manifest.json")["ingestion"]
     assert ingestion["dropped"] == {"damaged_images": 1, "off_annotations": 0}
     assert ingestion["details"]["damaged_images"] == ["2008/bad.jpg"]
-    assert _image_keys(fake_s3) == ["ds/images/2008/good.jpg"]
+    assert _image_keys(fake_s3) == [f"{P}/images/2008/good.jpg"]
     assert _json(fake_s3, "classes.json") == {"unlabeled": 0, "Sand": 1}
 
 
@@ -160,7 +159,7 @@ def test_mo5_image_without_annotation_file_raises(tmp_path, fake_s3):
     (root / "2008" / "a.jpg.txt").unlink()
 
     with pytest.raises(FileNotFoundError, match=r"a\.jpg"):
-        moorea_labeled_corals.run(_args(root), fake_s3)
+        _run(root)
 
 
 def test_mo5_no_year_dirs_raises(tmp_path, fake_s3):
@@ -168,14 +167,14 @@ def test_mo5_no_year_dirs_raises(tmp_path, fake_s3):
     root.mkdir()
 
     with pytest.raises(FileNotFoundError, match="No <year>/<image> pairs"):
-        moorea_labeled_corals.run(_args(root), fake_s3)
+        _run(root)
 
 
 def test_mo6_comment_lines_are_skipped(tmp_path, fake_s3):
     root = tmp_path / "raw"
     add_moorea_image(root, "2008", "a.jpg", ["# header;1;2", "1;2;Sand"])
 
-    moorea_labeled_corals.run(_args(root), fake_s3)
+    _run(root)
 
     df = _parquet(fake_s3)
     assert df[["row", "col", "raw_label_name"]].to_dict("records") == [
@@ -189,15 +188,4 @@ def test_mo6_malformed_line_raises(tmp_path, fake_s3, line):
     add_moorea_image(root, "2008", "a.jpg", ["1;2;Sand", line])
 
     with pytest.raises(ValueError, match=r"a\.jpg\.txt:2"):
-        moorea_labeled_corals.run(_args(root), fake_s3)
-
-
-def test_existing_manifest_without_overwrite_raises_before_any_write(tmp_path, fake_s3):
-    root = tmp_path / "raw"
-    add_moorea_image(root, "2008", "a.jpg", ["1;1;Sand"])
-    fake_s3.put(B, f"{P}/manifest.json", b"{}")
-
-    with pytest.raises(FileExistsError):
-        moorea_labeled_corals.run(_args(root), fake_s3)
-
-    assert list(fake_s3.objects) == [(B, f"{P}/manifest.json")]
+        _run(root)

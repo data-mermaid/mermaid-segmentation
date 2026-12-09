@@ -51,7 +51,6 @@ from s3_fake import FakeS3
 from seed_fixtures import publish_pool
 from taxonomy_fixtures import TAXONOMY_VERSION, publish_fixture_taxonomy
 
-from segdata_etl import cli
 from segdata_etl.catalog_datasets import (
     CuratedLabelMapDataset,
     IngestedPrefixDataset,
@@ -668,17 +667,14 @@ def test_a_bad_mask_is_refused_before_anything_is_staged(
     assert not stage.exists()
 
 
-def _ingest_then_pool(
-    name: str, raw: Path, s3: FakeS3, repo: Path, tmp_path: Path, *workdir_flags: str
-) -> Staged:
-    """``segdata ingest`` ``raw``, then run the pool ingest on that prefix.
+def _ingest_then_pool(name: str, raw: Path, s3: FakeS3, repo: Path, tmp_path: Path) -> Staged:
+    """Run ``<name>_raw_ingest`` on ``raw``, then run the pool ingest on that prefix.
 
     Asserts every staged part carries the ingest's licence and citation and no drop; returns
     what the pool ingest staged.
     """
-    argv = ["ingest", name, "--data-dir", str(raw), "--workers", "2", *workdir_flags]
-    args = cli.build_parser().parse_args(argv)
-    assert args.run(args, s3) == 0
+    params = {"data_dir": str(raw), "workdir": str(tmp_path / "work"), "workers": 2}
+    run_pipeline(f"{name}_raw_ingest", params)
     staged = _stage(name, s3, repo, tmp_path)
     for part in staged.parts.values():
         assert part.ingest.stats.dropped == {"image_unreadable_header": 0}
@@ -701,7 +697,7 @@ def test_catlin_round_trip_records_the_ingest_source_and_damaged_image_count(
         {"ATL/1": jpg, "ATL/2": jpg[: len(jpg) // 2], "PAC_AUS/7": jpg},
     )
 
-    staged = _ingest_then_pool(CATLIN, raw, s3, repo, tmp_path, "--workdir", str(tmp_path / "work"))
+    staged = _ingest_then_pool(CATLIN, raw, s3, repo, tmp_path)
 
     assert staged.registry.ingest.dropped == {"damaged_images": 2}
 
@@ -753,4 +749,4 @@ def test_benthos_round_trip_records_the_ingest_source_and_no_drops(
         tmp_path / "raw", rs24_mask=np.array([[1, 2, 2, 1], [1, 1, 2, 2]], dtype=np.uint8)
     )
 
-    _ingest_then_pool(BENTHOS, raw, s3, repo, tmp_path, "--workdir", str(tmp_path / "work"))
+    _ingest_then_pool(BENTHOS, raw, s3, repo, tmp_path)

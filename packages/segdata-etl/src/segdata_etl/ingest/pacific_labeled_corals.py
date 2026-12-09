@@ -1,7 +1,7 @@
 """Pacific Labeled Corals ingestion: verify a manually downloaded package, publish to S3.
 
-The Dryad package ``doi:10.5061/dryad.m5pr3`` has no stable download API, so ``--data-dir``
-points at the unzipped package::
+The Dryad package ``doi:10.5061/dryad.m5pr3`` has no stable download API, so the ``data_dir``
+param points at the unzipped package::
 
     <root>/<site>/labelmap.txt
     <root>/<site>/<subset>/{imagemap.txt, annotations.txt, imgs/}
@@ -11,7 +11,6 @@ Only the three Pacific sites are ingested; the Moorea split is a separate datase
 
 from __future__ import annotations
 
-import argparse
 import csv
 import logging
 from collections import Counter
@@ -23,15 +22,8 @@ import pandas as pd
 
 from ..common.images import find_undecodable
 from ..common.labels import build_classes_and_colors
-from ..common.manifest import IngestSource, RawIngestSpec, raw_manifest
-from ..common.release import (
-    RawBuild,
-    S3Target,
-    plan_uploads,
-    preflight,
-    put_raw_release,
-    upload_batches,
-)
+from ..common.manifest import IngestSource, RawIngestSpec
+from ..common.release import RawBuild
 
 logger = logging.getLogger(__name__)
 
@@ -86,17 +78,6 @@ class _Subset:
     subset_dir: Path
     imagemap: dict[int, str]
     ann_rows: list[dict[str, str]]
-
-
-def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Register the Pacific Labeled Corals flags; the raw data is downloaded manually."""
-    del workdir  # no automatic download
-    parser.add_argument(
-        "--data-dir",
-        type=Path,
-        required=True,
-        help=f"Unzipped Dryad package (manual download from {DRYAD_URL}).",
-    )
 
 
 def _read_csv_dicts(path: Path) -> list[dict[str, str]]:
@@ -221,7 +202,7 @@ def _build_annotations_df(
     for reason, n in dropped.items():
         logger.warning("Dropped %d annotation row(s): %s", n, reason)
     if not records:
-        raise RuntimeError("No usable annotation rows were assembled; check --data-dir layout.")
+        raise RuntimeError("No usable annotation rows were assembled; check the data_dir layout.")
     df = pd.DataFrame.from_records(records).astype(
         {
             "site": "string",
@@ -300,34 +281,3 @@ SPEC = RawIngestSpec(
     build=build,
     details=details,
 )
-
-
-def run(args: argparse.Namespace, client: Any) -> int:
-    """Ingest Pacific Labeled Corals into S3; return the process exit code."""
-    target = S3Target(args.bucket, args.prefix.strip("/"), args.dry_run)
-    preflight(client, target, DATASET_NAME, overwrite=args.overwrite)
-    data_root = args.data_dir.expanduser().resolve()
-    if not data_root.is_dir():
-        raise FileNotFoundError(f"--data-dir does not exist: {data_root}")
-
-    built = build(read(data_root, args.workers))
-    batches = plan_uploads(
-        built,
-        target.prefix,
-        skip_existing=args.skip_existing_s3,
-        overwrite=args.overwrite,
-        refreshed_on_overwrite=SPEC.refreshed_on_overwrite,
-    )
-    uploaded = upload_batches(client, target, batches, workers=args.workers)
-    put_raw_release(
-        client,
-        target,
-        dataset_name=DATASET_NAME,
-        annotations=built.annotations,
-        sort_by=_SORT_KEYS,
-        classes=built.classes,
-        colors=built.colors,
-        manifest=raw_manifest(SPEC, built, target, uploaded),
-        overwrite=args.overwrite,
-    )
-    return 0

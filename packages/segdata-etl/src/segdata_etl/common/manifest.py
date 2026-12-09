@@ -1,4 +1,4 @@
-"""The typed ``manifest.json`` that ``segdata ingest`` writes and the dataset builders read."""
+"""The typed ``manifest.json`` that ``<name>_raw_ingest`` writes and the dataset builders read."""
 
 from __future__ import annotations
 

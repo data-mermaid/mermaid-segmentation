@@ -80,7 +80,7 @@ def _parquet_bytes() -> bytes:
 MANIFEST = build_manifest(
     "demo",
     IngestSource(citation="A. Author 2020", raw_data_url="https://x/y", license="CC BY 4.0"),
-    S3Target(BUCKET, "external_validation_datasets/demo", dry_run=False),
+    S3Target(BUCKET, "external_validation_datasets/demo"),
     image_key_template="images/{group}/{image_id}.jpg",
     parquet_columns={"image_id": "string"},
     dropped={"damaged_images": 4},
@@ -168,7 +168,7 @@ def _manifest_bytes(dataset_name: str = "demo", prefix: str = "external_validati
     manifest = build_manifest(
         dataset_name,
         IngestSource(citation="A. Author 2020", raw_data_url="https://x/y", license="CC BY 4.0"),
-        S3Target(BUCKET, prefix, dry_run=False),
+        S3Target(BUCKET, prefix),
         image_key_template="images/{group}/{image_id}.jpg",
         parquet_columns={"image_id": "string"},
         dropped={},
@@ -196,7 +196,7 @@ def test_read_ingested_refuses_an_old_shape_manifest_with_the_reingest_command()
 
     message = str(exc_info.value)
     assert f"s3://{BUCKET}/external_validation_datasets/demo/manifest.json" in message
-    assert "segdata ingest demo" in message
+    assert "kedro run --pipelines=demo_raw_ingest" in message
 
 
 def test_read_ingested_does_not_compare_the_bucket() -> None:
