@@ -247,7 +247,12 @@ def _upload_step(
     _check_against_row(line, row, False, where, IMAGES_TABLE)
     path = cache_path(stage_dir, *line["local_path"].split("/", 1))
     data = path.read_bytes() if path.is_file() else None
-    if data is None or len(data) != line["size"] or crc64nvme_b64(data) != line["crc64nvme"]:
+    if (
+        data is None
+        or len(data) != line["size"]
+        or crc64nvme_b64(data) != line["crc64nvme"]
+        or hashlib.md5(data, usedforsecurity=False).hexdigest() != norm_etag(row.etag)
+    ):
         raise PublishRefused(f"{where}: staged file {path} does not match the plan")
     return _Upload(path, line["dst_key"], line["content_type"], row)
 
@@ -365,6 +370,11 @@ def _published_status(client: Any, key: str, staged: bytes, what: str) -> bool:
 def _staged_dataset(stage_dir: Path, version_dir: Path, dataset: str, version: str) -> _DatasetUnit:
     """Read and check the staged dataset version and its plan, with no S3 call."""
     manifest_bytes, manifest = _read_manifest(version_dir, dataset, version)
+    unknown = set(manifest.files) - set(DATASET_TABLES) - {LABEL_MAPPINGS_NAME}
+    if unknown:
+        raise PublishRefused(
+            f"{version_dir / MANIFEST_NAME} lists unknown files: {sorted(unknown)}"
+        )
     tables = {
         name: _read_table(version_dir, name, manifest)
         for name in manifest.files
@@ -575,15 +585,18 @@ def _run_copy(client: Any, step: _Copy) -> bool:
 
 
 def _run_upload(client: Any, step: _Upload) -> bool:
+    expect = step.expect
+    body = step.local_path.read_bytes()
+    if len(body) != expect.size or crc64nvme_b64(body) != expect.crc64nvme:
+        raise PublishRefused(f"staged file {step.local_path} changed since the preflight check")
     result = put_new(
         client,
         bucket=DATASET_BUCKET,
         key=step.dst_key,
-        body=step.local_path.read_bytes(),
+        body=body,
         content_type=step.content_type,
         storage_class=IMAGE_STORAGE_CLASS,
     )
-    expect = step.expect
     if (
         norm_etag(result.etag) != norm_etag(expect.etag)
         or result.size != expect.size

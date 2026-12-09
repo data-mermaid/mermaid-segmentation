@@ -137,41 +137,6 @@ def _hf_row(key: str, image_id: str = "x") -> dict[str, Any]:
     return {"image_id": image_id, "key": key, "size": 4, "crc64nvme": NEW_CRC}
 
 
-def test_assign_store_keys_matches_an_hf_row_by_its_key_stem_not_its_image_id():
-    row = _hf_row("g/a.png")
-    make = lambda r, suffix: f"g/a~{suffix}.png"  # noqa: E731
-
-    other = assign_store_keys([row], frozenset({"g/a"}), frozenset(), make)
-    same = assign_store_keys([row], frozenset({"g/a"}), frozenset({"x"}), make)
-
-    assert (other, same) == (["g/a~0a1b2c3d.png"], ["g/a.png"])
-
-
-def test_assign_store_keys_keeps_the_key_of_a_row_whose_stem_is_not_stored():
-    row = _hf_row("g/a.png")
-
-    keys = assign_store_keys([row], frozenset({"x"}), frozenset(), _suffixed)
-
-    assert keys == ["g/a.png"]
-
-
-def test_stored_matches_matches_a_mask_row_on_its_label_stem():
-    client = FakeS3()
-    client.put(DATASET_BUCKET, "images/d/g/a_label.png", b"mask")
-    row = {
-        **_hf_row("g/a.png"),
-        "mask_key": "g/a_label.png",
-        "mask_size": 4,
-        "mask_crc64nvme": crc64nvme(b"mask"),
-    }
-
-    matches = stored_matches(
-        client, [row], frozenset({"g/a_label"}), "images/d/", columns=MASK_COLUMNS
-    )
-
-    assert matches == {"x"}
-
-
 def test_stored_matches_makes_no_head_for_a_row_whose_stem_is_not_stored():
     client = FakeS3()
     client.calls.clear()

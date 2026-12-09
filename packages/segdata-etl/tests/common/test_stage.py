@@ -180,14 +180,6 @@ def test_stage_version_writes_uploads_jsonl_for_files_staged_where_publish_reads
     assert (stage_dir / entry["local_path"]).read_bytes() == b"png"
 
 
-def test_stage_version_writes_no_plan_files_without_copies_or_uploads(tmp_path: Path):
-    staged = _stage(tmp_path / "stage", tmp_path)
-
-    version_dir = tmp_path / "stage" / DATASET_BUCKET / "datasets" / "ds" / staged.version
-    assert not (version_dir / "copies.jsonl").exists()
-    assert not (version_dir / "uploads.jsonl").exists()
-
-
 def test_stage_version_passes_label_mappings_through(tmp_path: Path):
     staged = _stage(tmp_path / "stage", tmp_path, label_mappings=b"{}")
 

@@ -528,6 +528,71 @@ def test_an_upload_destination_holding_other_bytes_refuses_before_any_write(repo
     assert writes(fake) == []
 
 
+def test_an_upload_whose_bytes_do_not_hash_to_the_row_etag_refuses_before_any_write(
+    repo,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    fake, stage, version = stage_mermaid(tmp_path)
+    stage_uploads(fake, stage, version)
+    real = publish._image_expectations
+
+    def wrong_etags(images, prefix):
+        return {
+            key: publish._Expected('"' + "0" * 32 + '"', e.size, e.crc64nvme)
+            for key, e in real(images, prefix).items()
+        }
+
+    monkeypatch.setattr(publish, "_image_expectations", wrong_etags)
+
+    with pytest.raises(PublishRefused, match="does not match the plan"):
+        run_publish(fake, stage, version)
+
+    assert writes(fake) == []
+
+
+def test_a_staged_file_changed_after_the_preflight_refuses_before_its_put(
+    repo,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    fake, stage, version = stage_mermaid(tmp_path)
+    uploads = stage_uploads(fake, stage, version)
+    real = publish._plan_steps
+    victim = next(iter(uploads))
+
+    def plan_then_tamper(*args, **kwargs):
+        steps = real(*args, **kwargs)
+        for step in steps:
+            if step.dst_key == victim:
+                step.local_path.write_bytes(uploads[victim] + b"x")
+        return steps
+
+    monkeypatch.setattr(publish, "_plan_steps", plan_then_tamper)
+
+    with pytest.raises(PublishRefused, match="changed since the preflight"):
+        run_publish(fake, stage, version)
+
+    assert (DATASET_BUCKET, victim) not in fake.objects
+    assert (DATASET_BUCKET, f"datasets/mermaid/{version}/manifest.json") not in fake.objects
+
+
+def test_a_staged_manifest_listing_an_unknown_file_refuses_before_any_s3_call(
+    repo,  # noqa: F811
+    tmp_path,
+):
+    fake, stage, version = stage_mermaid(tmp_path)
+    path = version_dir(stage, "mermaid", version) / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["files"]["extra.json"] = next(iter(manifest["files"].values()))
+    path.write_text(json.dumps(manifest))
+
+    with pytest.raises(PublishRefused, match="extra.json"):
+        run_publish(fake, stage, version)
+
+    assert fake.calls == []
+
+
 def test_an_upload_key_absent_from_images_parquet_refuses_before_any_write(repo, tmp_path):  # noqa: F811
     fake, stage, version = stage_mermaid(tmp_path)
     stage_uploads(fake, stage, version)
