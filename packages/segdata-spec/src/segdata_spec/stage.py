@@ -1,8 +1,6 @@
-"""Stage dataset and taxonomy versions and pool parts as local files, the manifest last.
+"""Stage dataset, taxonomy and feature-set versions as local files, the manifest last.
 
-A version's tables are written before ``manifest.json``. A new pool part or label registry is
-written in a temporary folder under ``<stage_dir>/.staging/`` and moved into place whole, so a
-crash never leaves a part or registry folder without its ``ingest.json``.
+A version's tables are written before ``manifest.json``.
 
 ``segdata promote`` is the only code that uploads a staged version to S3.
 """
@@ -27,19 +25,15 @@ from segdata_spec.errors import (
     ObjectExists,
     PinMismatch,
     PublishRefused,
-    SchemaValidationError,
 )
 from segdata_spec.features import check_index, extractor_identity, feature_store_name
 from segdata_spec.git import Publishable, refuse_unpublished
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
-    INGEST_NAME,
     MANIFEST_NAME,
     cache_path,
     dataset_prefix,
     feature_set_prefix,
-    pool_labels_prefix,
-    pool_part_prefix,
     taxonomy_prefix,
 )
 from segdata_spec.manifest import (
@@ -49,12 +43,9 @@ from segdata_spec.manifest import (
     FeatureSetStats,
     FileEntry,
     ImageStore,
-    IngestRef,
     LabelMapping,
     Manifest,
     Pin,
-    RegistryRef,
-    Selection,
     SourceInfo,
     Stats,
     TaxonomyManifest,
@@ -62,27 +53,14 @@ from segdata_spec.manifest import (
     dump_manifest,
     manifest_sha256,
 )
-from segdata_spec.pool import (
-    IngestPart,
-    LabelRegistry,
-    PartStats,
-    SeedInfo,
-    content_sha256,
-    ingest_id,
-    registry_content_sha256,
-)
 from segdata_spec.schema import (
     DATASET_TABLES,
     FEATURE_INDEX_SCHEMA,
     IMAGES_TABLE,
-    LABEL_COUNTS_TABLE,
-    LABELS_SCHEMA,
-    LABELS_TABLE,
     POINTS_TABLE,
     TAXONOMY_TABLES,
     DatasetTables,
     TaxonomyTables,
-    _check_labels,
     conform,
     validate_dataset_tables,
     validate_taxonomy_tables,
@@ -154,31 +132,10 @@ def _write_version(
     version_dir: Path,
     blobs: Mapping[str, bytes],
     manifest_bytes: bytes,
-    manifest_name: str = MANIFEST_NAME,
 ) -> None:
     for name, data in blobs.items():
         _write_new(version_dir / name, data)
-    _write_new(version_dir / manifest_name, manifest_bytes)
-
-
-def _write_ingest(
-    stage_dir: Path, ingest_dir: Path, blobs: Mapping[str, bytes], ingest_bytes: bytes
-) -> None:
-    """Write a pool part's or registry's tables and ``ingest.json`` into ``ingest_dir`` at once.
-
-    A new ``ingest_dir`` is filled in a temporary folder under ``<stage_dir>/.staging/`` and
-    renamed into place. An existing one is written file by file like a version, adopting files
-    with identical bytes.
-    """
-    if ingest_dir.exists():
-        _write_version(ingest_dir, blobs, ingest_bytes, INGEST_NAME)
-        return
-    scratch = stage_dir / ".staging"
-    scratch.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(dir=scratch, prefix=f"{ingest_dir.name}."))
-    _write_version(tmp, blobs, ingest_bytes, INGEST_NAME)
-    ingest_dir.parent.mkdir(parents=True, exist_ok=True)
-    tmp.rename(ingest_dir)
+    _write_new(version_dir / MANIFEST_NAME, manifest_bytes)
 
 
 def _etl_info(package: str, command: str, repo: Publishable) -> EtlInfo:
@@ -265,20 +222,15 @@ def stage_dataset(
     label_mapping: LabelMapping | None = None,
     dropped: Mapping[str, int] | None = None,
     taxonomy: Pin | None = None,
-    pool: str,
-    ingests: Sequence[IngestRef],
-    labels_ingest: RegistryRef,
-    selection: Selection,
     repo: Publishable,
 ) -> tuple[Manifest, str]:
     """Stage a dataset version under ``<stage_dir>/<bucket>/datasets/<dataset>/<version>/``.
 
-    Returns the manifest and its sha256. The manifest is schema version 3, resolved from the pool
-    by ``selection``. The tables are written before the manifest. A rerun after a partial stage
-    adopts tables whose bytes are identical.
+    Returns the manifest and its sha256. The manifest is schema version 1 with no parents. The
+    tables are written before the manifest. A rerun after a partial stage adopts tables whose
+    bytes are identical.
 
     Raises:
-        pydantic.ValidationError: ``ingests`` is empty.
         SchemaValidationError: A table fails its schema or the cross-table rules.
         PublishRefused: The version is already staged, or ``repo`` is dirty or unpushed.
         ObjectExists: A staged table already exists with different bytes; the manifest is then
@@ -290,7 +242,7 @@ def stage_dataset(
     version_dir = cache_path(stage_dir, bucket, dataset_prefix(dataset, version))
     refuse_if_staged(version_dir)
     manifest = Manifest(
-        schema_version=3,
+        schema_version=1,
         dataset=dataset,
         version=version,
         kind=kind,
@@ -302,10 +254,6 @@ def stage_dataset(
         files=_file_entries(conformed, blobs),
         stats=_dataset_stats(conformed, dropped or {}),
         taxonomy=taxonomy,
-        pool=pool,
-        ingests=tuple(ingests),
-        labels_ingest=labels_ingest,
-        selection=selection,
     )
     manifest_bytes = dump_manifest(manifest)
     _write_version(version_dir, blobs, manifest_bytes)
@@ -433,171 +381,3 @@ def stage_feature_set(
     return FeatureSetPin(
         dataset=dataset, family=family, manifest_sha256=manifest_sha256(manifest_bytes)
     )
-
-
-def _part_stats(tables: Mapping[str, pa.Table], dropped: Mapping[str, int]) -> PartStats:
-    points = tables.get(POINTS_TABLE)
-    return PartStats(
-        n_images=tables[IMAGES_TABLE].num_rows,
-        n_points=points.num_rows if points is not None else 0,
-        image_bytes=pc.sum(tables[IMAGES_TABLE].column("size")).as_py() or 0,
-        dropped=dict(dropped),
-    )
-
-
-def _check_part_tables(
-    kind: Literal["points", "dense"], group: str, tables: Mapping[str, pa.Table]
-) -> None:
-    """Refuse a part whose tables disagree with its kind, its group or each other."""
-    expected = (
-        {IMAGES_TABLE, POINTS_TABLE} if kind == "points" else {IMAGES_TABLE, LABEL_COUNTS_TABLE}
-    )
-    if set(tables) != expected:
-        raise SchemaValidationError(
-            f"a {kind} part needs tables {sorted(expected)}, not {sorted(tables)}"
-        )
-    images = tables[IMAGES_TABLE]
-    groups = set(images.column("group").to_pylist()) - {group}
-    if groups:
-        raise SchemaValidationError(
-            f"part of group {group!r} holds rows with group values {sorted(groups)}"
-        )
-    counts = pc.value_counts(images.column("image_id")).to_pylist()
-    repeated = sorted(row["values"] for row in counts if row["counts"] > 1)
-    if repeated:
-        raise SchemaValidationError(f"part image_ids {repeated[:10]} repeat")
-    owned_name, owned_label = (
-        (POINTS_TABLE, "points") if kind == "points" else (LABEL_COUNTS_TABLE, "label_counts")
-    )
-    orphans = set(tables[owned_name].column("image_id").to_pylist()) - set(
-        images.column("image_id").to_pylist()
-    )
-    if orphans:
-        raise SchemaValidationError(
-            f"{owned_label} image_ids {sorted(orphans)[:10]} are not images of the part"
-        )
-
-
-def stage_part(
-    stage_dir: Path,
-    *,
-    bucket: str,
-    family: str,
-    group: str,
-    kind: Literal["points", "dense"],
-    part_tables: Mapping[str, pa.Table],
-    image_store: ImageStore,
-    source: SourceInfo,
-    etl_package: str,
-    etl_command: str,
-    dropped: Mapping[str, int] | None = None,
-    created_at: datetime,
-    repo: Publishable,
-) -> tuple[IngestPart, IngestRef]:
-    """Stage one group's part under ``<stage_dir>/<bucket>/pool/<family>/<group>/<ingest_id>/``.
-
-    ``part_tables`` holds ``images.parquet`` and, for a points part, ``points.parquet``, for a
-    dense part, ``stats/label_counts.parquet``. The
-    ingest_id is the ``created_at`` date and the content sha7. A new part folder appears whole,
-    tables and ``ingest.json`` together; in a part folder already staged, a table with identical
-    bytes is adopted.
-
-    Returns:
-        The part's ``ingest.json`` model and the ref that pins it.
-
-    Raises:
-        ValueError: ``family`` is not a lowercase key segment, or ``group`` not a group segment.
-        SchemaValidationError: A table fails its schema, the table set does not match ``kind``, a
-            row's ``group`` is not ``group``, an ``image_id`` repeats, or a point or label count
-            names an image outside the part.
-        PublishRefused: ``repo`` is dirty or unpushed.
-        ObjectExists: A staged file already exists with different bytes; ``ingest.json`` is then
-            not written.
-    """
-    conformed = _conform_all(part_tables, DATASET_TABLES)
-    _check_part_tables(kind, group, conformed)
-    blobs = {name: table_bytes(table) for name, table in conformed.items()}
-    files = _file_entries(conformed, blobs)
-    content = content_sha256(files, dropped or {})
-    part = IngestPart(
-        schema_version=1,
-        family=family,
-        group=group,
-        ingest_id=ingest_id(created_at, content),
-        kind=kind,
-        image_store=image_store,
-        source=source,
-        etl=_etl_info(etl_package, etl_command, repo),
-        files=files,
-        stats=_part_stats(conformed, dropped or {}),
-        created_at=created_at,
-        content_sha256=content,
-    )
-    part_dir = cache_path(stage_dir, bucket, pool_part_prefix(family, group, part.ingest_id))
-    ingest_bytes = dump_manifest(part)
-    _write_ingest(stage_dir, part_dir, blobs, ingest_bytes)
-    ref = IngestRef(group=group, ingest_id=part.ingest_id, sha256=manifest_sha256(ingest_bytes))
-    return part, ref
-
-
-def stage_registry(
-    stage_dir: Path,
-    *,
-    bucket: str,
-    family: str,
-    labels: pa.Table,
-    source: SourceInfo,
-    etl_package: str,
-    etl_command: str,
-    label_mapping: LabelMapping | None = None,
-    seed: SeedInfo | None = None,
-    taxonomy: Pin | None = None,
-    parts: Mapping[str, str] | None = None,
-    dropped: Mapping[str, int] | None = None,
-    created_at: datetime,
-    repo: Publishable,
-) -> tuple[LabelRegistry, str]:
-    """Stage a family's label registry.
-
-    The registry goes under ``<stage_dir>/<bucket>/pool/<family>/_labels/<ingest_id>/``. The
-    ingest_id is the ``created_at`` date and the sha7 of the content: ``labels.parquet``, the
-    label mapping, the seed, the taxonomy pin, ``parts`` and ``dropped``. ``parts`` maps each group
-    to the ingest_id staged with the registry and ``dropped`` counts drops that belong to no part.
-    A new registry folder appears whole, ``labels.parquet`` and ``ingest.json`` together; in a
-    registry folder already staged, a ``labels.parquet`` with identical bytes is adopted.
-
-    Returns:
-        The registry's ``ingest.json`` model and the sha256 of its bytes.
-
-    Raises:
-        ValueError: ``family`` is not a lowercase key segment.
-        SchemaValidationError: ``labels`` fails its schema or the label table rules: a
-            repeated ``label_id``, an id below 1, or names that repeat when case-folded.
-        PublishRefused: ``repo`` is dirty or unpushed.
-        ObjectExists: A staged file already exists with different bytes; ``ingest.json`` is then
-            not written.
-    """
-    conformed = {LABELS_TABLE: conform(labels, LABELS_SCHEMA)}
-    _check_labels(conformed[LABELS_TABLE])
-    blobs = {LABELS_TABLE: table_bytes(conformed[LABELS_TABLE])}
-    files = _file_entries(conformed, blobs)
-    content = registry_content_sha256(files, label_mapping, seed, taxonomy, parts, dropped)
-    registry = LabelRegistry(
-        schema_version=1,
-        family=family,
-        ingest_id=ingest_id(created_at, content),
-        files=files,
-        source=source,
-        etl=_etl_info(etl_package, etl_command, repo),
-        created_at=created_at,
-        content_sha256=content,
-        label_mapping=label_mapping,
-        seed=seed,
-        taxonomy=taxonomy,
-        parts=None if parts is None else dict(parts),
-        dropped=None if dropped is None else dict(dropped),
-    )
-    registry_dir = cache_path(stage_dir, bucket, pool_labels_prefix(family, registry.ingest_id))
-    ingest_bytes = dump_manifest(registry)
-    _write_ingest(stage_dir, registry_dir, blobs, ingest_bytes)
-    return registry, manifest_sha256(ingest_bytes)

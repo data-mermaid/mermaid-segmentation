@@ -16,32 +16,24 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 from common.test_featurevector import featurevector_bytes
-from pool.test_seed import dense_images_table, label_counts_table, mask_bytes
-from pool.test_stage import REPO as POOL_REPO
-from pool.test_stage import SOURCE as POOL_SOURCE
-from pool.test_stage import image_bytes, labels_table, part_tables, stage_spec_part
 from s3_fake import FakeS3, client_error, crc64nvme, quoted_etag
 from uniform.conftest import jpeg_bytes, png_bytes
 
 from segdata_etl import cli, promote
 from segdata_etl.common import stage as stage_module
-from segdata_etl.common.copy_plan import StagedFile, copy_plan, stage_bytes, write_copies
+from segdata_etl.common.copy_plan import copy_plan, write_copies
 from segdata_etl.common.featurevector import gather_features, stage_features
 from segdata_etl.common.stage import StagedVersion, next_free_version, stage_version
 from segdata_etl.datasets import mermaid
-from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ChecksumMismatch, ExtractorMismatch, PublishRefused
-from segdata_spec.git import GitState, publishable_repo
-from segdata_spec.layout import INGEST_NAME, dataset_prefix
+from segdata_spec.git import GitState, Publishable, publishable_repo
+from segdata_spec.layout import dataset_prefix
 from segdata_spec.manifest import (
     ImageStore,
-    IngestRef,
     LabelMapping,
     Manifest,
     Pin,
-    RegistryRef,
-    Selection,
     SourceInfo,
     dump_manifest,
 )
@@ -53,8 +45,6 @@ from segdata_spec.schema import (
     DatasetTables,
     count_labels,
 )
-from segdata_spec.stage import stage_part as spec_stage_part
-from segdata_spec.stage import stage_registry as spec_stage_registry
 
 SRC_BUCKET = "coral-reef-training"
 BEFORE = datetime(2026, 8, 1, tzinfo=UTC)
@@ -71,6 +61,9 @@ RUBBLE = ("aaa", "Rubble", None, None)
 ENCRUSTING = ("bbb", "Hard coral", "g2", "Encrusting")
 BLOBS = {"i1": png_bytes(8, 6), "i2": png_bytes(12, 9), "i3": jpeg_bytes(5, 5)}
 _TABLES = ("images.parquet", "points.parquet", "labels.parquet", "stats/label_counts.parquet")
+REPO = Publishable(
+    git=GitState(sha="abcdef1234567", dirty=False, pushed=True), uv_lock_sha256="0" * 64
+)
 
 
 @pytest.fixture
@@ -123,70 +116,19 @@ def _mermaid_tables(fake: FakeS3, rows: list[dict[str, Any]]) -> DatasetTables:
     """Return the points version tables of ``rows`` over the seeded images."""
     annotations = pd.DataFrame(rows)
     regions = mermaid.first_regions(annotations)
-    outcomes = [mermaid.probe_image(fake, i, regions[i], {}) for i in sorted(regions)]
+    outcomes = [mermaid.probe_image(fake, i, regions[i]) for i in sorted(regions)]
     images = pa.Table.from_pylist([o.row for o in outcomes], schema=IMAGES_SCHEMA)
     labelled, pairs = mermaid.with_label_ids(annotations, {})
     points = mermaid.points_table(labelled)
-    labels = mermaid.registry_labels(None, pairs)
+    labels = pa.Table.from_pylist(mermaid._pair_rows(pairs), schema=LABELS_SCHEMA)
     return DatasetTables(
         images=images, points=points, labels=labels, label_counts=count_labels(points)
     )
 
 
-def _publish_mermaid_pool(fake: FakeS3, pool_stage: Path, tables: DatasetTables) -> dict[str, Any]:
-    """Publish ``tables`` into ``fake`` as one ``mermaid`` part and a registry; return the pool fields.
-
-    Only the ``ingest.json`` files go up, which is what promote checks a version's refs against.
-    """
-    assert tables.points is not None
-    repo = publishable_repo(Path(mermaid.__file__).resolve().parent)
-    created_at = datetime.now(UTC)
-    source = SourceInfo(type="mermaid-confirmed-annotations", uri="s3://src/a", revision="r1")
-    _, ref = spec_stage_part(
-        pool_stage,
-        bucket=DATASET_BUCKET,
-        family="mermaid",
-        group="mermaid",
-        kind="points",
-        part_tables={"images.parquet": tables.images, "points.parquet": tables.points},
-        image_store=mermaid.IMAGE_STORE,
-        source=source,
-        etl_package="segdata-etl",
-        etl_command="stage_mermaid",
-        created_at=created_at,
-        repo=repo,
-    )
-    registry, registry_sha = spec_stage_registry(
-        pool_stage,
-        bucket=DATASET_BUCKET,
-        family="mermaid",
-        labels=tables.labels,
-        source=source,
-        etl_package="segdata-etl",
-        etl_command="stage_mermaid",
-        created_at=created_at,
-        repo=repo,
-    )
-    for path in (pool_stage / DATASET_BUCKET).rglob("ingest.json"):
-        fake.put(
-            DATASET_BUCKET,
-            path.relative_to(pool_stage / DATASET_BUCKET).as_posix(),
-            path.read_bytes(),
-        )
-    return {
-        "pool": "mermaid",
-        "ingests": (ref,),
-        "labels_ingest": RegistryRef(ingest_id=registry.ingest_id, sha256=registry_sha),
-        "selection": Selection(
-            path="configs/datasets/mermaid.yaml", git_sha="a" * 40, sha256="b" * 64, policy="latest"
-        ),
-    }
-
-
 def _stage_mermaid_version(fake: FakeS3, stage: Path, tables: DatasetTables) -> StagedVersion:
-    """Stage ``tables`` as a MERMAID points version over a published part, with its images' copy plan."""
+    """Stage ``tables`` as a MERMAID points version with its images' copy plan."""
     labels = tables.labels
-    pool_fields = _publish_mermaid_pool(fake, stage.parent / "mermaid-pool-stage", tables)
     staged = stage_version(
         stage,
         repo=publishable_repo(Path(mermaid.__file__).resolve().parent),
@@ -199,13 +141,12 @@ def _stage_mermaid_version(fake: FakeS3, stage: Path, tables: DatasetTables) -> 
         source=SourceInfo(type="mermaid-confirmed-annotations", uri="s3://src/a", revision="r1"),
         label_mapping=LabelMapping(
             source="identity",
-            sha256=mermaid.registry_sha256(labels),
+            sha256="0" * 64,
             n_labels=labels.num_rows,
             n_mapped=labels.num_rows,
         ),
         dropped=None,
         taxonomy=None,
-        **pool_fields,
     )
     plan = copy_plan(
         tables.images.to_pylist(),
@@ -602,10 +543,9 @@ def copy_destinations(stage: Path, version: str) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-def assert_only_heads_past_ingests(fake: FakeS3) -> None:
-    """Preflight read nothing but HEADs, past the GETs of the version's ingest records."""
-    assert {op for op, *_ in fake.calls} == {"get", "head"}
-    assert {key.rsplit("/", 1)[-1] for _, _, key, _ in fake.ops("get")} == {INGEST_NAME}
+def assert_only_heads(fake: FakeS3) -> None:
+    """Preflight read nothing but HEADs."""
+    assert {op for op, *_ in fake.calls} == {"head"}
 
 
 def test_planned_copy_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path):  # noqa: F811
@@ -617,7 +557,7 @@ def test_planned_copy_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_
     with pytest.raises(PublishRefused, match=taken):
         run_promote(fake, stage, version)
 
-    assert_only_heads_past_ingests(fake)
+    assert_only_heads(fake)
     assert all(c[3].get("ChecksumMode") == "ENABLED" for c in fake.ops("head")[1:])
 
 
@@ -649,7 +589,7 @@ def test_planned_copy_key_holding_same_length_other_bytes_refuses_with_only_head
     with pytest.raises(PublishRefused, match=line["dst_key"]):
         run_promote(fake, stage, version)
 
-    assert_only_heads_past_ingests(fake)
+    assert_only_heads(fake)
 
 
 def test_table_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path):  # noqa: F811
@@ -662,7 +602,7 @@ def test_table_key_holding_other_bytes_refuses_with_only_heads(repo, tmp_path): 
     with pytest.raises(PublishRefused, match=taken):
         run_promote(fake, stage, version)
 
-    assert_only_heads_past_ingests(fake)
+    assert_only_heads(fake)
     assert all(c[3].get("ChecksumMode") == "ENABLED" for c in fake.ops("head")[1:])
 
 
@@ -693,7 +633,7 @@ def test_zero_image_version_refuses_with_no_writes(tmp_path):
     stage = tmp_path / "stage"
     staged = stage_version(
         stage,
-        repo=POOL_REPO,
+        repo=REPO,
         client=fake,
         dataset="empty",
         kind="points",
@@ -705,14 +645,10 @@ def test_zero_image_version_refuses_with_no_writes(tmp_path):
         ),
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix="images/empty/", owner="segdata"),
         etl_command="test",
-        source=POOL_SOURCE,
+        source=SourceInfo(type="test", uri="s3://src/", revision="r1"),
         label_mapping=None,
         dropped=None,
         taxonomy=None,
-        pool="empty",
-        ingests=(IngestRef(group="g", ingest_id="20261101-0000000", sha256="0" * 64),),
-        labels_ingest=RegistryRef(ingest_id="20261101-0000000", sha256="0" * 64),
-        selection=Selection(path="empty.yaml", git_sha="0", sha256="0" * 64, policy="latest"),
     )
     fake.calls.clear()
 
@@ -887,618 +823,48 @@ def test_an_index_key_no_copy_names_is_carried_when_the_family_holds_it(repo, tm
     assert (DATASET_BUCKET, set_key) in fake.objects
 
 
-POOL = "coralnet"
-POOL_STORE_PREFIX = "images/coralnet/"
-POOL_IMAGES = {"s1": ["a", "b"], "s2": ["c"]}
-
-
-def pool_fake() -> FakeS3:
-    """A bucket holding every pooled image at its store key with the bytes its rows record."""
-    fake = FakeS3()
-    for ids in POOL_IMAGES.values():
-        for image_id in ids:
-            fake.put(DATASET_BUCKET, f"{POOL_STORE_PREFIX}{image_id}.jpg", image_bytes(image_id))
-    return fake
-
-
-def stage_pool(stage: Path) -> tuple[dict[str, IngestRef], str]:
-    """Stage one part per group of ``POOL_IMAGES`` and a label registry.
-
-    Returns the part refs by group and the registry's ingest_id.
-    """
-    refs = {group: stage_spec_part(stage, group, ids) for group, ids in POOL_IMAGES.items()}
-    registry, _ = spec_stage_registry(
-        stage,
-        bucket=DATASET_BUCKET,
-        family=POOL,
-        labels=labels_table(),
-        source=POOL_SOURCE,
-        etl_package="segdata-etl",
-        etl_command="test",
-        created_at=datetime.now(UTC),
-        repo=POOL_REPO,
-    )
-    return refs, registry.ingest_id
-
-
-def part_key(ref: IngestRef, name: str) -> str:
-    return f"pool/{POOL}/{ref.group}/{ref.ingest_id}/{name}"
-
-
-def registry_key(ingest_id: str, name: str) -> str:
-    return f"pool/{POOL}/_labels/{ingest_id}/{name}"
-
-
-def run_promote_pool(client: Any, stage: Path) -> None:
-    promote.promote_pool(client, stage_dir=stage, family=POOL, workers=2)
-
-
-def test_pool_promote_puts_each_units_tables_before_its_ingest_json(tmp_path):
-    stage = tmp_path / "stage"
-    refs, labels_id = stage_pool(stage)
-    fake = pool_fake()
-
-    run_promote_pool(fake, stage)
-
-    puts = [(op, key) for op, _, key, _ in writes(fake)]
-    units = {
-        **{
-            part_key(ref, ""): [
-                part_key(ref, "images.parquet"),
-                part_key(ref, "points.parquet"),
-                part_key(ref, "ingest.json"),
-            ]
-            for ref in refs.values()
-        },
-        registry_key(labels_id, ""): [
-            registry_key(labels_id, "labels.parquet"),
-            registry_key(labels_id, "ingest.json"),
-        ],
+def _as_v3(manifest: dict[str, Any]) -> None:
+    manifest["schema_version"] = 3
+    del manifest["parents"]
+    manifest["pool"] = "mermaid"
+    manifest["ingests"] = [{"group": "g", "ingest_id": "20261101-0000000", "sha256": "0" * 64}]
+    manifest["labels_ingest"] = {"ingest_id": "20261101-0000000", "sha256": "0" * 64}
+    manifest["selection"] = {
+        "path": "configs/datasets/mermaid.yaml",
+        "git_sha": "0",
+        "sha256": "0" * 64,
+        "policy": "latest",
     }
-    assert {op for op, _ in puts} == {"put"}
-    assert len(puts) == 8
-    for prefix, keys in units.items():
-        assert [key for _, key in puts if key.startswith(prefix)] == keys
-        for key in keys:
-            staged = (stage / DATASET_BUCKET / key).read_bytes()
-            assert fake.objects[(DATASET_BUCKET, key)] == staged
-
-
-def test_staged_pool_units_put_the_label_registry_before_an_uppercase_group(tmp_path):
-    stage = tmp_path / "stage"
-    stage_spec_part(stage, "ATL", ["a"])
-    stage_spec_part(stage, "s1", ["b"])
-    spec_stage_registry(
-        stage,
-        bucket=DATASET_BUCKET,
-        family=POOL,
-        labels=labels_table(),
-        source=POOL_SOURCE,
-        etl_package="segdata-etl",
-        etl_command="test",
-        created_at=datetime.now(UTC),
-        repo=POOL_REPO,
-    )
-
-    units = promote._staged_pool_units(stage, POOL)
-
-    assert [u.prefix.split("/")[2] for u in units] == ["_labels", "ATL", "s1"]
-
-
-def test_pool_promote_rerun_skips_the_published_units_with_no_puts(tmp_path):
-    stage = tmp_path / "stage"
-    stage_pool(stage)
-    fake = pool_fake()
-    run_promote_pool(fake, stage)
-    fake.calls.clear()
-
-    run_promote_pool(fake, stage)
-
-    assert writes(fake) == []
-
-
-def test_pool_promote_refuses_an_ingest_json_published_with_other_bytes(tmp_path):
-    stage = tmp_path / "stage"
-    refs, _ = stage_pool(stage)
-    fake = pool_fake()
-    fake.put(DATASET_BUCKET, part_key(refs["s2"], "ingest.json"), b"{}")
-
-    with pytest.raises(PublishRefused, match="other bytes"):
-        run_promote_pool(fake, stage)
-
-    assert writes(fake) == []
-
-
-@pytest.mark.parametrize("fault", ["missing", "crc"])
-def test_pool_promote_refuses_a_carried_image_absent_or_changed_before_any_write(tmp_path, fault):
-    stage = tmp_path / "stage"
-    stage_pool(stage)
-    fake = pool_fake()
-    location = (DATASET_BUCKET, f"{POOL_STORE_PREFIX}b.jpg")
-    if fault == "missing":
-        del fake.objects[location]
-    else:
-        fake.crcs[location] = crc64nvme(b"other")
-
-    with pytest.raises(PublishRefused, match="images/coralnet/b.jpg"):
-        run_promote_pool(fake, stage)
-
-    assert writes(fake) == []
-
-
-def test_pool_promote_runs_a_parts_copies_before_its_tables(tmp_path):
-    stage = tmp_path / "stage"
-    ref = stage_spec_part(stage, "s1", ["a", "b"])
-    fake = pool_fake()
-    data = fake.objects.pop((DATASET_BUCKET, f"{POOL_STORE_PREFIX}a.jpg"))
-    fake.put("src", "raw/a.jpg", data)
-    line = {
-        "src_bucket": "src",
-        "src_key": "raw/a.jpg",
-        "src_etag": quoted_etag(data),
-        "dst_bucket": DATASET_BUCKET,
-        "dst_key": f"{POOL_STORE_PREFIX}a.jpg",
-        "etag": quoted_etag(data),
-        "size": len(data),
-        "crc64nvme": crc64nvme(data),
-    }
-    (stage / DATASET_BUCKET / part_key(ref, "copies.jsonl")).write_text(json.dumps(line) + "\n")
-
-    run_promote_pool(fake, stage)
-
-    assert [(op, key) for op, _, key, _ in writes(fake)] == [
-        ("copy", f"{POOL_STORE_PREFIX}a.jpg"),
-        ("put", part_key(ref, "images.parquet")),
-        ("put", part_key(ref, "points.parquet")),
-        ("put", part_key(ref, "ingest.json")),
-    ]
-
-
-def test_pool_promote_refuses_a_staged_table_that_differs_from_ingest_json_with_no_s3_call(
-    tmp_path,
-):
-    stage = tmp_path / "stage"
-    refs, _ = stage_pool(stage)
-    (stage / DATASET_BUCKET / part_key(refs["s1"], "points.parquet")).write_bytes(b"changed")
-    fake = pool_fake()
-
-    with pytest.raises(ChecksumMismatch):
-        run_promote_pool(fake, stage)
-
-    assert fake.calls == []
-
-
-def test_pool_promote_refuses_a_table_key_holding_other_bytes_with_no_write(tmp_path):
-    stage = tmp_path / "stage"
-    refs, _ = stage_pool(stage)
-    fake = pool_fake()
-    fake.put(DATASET_BUCKET, part_key(refs["s2"], "points.parquet"), b"other bytes")
-
-    with pytest.raises(PublishRefused, match="points.parquet"):
-        run_promote_pool(fake, stage)
-
-    assert writes(fake) == []
-
-
-def _rename_in_ingest(path: Path, field: str, value: str) -> None:
-    ingest = json.loads(path.read_text())
-    ingest[field] = value
-    path.write_text(json.dumps(ingest))
-
-
-@pytest.mark.parametrize(
-    ("unit", "field", "value"),
-    [
-        ("s1", "family", "other"),
-        ("s1", "group", "s9"),
-        ("s1", "ingest_id", "20200101-abcdef0"),
-        ("_labels", "family", "other"),
-        ("_labels", "ingest_id", "20200101-abcdef0"),
-    ],
-)
-def test_pool_promote_refuses_an_ingest_json_that_disagrees_with_its_folder(
-    tmp_path, unit, field, value
-):
-    stage = tmp_path / "stage"
-    stage_pool(stage)
-    (folder,) = (stage / DATASET_BUCKET / "pool" / POOL / unit).iterdir()
-    _rename_in_ingest(folder / "ingest.json", field, value)
-    fake = pool_fake()
-
-    with pytest.raises(PublishRefused, match="describes"):
-        run_promote_pool(fake, stage)
-
-    assert writes(fake) == []
-
-
-def stage_pooled_version(
-    tmp_path: Path,
-    label_mapping: LabelMapping | None = None,
-    store_prefix: str = POOL_STORE_PREFIX,
-) -> tuple[FakeS3, Path, str, dict[str, IngestRef]]:
-    """Stage a v2 version of groups ``s1`` and ``s2``; publish its parts, registry and images.
-
-    A ``label_mapping`` makes it a mapped version: its labels then carry a MERMAID attribute
-    the registry's lack. ``store_prefix`` is the version's image store prefix.
-
-    Returns the fake, the version's stage dir, the version and the part refs by group.
-    """
-    pool_stage = tmp_path / "pool-stage"
-    refs, labels_id = stage_pool(pool_stage)
-    registry_json = pool_stage / DATASET_BUCKET / registry_key(labels_id, "ingest.json")
-    registry_ref = RegistryRef(
-        ingest_id=labels_id, sha256=hashlib.sha256(registry_json.read_bytes()).hexdigest()
-    )
-    fake = pool_fake()
-    for path in (pool_stage / DATASET_BUCKET).rglob("ingest.json"):
-        key = path.relative_to(pool_stage / DATASET_BUCKET).as_posix()
-        fake.put(DATASET_BUCKET, key, path.read_bytes())
-    s1, s2 = part_tables("s1", POOL_IMAGES["s1"]), part_tables("s2", POOL_IMAGES["s2"])
-    images = pa.concat_tables([s1["images.parquet"], s2["images.parquet"]])
-    points = pa.concat_tables([s1["points.parquet"], s2["points.parquet"]])
-    labels = labels_table()
-    if label_mapping is not None:
-        labels = labels.set_column(
-            labels.schema.get_field_index("mermaid_benthic_attribute"),
-            "mermaid_benthic_attribute",
-            pa.array(["Acropora"]),
-        )
-    stage = tmp_path / "stage"
-    staged = stage_version(
-        stage,
-        repo=POOL_REPO,
-        client=fake,
-        dataset="pooled",
-        kind="points",
-        tables=DatasetTables(
-            images=images, points=points, labels=labels, label_counts=count_labels(points)
-        ),
-        image_store=ImageStore(bucket=DATASET_BUCKET, prefix=store_prefix, owner="segdata"),
-        etl_command="segdata version build",
-        source=POOL_SOURCE,
-        label_mapping=label_mapping,
-        dropped=None,
-        taxonomy=None,
-        pool=POOL,
-        ingests=tuple(refs.values()),
-        labels_ingest=registry_ref,
-        selection=Selection(
-            path="configs/datasets/pooled.yaml", git_sha="a" * 40, sha256="b" * 64, policy="pinned"
-        ),
-    )
-    fake.calls.clear()
-    return fake, stage, staged.version, refs
-
-
-def test_v3_version_with_published_refs_and_present_images_promotes_manifest_last(tmp_path):
-    fake, stage, version, _ = stage_pooled_version(tmp_path)
-
-    run_promote(fake, stage, version, dataset="pooled")
-
-    prefix = f"datasets/pooled/{version}/"
-    log = writes(fake)
-    assert [op for op, *_ in log] == ["put"] * 5
-    assert {key for _, _, key, _ in log[:-1]} == {prefix + t for t in _TABLES}
-    assert log[-1][2] == prefix + "manifest.json"
-
-
-@pytest.mark.parametrize(
-    "fault", ["unpublished", "other_bytes", "registry_unpublished", "registry_other_bytes"]
-)
-def test_v3_version_refuses_an_ingest_not_published_with_its_sha(tmp_path, fault):
-    fake, stage, version, refs = stage_pooled_version(tmp_path)
-    (registry,) = [k for _, k in fake.objects if k.startswith(f"pool/{POOL}/_labels/")]
-    if fault == "unpublished":
-        del fake.objects[(DATASET_BUCKET, part_key(refs["s2"], "ingest.json"))]
-    elif fault == "other_bytes":
-        fake.put(DATASET_BUCKET, part_key(refs["s2"], "ingest.json"), b"{}")
-    elif fault == "registry_unpublished":
-        del fake.objects[(DATASET_BUCKET, registry)]
-    else:
-        published = json.loads(fake.objects[(DATASET_BUCKET, registry)])
-        published["files"]["labels.parquet"]["sha256"] = "0" * 64
-        fake.put(DATASET_BUCKET, registry, json.dumps(published).encode())
-
-    with pytest.raises(PublishRefused, match=f"pool/{POOL}/"):
-        run_promote(fake, stage, version, dataset="pooled")
-
-    assert writes(fake) == []
-
-
-def test_v3_version_refuses_parts_on_another_image_store(tmp_path):
-    fake, stage, version, _ = stage_pooled_version(tmp_path, store_prefix="images/moved/")
-
-    with pytest.raises(PublishRefused, match="images/coralnet/.*images/moved/"):
-        run_promote(fake, stage, version, dataset="pooled")
-
-    assert writes(fake) == []
-
-
-def _as_v1(manifest: dict[str, Any]) -> None:
-    manifest["schema_version"] = 1
-    for key in ("pool", "ingests", "labels_ingest", "selection"):
-        del manifest[key]
 
 
 def _as_v2(manifest: dict[str, Any]) -> None:
+    _as_v3(manifest)
     manifest["schema_version"] = 2
     manifest["labels_ingest"] = manifest["labels_ingest"]["ingest_id"]
 
 
-@pytest.mark.parametrize(("schema_version", "rewrite"), [(1, _as_v1), (2, _as_v2)])
-def test_a_version_before_schema_3_is_refused_before_any_write(tmp_path, schema_version, rewrite):
-    fake, stage, version, _ = stage_pooled_version(tmp_path)
-    path = stage / DATASET_BUCKET / f"datasets/pooled/{version}/manifest.json"
+@pytest.mark.parametrize(("schema_version", "rewrite"), [(2, _as_v2), (3, _as_v3)])
+def test_a_version_other_than_schema_1_is_refused_before_any_write(
+    repo,  # noqa: F811
+    tmp_path,
+    schema_version,
+    rewrite,
+):
+    fake, stage, version = stage_mermaid(tmp_path)
+    path = version_dir(stage, "mermaid", version) / "manifest.json"
     manifest = json.loads(path.read_bytes())
     rewrite(manifest)
     path.write_text(json.dumps(manifest))
 
     with pytest.raises(PublishRefused, match=f"schema_version {schema_version}"):
-        run_promote(fake, stage, version, dataset="pooled")
+        run_promote(fake, stage, version)
 
     assert writes(fake) == []
-
-
-MAPPED = LabelMapping(
-    source="mermaid_api",
-    sha256="e" * 64,
-    n_labels=1,
-    n_mapped=1,
-    fetched_at=datetime(2026, 11, 23),
-    git_ref="a" * 40,
-    path="configs/datasets/coralnet/label_mappings.json",
-)
-
-
-def test_mapped_v3_version_promotes_with_its_registry_published_and_other_labels(tmp_path):
-    fake, stage, version, _ = stage_pooled_version(tmp_path, label_mapping=MAPPED)
-
-    run_promote(fake, stage, version, dataset="pooled")
-
-    assert writes(fake)[-1][2] == f"datasets/pooled/{version}/manifest.json"
-
-
-def test_mapped_v3_version_refuses_an_unpublished_registry(tmp_path):
-    fake, stage, version, _ = stage_pooled_version(tmp_path, label_mapping=MAPPED)
-    (registry,) = [k for _, k in fake.objects if k.startswith(f"pool/{POOL}/_labels/")]
-    del fake.objects[(DATASET_BUCKET, registry)]
-
-    with pytest.raises(PublishRefused, match="is not published"):
-        run_promote(fake, stage, version, dataset="pooled")
-
-    assert writes(fake) == []
-
-
-def test_mapped_v3_version_refuses_a_registry_published_with_other_bytes(tmp_path):
-    fake, stage, version, _ = stage_pooled_version(tmp_path, label_mapping=MAPPED)
-    (registry,) = [k for _, k in fake.objects if k.startswith(f"pool/{POOL}/_labels/")]
-    published = json.loads(fake.objects[(DATASET_BUCKET, registry)])
-    published["files"]["labels.parquet"]["sha256"] = "0" * 64
-    fake.put(DATASET_BUCKET, registry, json.dumps(published).encode())
-
-    with pytest.raises(PublishRefused, match="does not match its ref"):
-        run_promote(fake, stage, version, dataset="pooled")
-
-    assert writes(fake) == []
-
-
-def test_v3_version_refuses_a_carried_key_missing_from_the_image_store(tmp_path):
-    fake, stage, version, _ = stage_pooled_version(tmp_path)
-    del fake.objects[(DATASET_BUCKET, f"{POOL_STORE_PREFIX}c.jpg")]
-
-    with pytest.raises(PublishRefused, match="images/coralnet/c.jpg"):
-        run_promote(fake, stage, version, dataset="pooled")
-
-    assert writes(fake) == []
-
-
-def test_cli_promote_pool_dispatches_to_promote_pool_and_excludes_dataset(
-    monkeypatch, tmp_path, capsys
-):
-    seen: dict[str, Any] = {}
-    client = object()
-    monkeypatch.setattr(promote, "promote_pool", lambda c, **kw: seen.update(kw, client=c))
-    monkeypatch.setattr(cli, "make_s3_client", lambda **_kw: client)
-
-    code = cli.main(["promote", "--pool", "coralnet", "--stage-dir", str(tmp_path)])
-    with pytest.raises(SystemExit) as excinfo:
-        cli.main(["promote", "--pool", "coralnet", "--dataset", "d", "--stage-dir", str(tmp_path)])
-
-    assert code == 0
-    assert seen == {"client": client, "stage_dir": tmp_path, "family": "coralnet", "workers": 16}
-    assert excinfo.value.code == 2
-    assert "not allowed with argument" in capsys.readouterr().err
-
-
-def _staged_upload(stage: Path, key: str, data: bytes, content_type: str) -> StagedFile:
-    stage_bytes(stage, key, data)
-    return StagedFile(key=key, size=len(data), crc64nvme=crc64nvme(data), content_type=content_type)
-
-
-def stage_dense_part(stage: Path, *, upload_mask: bool) -> IngestRef:
-    """Stage group ``s1``'s dense part of image ``a``, its image upload and, if asked, its mask's."""
-    uploads = [_staged_upload(stage, f"{POOL_STORE_PREFIX}a.jpg", image_bytes("a"), "image/jpeg")]
-    if upload_mask:
-        mask = _staged_upload(stage, f"{POOL_STORE_PREFIX}a_mask.png", mask_bytes("a"), "image/png")
-        uploads.append(mask)
-    (ref,) = stage_ingest(
-        FakeS3(),
-        stage,
-        stage.parent / "cache",
-        family=POOL,
-        kind="dense",
-        groups=split_by_group(
-            dense_images_table([("a", "s1")]),
-            label_counts=label_counts_table([("a", 1, 1)]),
-            dropped_by_group={},
-            uploads=uploads,
-        ),
-        labels=labels_table(),
-        label_mapping=None,
-        taxonomy=None,
-        image_store=ImageStore(bucket=DATASET_BUCKET, prefix=POOL_STORE_PREFIX, owner="segdata"),
-        source=POOL_SOURCE,
-        command="test",
-        repo=POOL_REPO,
-    ).refs
-    return ref
-
-
-def test_pool_promote_of_a_dense_part_uploads_its_image_and_mask_and_ingest_json_last(tmp_path):
-    stage = tmp_path / "stage"
-    ref = stage_dense_part(stage, upload_mask=True)
-    fake = FakeS3()
-
-    run_promote_pool(fake, stage)
-
-    part_puts = [key for _, _, key, _ in writes(fake) if not key.startswith(f"pool/{POOL}/_")]
-    image, mask = f"{POOL_STORE_PREFIX}a.jpg", f"{POOL_STORE_PREFIX}a_mask.png"
-    assert set(part_puts[:2]) == {image, mask}
-    assert part_puts[-1] == part_key(ref, "ingest.json")
-    assert fake.objects[(DATASET_BUCKET, image)] == image_bytes("a")
-    assert fake.objects[(DATASET_BUCKET, mask)] == mask_bytes("a")
-
-
-def test_pool_promote_carries_a_dense_parts_mask_already_published_with_its_fingerprint(
-    tmp_path,
-):
-    stage = tmp_path / "stage"
-    stage_dense_part(stage, upload_mask=False)
-    fake = FakeS3()
-    mask = f"{POOL_STORE_PREFIX}a_mask.png"
-    fake.put(DATASET_BUCKET, mask, mask_bytes("a"))
-
-    run_promote_pool(fake, stage)
-
-    assert mask not in [key for _, _, key, _ in writes(fake)]
-    assert (DATASET_BUCKET, f"{POOL_STORE_PREFIX}a.jpg") in fake.objects
-
-
-@pytest.mark.parametrize("fault", ["missing", "other_bytes"])
-def test_pool_promote_refuses_a_dense_parts_carried_mask_absent_or_changed_before_any_write(
-    tmp_path, fault
-):
-    stage = tmp_path / "stage"
-    stage_dense_part(stage, upload_mask=False)
-    fake = FakeS3()
-    mask = f"{POOL_STORE_PREFIX}a_mask.png"
-    if fault == "other_bytes":
-        fake.put(DATASET_BUCKET, mask, b"other mask")
-
-    with pytest.raises(PublishRefused, match=mask):
-        run_promote_pool(fake, stage)
-
-    assert writes(fake) == []
-
-
-DENSE_IMAGE = f"{POOL_STORE_PREFIX}a.jpg"
-DENSE_MASK = f"{POOL_STORE_PREFIX}a_mask.png"
-
-
-def test_pool_promote_refuses_an_upload_whose_local_bytes_differ_from_the_plan_at_preflight(
-    tmp_path,
-):
-    stage = tmp_path / "stage"
-    stage_dense_part(stage, upload_mask=True)
-    (stage / DATASET_BUCKET / DENSE_IMAGE).write_bytes(image_bytes("a") + b"\x00")
-    fake = FakeS3()
-
-    with pytest.raises(PublishRefused, match="a.jpg"):
-        run_promote_pool(fake, stage)
-
-    assert fake.calls == []
-
-
-def test_pool_promote_refuses_a_planned_upload_key_holding_other_bytes_with_only_heads(tmp_path):
-    stage = tmp_path / "stage"
-    stage_dense_part(stage, upload_mask=True)
-    fake = FakeS3()
-    fake.put(DATASET_BUCKET, DENSE_IMAGE, image_bytes("a") + b"x")
-    fake.calls.clear()
-
-    with pytest.raises(PublishRefused, match=DENSE_IMAGE):
-        run_promote_pool(fake, stage)
-
-    assert {op for op, *_ in fake.calls} == {"head"}
-    assert writes(fake) == []
-
-
-def test_pool_promote_of_a_planned_upload_key_holding_identical_bytes_still_promotes(tmp_path):
-    stage = tmp_path / "stage"
-    ref = stage_dense_part(stage, upload_mask=True)
-    fake = FakeS3()
-    fake.put(DATASET_BUCKET, DENSE_IMAGE, image_bytes("a"))
-
-    run_promote_pool(fake, stage)
-
-    assert (DATASET_BUCKET, part_key(ref, "ingest.json")) in fake.objects
-
-
-def test_pool_promote_refuses_a_key_listed_in_both_plan_files_of_a_part_before_any_write(
-    tmp_path,
-):
-    stage = tmp_path / "stage"
-    ref = stage_dense_part(stage, upload_mask=True)
-    data = image_bytes("a")
-    fake = FakeS3()
-    fake.put("src", "raw/a.jpg", data)
-    line = {
-        "src_bucket": "src",
-        "src_key": "raw/a.jpg",
-        "src_etag": quoted_etag(data),
-        "dst_bucket": DATASET_BUCKET,
-        "dst_key": DENSE_IMAGE,
-        "etag": quoted_etag(data),
-        "size": len(data),
-        "crc64nvme": crc64nvme(data),
-    }
-    (stage / DATASET_BUCKET / part_key(ref, "copies.jsonl")).write_text(json.dumps(line) + "\n")
-
-    with pytest.raises(PublishRefused, match="1 duplicated"):
-        run_promote_pool(fake, stage)
-
-    assert writes(fake) == []
-
-
-def test_pool_promote_puts_copied_images_and_uploaded_masks_in_intelligent_tiering(tmp_path):
-    stage = tmp_path / "stage"
-    ref = stage_dense_part(stage, upload_mask=True)
-    data = image_bytes("a")
-    fake = FakeS3()
-    fake.put("src", "raw/a.jpg", data)
-    line = {
-        "src_bucket": "src",
-        "src_key": "raw/a.jpg",
-        "src_etag": quoted_etag(data),
-        "dst_bucket": DATASET_BUCKET,
-        "dst_key": DENSE_IMAGE,
-        "etag": quoted_etag(data),
-        "size": len(data),
-        "crc64nvme": crc64nvme(data),
-    }
-    part_dir = stage / DATASET_BUCKET / part_key(ref, "")
-    (part_dir / "copies.jsonl").write_text(json.dumps(line) + "\n")
-    uploads = (part_dir / "uploads.jsonl").read_text().splitlines()
-    mask_only = [u for u in uploads if json.loads(u)["dst_key"] == DENSE_MASK]
-    (part_dir / "uploads.jsonl").write_text("".join(u + "\n" for u in mask_only))
-    fake.calls.clear()
-
-    run_promote_pool(fake, stage)
-
-    log = writes(fake)
-    classes = {key: kw.get("StorageClass") for _, _, key, kw in log}
-    assert {(op, key) for op, _, key, _ in log if key.startswith("images/")} == {
-        ("copy", DENSE_IMAGE),
-        ("put", DENSE_MASK),
-    }
-    assert classes[DENSE_IMAGE] == classes[DENSE_MASK] == "INTELLIGENT_TIERING"
-    assert {classes[k] for k in classes.keys() - {DENSE_IMAGE, DENSE_MASK}} == {None}
 
 
 @pytest.mark.parametrize(
     ("target", "message"),
     [
-        (["--pool", "coralnet", "--version", "v"], "--version does not apply to --pool"),
         (["--dataset", "d"], "--version is required with --dataset or --taxonomy"),
         (["--taxonomy", "t"], "--version is required with --dataset or --taxonomy"),
     ],

@@ -1,4 +1,4 @@
-"""Argparse registration for ``segdata build coralnet`` and ``segdata pool ingest coralnet``, free of heavy imports."""
+"""Argparse registration for ``segdata build coralnet``, free of heavy imports."""
 
 from __future__ import annotations
 
@@ -6,8 +6,6 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-
-from ...common.stage import DEFAULT_CACHE_DIR
 
 _DEFAULT_OUTPUT_DIR = Path("outputs/coralnet-dataset")
 
@@ -57,18 +55,13 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
 
 
-_LEGACY_SOURCE_IDS_HELP = (
-    "Comma-separated source ids (default: every s<id>/ folder under the prefix)"
-)
-_INGEST_SOURCE_IDS_HELP = (
-    "Comma-separated source ids to ingest (default: every source in the build run)"
-)
-
-
-def _add_source_ids_flag(
-    p: argparse.ArgumentParser, help_text: str = _LEGACY_SOURCE_IDS_HELP
-) -> None:
-    p.add_argument("--source-ids", type=_parse_source_ids, default=None, help=help_text)
+def _add_source_ids_flag(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--source-ids",
+        type=_parse_source_ids,
+        default=None,
+        help="Comma-separated source ids (default: every s<id>/ folder under the prefix)",
+    )
 
 
 def add_subcommands(sub: Any) -> None:
@@ -94,30 +87,3 @@ def add_subcommands(sub: Any) -> None:
     _add_common_flags(p_all)
     _add_source_ids_flag(p_all)
     p_all.set_defaults(func=_stage("all"))
-
-
-def add_ingest_arguments(p: argparse.ArgumentParser) -> None:
-    """Add the ``segdata pool ingest coralnet`` options."""
-    p.add_argument(
-        "--build-run",
-        default="20260623_nogit",
-        help="Build run under etl-outputs/coralnet/ to ingest (default: %(default)s)",
-    )
-    p.add_argument(
-        "--stage-dir", type=Path, required=True, help="Local directory the parts are staged in"
-    )
-    p.add_argument(
-        "--cache-dir",
-        type=Path,
-        default=DEFAULT_CACHE_DIR,
-        help="Local cache for the fetched pool parts and registry; the stage dir is read first "
-        "(default: %(default)s)",
-    )
-    _add_source_ids_flag(p, _INGEST_SOURCE_IDS_HELP)
-    p.add_argument(
-        "--workers",
-        type=int,
-        default=None,
-        help="Concurrent S3 workers (default: MERMAID_CORALNET_ETL_WORKERS, else 16)",
-    )
-    p.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
