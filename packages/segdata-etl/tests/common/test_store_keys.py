@@ -93,6 +93,7 @@ def test_stored_matches_compares_the_mask_columns_at_the_mask_key():
     ("stored_bytes", "expected"),
     [
         pytest.param(b"same", frozenset({"n"}), id="unsuffixed-object-holds-the-bytes"),
+        pytest.param(b"other", frozenset(), id="unsuffixed-object-holds-other-bytes"),
         pytest.param(None, frozenset(), id="unsuffixed-object-gone-by-its-head"),
     ],
 )
