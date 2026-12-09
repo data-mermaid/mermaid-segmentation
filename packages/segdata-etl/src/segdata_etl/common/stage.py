@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -18,12 +18,9 @@ from segdata_spec.git import Publishable
 from segdata_spec.layout import cache_path, dataset_prefix, taxonomy_prefix
 from segdata_spec.manifest import (
     ImageStore,
-    IngestRef,
     LabelMapping,
     Manifest,
     Pin,
-    RegistryRef,
-    Selection,
     SourceInfo,
     TaxonomyManifest,
 )
@@ -91,12 +88,8 @@ def stage_version(
     label_mapping: LabelMapping | None,
     dropped: Mapping[str, int] | None,
     taxonomy: Pin | None,
-    pool: str,
-    ingests: Sequence[IngestRef],
-    labels_ingest: RegistryRef,
-    selection: Selection,
 ) -> StagedVersion:
-    """Name, stage and report a schema version 3 dataset version.
+    """Name, stage and report a schema version 1 dataset version.
 
     The version is the first free name against ``stage_dir`` and the bucket (``client``). Prints
     ``version:`` and ``manifest_sha256:``.
@@ -105,7 +98,6 @@ def stage_version(
         SchemaValidationError: A table fails its schema or the cross-table rules.
         PublishRefused: The tree is dirty or unpushed, or the version is already staged.
         ObjectExists: A staged table exists with other bytes.
-        pydantic.ValidationError: ``ingests`` is empty.
     """
     version = next_free_version(
         stage_dir,
@@ -128,10 +120,6 @@ def stage_version(
         label_mapping=label_mapping,
         dropped=dropped,
         taxonomy=taxonomy,
-        pool=pool,
-        ingests=ingests,
-        labels_ingest=labels_ingest,
-        selection=selection,
         repo=repo,
     )
     staged = StagedVersion(dataset=dataset, version=version, manifest=manifest, sha256=sha)

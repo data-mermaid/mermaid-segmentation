@@ -9,7 +9,6 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
-from v1_fixture import PLACEHOLDER_POOL
 
 from segdata_etl.common import stage
 from segdata_etl.common.stage import next_free_version, stage_version
@@ -93,7 +92,6 @@ def _stage(stage_dir: Path, repo_root: Path):
         label_mapping=None,
         dropped=None,
         taxonomy=None,
-        **PLACEHOLDER_POOL,
     )
 
 

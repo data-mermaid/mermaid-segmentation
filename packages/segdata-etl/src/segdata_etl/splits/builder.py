@@ -3,8 +3,8 @@
 1. Counts. Per source, images and points per training class. Labels map through
    ``labels.parquet`` ``mermaid_benthic_attribute`` and roll up through the MERMAID benthic
    hierarchy into the ``class_subset`` of ``--training-config``; points outside it are not counted.
-2. Groups. Connected components of sources that share a byte-identical image in the raw parent
-   version, sources with a near-duplicate pair labelled ``dup`` or ``unsure``, and sources of one
+2. Groups. Connected components of sources that share a byte-identical image in the curated version
+   or are linked by an ``exact`` row of the curation image blacklist, sources with a near-duplicate pair labelled ``dup`` or ``unsure``, and sources of one
    project (a shared admin, and IDs at most ``max_id_gap`` apart in rank or locations at most
    ``max_km`` apart).
 3. Eligibility. The groups of ``--test-sources`` are fixed to test. Any other group may go to
@@ -29,6 +29,7 @@ import yaml
 
 from segdata_etl.splits.anneal import anneal
 from segdata_etl.splits.grouping import (
+    blacklist_edges,
     components,
     load_labels,
     near_dup_edges,
@@ -42,9 +43,8 @@ from segdata_etl.splits.inputs import (
     read_source_list,
     require_crc64nvme,
 )
-from segdata_spec import CORALNET_RAW_DATASET
 from segdata_spec.git import GitState, clean_git_state
-from segdata_spec.manifest import Manifest, Pin
+from segdata_spec.manifest import Pin
 from segdata_spec.read import open_tables, open_taxonomy
 from segdata_spec.splits import read_split_file
 from segdata_spec.sync import require_published_taxonomy, sync_tables
@@ -54,6 +54,15 @@ logger = logging.getLogger(__name__)
 
 SPLITS = ("train", "val", "test")
 DATASET = "coralnet"
+REPO_ROOT = Path(__file__).resolve().parents[5]
+BLACKLIST_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "datasets"
+    / "coralnet"
+    / "curate"
+    / "data"
+    / "image_blacklist.parquet"
+)
 INPUT_FILES = ("near_dup_labels", "metadata", "test_sources", "exclude_sources", "training_config")
 
 
@@ -85,11 +94,15 @@ class _Grouping:
 def _group_sources(
     sources: list[int],
     keys: pd.DataFrame,
+    blacklist: pd.DataFrame,
     near_labels: pd.DataFrame,
     metadata: pd.DataFrame,
     params: SplitParams,
 ) -> _Grouping:
     overlap_edges, cross_sources = shared_image_edges(keys, sources)
+    blacklist_links, blacklist_cross = blacklist_edges(blacklist, sources)
+    overlap_edges |= blacklist_links
+    cross_sources |= blacklist_cross
     near_only = near_dup_edges(near_labels, sources) - overlap_edges
     overlap_edges |= near_only
     cross_sources |= {s for e in near_only for s in e}
@@ -210,6 +223,7 @@ def build_split(
     n_images: pd.Series,
     counts: pd.DataFrame,
     image_keys: pd.DataFrame,
+    blacklist: pd.DataFrame,
     near_labels: pd.DataFrame,
     metadata: pd.DataFrame,
     test_sources: set[int],
@@ -222,7 +236,8 @@ def build_split(
         sources: The sorted universe of source ids.
         n_images: Images per source id.
         counts: Points per source id (rows) and training class (columns).
-        image_keys: ``source_id``, ``crc64nvme`` and ``size`` per image of the raw version.
+        image_keys: ``source_id``, ``crc64nvme`` and ``size`` per image of the curated version.
+        blacklist: The curation image blacklist (``source_id``, ``kept_source_id``, ``reason``).
         near_labels: Latest near-duplicate label per image pair (``load_labels``).
         metadata: Per-source ``source_id``, ``admins``, ``latitude`` and ``longitude``.
         test_sources: Source ids whose groups go to test.
@@ -250,7 +265,7 @@ def build_split(
         len(subset),
     )
 
-    grouping = _group_sources(sources, image_keys, near_labels, metadata, params)
+    grouping = _group_sources(sources, image_keys, blacklist, near_labels, metadata, params)
     group_of = grouping.group_of
 
     src = pd.DataFrame(
@@ -349,11 +364,6 @@ def write_outputs(
 def _pins(args: argparse.Namespace) -> tuple[dict[str, Pin], Pin]:
     datasets = {
         DATASET: Pin(name=DATASET, version=args.version, manifest_sha256=args.manifest_sha256),
-        CORALNET_RAW_DATASET: Pin(
-            name=CORALNET_RAW_DATASET,
-            version=args.raw_version,
-            manifest_sha256=args.raw_manifest_sha256,
-        ),
     }
     taxonomy = taxonomy_pin(args.taxonomy_version, args.taxonomy_manifest_sha256)
     return datasets, taxonomy
@@ -381,56 +391,18 @@ def _meta(
                 "sha256": hashlib.sha256(getattr(args, name).read_bytes()).hexdigest(),
             }
             for name in INPUT_FILES
+        }
+        | {
+            "image_blacklist": {
+                "path": str(BLACKLIST_PATH.relative_to(REPO_ROOT)),
+                "sha256": hashlib.sha256(BLACKLIST_PATH.read_bytes()).hexdigest(),
+            }
         },
         "excluded_sources": sorted(excluded),
         "parameters": asdict(params),
         "git": {"sha": git.sha},
         "summary": summary,
     }
-
-
-def _require_declared_parent(manifest: Manifest, raw: Pin) -> None:
-    """Refuse a raw pin that a schema_version 1 curated manifest does not list in its ``parents``."""
-    declared = [p for p in manifest.parents if p.dataset == CORALNET_RAW_DATASET]
-    if not any(
-        p.version == raw.version and p.manifest_sha256 == raw.manifest_sha256 for p in declared
-    ):
-        found = [(p.version, p.manifest_sha256) for p in declared]
-        raise ValueError(
-            f"the {CORALNET_RAW_DATASET} pin ({raw.version}, {raw.manifest_sha256}) is not a "
-            f"{CORALNET_RAW_DATASET} parent of {manifest.dataset} {manifest.version}; declared: {found}"
-        )
-
-
-def require_same_ingests(curated: Manifest, raw_manifest: Manifest, raw: Pin) -> None:
-    """Refuse a raw version that the curated version was not built from.
-
-    Two pooled versions of the same schema version match when they resolve from the same ingests. A schema_version 1
-    curated version must list the raw pin in its ``parents``.
-
-    Args:
-        curated: Manifest of the curated version.
-        raw_manifest: Manifest of the raw version that ``raw`` pins.
-        raw: The raw pin.
-
-    Raises:
-        ValueError: The versions differ in schema version, the ingests differ, or the raw pin is not a
-            parent of the schema_version 1 curated version.
-    """
-    if curated.schema_version != raw_manifest.schema_version:
-        raise ValueError(
-            f"{curated.dataset} {curated.version} is schema_version {curated.schema_version} but "
-            f"{raw_manifest.dataset} {raw_manifest.version} is schema_version "
-            f"{raw_manifest.schema_version}; both must use the same schema version"
-        )
-    if curated.schema_version == 1:
-        _require_declared_parent(curated, raw)
-    elif curated.ingests != raw_manifest.ingests:
-        raise ValueError(
-            f"{curated.dataset} {curated.version} and {raw_manifest.dataset} {raw_manifest.version} "
-            f"resolve from different ingests: {[i.ingest_id for i in curated.ingests]} vs "
-            f"{[i.ingest_id for i in raw_manifest.ingests]}"
-        )
 
 
 def _with_excluded(split_table: pd.DataFrame, excluded: set[int]) -> pd.DataFrame:
@@ -451,28 +423,19 @@ def run(args: argparse.Namespace, client: Any) -> int:
     """Sync the pinned tables, build the split and write it to ``args.out_dir``.
 
     Raises:
-        ValueError: The raw version is not the one the curated version was built from, or a raw image of a
-            universe source has no CRC64NVME.
+        ValueError: An image of a universe source has no CRC64NVME.
     """
     git = clean_git_state(Path(__file__).resolve().parent)
     datasets, taxonomy = _pins(args)
     require_published_taxonomy(client, args.bucket, taxonomy)
     sync_tables(client, datasets, args.cache_dir, bucket=args.bucket, taxonomy=taxonomy)
-    versions = {
-        name: open_tables(args.cache_dir, args.bucket, pin) for name, pin in datasets.items()
-    }
-    curated = versions[DATASET]
-    require_same_ingests(
-        curated.manifest,
-        versions[CORALNET_RAW_DATASET].manifest,
-        datasets[CORALNET_RAW_DATASET],
-    )
+    curated = open_tables(args.cache_dir, args.bucket, datasets[DATASET])
     tax = open_taxonomy(args.cache_dir, args.bucket, taxonomy)
     excluded = read_source_list(args.exclude_sources)
     n_images = images_per_source(curated.images)
     sources = sorted(set(n_images.index) - excluded)
-    raw_keys = image_keys(versions[CORALNET_RAW_DATASET].images)
-    universe_keys = raw_keys[raw_keys["source_id"].isin(sources)]
+    curated_keys = image_keys(curated.images)
+    universe_keys = curated_keys[curated_keys["source_id"].isin(sources)]
     require_crc64nvme(universe_keys["source_id"], universe_keys["crc64nvme"])
     config: dict[str, Any] = yaml.safe_load(args.training_config.read_text())
     subset = {c.lower() for c in config["training"]["class_subset"]}
@@ -487,7 +450,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
             hierarchy_from_table(tax.benthic_attributes),
             subset,
         ),
-        image_keys=raw_keys,
+        image_keys=curated_keys,
+        blacklist=pd.read_parquet(BLACKLIST_PATH),
         near_labels=load_labels(args.near_dup_labels),
         metadata=pd.read_csv(args.metadata),
         test_sources=read_source_list(args.test_sources),

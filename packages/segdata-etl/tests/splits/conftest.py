@@ -8,13 +8,12 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
-from v1_fixture import stage_v1_version
+from v1_fixture import rewrite_staged_manifest, stage_v1_version
 
 from segdata_spec.git import GitState, Publishable
 from segdata_spec.manifest import (
@@ -27,7 +26,7 @@ from segdata_spec.manifest import (
     SourceInfo,
 )
 from segdata_spec.schema import DatasetTables, TaxonomyTables
-from segdata_spec.stage import stage_dataset, stage_taxonomy
+from segdata_spec.stage import stage_taxonomy
 
 BUCKET = "seg-bucket"
 CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
@@ -39,7 +38,7 @@ SELECTION = Selection(
 
 
 def pool_fields(ingests: tuple[IngestRef, ...]) -> dict[str, object]:
-    """The ``stage_dataset`` keywords that make a version schema_version 3, resolved from ``ingests``."""
+    """The manifest fields that make a version schema_version 3, resolved from ``ingests``."""
     return {
         "pool": "test-pool",
         "ingests": ingests,
@@ -131,13 +130,9 @@ class FixtureCache:
     ) -> Pin:
         """Stage a version; a non-empty ``ingests`` makes it schema_version 3, otherwise 1."""
         assert not (parents and ingests), "a schema_version 3 version has no parents"
-        stage = (
-            partial(stage_dataset, **pool_fields(ingests))
-            if ingests
-            else partial(stage_v1_version, parents=parents)
-        )
-        _, sha = stage(
+        manifest, sha = stage_v1_version(
             self.cache_dir,
+            parents=parents,
             bucket=BUCKET,
             dataset=name,
             version=version,
@@ -162,6 +157,10 @@ class FixtureCache:
             source=SOURCE,
             repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
         )
+        if ingests:
+            _, sha = rewrite_staged_manifest(
+                self.cache_dir, BUCKET, manifest, schema_version=3, **pool_fields(ingests)
+            )
         return Pin(name=name, version=version, manifest_sha256=sha)
 
     def taxonomy(self, version: str, benthic_attributes: pa.Table) -> Pin:

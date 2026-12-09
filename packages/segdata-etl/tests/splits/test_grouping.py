@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from segdata_etl.splits.grouping import (
+    blacklist_edges,
     components,
     haversine_km,
     load_labels,
@@ -38,6 +39,41 @@ def test_three_sources_sharing_one_key_form_one_component():
     keys = _keys([(5, "AAA=", 10), (3, "AAA=", 10), (9, "AAA=", 10)])
     edges, _ = shared_image_edges(keys, [3, 5, 7, 9])
     assert components([3, 5, 7, 9], edges) == [{3, 5, 9}, {7}]
+
+
+def _blacklist(rows: list[tuple[int, int, str]]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [(s, f"i{s}", "h", k, f"k{k}", reason) for s, k, reason in rows],
+        columns=["source_id", "image_id", "hash", "kept_source_id", "kept_image_id", "reason"],
+    ).astype({"source_id": "int32", "kept_source_id": "int32"})
+
+
+def test_exact_blacklist_row_links_the_removed_and_kept_sources():
+    assert blacklist_edges(_blacklist([(1, 2, "exact")]), [1, 2]) == ({(1, 2)}, {1, 2})
+
+
+def test_blacklist_edge_is_stored_with_the_lower_source_first():
+    edges, _ = blacklist_edges(_blacklist([(5, 3, "exact")]), [3, 5])
+    assert edges == {(3, 5)}
+
+
+def test_exact_blacklist_row_within_one_source_links_nothing():
+    assert blacklist_edges(_blacklist([(4, 4, "exact")]), [4]) == (set(), set())
+
+
+def test_near_dup_blacklist_row_links_nothing():
+    assert blacklist_edges(_blacklist([(1, 2, "near_dup")]), [1, 2]) == (set(), set())
+
+
+@pytest.mark.parametrize("universe", [[1], [2]])
+def test_exact_blacklist_row_with_a_source_outside_the_universe_links_nothing(universe):
+    assert blacklist_edges(_blacklist([(1, 2, "exact")]), universe) == (set(), set())
+
+
+def test_sources_whose_exact_rows_share_an_out_of_universe_kept_image_are_linked():
+    rows = [(1, 9, "exact"), (2, 9, "exact")]
+    # _blacklist keys kept_image_id by kept source, so both rows point at kept image k9.
+    assert blacklist_edges(_blacklist(rows), [1, 2]) == ({(1, 2)}, {1, 2})
 
 
 @pytest.fixture

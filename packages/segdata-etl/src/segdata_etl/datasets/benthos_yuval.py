@@ -1,11 +1,9 @@
-"""``segdata pool ingest benthos_yuval``: stage a dense pool part per site of the ingested Benthos tiles and masks."""
+"""The Benthos Yuval dataset: dense tiles per site, each with its mask under ``labels/``."""
 
 from __future__ import annotations
 
-import argparse
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -14,11 +12,9 @@ import pyarrow as pa
 from botocore.exceptions import ClientError
 
 from segdata_etl.common.ingested import IngestedDataset
-from segdata_etl.common.labels import label_mapping_record
 from segdata_etl.common.s3_objects import SourceChanged
 from segdata_etl.datasets import external
 from segdata_etl.datasets.hf_dense import MaskInvalid, label_pixel_counts
-from segdata_etl.label_maps.curated import curated_source
 from segdata_spec.s3 import is_precondition_failed
 from segdata_spec.schema import LABEL_COUNTS_SCHEMA
 
@@ -26,11 +22,6 @@ DATASET = "benthos_yuval"
 _IMAGES_FOLDER = "images"
 _MASKS_FOLDER = "labels"
 _UNLABELED = 0
-
-
-def add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add the shared external-ingest options; Benthos needs no others."""
-    external.add_build_arguments(parser)
 
 
 def benthos_identity(key: str) -> tuple[str, str] | None:
@@ -143,60 +134,3 @@ def _mask_label_counts(stats: Mapping[str, Mapping[int, int]]) -> pa.Table:
         for label_id, n in sorted(stats[image_id].items())
     ]
     return pa.Table.from_pylist(rows, schema=LABEL_COUNTS_SCHEMA)
-
-
-def run(args: argparse.Namespace, client: Any) -> int:
-    """Stage a dense ``benthos_yuval`` pool part per site and the family's label registry.
-
-    Every kept tile's mask is downloaded and checked before anything is staged; the masks are
-    staged for upload and the tiles planned as copies.
-
-    Returns:
-        0 when every group's part is staged or reused, 1 when some group lost every image.
-
-    Raises:
-        PublishRefused: The git tree is dirty or unpushed.
-    """
-    inputs = external.read_external_inputs(args, client, DATASET)
-    repo, ingested, source = inputs.repo, inputs.ingested, inputs.source
-    mapping_file = curated_source(DATASET)
-    labels = inputs.labels
-    images = [
-        replace(image, mask_key=f"{_MASKS_FOLDER}/{image.group}/{PurePosixPath(image.key).name}")
-        for image in external.ingested_images(ingested.objects, benthos_identity)
-    ]
-    external.require_same_ids(
-        {image.image_id for image in images},
-        set(_tile_ids(ingested.annotations)),
-        what="benthos tiles",
-    )
-    external.require_same_ids(
-        {key for key in ingested.objects if PurePosixPath(key).parts[0] == _MASKS_FOLDER},
-        {str(image.mask_key) for image in images},
-        what="benthos masks",
-    )
-    tile_labels = _tile_labels(ingested.annotations, ingested.classes)
-    probe = external.probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
-    masks = _read_masks(client, probe.images, ingested=ingested, workers=args.workers)
-    label_ids = labels.column("label_id").to_pylist()
-    stats = _checked_counts(probe.images, probe.sniffed, masks, tile_labels, label_ids)
-    return external.stage_external_ingest(
-        dataset=DATASET,
-        kind="dense",
-        labels=labels,
-        label_counts=_mask_label_counts(stats),
-        source=source,
-        label_mapping=label_mapping_record(
-            labels,
-            sha256=mapping_file.sha256,
-            path=mapping_file.path,
-            git_sha=repo.git.sha,
-        ),
-        dropped_by_group=external.drops_by_group(images, probe.unreadable, {}, ()),
-        repo=repo,
-        client=client,
-        probe=probe,
-        ingested=ingested,
-        args=args,
-        masks=masks,
-    )

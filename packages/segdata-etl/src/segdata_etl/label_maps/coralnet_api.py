@@ -12,7 +12,6 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Final, Literal, TypedDict
 
 import pyarrow as pa
@@ -154,25 +153,6 @@ def fetch_coralnet_label_mappings(url: str = CORALNET_LABELMAPPINGS_URL) -> Cora
     return CoralNetLabelMappings(
         records=records, source="api", fetched_at=datetime.now(UTC).isoformat()
     )
-
-
-def load_coralnet_label_mappings(path: Path) -> CoralNetLabelMappings:
-    """Read a snapshot JSON file (``fetched_at``, ``sha256``, ``records``) as source ``snapshot``.
-
-    Raises:
-        ValueError: The records' digest differs from the recorded ``sha256``, or a record's
-            ``provider_id`` is not an integer or repeats.
-        KeyError: A top-level key is missing.
-    """
-    data = json.loads(path.read_text(encoding="utf-8"))
-    mappings = CoralNetLabelMappings(
-        records=parse_coralnet_label_mappings(data["records"]),
-        source="snapshot",
-        fetched_at=data["fetched_at"],
-    )
-    if mappings.sha256 != data["sha256"]:
-        raise ValueError(f"label mapping snapshot {path}: records do not match its sha256")
-    return mappings
 
 
 def api_labels(

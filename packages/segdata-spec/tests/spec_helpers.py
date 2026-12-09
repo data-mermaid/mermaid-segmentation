@@ -21,12 +21,9 @@ from segdata_spec.layout import MANIFEST_NAME, cache_path, dataset_prefix
 from segdata_spec.manifest import (
     FeatureSetPin,
     ImageStore,
-    IngestRef,
     Manifest,
     ParentRef,
     Pin,
-    RegistryRef,
-    Selection,
     SourceInfo,
     dump_manifest,
     manifest_sha256,
@@ -34,13 +31,20 @@ from segdata_spec.manifest import (
 from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_dataset, stage_feature_set, stage_taxonomy
 
-# Pool fields stage_v1_version stages with, then drops from the manifest.
-_PLACEHOLDER_POOL = {
-    "pool": "placeholder",
-    "ingests": (IngestRef(group="g", ingest_id="20261101-0000000", sha256="0" * 64),),
-    "labels_ingest": RegistryRef(ingest_id="20261101-0000000", sha256="0" * 64),
-    "selection": Selection(path="placeholder.yaml", git_sha="0", sha256="0" * 64, policy="latest"),
-}
+
+def rewrite_staged_manifest(
+    stage_dir: Path, bucket: str, staged: Manifest, **updates: Any
+) -> tuple[Manifest, str]:
+    """Replace a staged version's manifest with ``staged`` updated by ``updates``.
+
+    ``stage_dataset`` stages schema version 1 without parents only; this stages the other
+    manifest shapes already published. Returns the new manifest and its sha256.
+    """
+    manifest = Manifest.model_validate({**staged.model_dump(), **updates})
+    data = dump_manifest(manifest)
+    prefix = dataset_prefix(staged.dataset, staged.version)
+    (cache_path(stage_dir, bucket, prefix) / MANIFEST_NAME).write_bytes(data)
+    return manifest, manifest_sha256(data)
 
 
 def stage_v1_version(
@@ -49,27 +53,14 @@ def stage_v1_version(
     parents: Sequence[ParentRef] = (),
     **kwargs: Any,
 ) -> tuple[Manifest, str]:
-    """Stage a schema version 1 dataset version, like the ones published before the pool.
+    """Stage a schema version 1 dataset version with ``parents``; return its manifest and sha256.
 
-    ``kwargs`` go to ``stage_dataset``, which stages schema version 3 only; the manifest is then
-    rewritten as version 1. Returns the version 1 manifest and its sha256.
+    ``kwargs`` go to ``stage_dataset``.
     """
-    staged, _ = stage_dataset(stage_dir, **kwargs, **_PLACEHOLDER_POOL)
-    manifest = Manifest.model_validate(
-        {
-            **staged.model_dump(),
-            "schema_version": 1,
-            "pool": None,
-            "ingests": (),
-            "labels_ingest": None,
-            "selection": None,
-            "parents": tuple(parents),
-        }
-    )
-    data = dump_manifest(manifest)
-    prefix = dataset_prefix(kwargs["dataset"], kwargs["version"])
-    (cache_path(stage_dir, kwargs["bucket"], prefix) / MANIFEST_NAME).write_bytes(data)
-    return manifest, manifest_sha256(data)
+    staged, sha = stage_dataset(stage_dir, **kwargs)
+    if not parents:
+        return staged, sha
+    return rewrite_staged_manifest(stage_dir, kwargs["bucket"], staged, parents=tuple(parents))
 
 
 def _client_error(code: str, status: int, op: str) -> ClientError:
@@ -302,8 +293,8 @@ def publish_version(
     ``(width, height)`` by image id (default 4x4); ``media_types`` sets the media type by image id
     (default ``image/jpeg``); ``source_names`` sets ``source_name`` by image id (default null);
     ``image_store`` is where the images live (default: ``STORE``, outside ``BUCKET``);
-    ``pool_fields`` passes ``pool``, ``ingests``, ``labels_ingest`` and ``selection`` through to
-    publish a schema version 3 manifest; without it the version is schema version 1.
+    ``pool_fields`` sets ``pool``, ``ingests``, ``labels_ingest`` and ``selection`` on a schema
+    version 3 manifest; without it the version is schema version 1.
     """
     etags = etags or {}
     for image_id, (data, _) in images.items():
@@ -362,10 +353,11 @@ def publish_version(
         "source": SOURCE,
         "repo": _publishable(),
     }
-    if pool_fields is None:
-        manifest, sha = stage_v1_version(stage_dir, **kwargs)
-    else:
-        manifest, sha = stage_dataset(stage_dir, **kwargs, **pool_fields)
+    manifest, sha = stage_dataset(stage_dir, **kwargs)
+    if pool_fields is not None:
+        manifest, sha = rewrite_staged_manifest(
+            stage_dir, BUCKET, manifest, schema_version=3, **pool_fields
+        )
     _upload_staged(client, stage_dir)
     client.calls.clear()
     return manifest, Pin(name="ds", version=version, manifest_sha256=sha)

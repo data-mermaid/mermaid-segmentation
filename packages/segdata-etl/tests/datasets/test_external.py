@@ -1,4 +1,4 @@
-"""Shared helpers of the external dataset pool ingests."""
+"""Shared helpers of the external datasets."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
+from taxonomy_fixtures import TAXONOMY_VERSION, publish_fixture_taxonomy
 
 from segdata_etl.common.ingested import IngestedObject
 from segdata_etl.common.labels import label_mapping_record, load_taxonomy
@@ -15,8 +16,6 @@ from segdata_etl.label_maps.curated import CURATED_SCHEMA
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.taxonomy import taxonomy_pin
-
-from .conftest import TAXONOMY_VERSION, publish_fixture_taxonomy
 
 ATTRIBUTES = pa.table(
     {

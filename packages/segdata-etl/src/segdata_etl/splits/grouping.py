@@ -1,6 +1,7 @@
 """Source links that keep sources on one side of the split, and the groups they form.
 
-Sources are linked when they share a byte-identical image (same ``(crc64nvme, size)``), when a
+Sources are linked when they share a byte-identical image (same ``(crc64nvme, size)``) or the
+curation blacklist removed an exact duplicate of one's image in favour of the other, when a
 pair of their images is labelled ``dup`` or ``unsure`` in the near-duplicate review, or when they
 belong to one project (a shared admin, and close in ID rank or in location).
 """
@@ -80,6 +81,38 @@ def shared_image_edges(keys: pd.DataFrame, sources: Iterable[int]) -> tuple[set[
         for a, b in zip(ids.iloc[:-1], ids.iloc[1:], strict=True)
     }
     return edges, {int(s) for s in cross}
+
+
+def blacklist_edges(blacklist: pd.DataFrame, sources: Iterable[int]) -> tuple[set[Edge], set[int]]:
+    """Link the universe sources that hold the same kept image of an ``exact`` blacklist row.
+
+    The sources of a kept image are its kept source and the source of each ``exact`` row pointing at
+    it, restricted to ``sources``; the kept source may lie outside the universe. They are chained
+    like :func:`shared_image_edges`. ``near_dup`` rows are ignored, and a set of one source links
+    nothing.
+
+    Args:
+        blacklist: ``source_id``, ``kept_source_id``, ``kept_image_id`` and ``reason`` per removed image.
+        sources: The universe.
+
+    Returns:
+        The edges, and the sources in a set of at least two.
+    """
+    exact = blacklist[blacklist["reason"] == "exact"]
+    holders = pd.concat(
+        [
+            exact[["kept_image_id", "kept_source_id"]].rename(
+                columns={"kept_source_id": "source_id"}
+            ),
+            exact[["kept_image_id", "source_id"]],
+        ]
+    )
+    holders = holders[holders["source_id"].isin(set(sources))].drop_duplicates()
+    edges: set[Edge] = set()
+    for _, ids in holders.groupby("kept_image_id")["source_id"]:
+        ordered = sorted(int(i) for i in ids)
+        edges.update(zip(ordered[:-1], ordered[1:], strict=False))
+    return edges, {s for e in edges for s in e}
 
 
 def load_labels(path: Path | str) -> pd.DataFrame:
