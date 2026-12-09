@@ -390,6 +390,7 @@ def build(args: argparse.Namespace, client: Any) -> int:
         IMAGE_PREFIX,
         stored_ids(client, IMAGE_PREFIX),
         probed,
+        workers=args.workers,
         suffix_image=_suffixed_key,
     )
     kept = annotations[annotations["image_id"].astype(str).isin([r["image_id"] for r in keyed])]

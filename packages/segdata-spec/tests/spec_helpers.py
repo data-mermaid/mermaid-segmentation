@@ -178,7 +178,7 @@ IMG_BUCKET = "img-bucket"
 IMG_PREFIX = "images/ds/"
 VERSION = "20261120-abcdef1"
 TAX_VERSION = "20261120-1234567"
-CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False)
 STORE = ImageStore(bucket=IMG_BUCKET, prefix=IMG_PREFIX, owner="segdata")
 # An image store inside BUCKET, as a feature set requires; its store name is ``ds``.
 FEATURE_STORE = ImageStore(bucket=BUCKET, prefix=IMG_PREFIX, owner="segdata")
@@ -262,7 +262,7 @@ def _publishable() -> RepoState:
 
 
 def _upload_staged(client: FakeS3, stage_dir: Path) -> None:
-    """Seed ``client`` with every staged object, standing in for ``segdata promote``."""
+    """Seed ``client`` with every staged object, standing in for ``segdata publish``."""
     root = stage_dir / BUCKET
     for path in sorted(root.rglob("*")):
         if path.is_file():

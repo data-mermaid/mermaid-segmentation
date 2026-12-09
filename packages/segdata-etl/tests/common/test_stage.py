@@ -20,7 +20,7 @@ from segdata_spec.layout import cache_path, dataset_prefix
 from segdata_spec.manifest import ImageStore, SourceInfo
 from segdata_spec.schema import DatasetTables
 
-GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+GIT = GitState(sha="abcdef1234567", dirty=False)
 SOURCE = SourceInfo(type="test", uri="s3://src/", revision="r1")
 STORE = ImageStore(bucket=DATASET_BUCKET, prefix="images/ds/", owner="segdata")
 
@@ -185,3 +185,21 @@ def test_stage_version_passes_label_mappings_through(tmp_path: Path):
 
     version_dir = tmp_path / "stage" / DATASET_BUCKET / "datasets" / "ds" / staged.version
     assert (version_dir / "label_mappings.json").read_bytes() == b"{}"
+
+
+def test_stage_version_writes_the_plan_files_before_the_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def refuse(*args: Any, **kwargs: Any):
+        raise RuntimeError("crash while staging the manifest")
+
+    monkeypatch.setattr(stage, "stage_dataset", refuse)
+    copies = [{"dst_key": "images/ds/a.jpg", "src_key": "a.jpg"}]
+    stage_dir = tmp_path / "stage"
+
+    with pytest.raises(RuntimeError, match="crash"):
+        _stage(stage_dir, tmp_path, copies=copies)
+
+    [version_dir] = (stage_dir / DATASET_BUCKET / "datasets" / "ds").iterdir()
+    assert (version_dir / "copies.jsonl").is_file()
+    assert not (version_dir / "manifest.json").exists()

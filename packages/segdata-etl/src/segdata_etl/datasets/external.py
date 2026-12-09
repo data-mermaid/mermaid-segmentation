@@ -512,21 +512,25 @@ def store_keyed_rows(
     stored: frozenset[str],
     rows: Sequence[Mapping[str, Any]],
     *,
+    workers: int,
     suffix_image: Callable[[Mapping[str, Any], str], str] = _suffixed_image_key,
     suffix_mask: Callable[[Mapping[str, Any], str], str] = _suffixed_mask_key,
 ) -> tuple[list[dict[str, Any]], frozenset[str], frozenset[str]]:
     """Key each row's image, and its mask when it has one, so no published object is replaced.
 
-    ``prefix`` is the dataset's image store prefix and ``stored`` its ``stored_ids``;
+    ``prefix`` is the dataset's image store prefix and ``stored`` its ``stored_ids``; the HEADs
+    run on ``workers`` threads;
     ``suffix_image`` and ``suffix_mask`` build the ``~<crc8>`` key of changed bytes.
     Returns the keyed rows in input order, and the ids whose image, and whose mask, the image
     store already holds at the unsuffixed key with the same bytes.
     """
-    image_matches = stored_matches(client, rows, stored, prefix)
+    image_matches = stored_matches(client, rows, stored, prefix, workers=workers)
     keys = assign_store_keys(rows, stored, image_matches, suffix_image)
     keyed = [{**row, "key": key} for row, key in zip(rows, keys, strict=True)]
     masked = [row for row in keyed if row["mask_key"] is not None]
-    mask_matches = stored_matches(client, masked, stored, prefix, columns=MASK_COLUMNS)
+    mask_matches = stored_matches(
+        client, masked, stored, prefix, workers=workers, columns=MASK_COLUMNS
+    )
     mask_keys = assign_store_keys(masked, stored, mask_matches, suffix_mask, columns=MASK_COLUMNS)
     for row, key in zip(masked, mask_keys, strict=True):
         row["mask_key"] = key
@@ -571,7 +575,11 @@ def stage_external_version(
     """
     prefix = image_prefix(dataset)
     rows, image_matches, mask_matches = store_keyed_rows(
-        client, prefix, stored_ids(client, prefix), _image_rows(probe, masks)
+        client,
+        prefix,
+        stored_ids(client, prefix),
+        _image_rows(probe, masks),
+        workers=args.workers,
     )
     uploads: list[StagedFile] = []
     if masks is not None:

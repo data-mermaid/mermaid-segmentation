@@ -13,7 +13,7 @@ from segdata_spec.manifest import SourceInfo
 from segdata_spec.schema import TaxonomyTables
 from segdata_spec.stage import stage_taxonomy
 
-CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False)
 TAXONOMY_VERSION = "20261101-1234567"
 
 

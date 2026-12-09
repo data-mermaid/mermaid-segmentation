@@ -370,7 +370,7 @@ def publish_taxonomy_version(
         etl_command="segdata taxonomy",
         source=SourceInfo(type="test", uri="s3://src/", revision="r1"),
         repo=RepoState(
-            git=GitState(sha="abcdef1234567", dirty=False, pushed=True),
+            git=GitState(sha="abcdef1234567", dirty=False),
             uv_lock_sha256=hashlib.sha256(b"lock-bytes").hexdigest(),
         ),
     )

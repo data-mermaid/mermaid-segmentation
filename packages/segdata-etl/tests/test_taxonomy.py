@@ -19,7 +19,7 @@ from segdata_spec.manifest import Pin
 from segdata_spec.read import open_taxonomy
 
 BASE = "https://api.test/v1"
-CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False)
 
 
 class _Response:
@@ -226,7 +226,7 @@ def test_taxonomy_subcommand_stages_the_taxonomy_through_cli_main(
 def test_a_dirty_unpushed_tree_is_staged_and_recorded(
     repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr("segdata_spec.git.probe_git", lambda _dir: GitState("abcdef1", True, False))
+    monkeypatch.setattr("segdata_spec.git.probe_git", lambda _dir: GitState("abcdef1", True))
     stage = tmp_path / "stage"
 
     taxonomy.run_taxonomy(

@@ -67,9 +67,7 @@ RUBBLE = ("aaa", "Rubble", None, None)
 ENCRUSTING = ("bbb", "Hard coral", "g2", "Encrusting")
 BLOBS = {"i1": png_bytes(8, 6), "i2": png_bytes(12, 9), "i3": jpeg_bytes(5, 5)}
 _TABLES = ("images.parquet", "points.parquet", "labels.parquet", "stats/label_counts.parquet")
-REPO = RepoState(
-    git=GitState(sha="abcdef1234567", dirty=False, pushed=True), uv_lock_sha256="0" * 64
-)
+REPO = RepoState(git=GitState(sha="abcdef1234567", dirty=False), uv_lock_sha256="0" * 64)
 
 
 @pytest.fixture
@@ -78,7 +76,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root.mkdir()
     (root / "uv.lock").write_bytes(b"lock")
     monkeypatch.setattr("segdata_spec.git.find_repo_root", lambda _start: root)
-    git = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+    git = GitState(sha="abcdef1234567", dirty=False)
     monkeypatch.setattr("segdata_spec.git.probe_git", lambda _: git)
     monkeypatch.setattr("segdata_spec.git.on_remote", lambda _repo, _sha: True)
     return root

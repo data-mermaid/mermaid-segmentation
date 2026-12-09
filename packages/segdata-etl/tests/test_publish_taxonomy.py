@@ -21,7 +21,7 @@ NAME = "mermaid-benthic"
 VERSION = "20261125-abcdef1"
 PREFIX = f"taxonomy/{NAME}/{VERSION}/"
 TABLES = ("benthic_attributes.parquet", "growth_forms.parquet")
-CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False)
 
 
 @pytest.fixture(autouse=True)

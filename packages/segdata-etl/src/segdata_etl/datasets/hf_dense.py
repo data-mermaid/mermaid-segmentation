@@ -303,6 +303,7 @@ class _Store:
     stage_dir: Path
     prefix: str
     stored: frozenset[str]
+    workers: int
 
 
 def _stage_record(
@@ -318,6 +319,7 @@ def _stage_record(
         store.prefix,
         store.stored,
         [record],
+        workers=store.workers,
         suffix_image=_suffixed_image_key,
         suffix_mask=_suffixed_mask_key,
     )
@@ -393,7 +395,11 @@ def build_dense(source: DenseSource, args: argparse.Namespace, client: Any) -> i
     ids = source.assign_ids(read_infos(source, shards, source.revision))
     out = _Staged()
     store = _Store(
-        client, args.stage_dir, source.image_prefix, stored_ids(client, source.image_prefix)
+        client,
+        args.stage_dir,
+        source.image_prefix,
+        stored_ids(client, source.image_prefix),
+        args.workers,
     )
     for name, split in shards:
         local = hf_hub_download(source.repo, name, repo_type="dataset", revision=source.revision)

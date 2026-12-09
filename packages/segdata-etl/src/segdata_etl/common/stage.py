@@ -98,7 +98,7 @@ def stage_version(
     The version is the first free name against ``stage_dir`` and the bucket (``client``). Prints
     ``version:`` and ``manifest_sha256:``. ``tables`` are staged as given: the caller supplies a points version's
     ``label_counts``. ``copies`` and ``uploads`` are written as the
-    version's ``copies.jsonl`` and ``uploads.jsonl``, each when non-empty; the bytes of
+    version's ``copies.jsonl`` and ``uploads.jsonl``, each when non-empty and before the manifest, so a version with a manifest always has its plan; the bytes of
     ``uploads`` are already staged by the caller. ``label_mappings`` is staged as
     ``label_mappings.json``.
 
@@ -114,6 +114,11 @@ def stage_version(
         git_sha=repo.git.sha,
         client=client,
     )
+    prefix = dataset_prefix(dataset, version)
+    if copies:
+        write_copies(stage_dir, prefix, copies)
+    if uploads:
+        write_plan_uploads(stage_dir, prefix, uploads)
     manifest, sha = stage_dataset(
         stage_dir,
         bucket=DATASET_BUCKET,
@@ -131,11 +136,6 @@ def stage_version(
         label_mappings=label_mappings,
         repo=repo,
     )
-    prefix = dataset_prefix(dataset, version)
-    if copies:
-        write_copies(stage_dir, prefix, copies)
-    if uploads:
-        write_plan_uploads(stage_dir, prefix, uploads)
     staged = StagedVersion(dataset=dataset, version=version, manifest=manifest, sha256=sha)
     _report(staged, f": {manifest.stats.n_images} images, dropped {dict(dropped or {})}")
     return staged

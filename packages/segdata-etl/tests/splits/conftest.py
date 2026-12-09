@@ -29,7 +29,7 @@ from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_taxonomy
 
 BUCKET = "seg-bucket"
-CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False)
 STORE = ImageStore(bucket="img-bucket", prefix="images/", owner="segdata")
 SOURCE = SourceInfo(type="test", uri="s3://src/", revision="r1")
 SELECTION = Selection(

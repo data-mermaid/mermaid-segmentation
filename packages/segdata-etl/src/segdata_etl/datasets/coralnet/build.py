@@ -171,7 +171,12 @@ def _suffixed_key(row: Mapping[str, Any], suffix: str) -> str:
 
 
 def _store_keyed(
-    client: Any, images: pa.Table, stored: frozenset[str], from_store: frozenset[str]
+    client: Any,
+    images: pa.Table,
+    stored: frozenset[str],
+    from_store: frozenset[str],
+    *,
+    workers: int,
 ) -> tuple[pa.Table, frozenset[str]]:
     """Key each image so no published object is replaced; return the rows and the stored ids.
 
@@ -180,7 +185,7 @@ def _store_keyed(
     unsuffixed key the store holds with the same bytes.
     """
     rows = [row for row in images.to_pylist() if row["image_id"] not in from_store]
-    matches = stored_matches(client, rows, stored, IMAGE_PREFIX)
+    matches = stored_matches(client, rows, stored, IMAGE_PREFIX, workers=workers)
     keys = assign_store_keys(rows, stored, matches, _suffixed_key)
     keyed = [{**row, "key": key} for row, key in zip(rows, keys, strict=True)]
     kept = [row for row in images.to_pylist() if row["image_id"] in from_store]
@@ -265,7 +270,9 @@ def build(args: argparse.Namespace, client: Any) -> int:
         workers=args.workers,
         override_ids=_override_ids(overrides),
     )
-    images, matches = _store_keyed(client, scrape.images, frozenset(stored), scrape.from_store)
+    images, matches = _store_keyed(
+        client, scrape.images, frozenset(stored), scrape.from_store, workers=args.workers
+    )
     curated = _curated(
         images,
         scrape.points,

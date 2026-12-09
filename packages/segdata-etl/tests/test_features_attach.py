@@ -35,7 +35,7 @@ EXTRACTOR = {
     "weights_uri": "s3://w/effnet.pt",
     "weights_sha256": "0" * 64,
 }
-CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False)
 # image_id -> (attrs source_id, points)
 IMAGES: dict[str, tuple[str, list[tuple[int, int]]]] = {
     "a": ("s1", [(1, 3), (2, 4)]),
@@ -181,7 +181,7 @@ def promote(fake: FakeS3, tmp_path: Path) -> int:
 def attach_and_promote(
     fake: FakeS3, tmp_path: Path, sha: str, *extra: str, template: str | None = TEMPLATE
 ) -> int:
-    """Stage the set with ``segdata features attach``, then publish it with ``segdata promote``."""
+    """Stage the set with ``segdata features attach``, then publish it with ``segdata publish``."""
     attach(fake, tmp_path, sha, *extra, template=template)
     return promote(fake, tmp_path)
 

@@ -19,7 +19,6 @@ class GitState:
 
     sha: str
     dirty: bool
-    pushed: bool
 
 
 def _git(repo_dir: Path, *args: str) -> str:
@@ -47,11 +46,10 @@ def on_remote(repo_dir: Path, sha: str) -> bool:
 
 
 def probe_git(repo_dir: Path) -> GitState:
-    """Read HEAD, tracked-file dirtiness and whether a remote branch contains HEAD."""
+    """Read HEAD and tracked-file dirtiness."""
     sha = _git(repo_dir, "rev-parse", "HEAD")
     dirty = bool(_git(repo_dir, "status", "--porcelain", "--untracked-files=no"))
-    pushed = on_remote(repo_dir, sha)
-    return GitState(sha=sha, dirty=dirty, pushed=pushed)
+    return GitState(sha=sha, dirty=dirty)
 
 
 def find_repo_root(start: Path) -> Path:

@@ -47,7 +47,7 @@ def clean_tree(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, ...]]:
 
     def clean(_start, *, inputs=()):
         checked.append(tuple(inputs))
-        return GitState("abc1234", False, True)
+        return GitState("abc1234", False)
 
     monkeypatch.setattr(script, "clean_git_state", clean)
     return checked

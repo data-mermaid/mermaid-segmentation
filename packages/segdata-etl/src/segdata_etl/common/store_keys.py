@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import re
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -50,27 +51,28 @@ def stored_matches(
     stored: frozenset[str],
     image_prefix: str,
     *,
+    workers: int,
     columns: tuple[str, str, str] = IMAGE_COLUMNS,
 ) -> frozenset[str]:
     """Return the ids whose unsuffixed key in the image store holds the probed bytes.
 
     ``columns`` name the key, size and CRC64NVME of the object compared, the image by default.
     Only a row whose key stem ``stored`` holds is checked, by a HEAD of ``image_prefix`` plus its
-    unsuffixed key; equal bytes are an equal size and CRC64NVME.
+    unsuffixed key, on ``workers`` threads; equal bytes are an equal size and CRC64NVME.
     """
     key_column, size_column, crc_column = columns
-    matches = set()
-    for row in rows:
-        image_id = str(row["image_id"])
-        if _stem(row[key_column]) not in stored:
-            continue
+    listed = [row for row in rows if _stem(row[key_column]) in stored]
+
+    def same_bytes(row: Mapping[str, Any]) -> bool:
         head = head_with_checksum(client, DATASET_BUCKET, image_prefix + row[key_column])
-        if head is not None and (head["ContentLength"], head["ChecksumCRC64NVME"]) == (
+        return head is not None and (head["ContentLength"], head["ChecksumCRC64NVME"]) == (
             row[size_column],
             row[crc_column],
-        ):
-            matches.add(image_id)
-    return frozenset(matches)
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        equal = list(pool.map(same_bytes, listed))
+    return frozenset(str(row["image_id"]) for row, ok in zip(listed, equal, strict=True) if ok)
 
 
 def assign_store_keys(

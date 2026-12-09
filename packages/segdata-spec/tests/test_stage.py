@@ -33,7 +33,7 @@ TABLES = (
     "labels.parquet",
     "stats/label_counts.parquet",
 )
-CLEAN = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+CLEAN = GitState(sha="abcdef1234567", dirty=False)
 LOCK = b"lock-bytes"
 CREATED_AT = datetime(2026, 12, 6, 23, 59, 59, tzinfo=UTC)
 STORE = ImageStore(bucket="img-bucket", prefix="images/ds/", owner="segdata")
@@ -284,7 +284,7 @@ def _stage_features(stage_dir: Path, repo: RepoState, dataset: Pin):
 @pytest.mark.parametrize("which", ["dataset", "taxonomy", "feature_set"])
 def test_a_dirty_repo_state_is_recorded_not_refused(which, stage_dir, repo):
     dirty = RepoState(
-        git=GitState(sha="abcdef1234567", dirty=True, pushed=False),
+        git=GitState(sha="abcdef1234567", dirty=True),
         uv_lock_sha256=repo.uv_lock_sha256,
     )
     if which == "feature_set":

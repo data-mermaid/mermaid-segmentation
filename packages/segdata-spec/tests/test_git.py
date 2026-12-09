@@ -75,7 +75,7 @@ def test_on_remote_is_false_outside_a_git_checkout(tmp_path):
     assert on_remote(plain, "0123456789abcdef0123456789abcdef01234567") is False
 
 
-def test_probe_git_reports_dirty_and_pushed(tmp_path):
+def test_probe_git_reports_head_and_dirtiness(tmp_path):
     origin = tmp_path / "origin.git"
     work = tmp_path / "work"
     work.mkdir()
@@ -91,7 +91,7 @@ def test_probe_git_reports_dirty_and_pushed(tmp_path):
     _run(work, "push", "-u", "origin", "main")
 
     state = probe_git(work)
-    assert (state.dirty, state.pushed) == (False, True)
+    assert state.dirty is False
     assert len(state.sha) == 40
 
     (work / "untracked.txt").write_text("x")
@@ -101,8 +101,7 @@ def test_probe_git_reports_dirty_and_pushed(tmp_path):
     assert probe_git(work).dirty is True
 
     _run(work, "commit", "-am", "two")
-    local = probe_git(work)
-    assert (local.dirty, local.pushed) == (False, False)
+    assert probe_git(work).dirty is False
 
 
 def _repo_with_lock(tmp_path: Path) -> tuple[Path, str]:
@@ -134,7 +133,6 @@ def test_clean_git_state_returns_head_for_a_clean_unpushed_repo_without_a_lock_c
     state = clean_git_state(nested)
 
     assert state.sha == _head(work)
-    assert state.pushed is False
 
 
 def test_clean_git_state_refuses_a_modified_tracked_file(tmp_path):

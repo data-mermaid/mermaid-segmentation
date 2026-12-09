@@ -47,11 +47,10 @@ class ImageHeader(NamedTuple):
 
 @dataclass(frozen=True)
 class ImageOutcome:
-    """What probing one source image decided: a row to keep, a row to reuse, or a drop reason."""
+    """What probing one source image decided: a row to keep or a drop reason."""
 
     image_id: str
     row: dict[str, Any] | None = None
-    reused: bool = False
     dropped: str | None = None
     found_as_jpg: bool = False
 

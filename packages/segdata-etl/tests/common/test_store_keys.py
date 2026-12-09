@@ -85,7 +85,7 @@ def test_stored_matches_compares_the_mask_columns_at_the_mask_key():
     }
 
     matches = stored_matches(
-        client, [row], frozenset({"g/n_mask"}), "images/d/", columns=MASK_COLUMNS
+        client, [row], frozenset({"g/n_mask"}), "images/d/", workers=2, columns=MASK_COLUMNS
     )
 
     assert matches == {"n"}
@@ -105,7 +105,7 @@ def test_stored_matches_heads_the_unsuffixed_key_of_a_listed_id(stored_bytes, ex
         client.put(DATASET_BUCKET, "images/mermaid/n.jpg", stored_bytes)
     row = {"image_id": "n", "key": "n.jpg", "size": 4, "crc64nvme": crc64nvme(b"same")}
 
-    matches = stored_matches(client, [row], frozenset({"n"}), "images/mermaid/")
+    matches = stored_matches(client, [row], frozenset({"n"}), "images/mermaid/", workers=2)
 
     assert matches == expected
 
@@ -141,7 +141,7 @@ def test_stored_matches_makes_no_head_for_a_row_whose_stem_is_not_stored():
     client = FakeS3()
     client.calls.clear()
 
-    matches = stored_matches(client, [_hf_row("g/a.png")], frozenset({"x"}), "images/d/")
+    matches = stored_matches(client, [_hf_row("g/a.png")], frozenset({"x"}), "images/d/", workers=2)
 
     assert matches == frozenset()
     assert client.calls == []
