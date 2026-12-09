@@ -70,36 +70,6 @@ def load_coralnet_credentials() -> tuple[str, str]:
     return user, pw
 
 
-def should_skip_download(
-    *,
-    source_id: int,
-    bucket: str,
-    s3_prefix: str,
-    s3_client: Any,
-) -> bool:
-    """Return whether the batch loop should skip ``source_id``: its ``_complete.json`` exists."""
-    if key_exists(s3_client, bucket, object_key_complete_marker(s3_prefix, source_id)):
-        logger.info("Skip source %s: complete", source_id)
-        return True
-    return False
-
-
-def _is_outage_failure(res: DownloadResult, *, raised: bool = False) -> bool:
-    """Return whether a failed result signals an outage rather than a problem of one source.
-
-    A source whose download raised is an outage; otherwise a failure whose code
-    :attr:`FailureCode.is_outage` is.
-    """
-    return not res.ok and (raised or any(f.code.is_outage for f in res.errors))
-
-
-def _next_failure_streak(streak: int, res: DownloadResult, *, raised: bool = False) -> int:
-    """Return the outage streak after ``res``: reset by ok, grown by an outage failure."""
-    if res.ok:
-        return 0
-    return streak + 1 if _is_outage_failure(res, raised=raised) else streak
-
-
 def run_batch_download(
     source_ids: Iterable[int],
     *,
@@ -132,7 +102,7 @@ def run_batch_download(
         A source whose skip check or download raises gets a failed result with a
         ``source_raised`` failure naming the exception class, and the run goes on. After
         :data:`CIRCUIT_BREAKER_THRESHOLD` consecutive outage failures (see
-        :func:`_is_outage_failure`) the breaker trips. With ``breaker_cooldown_s`` of 0 the run
+        :attr:`FailureCode.is_outage`) the breaker trips. With ``breaker_cooldown_s`` of 0 the run
         stops with ``stopped="circuit_open"``; otherwise the trip stays pending until a source
         is about to be downloaded (skipped sources do not consume it), then the run sleeps once
         and probes that source: an ok result resets the streak and the run continues (a later
@@ -147,14 +117,9 @@ def run_batch_download(
     trip_pending = False
     skipped_complete = 0
     for sid in tqdm(list(source_ids), desc="CoralNet sources"):
-        raised = False
         try:
-            if should_skip_download(
-                source_id=sid,
-                bucket=bucket,
-                s3_prefix=s3_prefix,
-                s3_client=s3_client,
-            ):
+            if key_exists(s3_client, bucket, object_key_complete_marker(s3_prefix, sid)):
+                logger.info("Skip source %s: complete", sid)
                 skipped_complete += 1
                 continue
             if trip_pending:
@@ -169,14 +134,15 @@ def run_batch_download(
             res = DownloadResult(
                 ok=False, errors=[Failure(FailureCode.SOURCE_RAISED, type(e).__name__)]
             )
-            raised = True
         if res.skipped_no_confirmed:
             logger.info("Skip source %s: zero confirmed images on website", sid)
         results[sid] = res
         previous_streak = failure_streak
-        failure_streak = _next_failure_streak(failure_streak, res, raised=raised)
         if res.ok:
+            failure_streak = 0
             probing = False
+        elif any(f.code.is_outage for f in res.errors):
+            failure_streak += 1
         if failure_streak > previous_streak and failure_streak >= CIRCUIT_BREAKER_THRESHOLD:
             if probing or trip_pending or breaker_cooldown_s <= 0:
                 logger.error(

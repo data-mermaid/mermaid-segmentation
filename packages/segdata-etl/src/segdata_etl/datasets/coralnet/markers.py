@@ -1,41 +1,51 @@
-"""Pinned CoralNet sources: those whose ``_complete.json`` marker carries a ``parent`` pin.
+"""What CoralNet ``_complete.json`` markers record beyond completion: skipped images and the time.
 
-A pinned source is complete given a published ``coralnet-raw`` version: some of its images live
-only in that version, not in the scrape bucket. The marker's ``parent`` entry names that version
-and carries string ``dataset``, ``version`` and ``manifest_sha256`` fields; any other ``parent``
-value, ``null`` included, is a malformed marker.
+A source with skipped images is complete without them: CoralNet could not serve them, and the
+marker's ``skipped_image_ids`` lists their ids as non-negative integers; any other value is a
+malformed marker. A ``completed_at`` that is present must be a string.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
+import pandas as pd
 from botocore.exceptions import ClientError
 
 from coralnet_scraper.s3_io import (
-    MARKER_PARENT_FIELDS,
-    MARKER_PARENT_KEY,
-    MarkerParent,
+    MARKER_SKIPPED_IDS_KEY,
     object_key_complete_marker,
     read_json_s3,
 )
 
-
-def _is_valid_parent(value: object) -> bool:
-    return isinstance(value, dict) and all(
-        isinstance(value.get(f), str) for f in MARKER_PARENT_FIELDS
-    )
+_COMPLETED_AT_KEY = "completed_at"
 
 
-def _parent_of(client: Any, bucket: str, prefix: str, source_id: int) -> MarkerParent | None:
-    """The source marker's ``parent`` pin; ``None`` for a missing marker or no ``parent`` key.
+@dataclass(frozen=True)
+class MarkerInfo:
+    """What one source's marker records.
+
+    Attributes:
+        skipped_image_ids: The image ids (as strings, like the build's ``image_id``) the
+            scraper skipped as unfetchable; empty when the marker lists none.
+        completed_at: When the scraper completed the source, as the marker writes it; None when
+            the marker has no ``completed_at``.
+    """
+
+    skipped_image_ids: frozenset[str]
+    completed_at: str | None
+
+
+def _marker_of(client: Any, bucket: str, prefix: str, source_id: int) -> MarkerInfo | None:
+    """The source marker's skipped images and completion time; ``None`` when there is no marker.
 
     Raises:
         RuntimeError: The marker is unreadable (an S3 error other than not-found, malformed
-            JSON, or a JSON document that is not an object), or its ``parent`` is not an object
-            with string ``dataset``, ``version`` and ``manifest_sha256``.
+            JSON, or a JSON document that is not an object), its ``skipped_image_ids`` is not a
+            list of non-negative integers, or its ``completed_at`` is present and not a string.
     """
     key = object_key_complete_marker(prefix, source_id)
     try:
@@ -46,29 +56,51 @@ def _parent_of(client: Any, bucket: str, prefix: str, source_id: int) -> MarkerP
         return None
     if not isinstance(document, dict):
         raise RuntimeError(f"source {source_id}: s3://{bucket}/{key} is not a JSON object")
-    if MARKER_PARENT_KEY not in document:
-        return None
-    parent = document[MARKER_PARENT_KEY]
-    if not _is_valid_parent(parent):
+    skipped = document.get(MARKER_SKIPPED_IDS_KEY, [])
+    if not isinstance(skipped, list) or not all(
+        isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in skipped
+    ):
         raise RuntimeError(
-            f"source {source_id}: s3://{bucket}/{key} has a malformed parent: {parent!r}"
+            f"source {source_id}: s3://{bucket}/{key} has malformed skipped_image_ids: {skipped!r}"
         )
-    return MarkerParent(**{f: parent[f] for f in MARKER_PARENT_FIELDS})
+    completed_at = document.get(_COMPLETED_AT_KEY)
+    if _COMPLETED_AT_KEY in document and not isinstance(completed_at, str):
+        raise RuntimeError(
+            f"source {source_id}: s3://{bucket}/{key} has malformed completed_at: {completed_at!r}"
+        )
+    return MarkerInfo(
+        skipped_image_ids=frozenset(str(i) for i in skipped), completed_at=completed_at
+    )
 
 
-def pinned_parents(
+def read_markers(
     client: Any, bucket: str, prefix: str, source_ids: Iterable[int], *, workers: int
-) -> dict[int, MarkerParent]:
-    """Map each pinned id among ``source_ids`` to the ``parent`` pin its marker records.
+) -> dict[int, MarkerInfo]:
+    """Map each id among ``source_ids`` that has a marker to what the marker records.
 
-    A source with no marker, or a marker without a ``parent`` key, is absent. Markers are read
-    on ``workers`` threads.
+    Markers are read on ``workers`` threads.
 
     Raises:
-        RuntimeError: A marker is unreadable or has a malformed ``parent``; the message names
-            the source id.
+        RuntimeError: A marker is unreadable or malformed; the message names the source id.
     """
     ids = list(source_ids)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        parents = list(pool.map(lambda sid: _parent_of(client, bucket, prefix, sid), ids))
-    return {sid: parent for sid, parent in zip(ids, parents, strict=True) if parent is not None}
+        infos = list(pool.map(lambda sid: _marker_of(client, bucket, prefix, sid), ids))
+    return {sid: info for sid, info in zip(ids, infos, strict=True) if info is not None}
+
+
+def skipped_of(markers: dict[int, MarkerInfo]) -> dict[int, frozenset[str]]:
+    """The skipped image ids of each source whose marker lists any."""
+    return {sid: m.skipped_image_ids for sid, m in markers.items() if m.skipped_image_ids}
+
+
+def skipped_mask(images: pd.DataFrame, skipped: Mapping[int, frozenset[str]]) -> pd.Series:
+    """Whether each row's ``image_id`` is among the skipped ids its ``source_id``'s marker lists."""
+    return pd.Series(
+        [
+            str(iid) in skipped.get(int(sid), frozenset())
+            for sid, iid in zip(images["source_id"], images["image_id"], strict=True)
+        ],
+        index=images.index,
+        dtype=bool,
+    )

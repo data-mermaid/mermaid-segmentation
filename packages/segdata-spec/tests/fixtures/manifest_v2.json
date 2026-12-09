@@ -1,0 +1,130 @@
+{
+  "schema_version": 2,
+  "dataset": "catlin_seaview",
+  "version": "20261207-3a2c5c5",
+  "kind": "points",
+  "created_at": "2026-12-07T16:23:03.866323Z",
+  "image_store": {
+    "bucket": "mermaid-ic-datasets",
+    "prefix": "images/catlin_seaview/",
+    "owner": "segdata"
+  },
+  "etl": {
+    "package": "segdata-etl",
+    "command": "segdata version build --selection configs/datasets/republish/catlin_seaview.yaml --stage-dir outputs/republish-stage",
+    "git_sha": "3a2c5c5e43fc26789303fa6c87097fea026e76bc",
+    "git_dirty": false,
+    "uv_lock_sha256": "c09d8bc6dfe8ca62aaec4fd72c22cfee7c566007e5d2d037e51778c8b5d38330"
+  },
+  "source": {
+    "type": "ingest-prefix",
+    "uri": "s3://mermaid-ic-datasets/pool/catlin_seaview/",
+    "revision": "56ed171740add677c1090c1fe5b6132354415c5326972b664b7aa8cdceabadd3",
+    "citation": "Seaview Survey Photo-quadrat and Image Classification Dataset (Gonzalez-Rivero et al., 2019)",
+    "license": "CC BY-NC-SA 4.0"
+  },
+  "label_mapping": {
+    "source": "curated",
+    "sha256": "a2e0e152692fc40cb3c388ed3a547efb13c5a555fb0cbcfa7aebea1a3e37d69a",
+    "n_labels": 193,
+    "n_mapped": 169,
+    "fetched_at": null,
+    "git_ref": "4a6492a5c83aa8a50fc9b3e84b954814e6f64515",
+    "path": "packages/segdata-etl/src/segdata_etl/label_maps/curated/catlin_seaview.csv",
+    "blob": null,
+    "n_unresolved": 3
+  },
+  "files": {
+    "images.parquet": {
+      "sha256": "c985a73fed327a681dd1a13bd59e09a383f1d9c32e139aa93b425154b6c47197",
+      "bytes": 772512,
+      "rows": 11357
+    },
+    "points.parquet": {
+      "sha256": "9f86ade00c4c58cdd8b46584e127a10d1ec6bb7a7d99e7b95bc5187003ce01be",
+      "bytes": 2918206,
+      "rows": 858356
+    },
+    "labels.parquet": {
+      "sha256": "6cccf35da6bd9850d9c15dd9f9b1905de936e93b8f429f486361dbc43558c247",
+      "bytes": 7800,
+      "rows": 193
+    },
+    "stats/label_counts.parquet": {
+      "sha256": "a95885ab82f6faa609be10bc25030116339f39571ba6911c9ba493a2ea26277e",
+      "bytes": 188464,
+      "rows": 84256
+    }
+  },
+  "stats": {
+    "n_images": 11357,
+    "n_points": 858356,
+    "n_groups": 9,
+    "image_bytes": 17372180587,
+    "dropped": {
+      "damaged_images": 30,
+      "image_unreadable_header": 0,
+      "points_out_of_bounds": 14
+    }
+  },
+  "taxonomy": {
+    "name": "mermaid-benthic",
+    "version": "20261124-e6abfad",
+    "manifest_sha256": "fc12b99c119b0151e6fb02ea7bb9870f423bd220764d5f47b57d2305fc3f6b43"
+  },
+  "pool": "catlin_seaview",
+  "ingests": [
+    {
+      "group": "ATL",
+      "ingest_id": "20261207-0d99b7a",
+      "sha256": "f7a09d81c33717e1e333acb8137ffc2e7ac6a4689c86571270ab932aa1d4708a"
+    },
+    {
+      "group": "IND_CHA",
+      "ingest_id": "20261207-cef9987",
+      "sha256": "6c44b73f34092d403cda570f1b794d31b3a6488deca4df737f8ab8a84dd3da55"
+    },
+    {
+      "group": "IND_MDV",
+      "ingest_id": "20261207-9da9341",
+      "sha256": "ed3f9c5eba1634f7bc16eaa60cf49341010722c581a7878ddefc8c00eb97862c"
+    },
+    {
+      "group": "PAC_AUS",
+      "ingest_id": "20261207-e8bdeb5",
+      "sha256": "534dcb034ccfef9a12d7a5028b5b637cefeae9efb2a04c5eb874946541d7f26f"
+    },
+    {
+      "group": "PAC_IDN_PHL",
+      "ingest_id": "20261207-9d607f3",
+      "sha256": "345e44585a456b335c1c6ae3ca1a24b395811d6cc93e897e51a395a4f30beb13"
+    },
+    {
+      "group": "PAC_SLB",
+      "ingest_id": "20261207-0767199",
+      "sha256": "978d0bece8bee6443d36ca9a96c906fc320532669fba37a54e191ec88bc32534"
+    },
+    {
+      "group": "PAC_TLS",
+      "ingest_id": "20261207-d1012cc",
+      "sha256": "ec07d435238bf3ee5de186c6a56e7408f50a4124bf2e89a4d5140a1ab195d209"
+    },
+    {
+      "group": "PAC_TWN",
+      "ingest_id": "20261207-5872c43",
+      "sha256": "76062b1fff9b05d61e743b51d795b799dd5a884928a23e454954332fe32396db"
+    },
+    {
+      "group": "PAC_USA",
+      "ingest_id": "20261207-1170da2",
+      "sha256": "f5db80d6e7a97af95740fe3716ff6001ec419a3473a15259ed576103db9db46e"
+    }
+  ],
+  "labels_ingest": "20261207-ce96fdc",
+  "selection": {
+    "path": "configs/datasets/republish/catlin_seaview.yaml",
+    "git_sha": "3a2c5c5e43fc26789303fa6c87097fea026e76bc",
+    "sha256": "56ed171740add677c1090c1fe5b6132354415c5326972b664b7aa8cdceabadd3",
+    "policy": "pinned"
+  }
+}

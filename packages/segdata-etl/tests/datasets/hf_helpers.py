@@ -1,4 +1,4 @@
-"""Fixtures for the Hugging Face dense builds: tiny parquet shards in place of the hub."""
+"""Fixtures for the Hugging Face dense ingests: tiny parquet shards in place of the hub."""
 
 from __future__ import annotations
 
@@ -11,11 +11,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from PIL import Image
-from s3_fake import FakeS3
-from taxonomy_fixtures import TAXONOMY_VERSION, publish_fixture_taxonomy
 
 from segdata_etl.datasets import hf_dense
-from segdata_spec.git import GitState
 
 IMAGE_STRUCT = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
 
@@ -66,7 +63,7 @@ def install_hub(
     curated_csv: tuple[str, str],
     shards: dict[str, dict[str, pa.Array]],
 ) -> FakeHub:
-    """Point the build at fixture shards, a vocabulary file, a curated CSV and a clean git state."""
+    """Point the ingest at fixture shards, a vocabulary file and a curated CSV."""
     hub_dir = tmp_path / "hub"
     files = {name: write_shard(hub_dir / name, cols) for name, cols in shards.items()}
     vocab_name, vocab = vocabulary
@@ -79,27 +76,4 @@ def install_hub(
     curated_dir.mkdir()
     (curated_dir / f"{curated_csv[0]}.csv").write_text(curated_csv[1])
     monkeypatch.setattr(hf_dense, "CURATED_ROOT", curated_dir)
-    root = tmp_path / "repo"
-    root.mkdir()
-    (root / "uv.lock").write_bytes(b"lock")
-    monkeypatch.setattr("segdata_spec.git.find_repo_root", lambda _start: root)
-    git = GitState(sha="abcdef1234567", dirty=False, pushed=True)
-    monkeypatch.setattr("segdata_spec.git.probe_git", lambda _: git)
     return hub
-
-
-def publish_taxonomy(s3: FakeS3, tmp_path: Path) -> tuple[list[str], str]:
-    """Publish the fixture taxonomy into ``s3``; return the build flags that pin it, and its sha256.
-
-    Call after ``install_hub``, which creates the repo directory under ``tmp_path``.
-    """
-    sha = publish_fixture_taxonomy(s3, tmp_path / "repo")
-    flags = [
-        "--taxonomy-version",
-        TAXONOMY_VERSION,
-        "--taxonomy-manifest-sha256",
-        sha,
-        "--cache-dir",
-        str(tmp_path / "cache"),
-    ]
-    return flags, sha

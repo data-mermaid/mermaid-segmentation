@@ -121,9 +121,9 @@ def test_pa3_differing_labelmaps_raise_value_error(tmp_path, fake_s3):
         plc.run(_args(root), fake_s3)
 
 
-def test_pa4_unknown_archived_id_drops_row_and_unknown_visitor_id_is_na(tmp_path, fake_s3, caplog):
+def test_pa4_unknown_archived_id_drops_row_and_empty_visitor_is_na(tmp_path, fake_s3, caplog):
     root = write_pacific_tree(tmp_path / "raw")
-    ann = PACIFIC_EVAL_ANN + "1,1,1,99,,,,,,\n1,2,2,1,,99,,,,\n"
+    ann = PACIFIC_EVAL_ANN + "1,1,1,99,,,,,,\n1,2,2,1,,,,,,\n"
     write_pacific_subset(root, "heron_reef", "evaluation", annotations=ann)
 
     with caplog.at_level("WARNING"):
@@ -142,11 +142,28 @@ def test_pa4_unknown_archived_id_drops_row_and_unknown_visitor_id_is_na(tmp_path
     assert "unknown archived" in caplog.text
 
 
+def test_pa4_unknown_visitor_id_raises(tmp_path, fake_s3):
+    root = write_pacific_tree(tmp_path / "raw")
+    ann = PACIFIC_EVAL_ANN + "1,2,2,1,,99,,,,\n"
+    write_pacific_subset(root, "heron_reef", "evaluation", annotations=ann)
+
+    with pytest.raises(ValueError, match="label id 99 is not in the label map"):
+        plc.run(_args(root), fake_s3)
+
+
 def test_pa5_image_column_is_accepted(tmp_path, fake_s3):
     root = write_pacific_tree(tmp_path / "raw")
     write_pacific_subset(root, "heron_reef", "reference", imagemap="imageid,image\n1,img1.JPG\n")
     plc.run(_args(root), fake_s3)
     assert f"{P}/images/heron_reef/reference/img1.JPG" in {k for (_, k) in fake_s3.objects}
+
+
+def test_pa5_imagemap_without_filename_column_raises(tmp_path, fake_s3):
+    root = write_pacific_tree(tmp_path / "raw")
+    write_pacific_subset(root, "heron_reef", "reference", imagemap="imageid,other\n1,img1.JPG\n")
+
+    with pytest.raises(KeyError, match="image"):
+        plc.run(_args(root), fake_s3)
 
 
 @pytest.mark.parametrize("missing", ["heron_reef"])

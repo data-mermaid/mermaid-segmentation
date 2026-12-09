@@ -1,8 +1,10 @@
-"""Shared build for dense datasets staged from a pinned Hugging Face revision.
+"""Shared pool ingest for dense datasets staged from a pinned Hugging Face revision.
 
-The build streams parquet shards in small batches, writes each image and mask to the stage unchanged,
-and stages the version with ``stage_dataset``. Nothing is written to S3; ``uploads.jsonl`` lists
-the staged files a later promote step uploads.
+The ingest streams parquet shards in small batches, keys each image and mask through its group's
+pool index, writes those not yet pooled to the stage unchanged, and stages one dense pool part per
+group with ``stage_ingest``. Changed bytes get a ``~<crc8>`` key, so a published object is never
+replaced. Nothing is written to S3; each part's ``uploads.jsonl`` lists its staged files for
+``segdata promote --pool``.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import json
 import logging
 import re
 import shlex
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -28,7 +31,6 @@ from PIL import Image
 from segdata_etl.common.cli_flags import pin_command_parts, pin_flags
 from segdata_etl.common.copy_plan import ImageHeader, StagedFile, stage_bytes
 from segdata_etl.common.labels import (
-    TaxonomyNameIndex,
     label_mapping_record,
     load_taxonomy,
     resolve_taxonomy_name,
@@ -41,19 +43,23 @@ from segdata_etl.common.s3_objects import (
     md5_hex,
     sniff_media_type,
 )
-from segdata_etl.common.stage import DEFAULT_CACHE_DIR, stage_version
+from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_etl.label_maps.curated import curated_source, load_curated
+from segdata_etl.pool.index import (
+    IMAGE_COLUMNS,
+    MASK_COLUMNS,
+    PoolIndex,
+    group_index,
+    pool_keys,
+    stored_ids,
+)
+from segdata_etl.pool.ingest import split_by_group, stage_ingest
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.git import publishable_repo
 from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import ImageStore, SourceInfo
 from segdata_spec.s3 import crc64nvme_b64
-from segdata_spec.schema import (
-    IMAGES_SCHEMA,
-    LABEL_COUNTS_SCHEMA,
-    LABELS_SCHEMA,
-    DatasetTables,
-)
+from segdata_spec.schema import IMAGES_SCHEMA, LABEL_COUNTS_SCHEMA, LABELS_SCHEMA
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +100,6 @@ class DenseSource:
     parse_vocab: Callable[[bytes], dict[int, str]]
     describe: Callable[[Mapping[str, Any], str], RowInfo]
     assign_ids: Callable[[Sequence[RowInfo]], dict[tuple[str, str], str]]
-    extras: dict[str, Any] = field(default_factory=dict)
 
     @property
     def image_prefix(self) -> str:
@@ -103,7 +108,7 @@ class DenseSource:
 
 
 def add_build_arguments(parser: argparse.ArgumentParser, source: DenseSource) -> None:
-    """Add ``--revision``, the required taxonomy pin and ``--cache-dir`` every dense build shares."""
+    """Add ``--revision``, the required taxonomy pin and ``--cache-dir`` every dense ingest shares."""
     parser.add_argument(
         "--revision",
         default=source.revision,
@@ -114,18 +119,13 @@ def add_build_arguments(parser: argparse.ArgumentParser, source: DenseSource) ->
         "--cache-dir",
         type=Path,
         default=DEFAULT_CACHE_DIR,
-        help="Where the taxonomy is synced (default: %(default)s)",
+        help="Local cache for the taxonomy and the fetched pool parts and registry; the stage "
+        "dir is read first (default: %(default)s)",
     )
 
 
 def _list_repo_files(repo: str, revision: str) -> list[str]:
     return HfApi().list_repo_files(repo, repo_type="dataset", revision=revision)
-
-
-def select_shards(files: Sequence[str], pattern: re.Pattern[str]) -> list[tuple[str, str]]:
-    """Return ``(file, split)`` for each file the pattern matches, sorted by file name."""
-    found = [(f, m.group(1)) for f in files if (m := pattern.fullmatch(f))]
-    return sorted(found)
 
 
 def _shards_or_raise(files: Sequence[str], source: DenseSource) -> list[tuple[str, str]]:
@@ -134,7 +134,7 @@ def _shards_or_raise(files: Sequence[str], source: DenseSource) -> list[tuple[st
     Raises:
         ValueError: No file matches the pattern, or a parquet under ``source.shard_dir`` does not.
     """
-    shards = select_shards(files, source.shard_pattern)
+    shards = sorted((f, m.group(1)) for f in files if (m := source.shard_pattern.fullmatch(f)))
     if not shards:
         raise ValueError(f"no shard of {source.repo} matches {source.shard_pattern.pattern}")
     matched = {name for name, _ in shards}
@@ -243,16 +243,6 @@ def read_infos(
     return infos
 
 
-def _bytes_of(cell: Mapping[str, Any] | None) -> bytes:
-    return (cell or {}).get("bytes") or b""
-
-
-def _resolve_target(target: str | None, index: TaxonomyNameIndex) -> tuple[str | None, str | None]:
-    """Return the taxonomy ``(id, canonical name)`` of ``target``, or ``(None, target)`` if absent."""
-    match = resolve_taxonomy_name(target, index) if target is not None else None
-    return match if match else (None, target)
-
-
 def labels_table(vocab: Mapping[int, str], curated: pa.Table, attributes: pa.Table) -> pa.Table:
     """Join the vocabulary to the curated map on ``label_id`` and resolve targets in the taxonomy.
 
@@ -260,7 +250,8 @@ def labels_table(vocab: Mapping[int, str], curated: pa.Table, attributes: pa.Tab
     keeps the curated value with a null id.
 
     Raises:
-        ValueError: A curated row names a label the vocabulary does not, or spells it differently.
+        ValueError: A curated row names a label the vocabulary does not, or spells it differently,
+            or a vocabulary label has no curated row.
         AmbiguousTaxonomyName: A curated target matches more than one taxonomy name, ignoring case.
     """
     curated_rows = {r["label_id"]: r for r in curated.to_pylist()}
@@ -272,11 +263,12 @@ def labels_table(vocab: Mapping[int, str], curated: pa.Table, attributes: pa.Tab
             )
     index = taxonomy_name_index(attributes)
     ids = sorted(vocab)
+    absent = [i for i in ids if i not in curated_rows]
+    if absent:
+        raise ValueError(f"the curated map has no row for vocabulary label ids {absent}")
+    targets = [curated_rows[i]["mermaid_benthic_attribute"] for i in ids]
     resolved = [
-        _resolve_target(
-            curated_rows[i]["mermaid_benthic_attribute"] if i in curated_rows else None, index
-        )
-        for i in ids
+        (resolve_taxonomy_name(t, index) if t is not None else None) or (None, t) for t in targets
     ]
     return pa.table(
         {
@@ -306,7 +298,8 @@ def label_counts_table(counts: Sequence[tuple[str, int, int]]) -> pa.Table:
 def _command_line(source: DenseSource, args: argparse.Namespace) -> str:
     parts = [
         "segdata",
-        "build",
+        "pool",
+        "ingest",
         source.dataset,
         "--stage-dir",
         str(args.stage_dir),
@@ -322,13 +315,96 @@ class _Staged:
     rows: list[dict[str, Any]] = field(default_factory=list)
     counts: list[tuple[str, int, int]] = field(default_factory=list)
     files: list[StagedFile] = field(default_factory=list)
-    unreadable: int = 0
-    mask_invalid: int = 0
+    unreadable: Counter[str] = field(default_factory=Counter)
+    mask_invalid: Counter[str] = field(default_factory=Counter)
+
+    def dropped_by_group(self) -> dict[str, dict[str, int]]:
+        """Return each group seen in the shards with its dropped counts, 0 when none were dropped."""
+        groups = sorted(
+            {row["group"] for row in self.rows} | {*self.unreadable, *self.mask_invalid}
+        )
+        return {
+            group: {
+                "image_unreadable_header": self.unreadable[group],
+                "mask_invalid": self.mask_invalid[group],
+            }
+            for group in groups
+        }
+
+
+def _suffixed_image_key(row: Mapping[str, Any], suffix: str) -> str:
+    extension = PurePosixPath(row["key"]).suffix
+    return f"{row['key'].removesuffix(extension)}~{suffix}{extension}"
+
+
+def _suffixed_mask_key(row: Mapping[str, Any], suffix: str) -> str:
+    return f"{row['mask_key'].removesuffix(MASK_SUFFIX)}~{suffix}{MASK_SUFFIX}"
+
+
+@dataclass
+class _PoolKeyer:
+    """Keys each row's image and mask through its group's pool index, built once per group.
+
+    ``stems`` are the image store's keys under ``prefix``, less extension and CRC suffix.
+    """
+
+    client: Any
+    stage_dir: Path
+    cache_dir: Path
+    family: str
+    prefix: str
+    stems: frozenset[str]
+    indexes: dict[str, PoolIndex] = field(default_factory=dict)
+
+    def key(self, record: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
+        """Return ``record`` with its pool image and mask keys, and those of them already pooled."""
+        group = record["group"]
+        if group not in self.indexes:
+            self.indexes[group] = group_index(
+                self.client, self.stage_dir, self.cache_dir, self.family, group
+            )
+        index = self.indexes[group]
+        (image_key,), pooled = pool_keys(
+            self.client,
+            [record],
+            index.objects,
+            index.published_keys,
+            self.stems,
+            self.prefix,
+            _suffixed_image_key,
+            IMAGE_COLUMNS,
+        )
+        (mask_key,), mask_pooled = pool_keys(
+            self.client,
+            [record],
+            index.masks,
+            index.published_keys,
+            self.stems,
+            self.prefix,
+            _suffixed_mask_key,
+            MASK_COLUMNS,
+        )
+        return {**record, "key": image_key, "mask_key": mask_key}, pooled | mask_pooled
+
+
+def _stage_record(
+    keyer: _PoolKeyer, record: dict[str, Any], image: bytes, mask: bytes, out: _Staged
+) -> None:
+    """Key ``record`` through the pool, then stage and plan its image and mask unless pooled."""
+    keyed, pooled = keyer.key(record)
+    for key, size, crc, data, content_type in (
+        (keyed["key"], keyed["size"], keyed["crc64nvme"], image, keyed["media_type"]),
+        (keyed["mask_key"], keyed["mask_size"], keyed["mask_crc64nvme"], mask, _PNG),
+    ):
+        if key not in pooled:
+            stage_bytes(keyer.stage_dir, keyer.prefix + key, data)
+            out.files.append(StagedFile(keyer.prefix + key, size, crc, content_type))
+    out.rows.append(keyed)
 
 
 def _stage_shard(
     source: DenseSource,
-    stage_dir: Path,
+    keyer: _PoolKeyer,
     local: str,
     split: str,
     ids: Mapping[tuple[str, str], str],
@@ -340,49 +416,41 @@ def _stage_shard(
         for row in rows:
             info = source.describe(row, split)
             image_id = ids[(info.group, info.stem)]
-            image, mask = _bytes_of(row["image"]), _bytes_of(row["label"])
+            image, mask = row["image"]["bytes"], row["label"]["bytes"]
             header = read_header(image, mask)
             if header is None:
                 logger.warning("dropping image %s: unreadable image or mask header", image_id)
-                out.unreadable += 1
+                out.unreadable[info.group] += 1
                 continue
             try:
                 label_counts = label_pixel_counts(mask, (header.width, header.height), vocab_ids)
             except MaskInvalid as exc:
                 logger.warning("dropping image %s: invalid mask: %s", image_id, exc)
-                out.mask_invalid += 1
+                out.mask_invalid[info.group] += 1
                 continue
-            record = image_row(image_id, info, image, mask, header)
-            stage_bytes(stage_dir, source.image_prefix + record["key"], image)
-            stage_bytes(stage_dir, source.image_prefix + record["mask_key"], mask)
-            out.rows.append(record)
+            _stage_record(keyer, image_row(image_id, info, image, mask, header), image, mask, out)
             out.counts.extend((image_id, label, n) for label, n in sorted(label_counts.items()))
-            prefix = source.image_prefix
-            out.files.append(
-                StagedFile(
-                    prefix + record["key"], record["size"], record["crc64nvme"], header.media_type
-                )
-            )
-            out.files.append(
-                StagedFile(
-                    prefix + record["mask_key"], record["mask_size"], record["mask_crc64nvme"], _PNG
-                )
-            )
 
 
-def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int:
-    """Stage a dense dataset version from ``args.revision`` under ``args.stage_dir``.
+def run_ingest(source: DenseSource, args: argparse.Namespace, client: Any) -> int:
+    """Stage a dense pool part per group of ``args.revision`` and the label registry.
 
-    ``client`` is the real S3 client; it is only read, to keep the version clear of the bucket and
-    to check and sync the pinned taxonomy.
+    ``client`` is the real S3 client; it is only read, to check and sync the pinned taxonomy, to
+    find the family's published parts and registry to reuse or extend, and to list and HEAD the
+    family's image store.
+
+    Returns:
+        0 when every group's part is staged or reused, 1 when some group lost every image.
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
         ValueError: No shard matches, a stray parquet sits in the shard directory, image ids
-            collide, or the curated map disagrees with the vocabulary.
+            collide, the curated map disagrees with the vocabulary, or two groups differ only by
+            case.
         AmbiguousTaxonomyName: A curated target matches two taxonomy names that differ only in case.
         ObjectConflict: A staged file exists with other bytes.
         PublishRefused: The git tree is dirty or unpushed, or the pinned taxonomy is not published.
+        SchemaValidationError: The labels do not extend the family's newest label registry.
     """
     repo = publishable_repo(Path(__file__).resolve().parent)
     pin = taxonomy_pin_from_args(args)
@@ -399,24 +467,36 @@ def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int
     )
     ids = source.assign_ids(read_infos(source, shards, args.revision))
     out = _Staged()
+    keyer = _PoolKeyer(
+        client,
+        args.stage_dir,
+        args.cache_dir,
+        source.dataset,
+        source.image_prefix,
+        stored_ids(client, source.image_prefix),
+    )
     for name, split in shards:
         local = hf_hub_download(source.repo, name, repo_type="dataset", revision=args.revision)
-        _stage_shard(source, args.stage_dir, local, split, ids, vocab.keys(), out)
+        _stage_shard(source, keyer, local, split, ids, vocab.keys(), out)
     mapping_file = curated_source(source.dataset, root=CURATED_ROOT)
-    dropped = {"image_unreadable_header": out.unreadable, "mask_invalid": out.mask_invalid}
-    stage_version(
+    staged = stage_ingest(
+        client,
         args.stage_dir,
-        repo=repo,
-        client=client,
-        dataset=source.dataset,
+        args.cache_dir,
+        family=source.dataset,
         kind="dense",
-        tables=DatasetTables(
-            images=pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
-            labels=labels,
+        groups=split_by_group(
+            pa.Table.from_pylist(out.rows, schema=IMAGES_SCHEMA),
             label_counts=label_counts_table(out.counts),
+            dropped_by_group=out.dropped_by_group(),
+            uploads=out.files,
         ),
+        labels=labels,
+        label_mapping=label_mapping_record(
+            labels, sha256=mapping_file.sha256, path=mapping_file.path, git_sha=repo.git.sha
+        ),
+        taxonomy=pin,
         image_store=ImageStore(bucket=DATASET_BUCKET, prefix=source.image_prefix, owner="segdata"),
-        etl_command=_command_line(source, args),
         source=SourceInfo(
             type="huggingface",
             uri=f"hf://datasets/{source.repo}",
@@ -424,16 +504,9 @@ def run_build(source: DenseSource, args: argparse.Namespace, client: Any) -> int
             citation=source.citation,
             license=source.license,
         ),
-        label_mapping=label_mapping_record(
-            labels, sha256=mapping_file.sha256, path=mapping_file.path, git_sha=repo.git.sha
-        ),
-        taxonomy=pin,
-        dropped=dropped,
-        uploads=out.files,
+        command=_command_line(source, args),
+        repo=repo,
     )
-    return 0
-
-
-def stem_of(filename: str) -> str:
-    """Return the file name without its directory or extension."""
-    return PurePosixPath(filename).stem
+    for group, counts in staged.emptied.items():
+        logger.error("group %s: every image was dropped, no part staged: %s", group, counts)
+    return 1 if staged.emptied else 0

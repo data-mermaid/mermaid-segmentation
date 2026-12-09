@@ -15,7 +15,6 @@ import pandas as pd
 import requests
 
 from coralnet_scraper import s3_io
-from coralnet_scraper.config import DEFAULT_PREFIX
 from coralnet_scraper.errors import (
     ContentError,
     ExportEmpty,
@@ -92,23 +91,13 @@ def _check_export_has_rows(df: pd.DataFrame) -> None:
         raise ExportEmpty("export has no rows although an image is Confirmed")
 
 
-def _refs_by_page(refs: list[ImageRef]) -> dict[int, list[ImageRef]]:
-    """Return the images of each browse page, pages ascending, images in walk order."""
-    pages: dict[int, list[ImageRef]] = {}
-    for ref in refs:
-        pages.setdefault(ref.page, []).append(ref)
-    return {page: pages[page] for page in sorted(pages)}
-
-
 def _needs_rows(refs: list[ImageRef]) -> bool:
     """Return whether an export of ``refs`` must have rows: one of them is Confirmed."""
     return any(r.name.endswith(" - Confirmed") for r in refs)
 
 
-def _is_usable_chunk(chunk: pd.DataFrame | None, page_refs: list[ImageRef]) -> bool:
+def _is_usable_chunk(chunk: pd.DataFrame, page_refs: list[ImageRef]) -> bool:
     """Return whether a saved page chunk can be reused for the page of ``page_refs``."""
-    if chunk is None:
-        return False
     try:
         _check_export_columns(chunk)
         if _needs_rows(page_refs):
@@ -158,33 +147,20 @@ def _upload_csv(s3_client: Any, bucket: str, key: str, df: pd.DataFrame) -> None
     """Serialize ``df`` as CSV without the index and upload it to ``key`` in ``bucket``."""
     buf = io.StringIO()
     df.to_csv(buf, index=False)
-    s3_io.upload_csv_body(s3_client, bucket=bucket, key=key, csv_text=buf.getvalue())
+    s3_client.put_object(Bucket=bucket, Key=key, Body=buf.getvalue(), ContentType="text/csv")
 
 
-def export_prep_timeout_seconds(
-    total_images: int | None, points_per_image: int | None = None
-) -> int:
+def export_prep_timeout_seconds(total_images: int, points_per_image: int | None) -> int:
     """Read timeout for CoralNet ``export_prep`` POST (server builds the export).
 
     CoralNet's build time grows with annotation rows, estimated as ``total_images`` times
     ``points_per_image`` (:data:`_DEFAULT_POINTS_PER_IMAGE` when ``None``).
     """
-    n = total_images or 0
-    if n <= 0:
-        return _EXPORT_PREP_TIMEOUT_MIN
-    rows = n * (points_per_image or _DEFAULT_POINTS_PER_IMAGE)
+    rows = total_images * (points_per_image or _DEFAULT_POINTS_PER_IMAGE)
     return min(
         _EXPORT_PREP_TIMEOUT_MAX,
         max(_EXPORT_PREP_TIMEOUT_MIN, 120 + rows // _EXPORT_PREP_ROWS_PER_S),
     )
-
-
-def export_serve_timeout_seconds(total_images: int | None) -> int:
-    """Read timeout for CoralNet ``export/serve`` GET (download generated CSV)."""
-    n = total_images or 0
-    if n <= 0:
-        return _EXPORT_SERVE_TIMEOUT_MIN
-    return min(_EXPORT_SERVE_TIMEOUT_MAX, max(_EXPORT_SERVE_TIMEOUT_MIN, 60 + n // 50))
 
 
 class AnnotationExporter:
@@ -206,11 +182,11 @@ class AnnotationExporter:
         self,
         source_id: int,
         bucket_name: str,
-        s3_prefix: str = DEFAULT_PREFIX,
+        s3_prefix: str,
         *,
         refs: list[ImageRef],
         total_images: int,
-        points_per_image: int | None = None,
+        points_per_image: int | None,
     ) -> None:
         """Export the source's annotations and upload them as ``annotations.csv``.
 
@@ -236,7 +212,9 @@ class AnnotationExporter:
             Exception: Any other export or upload failure; nothing is uploaded.
         """
         prep_timeout = export_prep_timeout_seconds(total_images, points_per_image)
-        serve_timeout = export_serve_timeout_seconds(total_images)
+        serve_timeout = min(
+            _EXPORT_SERVE_TIMEOUT_MAX, max(_EXPORT_SERVE_TIMEOUT_MIN, 60 + total_images // 50)
+        )
         if total_images > 1000:
             logger.info(
                 "Source %s: %s images x %s points; export_prep timeout=%ss serve timeout=%ss",
@@ -282,16 +260,15 @@ class AnnotationExporter:
         self,
         source_id: int,
         bucket_name: str,
-        s3_prefix: str = DEFAULT_PREFIX,
+        s3_prefix: str,
         *,
         refs: list[ImageRef],
-        page_workers: int | None = None,
     ) -> None:
         """Export annotations one browse page at a time for large sources.
 
         Each page covers ~20 images and returns in 2-10 seconds, avoiding the
         multi-hour blocking wait of the bulk ``image_select_type=all`` export.
-        Pages are exported across ``page_workers`` threads, each sleeping
+        Pages are exported across ``self.export_workers`` threads, each sleeping
         :data:`_PAGE_DELAY_SECONDS` after a round trip. Each finished page is saved as
         ``_partial/page-<n>.csv``; a page with a usable saved chunk is not exported again,
         and one with an unusable chunk is exported again (see :meth:`_saved_chunk_pages`).
@@ -302,7 +279,6 @@ class AnnotationExporter:
             bucket_name: Destination S3 bucket.
             s3_prefix: Destination key prefix.
             refs: The source's images from :meth:`walk_source`, with their browse pages.
-            page_workers: Concurrent page round trips; ``None`` uses ``self.export_workers``.
 
         Chunks of pages that finished stay on S3 when the export fails.
 
@@ -310,7 +286,10 @@ class AnnotationExporter:
             ExportEmpty: A page export stays header-only although an image of it is Confirmed.
             Exception: Any other export or upload failure.
         """
-        pages = _refs_by_page(refs)
+        grouped: dict[int, list[ImageRef]] = {}
+        for ref in refs:
+            grouped.setdefault(ref.page, []).append(ref)
+        pages = {page: grouped[page] for page in sorted(grouped)}
         saved = self._saved_chunk_pages(source_id, bucket_name, s3_prefix, pages)
         todo = {page: page_refs for page, page_refs in pages.items() if page not in saved}
         logger.info(
@@ -320,9 +299,8 @@ class AnnotationExporter:
             len(pages) - len(todo),
         )
         if todo:
-            workers = page_workers if page_workers is not None else self.export_workers
             self._export_pages_parallel(
-                source_id, bucket_name, s3_prefix, todo, max(1, min(workers, len(todo)))
+                source_id, bucket_name, s3_prefix, todo, min(self.export_workers, len(todo))
             )
         combined = self._assemble_chunks(source_id, bucket_name, s3_prefix, list(pages), saved)
         annotations_key = s3_io.object_key_annotation_csv(s3_prefix, source_id)
@@ -426,9 +404,10 @@ class AnnotationExporter:
             if failed.is_set():
                 return None
             try:
-                return self._export_and_save_page(
-                    source_id, bucket_name, s3_prefix, page, page_refs, stop=failed
-                )
+                chunk = self._export_one_page(source_id, page, page_refs, stop=failed)
+                key = s3_io.partial_chunk_key(s3_prefix, source_id, page)
+                _upload_csv(self.s3, bucket_name, key, chunk)
+                return len(chunk)
             except BaseException:
                 failed.set()
                 raise
@@ -439,11 +418,7 @@ class AnnotationExporter:
             }
             completed = 0
             for fut in concurrent.futures.as_completed(future_to_page):
-                try:
-                    annotations = fut.result()
-                except Exception:
-                    executor.shutdown(wait=True, cancel_futures=True)
-                    raise
+                annotations = fut.result()
                 if annotations is None:
                     continue
                 completed += 1
@@ -458,30 +433,12 @@ class AnnotationExporter:
                     len(pages),
                 )
 
-    def _export_and_save_page(
-        self,
-        source_id: int,
-        bucket_name: str,
-        s3_prefix: str,
-        page_num: int,
-        page_refs: list[ImageRef],
-        stop: threading.Event | None = None,
-    ) -> int:
-        """Export one page and save it as ``_partial/page-<n>.csv``; return its row count.
-
-        ``stop`` ends the page's export retries once set (see :meth:`_export_validated`).
-        """
-        chunk = self._export_one_page(source_id, page_num, page_refs, stop=stop)
-        key = s3_io.partial_chunk_key(s3_prefix, source_id, page_num)
-        _upload_csv(self.s3, bucket_name, key, chunk)
-        return len(chunk)
-
     def _export_one_page(
         self,
         source_id: int,
         page_num: int,
         page_refs: list[ImageRef],
-        stop: threading.Event | None = None,
+        stop: threading.Event,
     ) -> pd.DataFrame:
         """Export the annotations of ``page_refs``, the images on browse page ``page_num``.
 
@@ -531,7 +488,7 @@ class AnnotationExporter:
         prep_timeout: int,
         serve_timeout: int,
         stop: threading.Event | None = None,
-        require_rows: bool = False,
+        require_rows: bool,
     ) -> pd.DataFrame:
         """Return an export whose rows name only ``allowed_names``, retrying the round trip.
 

@@ -19,7 +19,6 @@ from coralnet_scraper.parsers import (
     parse_points_per_image,
     parse_source_access,
     parse_source_listing,
-    parse_total_images_from_source_html,
 )
 
 _FIXTURES = Path(__file__).resolve().parent / "fixtures" / "coralnet_html"
@@ -29,25 +28,16 @@ def _fixture(name: str) -> str:
     return (_FIXTURES / name).read_text(encoding="utf-8")
 
 
-def test_parse_total_images_is_zero_when_page_has_no_image_status_table():
-    assert parse_total_images_from_source_html("<html><body><h1>Source</h1></body></html>") == 0
-
-
 def test_parse_image_status_fixture_only_total_missing_confirmed():
     html = _fixture("source_ok.html")
     c = parse_image_status_counts(html)
-    assert c.table_found is True
     assert c.total_images == 1234
     assert c.confirmed is None
-    assert c.unclassified is None
 
 
 def test_parse_image_status_zero_confirmed_like_public_source():
     html = _fixture("source_zero_confirmed.html")
     c = parse_image_status_counts(html)
-    assert c.table_found is True
-    assert c.unclassified == 40
-    assert c.unconfirmed == 0
     assert c.confirmed == 0
     assert c.total_images == 40
 
@@ -68,6 +58,25 @@ def test_parse_source_access_fixtures(fixture, exp_ok):
         assert err is None
     else:
         assert err is not None
+
+
+def test_parse_source_access_reads_the_escaped_permission_page():
+    html = "<body>Sign in Register Sorry, you don&#x27;t have permission to view this page.</body>"
+
+    assert parse_source_access(html) == (False, "Permission denied")
+
+
+@pytest.mark.parametrize(
+    "description", ["contact us if you don&#x27;t have permission", "Page could not be found"]
+)
+def test_parse_source_access_ignores_error_phrases_on_an_overview(description):
+    html = (
+        f"<body><p>{description}</p><h4>Image Status</h4>"
+        '<table class="detail_box_table"><tr><td>Total images:</td>'
+        '<td><a href="#">5</a></td></tr></table></body>'
+    )
+
+    assert parse_source_access(html) == (True, None)
 
 
 def test_parse_export_annotations_prep_form():
@@ -122,7 +131,6 @@ def test_parse_labelset_returns_ids_names_and_short_codes():
     assert parse_labelset(_fixture("labelset.html")) == [
         LabelsetRow("101", "Acropora", "ACR"),
         LabelsetRow("42", "Turf algae", "TA"),
-        LabelsetRow("7", "No code", ""),
     ]
 
 
@@ -154,7 +162,7 @@ def test_parse_original_image_src_is_none_without_the_container():
 
 def test_parse_browse_page_returns_thumbs_next_link_and_form_flag():
     assert parse_browse_page(_fixture("browse_page.html")) == BrowsePage(
-        thumbs=[(5, "a.jpg - Confirmed"), (6, ""), (7, "c.jpg")],
+        thumbs=[(5, "a.jpg - Confirmed"), (6, "b.jpg"), (7, "c.jpg")],
         next_href="?page=2",
         has_export_form=True,
     )

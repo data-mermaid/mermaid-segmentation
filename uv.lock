@@ -716,7 +716,6 @@ dependencies = [
     { name = "boto3" },
     { name = "pandas" },
     { name = "pillow" },
-    { name = "pyarrow" },
     { name = "requests" },
     { name = "requests-ratelimiter" },
     { name = "segdata-spec" },
@@ -736,7 +735,6 @@ requires-dist = [
     { name = "boto3" },
     { name = "pandas" },
     { name = "pillow", specifier = ">=13.0" },
-    { name = "pyarrow" },
     { name = "requests" },
     { name = "requests-ratelimiter" },
     { name = "segdata-spec", editable = "packages/segdata-spec" },
@@ -3756,7 +3754,7 @@ tests = [
 
 [[package]]
 name = "segdata-spec"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "packages/segdata-spec" }
 dependencies = [
     { name = "awscrt" },

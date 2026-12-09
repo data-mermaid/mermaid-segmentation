@@ -1,7 +1,7 @@
 """Annotation overrides applied to the raw points.
 
 Overrides were authored against a trainer manifest in resized pixel space (longest edge
-``load_edge``); the dataset stores points in original pixel space, so overrides on images that
+``_LOAD_EDGE``); the dataset stores points in original pixel space, so overrides on images that
 get resized are mapped back.
 """
 
@@ -16,6 +16,7 @@ import pyarrow as pa
 from segdata_spec.resize import ResizeSpec, scale_points, scaled_size
 
 _OVERRIDE_COLUMNS = ["image_id", "row", "col", "coralnet_id"]
+_LOAD_EDGE = 2048
 
 
 @dataclass(frozen=True)
@@ -112,14 +113,12 @@ def apply_overrides(
     points: pd.DataFrame,
     images: pd.DataFrame,
     overrides: pd.DataFrame,
-    *,
-    load_edge: int = 2048,
 ) -> tuple[pd.DataFrame, OverrideStats]:
     """Replace every point of each overridden image with that image's override points.
 
     ``overrides`` (``image_id``, ``row``, ``col``, ``coralnet_id``) are in the space of images
-    resized to ``load_edge``; ``images`` (``image_id``, ``width``, ``height``) are the originals.
-    Override points on images larger than ``load_edge`` are mapped back to original coordinates:
+    resized to ``_LOAD_EDGE``; ``images`` (``image_id``, ``width``, ``height``) are the originals.
+    Override points on images larger than ``_LOAD_EDGE`` are mapped back to original coordinates:
     a raw point that scales forward to the same position with the same label supplies its exact
     original coordinates (smallest ``(row, col)`` on ties); otherwise the smallest original
     coordinate that scales to the override position is used. Overrides for images absent from
@@ -133,7 +132,7 @@ def apply_overrides(
     known = ov["image_id"].isin(set(sizes["image_id"]))
     not_in_raw = int(ov.loc[~known, "image_id"].nunique())
     ov = ov[known]
-    needs_resize = sizes.assign(big=sizes[["width", "height"]].max(axis=1) > load_edge).set_index(
+    needs_resize = sizes.assign(big=sizes[["width", "height"]].max(axis=1) > _LOAD_EDGE).set_index(
         "image_id"
     )["big"]
     resized = ov["image_id"].map(needs_resize).astype(bool)
@@ -143,7 +142,7 @@ def apply_overrides(
         ov[resized].astype({"row": "int64", "col": "int64", "label_id": "int64"}),
         str_points,
         sizes,
-        load_edge,
+        _LOAD_EDGE,
     )
     unscaled = ov[~resized][["image_id", "label_id", "row", "col"]]
     replacement = pd.concat([mapped, unscaled], ignore_index=True)

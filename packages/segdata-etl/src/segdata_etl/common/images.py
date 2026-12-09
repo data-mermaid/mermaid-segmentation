@@ -14,19 +14,13 @@ logger = logging.getLogger(__name__)
 _DRAFT_SCALE = 8
 
 
-def _draft_jpeg(img: Image.Image, box: tuple[int, int]) -> None:
-    """Ask the JPEG decoder to decode at the largest reduced scale that fits ``box``; no-op otherwise."""
-    if img.format != "JPEG":
-        return
-    img.draft(img.mode, box)
-
-
 def _decode_error(path: Path) -> str | None:
     """Return an error description if ``path`` cannot be decoded, else None."""
     try:
         with Image.open(path) as img:
             width, height = img.size
-            _draft_jpeg(img, (max(1, width // _DRAFT_SCALE), max(1, height // _DRAFT_SCALE)))
+            if img.format == "JPEG":
+                img.draft(img.mode, (max(1, width // _DRAFT_SCALE), max(1, height // _DRAFT_SCALE)))
             img.load()
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
         return f"{type(exc).__name__}: {exc}"

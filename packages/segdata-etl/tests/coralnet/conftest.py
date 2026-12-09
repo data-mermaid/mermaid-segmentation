@@ -13,6 +13,14 @@ from s3_fake import FakeS3
 __all__ = ["populate_source"]
 
 
+@pytest.fixture(autouse=True)
+def _no_known_exclusions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the packaged known_exclusions.csv out of tests; a test that needs rows sets them."""
+    from segdata_etl.datasets.coralnet import build
+
+    monkeypatch.setattr(build, "load_known_exclusions", dict)
+
+
 def _make_jpeg_bytes(width: int, height: int, *, sof_marker: int = 0xC0, padding: int = 0) -> bytes:
     """Synthesise a minimal JPEG byte sequence with a valid SOF marker.
 

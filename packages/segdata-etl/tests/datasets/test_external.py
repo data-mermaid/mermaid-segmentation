@@ -1,4 +1,4 @@
-"""Shared helpers of the external dataset version builders."""
+"""Shared helpers of the external dataset pool ingests."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
 
-from segdata_etl.common.copy_plan import ImageHeader
 from segdata_etl.common.ingested import IngestedObject
 from segdata_etl.common.labels import label_mapping_record, load_taxonomy
 from segdata_etl.datasets import external
@@ -29,9 +28,9 @@ ATTRIBUTES = pa.table(
 CLASSES = {"unlabeled": 0, "Acropora digitate": 5, "Water": 7, "Mystery": 9}
 CURATED = pa.table(
     {
-        "label_id": [None, None],
-        "name": ["acropora digitate", "water"],
-        "mermaid_benthic_attribute": ["acropora", "background"],
+        "label_id": [None, None, None],
+        "name": ["acropora digitate", "water", "mystery"],
+        "mermaid_benthic_attribute": ["acropora", "background", None],
     },
     schema=CURATED_SCHEMA,
 )
@@ -55,6 +54,11 @@ def test_build_labels_resolves_targets_case_insensitively_and_drops_unlabeled() 
         _row(7, "Water", None, "background"),
         _row(9, "Mystery", None, None),
     ]
+
+
+def test_build_labels_refuses_a_class_absent_from_the_curated_map() -> None:
+    with pytest.raises(ValueError, match="curated map has no row for class .Ghost."):
+        external.build_labels({**CLASSES, "Ghost": 11}, CURATED, ATTRIBUTES)
 
 
 def test_build_labels_refuses_a_target_matching_two_taxonomy_names() -> None:
@@ -128,33 +132,30 @@ def test_image_key_takes_png_extension_from_media_type() -> None:
     assert external.image_key(image, "image/png") == "g/7.png"
 
 
-SIZES = {"7.jpg": ImageHeader("image/jpeg", 4, 3)}
-IMAGE_7 = external.IngestedImage(image_id="7", group="g", key="7.jpg", etag="e")
+def test_drops_by_group_counts_unreadable_images_in_every_group_and_out_of_bounds_where_given() -> (
+    None
+):
+    images = [
+        external.IngestedImage(image_id=image_id, group=group, key=image_id, etag="e")
+        for image_id, group in (("a1", "a"), ("a2", "a"), ("b1", "b"), ("c1", "c"))
+    ]
 
+    dropped = external.drops_by_group(images, ["a2", "a1", "c1"], {"b": 3}, ["b1"])
 
-def test_drop_points_outside_drops_each_edge_past_the_last_pixel_and_counts_them() -> None:
-    points = _points(
-        ("7", 2, 3, 1), ("7", 3, 0, 2), ("7", 0, 4, 3), ("7", -1, 0, 4), ("7", 0, -1, 5)
-    )
-    kept, dropped = external.drop_points_outside(points, [IMAGE_7], SIZES, {"a": 1})
-    assert kept.column("label_id").to_pylist() == [1]
-    assert kept.schema == points.schema
-    assert dropped == {"a": 1, "points_out_of_bounds": 4}
-
-
-def test_drop_points_outside_adds_no_key_when_every_point_is_inside() -> None:
-    inside = _points(("7", 0, 0, 1))
-    assert external.drop_points_outside(inside, [IMAGE_7], SIZES, {"a": 1}) == (inside, {"a": 1})
-
-
-def test_drop_points_outside_refuses_a_point_whose_image_has_no_size() -> None:
-    with pytest.raises(ValueError, match=r"no sniffed size.*'8'"):
-        external.drop_points_outside(_points(("7", 0, 0, 1), ("8", 0, 0, 1)), [IMAGE_7], SIZES, {})
+    assert dropped == {
+        "a": {"image_unreadable_header": 2},
+        "b": {
+            "image_unreadable_header": 0,
+            "points_out_of_bounds": 3,
+            "all_points_out_of_bounds": 1,
+        },
+        "c": {"image_unreadable_header": 1},
+    }
 
 
 def test_require_known_labels_refuses_a_label_id_missing_from_labels() -> None:
     labels = external.build_labels(CLASSES, CURATED, ATTRIBUTES)
-    external.require_known_labels(_points(("7", 0, 0, 5), ("7", 0, 0, 9)), labels)
+    external.require_known_labels(_points(("7", 0, 0, 5), ("7", 0, 0, 7)), labels)
     with pytest.raises(ValueError, match=r"2 points.*\[0\]"):
         external.require_known_labels(_points(("7", 0, 0, 0), ("7", 0, 0, 0)), labels)
 

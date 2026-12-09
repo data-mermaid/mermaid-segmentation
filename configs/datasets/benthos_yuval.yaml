@@ -1,0 +1,19 @@
+dataset: benthos_yuval
+family: benthos_yuval
+kind: dense
+policy: latest
+pinned: {}
+labels_ingest: null
+taxonomy:
+  name: mermaid-benthic
+  version: 20261124-e6abfad
+  manifest_sha256: fc12b99c119b0151e6fb02ea7bb9870f423bd220764d5f47b57d2305fc3f6b43
+label_mode: identity
+exclusions: null
+curate: null
+label_mapping: null
+source:
+  type: ingest-prefix
+  citation: Yuval, M., Alonso, I., Murillo, A. C., Treibitz, T. (2021). Repeatable
+    semantic reef-mapping through photogrammetry and label-augmentation. Dryad. doi:10.5061/dryad.8cz8w9gm3
+  license: CC0 1.0 (Dryad)

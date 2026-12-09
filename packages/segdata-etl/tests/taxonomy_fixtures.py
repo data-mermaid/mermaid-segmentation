@@ -17,9 +17,10 @@ CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
 TAXONOMY_VERSION = "20261101-1234567"
 
 
-def publish_fixture_taxonomy(client: Any, repo: Path) -> str:
-    """Stage a three-attribute taxonomy and copy it into ``client``'s dataset bucket; return its sha256."""
-    tables = TaxonomyTables(
+def publish_fixture_taxonomy(client: Any, repo: Path, tables: TaxonomyTables | None = None) -> str:
+    """Stage ``tables``, by default a three-attribute taxonomy, and copy it into ``client``'s
+    dataset bucket; return its sha256."""
+    tables = tables or TaxonomyTables(
         benthic_attributes=pa.table(
             {
                 "id": ["ba-acro", "ba-sand", "ba-hc"],

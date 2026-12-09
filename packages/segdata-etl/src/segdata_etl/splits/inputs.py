@@ -5,24 +5,16 @@ A CoralNet dataset group is ``s<source_id>``.
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
-from typing import Any
 
 import pandas as pd
 import pyarrow as pa
-import yaml
 
 from segdata_spec.taxonomy import roll_up
 
 
-def source_id_of(group: str) -> int:
-    """Return the CoralNet source id of dataset group ``s<source_id>``."""
-    return int(group[1:])
-
-
 def _source_ids(groups: pd.Series) -> pd.Series:
-    return groups.map(source_id_of)
+    return groups.map(lambda group: int(group[1:]))
 
 
 def images_per_source(images: pa.Table) -> pd.Series:
@@ -86,14 +78,3 @@ def read_source_list(path: Path) -> set[int]:
     """Source ids from a text file, one per line (``#`` starts a comment)."""
     lines = (ln.split("#")[0].strip() for ln in Path(path).read_text().splitlines())
     return {int(ln) for ln in lines if ln}
-
-
-def read_class_subset(training_config: Path) -> set[str]:
-    """The lower-cased ``training.class_subset`` of a training config."""
-    config: dict[str, Any] = yaml.safe_load(training_config.read_text())
-    return {c.lower() for c in config["training"]["class_subset"]}
-
-
-def file_sha256(path: Path) -> str:
-    """Hex sha256 of a file's bytes."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()

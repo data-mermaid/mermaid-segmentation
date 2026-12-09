@@ -9,7 +9,6 @@ import pytest
 from segdata_etl.common.manifest import IngestSource, build_manifest
 from segdata_etl.common.release import (
     S3Target,
-    ensure_absent,
     list_keys,
     preflight,
     put_json,
@@ -62,16 +61,16 @@ def test_existing_key_with_overwrite_replaces_object(fake_s3, putter, key):
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_ensure_absent_raises_when_a_name_exists(fake_s3, dry_run):
-    fake_s3.put(B, "ds/b.json", b"old")
-    with pytest.raises(FileExistsError, match="s3://bkt/ds/b.json.*--overwrite"):
-        ensure_absent(fake_s3, _target(dry_run), ["a.json", "b.json"], overwrite=False)
+def test_preflight_raises_when_a_name_exists(fake_s3, dry_run):
+    fake_s3.put(B, "ds/classes.json", b"old")
+    with pytest.raises(FileExistsError, match="s3://bkt/ds/classes.json.*--overwrite"):
+        preflight(fake_s3, _target(dry_run), "demo", overwrite=False)
 
 
-def test_ensure_absent_passes_when_none_exist_or_overwrite(fake_s3):
-    ensure_absent(fake_s3, _target(), ["a.json"], overwrite=False)
-    fake_s3.put(B, "ds/a.json", b"old")
-    ensure_absent(fake_s3, _target(), ["a.json"], overwrite=True)
+def test_preflight_passes_when_none_exist_or_overwrite(fake_s3):
+    preflight(fake_s3, _target(), "demo", overwrite=False)
+    fake_s3.put(B, "ds/classes.json", b"old")
+    preflight(fake_s3, _target(), "demo", overwrite=True)
 
 
 def test_put_parquet_sorts_rows_and_keeps_columns_and_dtypes(fake_s3):
@@ -136,6 +135,7 @@ def test_put_raw_release_writes_parquet_then_classes_colors_manifest_last(fake_s
             parquet_columns={},
             dropped={},
             images_uploaded=0,
+            details={},
         ),
         overwrite=False,
     )

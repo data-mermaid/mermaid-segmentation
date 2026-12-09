@@ -56,7 +56,8 @@ def validate_image_bytes(data: io.BytesIO) -> str:
     try:
         data.seek(0)
         with Image.open(data, formats=_IMAGE_FORMATS) as im:
-            fmt = im.format or ""
+            fmt = im.format
+            assert fmt
             im.verify()
         data.seek(0)
         with Image.open(data, formats=_IMAGE_FORMATS) as im:
@@ -81,7 +82,7 @@ def _check_image_response(resp: requests.Response) -> str:
     resp.raise_for_status()
     if not 200 <= resp.status_code < 300:
         raise ImageInvalid(f"status {resp.status_code}")
-    content_type = resp.headers.get("Content-Type", "")
+    content_type = resp.headers["Content-Type"]
     if not content_type.startswith(_IMAGE_CONTENT_TYPES):
         raise ImageInvalid(f"content type {content_type!r}")
     return content_type
@@ -110,13 +111,6 @@ def _read_image_body(resp: requests.Response, deadline: float) -> io.BytesIO:
     if declared is not None and unencoded and buf.tell() != int(declared):
         raise ImageInvalid(f"received {buf.tell()} of {declared} bytes")
     return buf
-
-
-def _next_image_streak(streak: int, outcome: FailureCode | None) -> int:
-    """Return the failed-image streak after ``outcome``: reset by ok, unchanged by not tried."""
-    if outcome is None:
-        return 0
-    return streak if outcome is FailureCode.IMAGES_OUTAGE else streak + 1
 
 
 class ImageFetcher:
@@ -178,7 +172,7 @@ class ImageFetcher:
             Bucket=bucket_name,
             Key=s3_key,
             Body=body,
-            ContentType=Image.MIME.get(fmt, "application/octet-stream"),
+            ContentType=Image.MIME[fmt],
             Metadata={"source-format": fmt, "source-bytes": str(size)},
         )
         return size
@@ -272,7 +266,8 @@ class ImageFetcher:
                 for i, fut in enumerate(concurrent.futures.as_completed(futures), 1):
                     outcome = fut.result()
                     outcomes[outcome] += 1
-                    streak = _next_image_streak(streak, outcome)
+                    if outcome is not FailureCode.IMAGES_OUTAGE:
+                        streak = 0 if outcome is None else streak + 1
                     if streak >= _IMAGE_OUTAGE_STREAK and not stop.is_set():
                         stop.set()
                         logger.warning(
@@ -298,12 +293,15 @@ class ImageFetcher:
         bucket_name: str,
         s3_prefix: str,
         *,
-        pinned: frozenset[int] = frozenset(),
+        pooled: frozenset[int] = frozenset(),
+        skipped: frozenset[int] = frozenset(),
     ) -> ImageFailures:
         """Download every image of ``refs`` that has no non-empty object on S3 yet.
 
-        An image whose id is in ``pinned`` and that has no object at all is skipped: a
-        published version holds it. A zero-byte object is downloaded again even when pinned.
+        An image whose id is in ``pooled`` and that has no object at all is not attempted: the
+        dataset pool holds it. An image whose id is in ``skipped`` (named as unfetchable)
+        and that has no object at all is not attempted either. A zero-byte object is downloaded
+        again in both cases.
 
         Returns:
             The failure counts of :meth:`download_images`.
@@ -314,14 +312,16 @@ class ImageFetcher:
         def key_of(r: ImageRef) -> str:
             return s3_io.object_key_image(s3_prefix, source_id, str(r.id))
 
-        unpinned = [r for r in refs if not (r.id in pinned and key_of(r) not in sizes)]
-        todo = [r for r in unpinned if key_of(r) not in stored]
+        unpooled = [r for r in refs if not (r.id in pooled and key_of(r) not in sizes)]
+        wanted = [r for r in unpooled if not (r.id in skipped and key_of(r) not in sizes)]
+        todo = [r for r in wanted if key_of(r) not in stored]
         logger.info(
-            "Source %s: %d of %d images already on S3, %d pinned",
+            "Source %s: %d of %d images already on S3, %d pooled, %d skipped",
             source_id,
-            len(unpinned) - len(todo),
+            len(wanted) - len(todo),
             len(refs),
-            len(refs) - len(unpinned),
+            len(refs) - len(unpooled),
+            len(unpooled) - len(wanted),
         )
         failures = self.download_images(todo, source_id, bucket_name, s3_prefix)
         if failures != ImageFailures():

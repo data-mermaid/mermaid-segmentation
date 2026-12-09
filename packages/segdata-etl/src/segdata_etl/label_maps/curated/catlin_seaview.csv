@@ -18,6 +18,9 @@ label_id,name,mermaid_benthic_attribute
 ,apalmata,acropora palmata
 ,aplysina fulva_cauliformis,aplysina
 ,atubulata,agelas tubulata
+,bleached diploria labyrinthiformis,
+,bleached montipora,
+,bleached plate-encrusting porites,
 ,bleached pocillopora,bleached coral
 ,bra: acropora bottlebrush,acropora
 ,bra: acropora branching,acropora
@@ -26,17 +29,24 @@ label_id,name,mermaid_benthic_attribute
 ,branching porites,porites
 ,branching stylophora,stylophora
 ,calcifying algae: halimeda,halimeda
+,calcifying algae: other,
 ,calcifying algae: padina,padina
+,calcifying calcareous crustose algae: dhc,
+,calcifying calcareous crustose algae: rubble,
+,calcifying calcareous crustose algae: sustrates,
 ,calcifying macroalgae: padina,padina
 ,cca,crustose coralline algae
 ,cdelitrix,cliona delitrix
 ,cnatans,colpophyllia natans
 ,common lrg alcyoniide,alcyoniidae
+,coral: massive sub-massive encrusting,
+,coral: meandroid,
 ,cplicifera,callyspongia plicifera
 ,crinoids,crinoid
 ,crown of thorns sea star,acanthaster planci
 ,crustose coralline algae,crustose coralline algae
 ,cvaginalis,callyspongia vaginalis
+,cvirdis_complex,
 ,cyanobacteria,cyanobacteria
 ,cyanobacteria films,cyanobacteria
 ,cyanobacteria on rock or other substrates,cyanobacteria
@@ -58,14 +68,18 @@ label_id,name,mermaid_benthic_attribute
 ,erect rhodphyta,rhodophyta
 ,erect sponge,sponge
 ,eusmilia fastigiata,eusmilia fastigiata
+,favidae-mussidae massive/meandroid,
+,faviidae siderastreidae,
 ,filamentous macroalgae,macroalgae
 ,fine branching nonacroporids seriatopora,seriatopora
 ,fish,fish
+,fishing gear,
 ,foliose algae: other,turf algae
 ,foliose fan shaped algae,turf algae
 ,foliose feathery algae,turf algae
 ,foliose sheeting macroalage: (e.g ulva),macroalgae
 ,foliose strap/ branched algae,turf algae
+,gneptuni,
 ,halimeda,halimeda
 ,hydroids feathery types,hydroid
 ,individual tunicates,tunicate
@@ -82,14 +96,20 @@ label_id,name,mermaid_benthic_attribute
 ,macrolagae all genera,macroalgae
 ,madracis,madracis
 ,mase: isopora,isopora
+,mase: large rounded polyps,
 ,mase: lobophyllia,lobophyllia
+,mase: meandering other,
 ,mase: porites,porites
+,mase: small or invis polyps,
 ,massive or encrusting sponges,sponge
 ,massive sponge,sponge
+,massive/submassive/encrusting bleached,
 ,mat tunicate,tunicate
 ,meandrina,meandrina
 ,millepora,millepora
 ,millepora bleached,bleached coral
+,mobile invertebrates,
+,mobile invertebrates 1,
 ,montastrea cavernosa,montastraea cavernosa
 ,montipora capitata branching,montipora capitata
 ,montipora capitata plate,montipora capitata
@@ -101,6 +121,7 @@ label_id,name,mermaid_benthic_attribute
 ,non hermatypic: heliopora,heliopora
 ,non hermatypic: millepora,millepora
 ,ocomplex,orbicella
+,ocomplex bleached,
 ,other,other
 ,other acroporidae,acroporidae
 ,other algae,turf algae
@@ -117,6 +138,7 @@ label_id,name,mermaid_benthic_attribute
 ,pavona duerdeni,pavona duerdeni
 ,pavona maldivensis,pavona maldivensis
 ,pavona varians,pavona varians
+,plakortis,
 ,pocillopora damicornis,pocillopora damicornis
 ,pocillopora eydouxi,pocillopora grandis
 ,pocillopora meandrina/ligulata,pocillopora
@@ -134,6 +156,7 @@ label_id,name,mermaid_benthic_attribute
 ,porties compressa fingres,porites compressa
 ,pporites,porites porites
 ,pseudodiploria,pseudodiploria
+,pseudodiploria bleached,
 ,rope sponge,sponge
 ,sand,sand
 ,sea cucumbers/sea urchins/sea stars/lobster,invertebrate
@@ -157,6 +180,7 @@ label_id,name,mermaid_benthic_attribute
 ,thin/foliose  and plating bleached,bleached coral
 ,transect hardware,transect tools
 ,trash: human origin,trash
+,tripneustes,
 ,turf,turf algae
 ,turf algae,turf algae
 ,turf algae and sand,turf algae

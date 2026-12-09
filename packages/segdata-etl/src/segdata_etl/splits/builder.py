@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 from dataclasses import asdict, dataclass
@@ -36,10 +37,8 @@ from segdata_etl.splits.grouping import (
 )
 from segdata_etl.splits.inputs import (
     class_counts,
-    file_sha256,
     image_keys,
     images_per_source,
-    read_class_subset,
     read_source_list,
     require_crc64nvme,
 )
@@ -241,7 +240,7 @@ def build_split(
     unknown = sorted(test_sources - set(sources))
     if unknown:
         raise ValueError(f"test sources not in the universe: {unknown}")
-    n_img = n_images.reindex(sources, fill_value=0)
+    n_img = n_images.loc[sources]
     counts = counts.reindex(sources, fill_value=0)
     logger.info(
         "%d sources, %d images, %d of %d training classes present",
@@ -377,7 +376,10 @@ def _meta(
             for name, pin in pins.items()
         },
         "inputs": {
-            name: {"path": str(getattr(args, name)), "sha256": file_sha256(getattr(args, name))}
+            name: {
+                "path": str(getattr(args, name)),
+                "sha256": hashlib.sha256(getattr(args, name).read_bytes()).hexdigest(),
+            }
             for name in INPUT_FILES
         },
         "excluded_sources": sorted(excluded),
@@ -387,13 +389,8 @@ def _meta(
     }
 
 
-def params_from_args(args: argparse.Namespace) -> SplitParams:
-    """Collect the ``SplitParams`` fields from parsed arguments."""
-    return SplitParams(**{name: getattr(args, name) for name in SplitParams.__dataclass_fields__})
-
-
-def require_raw_parent(manifest: Manifest, raw: Pin) -> None:
-    """Refuse a raw pin that is not the version the curated manifest declares as its parent."""
+def _require_declared_parent(manifest: Manifest, raw: Pin) -> None:
+    """Refuse a raw pin that a schema_version 1 curated manifest does not list in its ``parents``."""
     declared = [p for p in manifest.parents if p.dataset == CORALNET_RAW_DATASET]
     if not any(
         p.version == raw.version and p.manifest_sha256 == raw.manifest_sha256 for p in declared
@@ -402,6 +399,37 @@ def require_raw_parent(manifest: Manifest, raw: Pin) -> None:
         raise ValueError(
             f"the {CORALNET_RAW_DATASET} pin ({raw.version}, {raw.manifest_sha256}) is not a "
             f"{CORALNET_RAW_DATASET} parent of {manifest.dataset} {manifest.version}; declared: {found}"
+        )
+
+
+def require_same_ingests(curated: Manifest, raw_manifest: Manifest, raw: Pin) -> None:
+    """Refuse a raw version that the curated version was not built from.
+
+    Two pooled versions of the same schema version match when they resolve from the same ingests. A schema_version 1
+    curated version must list the raw pin in its ``parents``.
+
+    Args:
+        curated: Manifest of the curated version.
+        raw_manifest: Manifest of the raw version that ``raw`` pins.
+        raw: The raw pin.
+
+    Raises:
+        ValueError: The versions differ in schema version, the ingests differ, or the raw pin is not a
+            parent of the schema_version 1 curated version.
+    """
+    if curated.schema_version != raw_manifest.schema_version:
+        raise ValueError(
+            f"{curated.dataset} {curated.version} is schema_version {curated.schema_version} but "
+            f"{raw_manifest.dataset} {raw_manifest.version} is schema_version "
+            f"{raw_manifest.schema_version}; both must use the same schema version"
+        )
+    if curated.schema_version == 1:
+        _require_declared_parent(curated, raw)
+    elif curated.ingests != raw_manifest.ingests:
+        raise ValueError(
+            f"{curated.dataset} {curated.version} and {raw_manifest.dataset} {raw_manifest.version} "
+            f"resolve from different ingests: {[i.ingest_id for i in curated.ingests]} vs "
+            f"{[i.ingest_id for i in raw_manifest.ingests]}"
         )
 
 
@@ -423,7 +451,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     """Sync the pinned tables, build the split and write it to ``args.out_dir``.
 
     Raises:
-        ValueError: The raw pin is not a parent of the curated version, or a raw image of a
+        ValueError: The raw version is not the one the curated version was built from, or a raw image of a
             universe source has no CRC64NVME.
     """
     git = clean_git_state(Path(__file__).resolve().parent)
@@ -434,7 +462,11 @@ def run(args: argparse.Namespace, client: Any) -> int:
         name: open_tables(args.cache_dir, args.bucket, pin) for name, pin in datasets.items()
     }
     curated = versions[DATASET]
-    require_raw_parent(curated.manifest, datasets[CORALNET_RAW_DATASET])
+    require_same_ingests(
+        curated.manifest,
+        versions[CORALNET_RAW_DATASET].manifest,
+        datasets[CORALNET_RAW_DATASET],
+    )
     tax = open_taxonomy(args.cache_dir, args.bucket, taxonomy)
     excluded = read_source_list(args.exclude_sources)
     n_images = images_per_source(curated.images)
@@ -442,8 +474,9 @@ def run(args: argparse.Namespace, client: Any) -> int:
     raw_keys = image_keys(versions[CORALNET_RAW_DATASET].images)
     universe_keys = raw_keys[raw_keys["source_id"].isin(sources)]
     require_crc64nvme(universe_keys["source_id"], universe_keys["crc64nvme"])
-    subset = read_class_subset(args.training_config)
-    params = params_from_args(args)
+    config: dict[str, Any] = yaml.safe_load(args.training_config.read_text())
+    subset = {c.lower() for c in config["training"]["class_subset"]}
+    params = SplitParams(**{name: getattr(args, name) for name in SplitParams.__dataclass_fields__})
     split_table, summary, dist = build_split(
         sources=sources,
         n_images=n_images,

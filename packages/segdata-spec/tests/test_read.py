@@ -19,7 +19,15 @@ from spec_helpers import (
 )
 
 from segdata_spec.errors import NotCached, NotSynced, PinMismatch, SchemaValidationError
-from segdata_spec.manifest import FileEntry, Pin, dump_manifest, manifest_sha256
+from segdata_spec.manifest import (
+    FileEntry,
+    IngestRef,
+    Pin,
+    RegistryRef,
+    Selection,
+    dump_manifest,
+    manifest_sha256,
+)
 from segdata_spec.read import open_feature_set, open_tables, open_taxonomy, open_version
 from segdata_spec.resize import ResizeSpec
 from segdata_spec.sync import sync, sync_feature_set, sync_tables
@@ -295,6 +303,29 @@ def test_open_tables_reads_a_tables_only_sync_that_open_version_refuses(fake_s3,
     assert tables.label_counts.column("n").to_pylist() == [1]
     with pytest.raises(NotSynced, match="resize ids synced for it: none"):
         open_version(cache, BUCKET, pin)
+
+
+def test_open_tables_reads_a_synced_v2_version(fake_s3, tmp_path, cache):
+    ref = IngestRef(group="g1", ingest_id="20261206-abcdef0", sha256="b" * 64)
+    _, pin = publish_version(
+        fake_s3,
+        tmp_path,
+        pool_fields={
+            "pool": "ds",
+            "ingests": (ref,),
+            "labels_ingest": RegistryRef(ingest_id="20261206-fedcba9", sha256="e" * 64),
+            "selection": Selection(
+                path="configs/datasets/ds.yaml", git_sha="abc", sha256="d" * 64, policy="pinned"
+            ),
+        },
+    )
+    sync_tables(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
+
+    tables = open_tables(cache, BUCKET, pin)
+
+    assert tables.manifest.schema_version == 3
+    assert tables.manifest.ingests == (ref,)
+    assert tables.images.column("image_id").to_pylist() == ["a", "b", "c"]
 
 
 def test_open_tables_refuses_a_cache_with_no_marker(fake_s3, tmp_path, cache):

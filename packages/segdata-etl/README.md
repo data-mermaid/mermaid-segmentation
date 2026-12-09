@@ -1,63 +1,65 @@
 # segdata-etl
 
-Publishes the datasets that segmentation training reads, as the versioned datasets and taxonomy that `segdata_spec` defines in `mermaid-ic-datasets`. It builds the CoralNet annotation and image tables from a scrape, loads four external raw releases, stages every dataset as a version, and builds the CoralNet split. Import package: `segdata_etl`; console script: `segdata`.
+Publishes the datasets that segmentation training reads, as the versioned datasets and taxonomy that `segdata_spec` defines in `mermaid-ic-datasets`.
 
-A new data source is an ETL module in `segdata_etl/datasets/` that publishes a version with its label mapping. `mermaidseg` does not change. See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
+See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
+
+## Contents
+
+- [Scope](#scope)
+- [CoralNet](#coralnet)
+- [CoralNet dataset versions](#coralnet-dataset-versions)
+- [CoralNet split](#coralnet-split)
+- [Stage and publish a dataset](#stage-and-publish-a-dataset)
+- [Attach a feature set](#attach-a-feature-set)
+- [Dataset pool](#dataset-pool)
+- [Ingest an external dataset](#ingest-an-external-dataset)
+- [External datasets](#external-datasets)
+- [Taxonomy snapshot](#taxonomy-snapshot)
+- [Tests](#tests)
 
 | Command | Does |
 |---|---|
 | `segdata build coralnet <stage>` | Builds the CoralNet annotations and images tables from a scrape (see [CoralNet](#coralnet)). |
-| `segdata build coralnet raw` | Stages a CoralNet build run as the `coralnet-raw` dataset version (see [Stage coralnet-raw](#stage-coralnet-raw)). |
-| `segdata curate coralnet` | Stages a curated `coralnet` version from `coralnet-raw`, with labels mapped through the MERMAID API (see [Curate coralnet](#curate-coralnet)). |
-| `segdata ingest <name>` | Loads a raw external release into the `external_validation_datasets/<name>/` prefix (see [Ingest an external dataset](#ingest-an-external-dataset)). |
-| `segdata build <name>` | Builds an immutable versioned dataset from that prefix (see [Build a versioned external dataset](#build-a-versioned-external-dataset)). |
-| `segdata build <uniform>` | Stages a uniform-format version of `mermaid`, `coralscapes_v2` or `ucsd_mosaics` on disk (see [Uniform datasets](#uniform-datasets)). |
+| `segdata ingest <name>` | Loads a raw external release into the `external_validation_datasets/<name>/` prefix. It is not `segdata pool ingest` (see [Ingest an external dataset](#ingest-an-external-dataset)). |
+| `segdata pool ingest <dataset>` | Stages one pool part per group and the label registry of `mermaid`, an ingested external dataset or a Hugging Face dense dataset. It is not `segdata ingest` (see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool)). |
 | `segdata promote` | Uploads a staged dataset or taxonomy version to `mermaid-ic-datasets` (see [Promote a version](#promote-a-version)). |
+| `segdata promote --pool <family>` | Uploads a family's staged pool parts and label registries (see [Promote pool parts](#promote-pool-parts)). |
+| `segdata pool ingest coralnet` | Stages one pool part per changed CoralNet source of a build run, and the label registry (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)). |
+| `segdata pool snapshot-mappings coralnet` | Writes the live MERMAID LabelMapping API's CoralNet rows as a snapshot JSON (see [Write the curated selection](#write-the-curated-selection)). |
+| `segdata pool seed` | Splits a dataset version into per-group pool parts and a label registry (see [Seed the pool from a version](#seed-the-pool-from-a-version)). |
+| `segdata version build` | Stages a schema version 3 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
+| `segdata pool verify-republish` | Compares an old version's tables with its republished version (see [Compare a republished version](#compare-a-republished-version)). |
 | `segdata features attach` | Stages existing feature vectors as a feature set of a published version, for `segdata promote` (see [Attach a feature set](#attach-a-feature-set)). |
 | `segdata taxonomy` | Stages the MERMAID benthic taxonomy as a version (see [Taxonomy snapshot](#taxonomy-snapshot)). |
 | `segdata split build`, `segdata split leakage` | Builds and checks the CoralNet split (see [CoralNet split](#coralnet-split)). |
 
 ## Scope
 
-**Owns:** turning a CoralNet scrape into the annotations and images tables and the id2name JSON; checking each raw external release and writing it to its S3 prefix; staging the external datasets, the MERMAID benthic taxonomy and the `mermaid`, `coralscapes_v2` and `ucsd_mosaics` versions, and promoting them to `mermaid-ic-datasets`. The CoralNet code is in `segdata_etl/datasets/coralnet/` (the CLI stages are in `build.py`). The curation inputs, `image_blacklist.parquet` and `annotation_overrides.parquet`, are package data in `segdata_etl/datasets/coralnet/curate/data/`. The raw-release ingest modules are in `segdata_etl/ingest/`. The versioned external and uniform dataset modules are in `segdata_etl/datasets/`, with the shared external steps in `datasets/external.py` and the shared dense Hugging Face build of `coralscapes_v2` and `ucsd_mosaics` in `datasets/hf_dense.py` and the curated label maps in `label_maps/curated/<name>.csv`. `promote` is in `segdata_etl/promote.py`, and `features attach` in `segdata_etl/features.py`. The taxonomy snapshot is `segdata_etl/taxonomy.py`. The shared helpers are in `segdata_etl/common/`: `images.py`, `jpeg_header.py`, `release.py` (the `ingest` S3 writes, and the shared `INGEST_BUCKET`, `ingest_prefix(name)`, `MANIFEST_NAME` and `CLASSES_NAME`), `ingested.py` (the reader of an ingest prefix), `versions.py` (the image store and label counts that the versioned builds share), `labels.py`, `manifest.py` (the typed ingest manifest), and for the uniform builds `s3_objects.py` and `stage.py`:
-  - `s3_objects.py`: write-once S3 copy and put. Each write sends `IfNoneMatch="*"`; a key that already holds the same content counts as done, and other content raises `ObjectConflict`. Also `make_s3_client`, the client every `segdata` command uses: adaptive retries, and for a command with `--workers` a connection pool of the worker count plus 4.
-  - `stage.py`: the version naming, the default cache directory and the shared staging step. `stage_version` names the version, stages it with `segdata_spec.stage`, writes the copy and upload plans and prints the `version:` and `manifest_sha256:` lines.
-**Does not own:** downloading CoralNet. That is [`coralnet-scraper`](../coralnet-scraper/README.md). Nor the MERMAID parquet or the Hugging Face datasets, except as the sources of the uniform `mermaid`, `coralscapes_v2` and `ucsd_mosaics` builds.
-**Boundary:** The root `tests/test_package_boundaries.py` enforces these rules (run with the root suite): `segdata_etl` does not import `mermaidseg`; `mermaidseg` and `scripts` import neither `segdata_etl` nor `coralnet_scraper`; `coralnet_scraper` imports neither `mermaidseg` nor `segdata_etl`. Only `segdata_etl/datasets/coralnet/` may import `coralnet_scraper`, for its configuration and S3 key layout. The boundary test enforces this, so `common/`, `ingest/` and the external and uniform dataset modules stay free of it. The `segdata` CLI loads the CoralNet build code, and with it `coralnet_scraper` and `ibis`, only when a `build coralnet` stage runs. The argparse wiring is in `datasets/coralnet/commands.py`, which imports neither. A root `uv sync` does not install the package.
+**Does not own:** downloading CoralNet. That is [`coralnet-scraper`](../coralnet-scraper/README.md). Nor the MERMAID parquet or the Hugging Face datasets, except as the sources of the `mermaid`, `coralscapes_v2` and `ucsd_mosaics` pool ingests.
+A root `uv sync` does not install the package.
 
 ```bash
 uv run --package segdata-etl segdata <command> ...
 ```
 
-`<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. `<uniform>` is `mermaid`, `coralscapes_v2` or `ucsd_mosaics`. `build coralnet` takes a stage after it (see [Run](#run)). A staged uniform or external dataset version is published with `segdata promote`.
-
 ## CoralNet
-
-Builds the CoralNet annotations and images tables, and the label names, from a scrape on S3. [CoralNet dataset versions](#coralnet-dataset-versions) stages them for training.
 
 **End to end:** to recreate or update the CoralNet data, scrape through training, follow the [CoralNet data runbook](../../docs/runbooks/coralnet-data.md).
 
-### Inputs
-
-The build reads the per-source folders that the scraper writes under `s3://<bucket>/<prefix>/s<source_id>/`: `annotations.csv`, `image_list.csv`, `labelset.csv` and `images/<image_id>.jpg`. See the [scraper's S3 layout](../coralnet-scraper/README.md#s3-layout).
-
 ### Outputs
-
-Each run has a version tag. The default tag is the UTC date and the short git commit, `YYYYMMDD_<sha>`, or `YYYYMMDD_nogit` outside a git checkout. `--version-tag` sets it.
 
 Files are written locally to `outputs/coralnet-dataset/<version>/` (change the base with `--output-dir`):
 
-| File | Written by | Content |
-|---|---|---|
-| `coralnet_annotations_<version>.parquet` | `build-annotations` | Confirmed point annotations of the included sources: `source_id`, `image_id`, `row`, `col`, `coralnet_id`, `status`. |
-| `coralnet_id2name_<version>.json` | `build-annotations` | Label ID (as a string) to label name, merged from the included sources' `labelset.csv`. |
-| `coralnet_images_<version>.parquet` | `build-images` | One row per annotated image, from its JPEG header: `source_id`, `image_id`, `s3_key`, `width`, `height`, `longest_edge`, `file_size`, `needs_resize`, `header_status`, `error_message`. `needs_resize` is true when the longest edge is more than 2048 pixels. |
-
-With `--upload-to-s3`, each file is also uploaded to `s3://<bucket>/etl-outputs/coralnet/<version>/<file>`. An upload whose key already exists raises `RuntimeError` and stops the command, whether or not `--version-tag` is given. Pass `--overwrite` to replace existing keys.
+| File | Written by |
+|---|---|
+| `coralnet_annotations_<version>.parquet` | `build-annotations` |
+| `coralnet_id2name_<version>.json` | `build-annotations` |
+| `coralnet_images_<version>.parquet` | `build-images` |
 
 ### Run
 
-Run from the repository root. `uv run --package segdata-etl` installs the package and its dependencies on first use:
+Run from the repository root.
 
 ```bash
 uv run --package segdata-etl segdata build coralnet <stage>
@@ -71,54 +73,46 @@ Run the stages in this order, or run `all` to do both in one invocation with one
 | `build-images` | The annotations parquet, and the image headers on S3 | `--annotations <path>` (required) |
 | `all` | As above | `--source-ids` |
 
+Export the environment first; see [Environment variables](#environment-variables). `build-images --annotations` takes the parquet that `build-annotations` wrote: `outputs/coralnet-dataset/<version>/coralnet_annotations_<version>.parquet`. `pool ingest coralnet` reads the run only from S3, so pass `--upload-to-s3` to every stage.
+
 Common flags, on every stage:
 
 | Flag | Default | Effect |
 |---|---|---|
 | `--version-tag` | `YYYYMMDD_<sha>` | Run version tag. It names the run only. |
-| `--overwrite` | off | Let an upload replace an existing key under `etl-outputs/coralnet/<version>/`. Without it, an upload to an existing key raises `RuntimeError`. A `coralnet-raw` stage that reads this run then reads different data. |
-| `--output-dir` | `outputs/coralnet-dataset` | Local base directory. Files go under `<output-dir>/<version>/`. |
+| `--overwrite` | off | Let an upload replace an existing key under `etl-outputs/coralnet/<version>/`. Without it, an upload to an existing key raises `RuntimeError`. A `pool ingest coralnet` that reads this run then reads different data. |
 | `--upload-to-s3` | off | Upload each output file to `etl-outputs/coralnet/<version>/`. |
-| `--workers` | `MERMAID_CORALNET_ETL_WORKERS`, else 16 | Concurrent S3 workers. Must be at least 1. |
-| `-v`, `--verbose` | off | Debug logging. |
 
 Each invocation computes its own default version tag. If you run the stages one at a time, pass the same `--version-tag` to each so the outputs share one run directory.
 
 ### Check a build for completeness
 
-`build-annotations` excludes a source when it fails a check. Each excluded source has exactly one kind, the first check it failed:
+The exclusion kinds and their checks are in `src/segdata_etl/datasets/coralnet/annotations.py`.
 
-| Kind | Meaning |
-|---|---|
-| `not_complete` | The source has no `_complete.json` [completion marker](../coralnet-scraper/README.md#resume). The scraper writes it only after it verifies the source, so the build reads none of the source's CSVs. |
-| `annotations_missing` | `annotations.csv` is not on S3. |
-| `image_list_missing` | `image_list.csv` is not on S3. |
-| `labelset_missing` | `labelset.csv` is not on S3. |
-| `csv_read_failed` | A CSV exists but could not be read. |
-| `columns_missing` | A CSV lacks a required column. `annotations.csv` needs `Name`, `Row`, `Column`, `Label ID`; `image_list.csv` needs `Name`, `Image Page`; `labelset.csv` needs `Label ID`, `Name`. |
-| `annotations_empty` | `annotations.csv` has no rows. |
-| `image_list_incomplete` | An annotation row matches no `image_list.csv` row by `Name`. |
-| `label_unnamed` | A Label ID used by the source is not named by any included source's labelset. |
+A source folder without a marker is excluded as `not_complete`. To mark such sources, run `coralnet-scrape verify-existing`; see the scraper's [Run](../coralnet-scraper/README.md#run).
 
-A source folder without a marker is excluded as `not_complete`. To mark such sources, run `coralnet-scrape verify-existing`; see [Reuse a published raw version](../../docs/runbooks/coralnet-data.md#reuse-a-published-raw-version).
+#### Known exclusions
 
-Rows with a non-numeric `Row`, `Column` or `Label ID` are dropped with a warning; they do not exclude the source. A Label ID with two different names across the included sources raises `ValueError` and stops the build.
+`src/segdata_etl/datasets/coralnet/data/known_exclusions.csv` lists them, one row per source: `source_id`, `kind` and `reason`, sorted by `source_id`. `kind` is one of `private`, `deleted`, `no_confirmed`, `content_error` or `rejected`.
 
-At the end, `build-annotations` logs a summary at error level: the number of excluded sources, then one line per kind with the sorted source ids, for example `labelset_missing: [3, 4]`.
+`rejected` keeps a complete source out of the build until someone checks its data. Put the issue that tracks the check in the reason. To let the source back in, delete its row.
 
-`build-images` logs the image count per `header_status`. `ok`, `sof_not_found_extended` and `pil_fallback` carry dimensions. `not_found`, `corrupt`, `s3_error` and `worker_exception` do not, and `segdata build coralnet raw` drops those images. A `not_found` image is carried instead when a parent pin holds its `image_id`; see [Stage coralnet-raw](#stage-coralnet-raw).
+At the end, `build-annotations` logs two summaries.
 
-A source is pinned when its `_complete.json` marker has a `parent` key: the scraper verified it against a published `coralnet-raw` version, and some of its images are only in that version. `build-images` reads the marker of each source it builds, and logs the `not_found` images of pinned sources as one count, `not_found in pinned sources: <n> (checked against the parent by the raw build)`. A marker that cannot be read (an S3 error other than not-found, malformed JSON, or JSON that is not an object) raises `RuntimeError`.
+- At INFO level, the excluded sources that the file lists.
+- At ERROR level, the excluded sources that it does not list. Rows ready to paste follow, as `<source_id>,<kind>,<exclusion kind>`. Replace `<kind>` with one of the kinds above, and the exclusion kind, which lands in `reason`, with why the source is excluded, before you add a row.
+
+A listed source that the build included is logged at WARNING as a stale entry. Remove its row.
 
 Exit codes:
 
 | Stage | Exit code 1 when |
 |---|---|
-| `build-annotations` | Any source is excluded, or no annotation rows are built. |
-| `build-images` | Any image has no dimensions, except a `not_found` image in a pinned source. |
+| `build-annotations` | A source that `known_exclusions.csv` does not list is excluded, or no annotation rows are built. |
+| `build-images` | Any image has no dimensions, except a `not_found` image that the pool holds or that its marker lists as skipped. |
 | `all` | Any step returns 1. Every step runs. |
 
-Every stage also ends with a non-zero code on an uncaught error, such as invalid configuration or an upload refused as above. The output files are written before the exit code is set, so a run with exit code 1 still leaves its outputs.
+The output files are written before the exit code is set, so a run with exit code 1 still leaves its outputs. With `--upload-to-s3` it also uploads them.
 
 #### Environment variables
 
@@ -128,193 +122,134 @@ Nothing loads `.env` for you: neither the package nor `uv run`. Copy the variabl
 set -a; source .env; set +a
 ```
 
-| Variable | Required | Default | Meaning |
-|---|---|---|---|
-| `MERMAID_CORALNET_BUCKET` | yes | none | Bucket that holds the scrape and the uploads. Shared with the scraper. |
-| `MERMAID_CORALNET_PREFIX` | no | `coralnet-public-images` | Key prefix of the scrape. Shared with the scraper. |
-| `MERMAID_CORALNET_ETL_WORKERS` | no | `16` | Concurrent S3 workers. Must be an integer of at least 1. `--workers` overrides it. |
+`build coralnet` and `pool ingest coralnet` require `MERMAID_CORALNET_BUCKET`, the scrape bucket.
 
-S3 access uses the default boto3 credential chain, for example `AWS_PROFILE`.
+S3 access uses the default boto3 credential chain, for example `AWS_PROFILE`. The credentials must read `MERMAID_CORALNET_BUCKET` and `mermaid-ic-datasets`. `--upload-to-s3` also writes to `MERMAID_CORALNET_BUCKET`.
 
 ### Known gaps
 
-Duplicate images (the same photo in several sources) are removed only for the sources that `image_blacklist.parquet` lists. A source that is not in that file keeps its duplicates. Tracked in issue #231.
+Duplicate images (the same photo in several sources) are removed only from the curated `coralnet` version, and only the images that `image_blacklist.parquet` lists. Any other duplicate stays.
 
 ## CoralNet dataset versions
 
-Two commands stage CoralNet as dataset versions in the [segdata-spec](../segdata-spec/README.md) format, and `segdata promote` publishes each one. For the order to run them in, see [Publish CoralNet dataset versions](../../docs/runbooks/coralnet-data.md#publish-coralnet-dataset-versions).
-
-| Command | Stages | Built from |
-|---|---|---|
-| `segdata build coralnet raw` | `coralnet-raw`, with `copies.jsonl` | A build run under `etl-outputs/coralnet/<run>/`, and the original images of the scrape. |
-| `segdata curate coralnet` | `coralnet`, tables only | A `coralnet-raw` version, a `mermaid-benthic` taxonomy version, and the MERMAID LabelMapping API. |
+CoralNet reaches training in two steps: `segdata pool ingest coralnet` stages a build run as parts of the `coralnet` [dataset pool](#dataset-pool) family, and `segdata version build` stages the `coralnet-raw` and `coralnet` dataset versions from those parts. `segdata promote` publishes each. For the order to run them in, see [Publish CoralNet dataset versions](../../docs/runbooks/coralnet-data.md#publish-coralnet-dataset-versions).
 
 ### Stage directory, version name and publish guard
 
-These rules apply to both commands and to `segdata taxonomy --stage-dir`.
+These rules apply to every `pool ingest`, `version build` and `segdata taxonomy --stage-dir`.
 
-**Stage.** `--stage-dir` is a local directory. A command writes each object at `<stage>/mermaid-ic-datasets/<key>`, which is the segdata cache layout. No stage command writes to S3.
-**Version name.** `YYYYMMDD-<sha7>`: the UTC date and the first 7 characters of the HEAD commit. If the stage or the bucket already holds that version of the dataset, the command takes the lowest free suffix: `-2`, then `-3`, and so on. The bucket is read to check the name.
-**Publish guard.** `segdata_spec.git.publishable_repo` raises `PublishRefused` when tracked files have uncommitted changes, when no remote branch contains HEAD, or when the repository root has no `uv.lock`. The repository root is the nearest directory at or above the package that holds `.git` and `uv.lock`, so run the commands from a git checkout. Each entrypoint calls `publishable_repo(Path(__file__).resolve().parent)` once at CLI entry and passes the `Publishable` on to staging, so an unpublishable tree is refused before any S3 call.
-**Pin.** On success the command prints `version: <version>` and `manifest_sha256: <sha256>`. These two values are the pin that the next command takes. `segdata promote` publishes the staged version under the same name, so the pin of a staged version is the pin of the published one.
+- **Stage.** `--stage-dir` is a local directory. No stage command writes to S3.
+- **Publish guard.** `segdata_spec.git.publishable_repo` raises `PublishRefused` when tracked files have uncommitted changes, or when no remote branch contains HEAD. It raises `FileNotFoundError` when no directory at or above the package holds both `.git` and `uv.lock`, so run the commands from a git checkout.
+- **Pin.** On success `version build` and `taxonomy` print `version: <version>` and `manifest_sha256: <sha256>`. These two values are the pin that the next command takes. `segdata promote` publishes the staged version under the same name, so the pin of a staged version is the pin of the published one.
 
-### Stage coralnet-raw
+### Ingest CoralNet into the pool
 
-`segdata build coralnet raw` stages one build run as a `coralnet-raw` version and plans the copy of the originals of its kept images.
+The build run must be on S3: run its stages with `--upload-to-s3`. Every source needs its `_complete.json`, with `completed_at`, and its `image_list.csv`; otherwise the command raises `RuntimeError`.
 
 ```bash
-uv run --package segdata-etl segdata build coralnet raw --stage-dir <stage> --build-run <run>
+uv run --package segdata-etl segdata pool ingest coralnet --stage-dir <stage> --build-run <run>
 ```
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--build-run` | `20260623_nogit` | Build run under `etl-outputs/coralnet/` to ingest. |
 
 The command reads `coralnet_annotations_<run>.parquet`, `coralnet_images_<run>.parquet` and `coralnet_id2name_<run>.json` from `etl-outputs/coralnet/<run>/` in `MERMAID_CORALNET_BUCKET`, which is required: the command raises `ValueError` when it is unset. It reads each source's `image_list.csv` and lists its `images/` folder under `MERMAID_CORALNET_PREFIX`. See [Environment variables](#environment-variables).
 
-| Flag | Default | Effect |
-|---|---|---|
-| `--stage-dir` | required | Local directory the version is staged in. |
-| `--build-run` | `20260623_nogit` | Build run under `etl-outputs/coralnet/` to stage. |
-| `--source-ids 1,2,3` | all | Keep only these sources of the build run. |
-| `--parent-version`, `--parent-manifest-sha256` | none | A `coralnet-raw` version to reuse, staged under `--stage-dir` or published. Give both or neither. |
-| `--cache-dir` | `outputs/segdata-cache` | Where a published parent that is not staged is synced to. |
-| `--workers` | `MERMAID_CORALNET_ETL_WORKERS`, else 16 | Concurrent S3 workers. |
-| `-v`, `--verbose` | off | Debug logging. |
+A part is staged only when its tables, drop counts, kind or image store differ from the group's newest part, staged or published. A staged part logs `group s<id>: part <ingest_id> staged`. A source whose tables equal it logs `group s<id>: part <ingest_id> unchanged`. A source left with no image or no point stages no new part: the command logs its drop counts, goes on with the other sources, and exits 1.
 
-One flag of the parent pin without the other is a usage error (exit 2) before any S3 read.
+Run a full corpus on an EC2 host in `us-east-1`.
 
-The command reads the `_complete.json` marker of each source in the build run. If any marker has a `parent` key, the command raises `ParentRequired` unless you give a parent pin; the message names the pinned sources. Give the pin that the scraper used. A marker that cannot be read raises `RuntimeError`.
+Publish the parts and the registry with `segdata promote --stage-dir <stage> --pool coralnet`; see [Promote pool parts](#promote-pool-parts).
 
-A parent staged under `--stage-dir` is read from there and needs no S3 access. Otherwise the command syncs the parent's manifest and tables from `mermaid-ic-datasets` into `--cache-dir` and checks them against the pin, so a published parent needs S3 read access. The stage dir wins when both hold the parent. A manifest that differs from the pin raises `PinMismatch`.
+#### Resume an ingest
 
-The version holds:
+The probe results are checkpointed per source in `<stage>/checkpoints/coralnet-<build-run>-<sha7>/s<source-id>.parquet`, where `<sha7>` is the first 7 characters of the HEAD commit. A rerun of the same command with the same `--stage-dir` and commit probes only the images that the checkpoint lacks.
 
-| Table | Content |
-|---|---|
-| `images.parquet` | One row per kept image. `key` is `s<source_id>/<image_id>.jpg` or `.png` under the image store prefix `images/coralnet/`. `width` and `height` are the original's. `group` is `s<source_id>`. `source_fingerprint` is the original's S3 ETag. `source_name` is the image's name in `image_list.csv` without the status suffix, or null. |
-| `points.parquet` | The build's annotations of the kept images, in the pixel space of the original. `label_id` is the CoralNet Label ID; `annotator` is `default`. |
-| `labels.parquet` | One row for every ID in the build's id2name JSON, used or not. Native names only: the MERMAID columns are null and `mapping_source` is `identity`. |
-| `stats/label_counts.parquet` | Points per image and label. |
+#### Delete scrape originals
 
-An image is kept when it has dimensions in the images parquet, has at least one annotation, has its original on S3, and is a JPEG or PNG. The media type is JPEG when `header_status` is `ok`; otherwise the command reads the first 8 bytes of the original.
+To delete originals safely:
 
-The command probes every kept original with a HEAD. It also reads an original in full when it is multipart or has no CRC64NVME checksum, which covers most scraper uploads, and computes the ETag, size and CRC64NVME its copy will carry. No image is copied. `copies.jsonl`, staged beside the tables, plans one server-side copy for each image except a carried one. With a parent pin, an image whose `image_id` and source ETag match a parent row keeps the parent's key and object fields, and is not probed. The new version lists the parent in `parents`.
+1. Ingest the build run and publish the parts with `promote --pool coralnet`.
+2. Delete only the originals whose `image_id` the group's latest published part holds.
 
-With a parent pin, an image the build keeps whose scrape original is gone is carried. The original is gone when the image is absent from the scrape listing, or when its `header_status` is `not_found`. It is carried when the parent holds its `image_id`. The parent's `images.parquet` row is reused unchanged, its points come from the build, and no copy is planned: the object is already published. Without a parent pin, or when the parent lacks the `image_id`, the image is dropped as `source_missing` or `no_dimensions`. In a pinned source it is not dropped: the command raises `PinnedImageLost`, which names the pinned sources and at most 10 image ids. Two checks refuse a carried image with a `ValueError`. Each error names at most 10 image ids.
+No command deletes originals. The part is `s3://mermaid-ic-datasets/pool/coralnet/s<source-id>/<ingest_id>/`, and the latest is the published part with the newest `created_at` in its `ingest.json` (see [segdata-spec Pool](../segdata-spec/README.md#pool)). Each row of its `images.parquet` holds the original's key as `source_key` in `attrs`. The credentials need delete on `MERMAID_CORALNET_BUCKET`. Keep each source's `image_list.csv` and `_complete.json`: `pool ingest coralnet` needs them.
 
-- A carried image that is absent from the listing, and whose build width and height differ from the parent's, fails the size check.
-- A carried `not_found` image has no build dimensions, so it gets a point-bounds check instead: a point with `row` or `col` below 0, or at or beyond the parent's `height` or `width`, fails it. The message ends "carried images have points outside the parent's size".
+A part staged before the deletion still plans copies from the scrape, so promote it before you delete.
 
-Because a carried image needs no original, the scrape originals of already-published images can be deleted without breaking a later raw build. Delete in this order:
+### Build CoralNet versions
 
-1. Publish the parent version.
-2. Stage the new raw version with the parent pin. A parent that is not staged is synced into `--cache-dir`.
-3. Check `carried_from_parent` and `source_missing` in the staged manifest's `stats.dropped`.
-4. Promote the new version.
-5. Delete originals, only those whose `image_id` the published parent holds.
+The command, its flags, the selection keys and the exclusion rules are in [Build a version from a selection](#build-a-version-from-a-selection).
 
-A raw version staged before the originals are deleted still plans copies for the images it reuses from the parent. Promote it before the deletion, or stage it again after.
-
-Run a full corpus on an EC2 host in `us-east-1`. The full reads dominate the run time and the transfer.
-
-`stats.dropped` in the manifest:
-
-| Key | Unit | Counts |
-|---|---|---|
-| `no_dimensions` | images | Images whose `header_status` carries no dimensions, except carried images. An annotated `not_found` image in a pinned source raises `PinnedImageLost` instead. |
-| `no_annotations` | images | Images with dimensions and no annotation. |
-| `annotations_without_image` | annotation rows | Annotations whose image is not in the images parquet. |
-| `source_missing` | images | Kept images whose original is not in the source's `images/` folder and that the parent does not hold. In a pinned source such an image raises `PinnedImageLost` instead. |
-| `carried_from_parent` | images | Images kept from the parent's row with no original. Present whenever a parent pin is given. |
-| `unsupported_format` | images | Originals that are neither JPEG nor PNG. |
-| `source_name_missing` | images | Published images with a null `source_name`. These images stay in the version. |
-
-#### Resume a raw stage
-
-The probe results are checkpointed in `<stage>/checkpoints/coralnet-raw-<build-run>-<sha7>.parquet`, where `<sha7>` is the first 7 characters of the HEAD commit. A rerun of the same command with the same `--stage-dir` and commit probes only the images that the checkpoint lacks.
-
-The checkpoint is written after every 20th batch of 1000 probes, and once after the last batch. A crash loses the probes since the last write.
-A checkpoint row wins over a parent row for the same image.
-A new commit starts a new checkpoint.
-
-### Curate coralnet
-
-`segdata curate coralnet` stages a `coralnet` version from pinned parents. Training reads its `labels.parquet` for the label mapping. The version holds tables only, on the image store of raw: no plan file is staged, and no image is read or copied. It maps CoralNet labels only through the MERMAID LabelMapping API, which it fetches at stage time. The command needs network access to `api.datamermaid.org`.
-
-The published `coralnet@20261124-cfc389d` holds the labels the `cleaned_up_rerun` model trained on. Its manifest records `label_mapping.source = cleaned_up_rerun_json`. `configs/data_config.yaml` holds its pins. To reproduce that training set, pin that version; curate maps labels through the live API, so a new stage gives a different mapping.
+`coralnet-raw.yaml` takes the `latest` policy and the `exclusions` file `packages/segdata-etl/src/segdata_etl/datasets/coralnet/data/known_exclusions.csv`. Give the curated selection the same policy and exclusions, and build both from the same published pool state: `segdata split build` requires the curated and raw versions to list the same ingests.
 
 ```bash
-uv run --package segdata-etl segdata curate coralnet \
-  --stage-dir <stage> \
-  --raw-version <v> --raw-manifest-sha256 <sha> \
-  --taxonomy-version <v> --taxonomy-manifest-sha256 <sha>
+uv run --package segdata-etl segdata version build --selection configs/datasets/coralnet-raw.yaml --stage-dir <stage>
 ```
 
-| Flag | Default | Effect |
-|---|---|---|
-| `--stage-dir` | required | Local directory the version is staged in. |
-| `--raw-version`, `--raw-manifest-sha256` | required | Pin of the `coralnet-raw` parent. |
-| `--taxonomy-version`, `--taxonomy-manifest-sha256` | required | Pin of the `mermaid-benthic` taxonomy. The pin must be published in `mermaid-ic-datasets`, even when `--cache-dir` already holds it. |
-| `--cache-dir` | `outputs/segdata-cache` | Where the parent tables and the taxonomy are synced from S3. The command reads this directory first, so `--cache-dir <stage>` reads a raw parent that is only staged. The taxonomy pin must be published: a taxonomy that is only staged is refused. No image is synced. |
-| `-v`, `--verbose` | off | Debug logging. |
+It prints the version's pin. To publish it, see [Build and publish coralnet-raw](../../docs/runbooks/coralnet-data.md#build-and-publish-coralnet-raw).
 
-A missing pin flag, or one flag of a pin without the other, is a usage error (exit 2). The message names the flags.
+#### Write the curated selection
 
-The version has one parent, the raw version, and uses its image store. The taxonomy is an input to the label mapping, not a parent.
+The curated selection names its curation inputs and a label-mapping snapshot, both committed, and a published taxonomy:
 
-1. Overrides. For each image in `annotation_overrides.parquet` (package data in `segdata_etl/datasets/coralnet/curate/data/`), the override points replace all of that image's raw points. Override points are in the pixel space of the image scaled to a longest edge of 2048. For an original whose longest edge is more than 2048, each point is mapped back to original coordinates: a raw point with the same label that scales to the same position gives its exact coordinates; otherwise the command takes the smallest original coordinate that scales to the override position. Overrides of smaller images are used as they are.
-2. Blacklist. The command drops the images listed by `image_id` in `image_blacklist.parquet`, in the same directory, and their points.
-3. Labels. One row per label of the raw version. The command fetches `/v1/classification/labelmappings/?provider=CoralNet` from `api.datamermaid.org` and joins the rows to the raw labels by CoralNet label id. A label with no API record, or a record with no target, stays unmapped: its MERMAID columns are null. `mermaid_growth_form` holds the API record's growth form name, or null when the record has none. Each mapped record must have a benthic attribute id, and its benthic attribute id and growth form id must exist in the pinned taxonomy. Otherwise the command raises `ValueError` listing the labels or ids, and stages nothing. Stage and publish a newer taxonomy, then pin it. An unreachable API or an HTTP error also stops the command with nothing staged.
+1. Publish a `mermaid-benthic` taxonomy version; see [Taxonomy snapshot](#taxonomy-snapshot).
+2. Write a snapshot of the live MERMAID LabelMapping API (`/v1/classification/labelmappings/?provider=CoralNet` on `api.datamermaid.org`) to `configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json`, where `<YYYYMMDD>` is the UTC date of the fetch. The command does not create the folder:
 
-The manifest records the mapping under `label_mapping`: `source` is `mermaid_api`, `sha256` is the digest of the fetched mapping, and `fetched_at`, `n_labels` and `n_mapped` give the fetch time, the raw label count and the mapped count. A later run can fetch a different mapping, so two versions staged from the same pins can differ in labels.
+   ```bash
+   mkdir -p configs/datasets/coralnet
+   uv run --package segdata-etl segdata pool snapshot-mappings coralnet --out configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json
+   ```
 
-`stats.dropped` of a curated `coralnet` version:
+   The file holds `fetched_at`, `sha256` (a digest of the records) and `records`, a list sorted by CoralNet label id (`provider_id`). An unreachable API or an HTTP error stops the command before it writes the file.
+3. Compute the sha256 of the snapshot file's bytes, for example with `shasum -a 256 configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json`. This is not the `sha256` inside the file.
+4. Write `configs/datasets/coralnet.yaml`:
 
-| Key | Unit | Counts |
-|---|---|---|
-| `blacklisted_images` | images | Raw images dropped by the blacklist. |
-| `override_images_not_in_raw` | images | Distinct override images that the raw version does not hold. Their overrides are dropped. |
+   ```yaml
+   dataset: coralnet
+   family: coralnet
+   kind: points
+   policy: latest
+   pinned: {}
+   labels_ingest: null
+   taxonomy:
+     name: mermaid-benthic
+     version: <tax>
+     manifest_sha256: <sha>
+   label_mode: mapped
+   exclusions: packages/segdata-etl/src/segdata_etl/datasets/coralnet/data/known_exclusions.csv
+   curate:
+     overrides: packages/segdata-etl/src/segdata_etl/datasets/coralnet/curate/data/annotation_overrides.parquet
+     blacklist: packages/segdata-etl/src/segdata_etl/datasets/coralnet/curate/data/image_blacklist.parquet
+   label_mapping:
+     path: configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json
+     sha256: <sha256 of the snapshot file>
+   source:
+     type: coralnet-scrape
+     citation: null
+     license: null
+   ```
+
+   `<tax>` and `<sha>` are the `version:` and `manifest_sha256:` that `segdata taxonomy` printed in step 1.
+
+5. Commit the snapshot and the selection, and push.
+6. Build and publish the curated version; see [Build and publish the curated version](../../docs/runbooks/coralnet-data.md#build-and-publish-the-curated-version).
 
 ## CoralNet split
 
-`segdata split build` assigns the curated CoralNet dataset to train, val and test by source group, and lists excluded sources as `excluded`. `segdata split leakage` checks a split file for images shared across splits. Both run only on demand: when you re-split on purpose, or check a version. Training never runs them. The committed result is `configs/splits/coralnet.csv` with its provenance in `configs/splits/coralnet.meta.yaml`. The committed `coralnet.meta.yaml` records the provenance of the committed split (whitelists, builder commit, manual overrides), not the `pins` and `inputs` layout that `build` writes. The file format and coverage check are in [segdata-spec](../segdata-spec/README.md#splits).
-
-Both commands read pinned versions from `--bucket` (default `mermaid-ic-datasets`) through `--cache-dir`. They sync tables only, never images. Each needs `--version` and `--manifest-sha256` for the `coralnet` dataset.
+The committed result is `configs/splits/coralnet.csv` with its provenance in `configs/splits/coralnet.meta.yaml`. The committed `coralnet.meta.yaml` records the provenance of the committed split (whitelists, builder commit, manual overrides), not the `pins` and `inputs` layout that `build` writes. The file format and coverage check are in [segdata-spec](../segdata-spec/README.md#splits).
 
 ### Build a split
 
-`build` groups sources that must stay together: sources that share a byte-identical image in the raw parent version, sources with a near-duplicate pair labelled `dup` or `unsure`, and sources of one project (a shared admin, with nearby source IDs or locations). Groups of the `--test-sources` go to test. A group may go to val or test only if none of its sources shares an image with another source and it is small enough: the group's images must not exceed `--max-group-frac` of the image target of the smaller eval split. `--val-frac` and `--test-frac` are shares of images. Simulated annealing assigns the eligible groups, and the best of `--restarts` runs wins.
+Run `segdata split build --help` for the defaults.
 
-Required inputs:
-
-| Flag | Content |
-|---|---|
-| `--version`, `--manifest-sha256` | Pin of the curated `coralnet` dataset. |
-| `--raw-version`, `--raw-manifest-sha256` | Pin of the `coralnet-raw` parent. |
-| `--taxonomy-version`, `--taxonomy-manifest-sha256` | Pin of the `mermaid-benthic` taxonomy. |
-| `--cache-dir` | Local segdata cache. |
-| `--near-dup-labels` | Near-duplicate pair labels CSV. |
-| `--metadata` | CSV with `source_id`, `admins`, `latitude`, `longitude`. |
-| `--test-sources` | Source IDs fixed to test, one per line. |
-| `--exclude-sources` | Source IDs kept out of train, val and test, one per line. Each one that is in the curated version is written to the split file as `excluded`. |
-| `--training-config` | Training config. Its `training.class_subset` is the class space. |
-| `--out-dir` | Output directory. |
-
-The tuning flags are `--val-frac`, `--test-frac`, `--max-group-frac`, `--max-id-gap`, `--max-km`, `--min-class-points`, `--min-eval-points`, `--w-coverage`, `--w-size`, `--iters`, `--restarts` and `--seed`. Run `segdata split build --help` for the defaults.
-
-Outputs, all in `--out-dir`:
-
-| File | Content |
-|---|---|
-| `coralnet.csv` | The split file: `group`, `source_id`, `split_group`, `split`. `group` is `s<source_id>`. `split` is `train`, `val`, `test` or `excluded`. An `excluded` row has a blank `split_group`, and a blank `split_group` means none. An id in `--exclude-sources` that is not in the curated version has no row. |
-| `coralnet.meta.yaml` | Pins, input file paths and sha256, excluded sources, parameters, git SHA (`git: {sha}`) and a summary. |
-| `class_distribution.csv` | Points per class in each split. |
-| `summary.json` | Sources, groups, images and points per split, plus classes missing from or thin in val and test. |
-
-`build` refuses a tree where tracked files differ from `HEAD` before it writes anything, and needs no push. It writes its outputs only to `--out-dir` and the synced tables to `--cache-dir`. Point `--out-dir` at a scratch directory, not `configs/splits/`, then copy the reviewed output in by hand. The change is then reviewed in git.
+`build` refuses a tree where tracked files differ from `HEAD` before it writes anything, and needs no push. Point `--out-dir` at a scratch directory, not `configs/splits/`, then copy the reviewed output in by hand.
 
 ```bash
 uv run --package segdata-etl segdata split build \
-  --version <v> --manifest-sha256 <sha> \
-  --raw-version <v> --raw-manifest-sha256 <sha> \
-  --taxonomy-version <v> --taxonomy-manifest-sha256 <sha> \
+  --version <curated> --manifest-sha256 <curated-sha> \
+  --raw-version <raw> --raw-manifest-sha256 <raw-sha> \
+  --taxonomy-version <tax> --taxonomy-manifest-sha256 <tax-sha> \
   --cache-dir <cache> \
   --near-dup-labels <labels.csv> --metadata <metadata.csv> \
   --test-sources <test.txt> --exclude-sources <exclude.txt> \
@@ -322,21 +257,17 @@ uv run --package segdata-etl segdata split build \
   --out-dir <scratch-dir>
 ```
 
-`build` stops with a `ValueError` before it writes any output file when:
+The pins are the published `coralnet`, `coralnet-raw` and `mermaid-benthic` versions. The command refuses a taxonomy that is not published, and a raw version that does not resolve from the same ingests as the curated one. `<cache>` is a local directory that the pinned tables are synced into. `--near-dup-labels` is a CSV of `image_a`, `image_b`, `source_a`, `source_b`, `label`; the last row per pair wins, and `dup` or `unsure` links the two sources. `--metadata` is a CSV of `source_id`, `admins` (separated by `;`), `latitude`, `longitude`. `--test-sources` and `--exclude-sources` list one source id per line, and `#` starts a comment. `--training-config`'s `training.class_subset` is the class space. None of these input files is committed, and no source for them is recorded.
 
-The `--raw-version` and `--raw-manifest-sha256` pin is not a `coralnet-raw` parent that the `coralnet` manifest declares. The error lists the declared parents.
-A raw image of a source in the split universe has no `crc64nvme`, so it cannot be matched as a duplicate. The universe is the curated sources minus `--exclude-sources`. The error gives the count and the sorted source ids.
-A `--test-sources` id is not in the universe (for example, it is also in `--exclude-sources`). The error lists the sorted ids.
+On success it writes `coralnet.csv`, `coralnet.meta.yaml`, `class_distribution.csv` and `summary.json` to `--out-dir`, and logs `wrote <out-dir>/coralnet.csv`. Run the leakage check on the new file before you copy it in. Copy only `coralnet.csv` into `configs/splits/`. The committed `coralnet.meta.yaml` records the manual overrides that `tests/configs/test_coralnet_split.py` checks, and it is edited by hand.
 
 ### Check a split for leakage
 
-`leakage` reads a split file and the `images.parquet` of the pinned `coralnet` version. Two images are the same when their `crc64nvme` and `size` match. Groups the split file does not list, and rows with `split` `excluded`, are ignored. The check reports:
+The check reports:
+- images of val that also appear in train, and images of test that also appear in train or val, per group;
+- pairs of groups in different splits that share an image.
 
-images of val that also appear in train, and images of test that also appear in train or val, per group;
-pairs of groups in different splits that share an image;
-`split_group` values that span more than one split. Blank values are skipped.
-
-The command prints the report. With `--out-dir` it also writes `leakage_per_source.csv`, `leakage_pairs.csv` and `leakage_split_groups.csv`. It exits 1 if any of the three findings is non-empty, and 0 otherwise.
+The command prints the report. With `--out-dir` it also writes `leakage_per_source.csv`, `leakage_pairs.csv` and `leakage_split_groups.csv`. It exits 1 when an image of val or test is also in an earlier split or two groups in different splits share an image, and 0 otherwise. The split-file reader refuses a file whose `split_group` spans splits, counting `excluded` as a split, with `SplitFileInvalid` before any check runs. Rows marked `excluded` are left out of the checks. Groups the file does not list are left out.
 
 ```bash
 uv run --package segdata-etl segdata split leakage \
@@ -345,80 +276,55 @@ uv run --package segdata-etl segdata split leakage \
   --cache-dir <cache> --out-dir <report-dir>
 ```
 
-`leakage` stops with a `ValueError` before it prints the report when any image of a group that the split file lists has no `crc64nvme`. The error gives the count and the sorted group names.
+`<v>` and `<sha>` are the published `coralnet` pin, for example the one in `configs/data_config.yaml`. A clean split prints `<split> images also in <other split>: 0/<n>` for each pair of splits, `cross-split group pairs: 0` and `split_groups spanning splits: 0`.
 
-## Uniform datasets
+## Stage and publish a dataset
 
-`segdata build mermaid`, `segdata build coralscapes_v2` and `segdata build ucsd_mosaics` stage a dataset version in the format of [segdata-spec](../segdata-spec/README.md). A build never writes to S3. `segdata promote` uploads a staged version to `mermaid-ic-datasets`.
+[Dataset pool](#dataset-pool) gives the flow and links to the rules every ingest follows. CoralNet has its own ingest: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool).
 
-### Stage a version
+### Ingest a dataset into the pool
 
-Run from the repository root. S3 access uses the default boto3 credential chain. Each build refuses a dirty or unpushed git tree before any S3 call, reads the bucket to check that its version name is free, and ends by printing `version: <version>` and `manifest_sha256: <sha256>`.
+`<dataset>` is `mermaid`, `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals`, `benthos_yuval`, `coralscapes_v2` or `ucsd_mosaics`. The pool family is the dataset name.
+
+`segdata pool ingest` and `segdata ingest` are different commands. `segdata ingest <name>` loads a raw release into `s3://<bucket>/external_validation_datasets/<name>/` (see [Ingest an external dataset](#ingest-an-external-dataset)). `segdata pool ingest <name>` reads that prefix and stages pool parts under `--stage-dir`. The Hugging Face datasets and MERMAID have no `segdata ingest` step.
+
+Run from the repository root. S3 access uses the default boto3 credential chain. Each ingest refuses a dirty or unpushed git tree before any S3 call, and writes nothing to S3.
 
 ```bash
-uv run --package segdata-etl segdata build <dataset> --stage-dir <stage> ...
+uv run --package segdata-etl segdata pool ingest <dataset> --stage-dir <stage> --taxonomy-version <tv> --taxonomy-manifest-sha256 <tsha>
+uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <dataset>
 ```
 
-The build writes the version to `<stage>/mermaid-ic-datasets/datasets/<dataset>/<version>/`. This is the [cache layout](../segdata-spec/README.md#cache-layout) that segdata `sync` writes.
+It reads `mermaid-ic-datasets` and the source. For `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, the source is the prefix that [`segdata ingest`](#run-an-ingest) wrote, so that prefix must exist. For `mermaid` it is `coral-reef-training`. `coralscapes_v2` and `ucsd_mosaics` download the pinned revision from Hugging Face, so they need network access. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` of `configs/datasets/<dataset>.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). If you use a new pin, put the same pin in the selection before `version build`. `mermaid` also needs `--annotation-date-cutoff YYYY-MM-DD` (see [MERMAID](#mermaid)). The log names each group's part as `staged` or `unchanged`. `promote` is irreversible: get approval first ([Promote pool parts](#promote-pool-parts)).
 
-The version is `YYYYMMDD-<sha7>`: the UTC date and the first seven characters of the git commit. If that version is already staged, or any object exists under `datasets/<dataset>/<version>/` in `mermaid-ic-datasets` (a half-promoted version included), the build appends `-2`, `-3` and so on until the name is free.
+Run `segdata pool ingest <dataset> --help` for each dataset's flags.
 
-Flags on every uniform build:
+Each ingest exits 0 when every group's part is staged or reused, and 1 when a group lost every image, or every point for a points dataset.
 
-| Flag | Default | Effect |
-|---|---|---|
-| `--stage-dir` | none (required) | Local directory the version is staged in. |
-| `--workers` | 16 | Concurrent S3 reads. Only `mermaid` uses it. |
-| `-v`, `--verbose` | off | Debug logging. |
+#### MERMAID ingest
 
-Each dataset:
-
-| Dataset | Flags | Source | Group | Plan file |
-|---|---|---|---|---|
-| `mermaid` | `--annotation-date-cutoff YYYY-MM-DD` (required): keep annotations with `updated_on` on or before that date (UTC); the whole day is included. `--annotations-uri` (default `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.parquet`). `--parent-version` and `--parent-manifest-sha256`, given together: a staged version whose image rows are reused when the source ETag is unchanged. `--extractor-spec` (required), `--feature-family` and `--allow-missing-features`: see [MERMAID feature set](#mermaid-feature-set). | Images `mermaid/<image_id>.png`, else `.jpg`, in `coral-reef-training`. | `mermaid` for every image. | `copies.jsonl`; `mermaid` also a feature set |
-| `coralscapes_v2` | `--revision` (default `8a4567b2fbec14882e09aebff63a7a1ca5e24dca`). `--taxonomy-version` and `--taxonomy-manifest-sha256` (required): pin of the `mermaid-benthic` taxonomy. `--cache-dir` (default `outputs/segdata-cache`): where the taxonomy is synced. | `josauder/coralscapesV2`, `instances` config. Licence `apache-2.0`. | The HF split: `train`, `validation` or `test`. | `uploads.jsonl` |
-| `ucsd_mosaics` | `--revision` (default `6a6483841f8ee20bd7d8ee2aa760f10d1e9db704`). `--taxonomy-version` and `--taxonomy-manifest-sha256` (required): pin of the `mermaid-benthic` taxonomy. `--cache-dir` (default `outputs/segdata-cache`): where the taxonomy is synced. | `josauder/UCSD-mosaics-mirror`. Licence CC BY-NC 4.0, under UC San Diego Library's copyright terms. | The `site` column, lowercased. | `uploads.jsonl` |
-
-`mermaid` is a points dataset. Its labels are the BA+GF pairs, numbered from 1 and named `BA::GF`. The trailing `::` stays when there is no growth form. The plan file `copies.jsonl` lists one server-side copy per image, from `coral-reef-training` to `mermaid-ic-datasets`. The build stages no image bytes.
-
-With `--parent-version`, a pair keeps the `label_id` it has in the parent's `labels.parquet`, matched on benthic attribute id and growth-form name, and a new pair is numbered from the parent's highest id plus 1. Ids are stable against the direct parent only: a pair with no points in a version leaves that version's `labels.parquet`, so a later version can reuse its id for a different pair. The match uses the growth-form name, so renaming a growth form in MERMAID gives its pairs new ids.
+The ingest needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that is not published in `mermaid-ic-datasets` (`PublishRefused`), even when `--cache-dir` already holds it.
 
 #### MERMAID feature set
 
-`build mermaid` also stages a feature set from the pyspacer feature vectors that the MERMAID platform keeps beside each image, `s3://coral-reef-training/mermaid/<image_id>_featurevector`. The build gathers the vectors as [`features attach`](#attach-a-feature-set) does, with that path as its source template: a vector already in the family is adopted, and every vector is read and checked before anything is staged. The build writes nothing to S3. The layout of a feature set is in the [segdata-spec README](../segdata-spec/README.md#feature-sets).
+Run `segdata features attach` after `promote` has published the `mermaid` version. `<v>` and `<sha>` are the pin that `version build` printed.
 
-| Flag | Default | Effect |
-|---|---|---|
-| `--extractor-spec` | none (required) | JSON file with `class_path`, `crop_size`, `feature_dim`, `weights_uri` and `weights_sha256`. `class_path`, `crop_size`, `feature_dim` and `weights_sha256` identify the extractor; the other keys are stored with the spec. |
-| `--feature-family` | `efficientnet-v1` | Family the set is published under, a lowercase key segment. |
-| `--allow-missing-features` | off | Keep an image that has no source vector, and leave it out of the feature index. Without the flag, the build stops and names the images. |
+The vectors are the pyspacer feature vectors that the MERMAID platform keeps beside each image, `s3://coral-reef-training/mermaid/<image_id>_featurevector`. Pass that path as the source template:
 
-A vector that is present but refused (unreadable, wrong width, or missing a point) stops the build whether or not the flag is set. A build that stops stages nothing. The feature set goes under `<stage>/mermaid-ic-datasets/datasets/mermaid/<version>/features/<family>/`:
+```bash
+uv run --package segdata-etl segdata features attach mermaid \
+  --version <v> --manifest-sha256 <sha> \
+  --family <family> \
+  --source-template 's3://coral-reef-training/mermaid/{image_id}_featurevector' \
+  --extractor-spec <spec.json> --stage-dir <stage>
+uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset mermaid --version <v>
+```
 
-| File | Content |
-|---|---|
-| `index.parquet` | The feature index: one row per vector, adopted or to copy. |
-| `manifest.json` | The set manifest. It pins the staged dataset manifest and records the extractor spec. Promote publishes these bytes unchanged. |
-| `copies.jsonl` | One server-side copy per vector that is not already in the family, from `coral-reef-training` to `features/<store>/<family>/<image_id>.featurevector` in `mermaid-ic-datasets`. The lines have the shape of the version's `copies.jsonl`. |
+[Attach a feature set](#attach-a-feature-set) explains `<family>` and the extractor spec.
 
-`coralscapes_v2` and `ucsd_mosaics` are dense datasets. The build stages each image and mask byte for byte under `<stage>/mermaid-ic-datasets/images/<dataset>/`, and `uploads.jsonl` lists each staged file. Their labels map to MERMAID benthic attributes through the curated CSVs in `segdata_etl/label_maps/curated/` (`coralscapes_v2.csv`, `ucsd_mosaics.csv`; columns `label_id`, `name`, `mermaid_benthic_attribute`). These two CSVs are keyed by `label_id`: every row has one, and its `name` must match the dataset's vocabulary.
+#### Make a version
 
-The build needs the pinned `mermaid-benthic` taxonomy, and refuses a pin that is not published in `mermaid-ic-datasets`, even when `--cache-dir` already holds it. Each curated target is looked up in the taxonomy, ignoring case. A target that is found takes the taxonomy's canonical name and its `mermaid_benthic_attribute_id`. A target that is not found keeps its curated value, with a null id. The manifest records the taxonomy pin and, for the label mapping, its `path`, `git_ref` and `n_unresolved` (the count of targets with no taxonomy match).
-
-A curated CSV has one key for the whole file, set by how the dataset is built, not by whether it has masks. The Hugging Face dense builds (`coralscapes_v2`, `ucsd_mosaics`) key it by `label_id`, with a unique id in every row. The builds that read an ingest prefix (`catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval`, a masks dataset) key it by lowercased `name`, and its rows have an empty `label_id`. Loading a file with mixed or wrong keys fails.
-
-The build fails when no file in the pinned revision matches the shard pattern. It also fails when a `.parquet` under the shard directory does not match the pattern. The shard directory is `instances/` for `coralscapes_v2` and `data/` for `ucsd_mosaics`.
-
-The manifest's `stats.dropped` counts what the build left out. `image_unreadable_header` is recorded even when it is 0:
-
-| Dataset | Key | Count |
-|---|---|---|
-| `mermaid` | `annotation_after_cutoff` | Annotations updated after the cutoff. |
-| `mermaid` | `image_deleted_at_source` | Images with neither a `.png` nor a `.jpg` object. |
-| `mermaid` | `points_of_deleted_images` | Points of those images. |
-| `mermaid` | `image_unreadable_header` | Images whose size cannot be read from the header. |
-| `coralscapes_v2`, `ucsd_mosaics` | `image_unreadable_header` | Rows whose image is not a JPEG or PNG with a readable size, or whose mask is not a PNG. |
-| `coralscapes_v2`, `ucsd_mosaics` | `mask_invalid` | Rows whose mask cannot be decoded, differs in size from the image, is not single-channel, or holds an id outside the vocabulary. |
+`version build` reads a selection YAML that you commit, for example at `configs/datasets/<dataset>.yaml`, and stages the version that the published parts resolve to. For these datasets the selection has `label_mode: identity` and `family` equal to the dataset name. Its `kind` is `points` for `mermaid`, `catlin_seaview`, `moorea_labeled_corals` and `pacific_labeled_corals`, and `dense` for `benthos_yuval`, `coralscapes_v2` and `ucsd_mosaics`. For a dataset whose registry records a taxonomy pin, the selection's `taxonomy` must equal that pin. The keys are the fields of `SelectionConfig` (`segdata_etl/pool/selection.py`). The committed selections are `configs/datasets/<dataset>.yaml`. Build and publish it as in [Build a version from a selection](#build-a-version-from-a-selection), after `promote --pool`.
 
 ### Promote a version
 
@@ -428,154 +334,126 @@ Publishing is irreversible. `mermaid-ic-datasets` denies overwrite and delete, s
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <version>
 ```
 
-`promote` also takes `--workers` (default 16) and `-v`, `--verbose`.
+`promote` publishes only a schema version 3 version and refuses a version 1 or 2 version.
 
-A staged version has one of three shapes:
-
-- A version with `copies.jsonl`, `uploads.jsonl` or both, whose plans name every key in `images.parquet`. `copies.jsonl` plans server-side copies of images from S3; `uploads.jsonl` plans uploads of staged files. `promote` writes every image and mask in the `INTELLIGENT_TIERING` storage class; tables and the manifest keep the bucket default.
-- A version whose plans leave some keys unnamed. An unnamed key is carried: its image is already published. `promote` accepts carried keys only when the version has a parent on the same image store.
-- A tables-only version, with neither file. Every key is carried.
-
-The version folder can also hold feature sets, one folder for each family under `features/`. Each one is a unit of its own; see [Feature sets in promote](#feature-sets-in-promote).
-
-`promote` writes in this order:
-
-1. Preflight, before any write. It checks the staged tables against `manifest.json`, and refuses a manifest whose `stats.n_images` is 0. It checks that `copies.jsonl` and `uploads.jsonl`, whichever are staged, together name each image and mask key in `images.parquet` at most once and no other key, with the same size and checksums, and checks each staged upload file. Every key that no plan names is carried. For a version with carried keys, it checks that a published parent has the same image store, then HEADs each carried key in the dataset bucket: each must exist with the row's ETag, size and CRC64NVME. It refuses a version whose `manifest.json` is already in the bucket with other bytes. When the manifest pins a taxonomy, it refuses the version unless that taxonomy's `manifest.json` is in the bucket with the pinned sha256. It then HEADs every planned destination key: each image and mask key, and each table key under `datasets/<dataset>/<version>/`. It refuses when a key already exists with a different ETag, size or CRC64NVME, and names up to five such keys. A key that exists with a matching fingerprint passes, so a rerun after a partial failure completes. The feature-set checks are under [Feature sets](#feature-sets-in-promote).
-2. The images and masks: server-side copies for `copies.jsonl`, uploads for `uploads.jsonl`. A tables-only version writes none, and a carried key is never written.
-3. The tables.
-4. `manifest.json`.
-5. Each staged feature set, in family order (see below).
-
-Every write is write-once. A key that already holds the planned content counts as done, and other content stops the run with `ObjectConflict`. A version is visible only when its `manifest.json` exists. If `promote` stops, run it again: it continues from the objects already written.
-
-A unit whose `manifest.json` is already published with the staged bytes is done, and `promote` skips it. A rerun therefore writes only what is left, for example the feature sets after the dataset. A unit published with other bytes is refused. When every staged unit is already published, `promote` refuses the version as already published.
-
-#### Feature sets in promote
-
-Each `features/<family>/` folder is a feature set. `promote` refuses a family folder that has no `manifest.json`, because the stage stopped before the set was complete. `segdata_spec.stage.stage_feature_set` wrote it and already checked the index against the version (see the [segdata-spec README](../segdata-spec/README.md#feature-sets)). A stage can hold feature sets without the dataset files: `promote` then reads the dataset manifest from the bucket, and refuses when the version is not published.
-
-Preflight refuses, before any write, when:
-
-- The set manifest pins another dataset manifest than the staged one, or than the published one when no dataset is staged.
-- `index.parquet` differs from its entry in the set manifest (`ChecksumMismatch`).
-- A line of the family's `copies.jsonl` names a key that is not in the index, names a key twice, names a bucket other than `mermaid-ic-datasets`, or differs from its index row in ETag, size or CRC64NVME.
-- An index key that no line names is not already in `mermaid-ic-datasets` with its row's ETag, size and CRC64NVME. Such a key is carried, as a carried image is.
-- The family's `_extractor_spec.json` is already in the bucket and names another extractor than the set manifest: `ExtractorMismatch`, listing each differing identity field. Stage the set under a new family name instead.
-- A planned vector key or the index key already holds other content.
-
-For each set, `promote` claims the family with `segdata_spec.features.claim_extractor`, which writes `_extractor_spec.json` from the set manifest's extractor. It then copies the vectors in the `STANDARD` storage class, puts `index.parquet`, and puts the set's `manifest.json` last.
+If `promote` stops, run it again: it continues from the objects already written. When every staged unit is already published, `promote` refuses the version as already published.
 
 ## Attach a feature set
 
-`segdata features attach` stages feature vectors that already exist as a feature set of a published dataset version. `segdata promote` then publishes the set. An image whose file already exists in the family, at `features/<store>/<family>/<image_id>.featurevector` in `mermaid-ic-datasets`, adopts that file. Every other image's vector is copied in from the source that the template names. The layout of a feature set is in the [segdata-spec README](../segdata-spec/README.md#feature-sets). Use it for a version that was published without features; `build mermaid` stages one with the version. The command is in `segdata_etl/features.py`, and the shared gathering code in `segdata_etl/common/featurevector.py`.
+`segdata features attach` stages feature vectors that already exist as a feature set of a published dataset version. Use it for a published version that has no feature set for the family, such as a `mermaid` version.
 
 ```bash
 uv run --package segdata-etl segdata features attach <dataset> \
   --version <v> --manifest-sha256 <sha> \
-  --family <family> --source-template <s3://bucket/key-template> \
+  --family <family> [--source-template <s3://bucket/key-template>] \
   --extractor-spec <spec.json> --stage-dir <stage>
 uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <v>
 ```
 
-The command syncs the version's tables (not its images) to `--cache-dir` and writes nothing to S3. It reads the sources, the family files and the family's `_extractor_spec.json`. It refuses a dirty or unpushed git tree before any S3 call, and records the command line in the set's manifest as its ETL provenance.
+It refuses a dirty or unpushed git tree before any S3 call, and records the command line in the set's manifest as its ETL provenance.
 
-| Flag | Default | Effect |
-|---|---|---|
-| `dataset` | required | Published dataset name. |
-| `--version`, `--manifest-sha256` | required | Pin of the published version. The command stops with `PinMismatch` when the published manifest differs. |
-| `--family` | required | Feature family, a lowercase key segment. Published sets are add-only, so a corrected set needs a new family. |
-| `--source-template` | required | `s3://bucket/key` template that names the source vector of each image that adopts no family file. |
-| `--extractor-spec` | required | JSON file with `class_path`, `crop_size`, `feature_dim`, `weights_uri` and `weights_sha256`. |
-| `--stage-dir` | required | Local directory the set is staged in, under the version's folder. Pass the same directory to `promote`. |
-| `--allow-missing` | off | Leave out of the set an image that has neither a family file nor a template source. Without it, such images stop the command. |
-| `--workers` | 16 | Concurrent S3 requests. |
-| `--cache-dir` | `outputs/segdata-cache` | Local cache for the synced tables. |
-| `-v`, `--verbose` | off | Debug logging. |
+`<family>` names the feature family, a lowercase key segment. The vectors go under `features/<store>/<family>/` in `mermaid-ic-datasets`, and one family holds one extractor's vectors. `<spec.json>` is a JSON object with `class_path`, `crop_size`, `feature_dim` and `weights_sha256`. When the family already has `_extractor_spec.json`, those four values must match it, or the attach raises `ExtractorMismatch`. An image with no vector stops the attach unless you pass `--allow-missing`. On success it logs `staged <family> of <dataset> <version> (set manifest sha256 <sha256>): N to copy, N adopted, N missing`.
+
+Run `segdata features attach --help` for the flags.
 
 ### Source template
 
-The template is a Python format string. Its fields are the `images.parquet` row's `image_id`, `key` and `group`, plus every key of the row's `attrs` JSON; a field that is none of these stops the command before any source call. The template is resolved only for images that adopt no family file. Fields must be plain names (no positional, indexed or dotted fields), and the result must be an `s3://bucket/key` URI. A template that resolves two of those images to the same source object is refused.
+`--source-template` is optional. The template is an `s3://bucket/key` URI with `{}` fields: `image_id`, `key`, `group` and the keys of the image's `attrs`. An image whose family file already exists adopts it, and its template is not resolved.
 
-| Source | Template |
-|---|---|
-| MERMAID | `s3://coral-reef-training/mermaid/{image_id}_featurevector` |
-
-CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set.py` writes CoralNet vectors straight into the family, so a CoralNet attach adopts every image's family file and never resolves the template.
-
-### Phases
-
-1. Refuse a set that is already published. Read the version's `images.parquet` and `points.parquet`; a version without `points.parquet` is refused.
-2. Read the family's `_extractor_spec.json`, if it exists. Stop with `ExtractorMismatch` when it names another extractor.
-3. HEAD each image's family file in `mermaid-ic-datasets`. An image whose file exists adopts it: its template source is never called and nothing is copied for it.
-4. Resolve the template for the other images and HEAD their sources. Absent sources are collected. Without `--allow-missing` they stop the command, which names the count and the first ten image ids.
-5. For each `images.parquet` group in turn, GET the vectors of that group's images, adopted files and template sources alike, guarded by the HEAD ETag, and verify them. Only one group's points are held in memory at a time.
-6. Stage the set: `index.parquet` with adopted and copied files together, the set's `manifest.json`, and `copies.jsonl` with one write-once copy for each verified template source, guarded by the source ETag.
-
-### What is verified
-
-A vector is usable when it is a readable npz, its `feat` array is `feature_dim` wide, and it holds every `(row, col)` point that `points.parquet` lists for its image. An adopted file must also have the ETag, size and CRC64NVME of its bytes, as a copy must; its index row records them. A file without a CRC64NVME checksum is refused: writers put feature files with `ChecksumAlgorithm='CRC64NVME'`. The command reads all vectors and reports every refused vector, by source key and reason, in one error before it stages anything. A source that changes between its HEAD and its read stops the command with `SourceChanged`.
-
-With `--allow-missing`, the images with neither a family file nor a source vector are counted in the set's `n_missing` and have no index row.
+CoralNet has no template source. mermaid-classifier's `scripts/build_feature_set.py` writes CoralNet vectors straight into the family, so attach a CoralNet set without `--source-template`: it adopts every image's family file. Without it, an image with no family file to adopt has no source: the attach stops, or leaves it out with `--allow-missing`.
 
 ### Resume
 
-`promote` resumes the set as it resumes a dataset: after a stop, run it again, and the copies already in place count as done. A staged set is never staged again; to restage it, delete its folder from the stage directory first. A rerun of `attach` with a new stage adopts the family files that an earlier promote copied.
+A staged set is never staged again; to restage it, delete its folder, `<stage>/mermaid-ic-datasets/datasets/<dataset>/<v>/features/<family>/`, from the stage directory first.
+
+## Dataset pool
+
+The layout, the `ingest.json` models and the rules are in the [segdata-spec README](../segdata-spec/README.md#pool).
+
+The flow:
+
+1. `segdata pool seed` stages the parts and the registry of a published or staged version. `segdata pool ingest <dataset>` stages them from the source instead: [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool) for CoralNet, and [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool) for the other datasets.
+2. `segdata promote --pool <family>` publishes them.
+3. `segdata version build` stages a version from the parts that a committed selection names.
+4. `segdata promote --dataset` publishes that version.
+5. `segdata pool verify-republish` compares its tables with the old version's.
+
+### Seed the pool from a version
+
+```bash
+uv run --package segdata-etl segdata pool seed --dataset <dataset> \
+  --version <v> --manifest-sha256 <sha> --stage-dir <stage> --selection-out <selection.yaml>
+```
+
+It refuses a dirty or unpushed git tree, a family that holds a staged or published part whose source is not a seed, since a seed would hide those parts, and a version of the same dataset dated before the one the family's newest registry was seeded from (`PublishRefused`, comparing the dates of the version names): seed oldest first.
+
+`--selection-out` writes the `pinned` selection that rebuilds the seeded version with `version build`. On success it logs `seeded <dataset> <v> into pool <family>: N parts`.
+
+Run `segdata pool seed --help` for the flags.
+
+### Promote pool parts
+
+Publishing is irreversible, as for a version. Get explicit approval before you run `promote`.
+
+```bash
+uv run --package segdata-etl segdata promote --stage-dir <stage> --pool <family>
+```
+
+A unit published with its staged `ingest.json` bytes is skipped, so a rerun writes only what is left.
+
+### Build a version from a selection
+
+```bash
+uv run --package segdata-etl segdata version build --selection <selection.yaml> --stage-dir <stage>
+uv run --package segdata-etl segdata promote --stage-dir <stage> --dataset <dataset> --version <v>
+```
+
+`<v>` is the `version:` line it prints, and `<dataset>` is the selection's `dataset`.
+
+It refuses a dirty or unpushed git tree, and a selection file, or a file it names, that git does not track. With a clean tree, a tracked file matches `HEAD`, so the selection and its files must be committed at `HEAD`.
+
+The selection resolves against the bucket, so promote its parts and registry first. It prints the `version:` and `manifest_sha256:` lines.
+
+The selection file is a `SelectionConfig` (`segdata_etl/pool/selection.py`).
+
+- **`exclusions`** leaves out the group `s<source_id>` of each source of kind `rejected` or `content_error`. A source of kind `private`, `deleted` or `no_confirmed` keeps its latest ingest. A `pinned` selection that names an excluded group raises `ValueError`. Only a `coralnet` family selection may name `exclusions`; any other family raises `ValueError`.
+
+If the registry was ingested with a new taxonomy pin, set the selection's `taxonomy` to it and commit before `version build`; otherwise `version build` raises `ValueError`.
+
+### Compare a republished version
+
+```bash
+uv run --package segdata-etl segdata pool verify-republish --dataset <dataset> \
+  --old-version <v> --old-manifest-sha256 <sha> \
+  --new-version <v2> --new-manifest-sha256 <sha2> --stage-dir <stage>
+```
+
+It prints one line per table that either version holds, out of `images.parquet`, `points.parquet`, `labels.parquet` and `stats/label_counts.parquet`:
+
+| Verdict | Meaning |
+|---|---|
+| `identical` | Same bytes. |
+| `logically equal` | Same schema, and the same rows once both sides are sorted by the table's keys. |
+| `differs (only_old=N only_new=M)` | `N` distinct rows are only in the old table and `M` only in the new one. Nulls compare equal. Tables of different schemas share no row. |
+
+It exits 1 when a table differs, else 0. It does not compare the manifests, so `stats.dropped` is not checked.
 
 ## Ingest an external dataset
 
-`segdata ingest <name>` loads the raw release of an external dataset into S3. `<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. The code is in `segdata_etl/ingest/`. It writes the `external_validation_datasets/<name>/` prefix, which training does not read. [Build a versioned external dataset](#build-a-versioned-external-dataset) reads that prefix and publishes the version that training reads. The [External datasets](#external-datasets) section lists the raw files to download for each release.
-
-### Published files
-
-Every ingest command writes the same set of files under `s3://<bucket>/<prefix>/`:
-
-| Key | Content |
-|---|---|
-| `<name>_annotations.parquet` | The annotations. The columns differ for each dataset; `manifest.json` lists them. |
-| `images/...` | The images. The key layout differs for each dataset; `manifest.json` gives it as `s3.image_key_template`. |
-| `labels/<site>/<image_id>.png` | Benthos only. Dense label masks, with pixel values from `classes.json`. |
-| `classes.json` | Label name to class ID. `unlabeled` is 0. The other names are sorted alphabetically and numbered from 1. |
-| `colors.json` | Label name to an RGB triple. `unlabeled` is `[0, 0, 0]`. The colors come from a generator with seed 1337, so a rerun gives the same colors. |
-| `manifest.json` | A description of the published dataset (below). |
-
-`manifest.json` has these keys:
-
-| Key | Content |
-|---|---|
-| `dataset_name` | The dataset name. |
-| `source.citation`, `source.raw_data_url`, `source.license` | Where the raw release comes from, and its licence. All three are required. |
-| `created_at_utc` | When the run wrote the manifest. |
-| `s3.bucket`, `s3.prefix`, `s3.annotations_parquet`, `s3.image_key_template` | Where the files are. |
-| `schema.parquet_columns` | Each parquet column and what it holds. |
-| `ingestion` | What the run did: `dropped` (drop name to count), `images_uploaded` and `details`, which differ for each dataset (see [Ingestion keys](#ingestion-keys)). |
-
-The manifest is a typed model, `IngestManifest` in `segdata_etl/common/manifest.py`. `segdata build` reads it with `read_ingest_manifest`, and raises a `ValueError` in two cases: the manifest is not the shape `segdata ingest` writes (the message names the manifest's S3 path and says to re-run `segdata ingest <name>`), or its `dataset_name` or `s3.prefix` does not match the dataset being built. The bucket is not compared. Re-ingest a prefix that holds an older manifest before you build from it.
-
-The defaults are `--bucket dev-datamermaid-sm-sources` and `--prefix external_validation_datasets/<name>`.
+`segdata ingest <name>` loads the raw release of an external dataset into S3. `<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. The code is in `segdata_etl/ingest/`. It writes the `external_validation_datasets/<name>/` prefix, which training does not read. `segdata pool ingest <name>` reads that prefix and stages the pool parts that a version resolves from; see [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
 
 ### Write order and safety
 
 A run writes in this order:
 
 1. Before it reads the raw data, the run checks that the parquet, `classes.json`, `colors.json` and `manifest.json` are not on S3. If one is there, the run stops with `FileExistsError`. Pass `--overwrite` to replace them.
-2. The run reads the raw release and checks that every image decodes. JPEGs are decoded at reduced scale (about 1/8 per edge) to bound memory. The full scan data is still read, so truncated JPEGs are still caught. Other formats are fully decoded. Catlin Seaview and Moorea drop each damaged image and its annotations, and record it in `ingestion.dropped` and `ingestion.details`. An image over Pillow's decompression-bomb limit (about 179 megapixels) stops the run with `DecompressionBombError` before anything is written to S3. Benthos lifts that limit only while it decodes its two mosaics. Pacific stops with an error before it writes to S3.
+2. The run reads the raw release. Catlin Seaview and Moorea drop each image that does not decode, and the manifest counts them as `damaged_images`. Pacific stops with `RuntimeError` if any image does not decode. Benthos decodes its two mosaics and writes the tiles to `--workdir`.
 3. The run uploads the images. An image whose key is already on S3 is skipped, whatever its content. Pass `--no-skip-existing-s3` to upload every image again. `--overwrite` does not change how images are uploaded, except for the Benthos `labels/` tiles: with `--overwrite`, Benthos uploads them again even if their keys exist. Label pixel values are the IDs in `classes.json`, so a rewritten `classes.json` must not keep old masks.
 4. The run writes the parquet, then `classes.json`, then `colors.json`, then `manifest.json`.
 
 `manifest.json` is written last, so a prefix without it holds an incomplete run. If a run stops before step 4, run it again: the images already on S3 are skipped. If it stops during step 4, run it again with `--overwrite`.
 
 `--dry-run` writes nothing to S3. It still reads S3 for the step 1 check and for the list of existing images, so it needs credentials and fails where the real run fails. It does not stop local work: Catlin Seaview still downloads its zips, and Benthos still writes its tiles.
-
-### Ingestion keys
-
-Every dataset records `ingestion.images_uploaded`: the number of images this run sent to S3, not counting images skipped because their keys exist. `ingestion.dropped` maps each drop name to a count; the build reads it as `stats.dropped`. `ingestion.details` holds the rest.
-
-| Dataset | `dropped` | `details` |
-|---|---|---|
-| `catlin_seaview` | `damaged_images`: the number of dropped images. | `damaged_images`: the dropped images for each region. `case_merged_labels`: raw label to merged label, for labels merged by letter case. |
-| `moorea_labeled_corals` | `damaged_images`: the number of dropped images. `off_annotations`: annotations dropped because their label is `off`. | `damaged_images`: the dropped images. `case_merged_labels`: raw label to merged label, for labels merged by letter case. |
-| `pacific_labeled_corals` | `annotations_unknown_archived`: annotations dropped because their `archived` label ID is not in the label table. `annotations_unmapped_imageid`: annotations dropped because their image ID is not in the image map. The run logs each count as a warning. | `excluded_sites`. |
-| `benthos_yuval` | Empty. | `excluded_sites`, `tile_size`, `label_key_template`, `num_tiles` (a count for each site) and `labels_uploaded`. |
 
 ### Run an ingest
 
@@ -585,67 +463,17 @@ Run from the repository root. `uv run --package segdata-etl` installs the packag
 uv run --package segdata-etl segdata ingest <name> --data-dir <raw dir>
 ```
 
-Flags on every ingest command:
+It needs write access to the ingest bucket, `dev-datamermaid-sm-sources` by default. Keep the default `--prefix`: `segdata pool ingest` reads only `external_validation_datasets/<name>/`. With another `--bucket`, pass the same bucket to `segdata pool ingest` as `--ingest-bucket`. The run worked when `manifest.json` exists under the prefix; the log ends with `Wrote s3://…/manifest.json`.
 
-| Flag | Default | Effect |
-|---|---|---|
-| `--bucket` | `dev-datamermaid-sm-sources` | Destination bucket. |
-| `--prefix` | `external_validation_datasets/<name>` | Destination key prefix. |
-| `--workers` | 16 | Threads for decoding and uploading images. |
-| `--dry-run` | off | Write nothing to S3. |
-| `--no-skip-existing-s3` | off | Upload every image, also those already on S3. |
-| `--overwrite` | off | Replace the parquet and the JSON files if they exist. Benthos also uploads the `labels/` tiles again. |
-| `-v`, `--verbose` | off | Debug logging. |
-
-Flags for each ingest command:
-
-| Dataset | Flags |
-|---|---|
-| `catlin_seaview` | `--data-dir`: a raw tree already on disk. Without it, the run downloads the zips into `--workdir` (default `outputs/external-datasets/catlin_seaview/`). `--force-download` downloads and extracts the zips again. |
-| `moorea_labeled_corals` | `--data-dir` (required): the unzipped EDI package. |
-| `pacific_labeled_corals` | `--data-dir` (required): the unzipped Dryad package. |
-| `benthos_yuval` | `--data-dir` (required): the six Dryad files. `--workdir` (default `outputs/external-datasets/benthos_yuval/`): where the tiles are written before upload. |
+Run `uv run --package segdata-etl segdata ingest <name> --help` for the flags; they are defined in `segdata_etl/cli.py` and the dataset's module in `segdata_etl/ingest/`.
 
 The raw files to download and their layout are in [External datasets](#external-datasets).
 
-## Build a versioned external dataset
-
-`segdata build <name>` stages an immutable dataset version in the `segdata_spec` uniform format from the prefix that `segdata ingest <name>` wrote. `<name>` is `catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` or `benthos_yuval`. The build never writes to S3, and it copies no image. [Promote a version](#promote-a-version) publishes it. The code is in `segdata_etl/datasets/`; the shared steps are in `datasets/external.py`. The format and the publish rules are in the [segdata-spec README](../segdata-spec/README.md).
-
-The build reads the ingest prefix from `--ingest-bucket` and the pinned taxonomy from `mermaid-ic-datasets`, so the taxonomy must be published before you stage a dataset. The build refuses a taxonomy pin whose manifest is not in `mermaid-ic-datasets`, even when `--cache-dir` already holds it. It maps the dataset's labels to the taxonomy with the curated map `segdata_etl/label_maps/curated/<name>.csv`, keyed by lowercased `name` with an empty `label_id` in every row. It stages the tables and the plan file `copies.jsonl` under `<stage>/mermaid-ic-datasets/datasets/<name>/<version>/`. Benthos also stages its masks, with `uploads.jsonl`. Each Benthos mask must pass the dense check (`label_pixel_counts` in `hf_dense.py`) and list exactly the labels of its tile's ingested rows; the first mask that fails stops the whole build with a `ValueError` before anything is staged, where the Hugging Face dense builds drop the image as `mask_invalid`. The build ends by printing two lines, as every build that stages a version does (`build coralnet raw`, the uniform and the external builds):
-
-```text
-version: <YYYYMMDD-sha7>
-manifest_sha256: <sha256>
-```
-
-`manifest_sha256` is the pin: a consumer needs both values to read the version. The manifest records the taxonomy pin in its `taxonomy` field, and `promote` checks it again. A version string is `YYYYMMDD-<sha7>` (the UTC date and short git commit), with `-2`, `-3` for a rebuild on the same day.
-
-```bash
-uv run --package segdata-etl segdata build <name> --stage-dir <stage> \
-  --taxonomy-version <v> --taxonomy-manifest-sha256 <sha>
-```
-
-| Flag | Default | Effect |
-|---|---|---|
-| `--stage-dir` | none (required) | Local directory the version is staged in. |
-| `--taxonomy-version`, `--taxonomy-manifest-sha256` | required | Pin of the `mermaid-benthic` taxonomy that the labels map to. |
-| `--cache-dir` | `outputs/segdata-cache` | Where the build syncs the taxonomy from S3. |
-| `--workers` | 16 | Threads for inspecting images. |
-| `--ingest-bucket` | `dev-datamermaid-sm-sources` | Bucket that holds the ingest prefix. |
-| `-v`, `--verbose` | off | Debug logging. |
-
-`--ingest-bucket` replaces the `--legacy-bucket` flag.
-
-An image whose header cannot be read is dropped with its points. The count is `stats.dropped["image_unreadable_header"]` in the manifest, recorded as 0 when no image was dropped. The other `stats.dropped` counts are copied from the ingest manifest's `ingestion.dropped`. The manifest's `source` records the citation and licence from the ingest manifest's `source`, with `type` `ingest-prefix` (versions published earlier record `legacy-prefix`).
-
-The build refuses a dirty or unpushed git tree before any S3 call. Publish the taxonomy first, then stage each dataset, then [promote](#promote-a-version) it.
-
 ## External datasets
 
-The source, citation, licence and rebuild steps of each dataset that training reads. [Build a versioned external dataset](#build-a-versioned-external-dataset) and [Uniform datasets](#uniform-datasets) stage the published version. The flags of `segdata ingest` are in [Run an ingest](#run-an-ingest).
+The source, citation, licence and rebuild steps of each dataset that training reads. [Stage and publish a dataset](#stage-and-publish-a-dataset) stages the published version.
 
-The four ingested datasets (Catlin Seaview, Moorea, Pacific, Benthos) go through two steps. `segdata ingest` writes the checked raw release to `s3://dev-datamermaid-sm-sources/external_validation_datasets/<name>/`. `segdata build <name>` stages a version from that prefix. Run the ingest again only when the prefix is lost or the source publishes a new release. Every ingest accepts `--dry-run`, which writes nothing to S3. If the parquet or a JSON file is already on S3, the run stops; `--overwrite` replaces them. Prefixes ingested before the typed manifest hold the old manifest shape, so re-ingest `external_validation_datasets/catlin_seaview`, `moorea_labeled_corals`, `pacific_labeled_corals` and `benthos_yuval` before you build from them.
+Run the ingest again only when the prefix is lost or the source publishes a new release.
 
 ### Catlin Seaview
 
@@ -668,8 +496,6 @@ Point-annotated photo-quadrats from nine reef regions.
 | **Total** | | **11357** | **858370** | **194** | **30** |
 
 The release has 11,387 images. The per-region image counts sum to 11,357.
-
-**Ingest prefix:** `external_validation_datasets/catlin_seaview/` holds `catlin_seaview_annotations.parquet` (columns `region`, `image_id`, `row`, `col`, `source_label_name`), `images/<region>/<image_id>.jpg`, `classes.json`, `colors.json` and `manifest.json`. `manifest.json` lists the damaged images that the run dropped, by region, in `ingestion.details`.
 
 **Rebuild:**
 
@@ -698,8 +524,6 @@ Point-annotated photo-quadrats from the Moorea Coral Reef LTER, 2008 to 2010.
 | 2010 | 689 | 113256 | 120324 | 26 | 53 |
 | **Total** | **2055** | **376628** | **386441** | **29** | **53** |
 
-**Ingest prefix:** `external_validation_datasets/moorea_labeled_corals/` holds `moorea_labeled_corals_annotations.parquet` (columns `year`, `image_id`, `image_ext`, `row`, `col`, `source_label_name`) and `images/<year>/<image_id><image_ext>`. `source_label_name` is the label after case merging: spellings that differ only in case become one label, and the mixed-case spelling is kept. The parquet also has `raw_label_name`, the spelling in the raw file. Points labelled `OFF` (in any case) are not in the parquet. `manifest.json` records the damaged images and the merged spellings in `ingestion.details`, and the number of `OFF` points in `ingestion.dropped`.
-
 **Rebuild:** the EDI package needs a login, so download it by hand from the source link. Unzip it so that the layout is:
 
 ```text
@@ -710,8 +534,6 @@ Point-annotated photo-quadrats from the Moorea Coral Reef LTER, 2008 to 2010.
 ```bash
 uv run --package segdata-etl segdata ingest moorea_labeled_corals --data-dir <data-dir>
 ```
-
-The run drops each damaged image and its annotations.
 
 ### Pacific Labeled Corals
 
@@ -736,13 +558,11 @@ Each site has two subsets:
 
 All images in the Dryad release decode.
 
-**Ingest prefix:** `external_validation_datasets/pacific_labeled_corals/` holds `pacific_labeled_corals_annotations.parquet` and `images/<site>/<subset>/<image_id><image_ext>`. The parquet has the columns `site`, `subset`, `image_id`, `image_ext`, `row`, `col` and `archived`, and the annotator columns `host` and `visitor1` to `visitor5`, which are empty outside the `evaluation` subsets.
-
 **Rebuild:** Dryad has no stable download API, so download the package by hand from the source link. Unzip it so that the layout is:
 
 ```text
 <data-dir>/<site>/labelmap.txt                    # labelid,name
-<data-dir>/<site>/<subset>/imagemap.txt           # imageid,imagefile
+<data-dir>/<site>/<subset>/imagemap.txt           # imageid,imagefile (the second column is named `image` in some files)
 <data-dir>/<site>/<subset>/annotations.txt        # imageid,row,col,archived[,host,visitor1..visitor5]
 <data-dir>/<site>/<subset>/imgs/<file>.JPG
 ```
@@ -751,13 +571,11 @@ All images in the Dryad release decode.
 uv run --package segdata-etl segdata ingest pacific_labeled_corals --data-dir <data-dir>
 ```
 
-The run stops before it writes to S3 if the three `labelmap.txt` files differ, or if an image does not decode.
-
 ### Benthos
 
 Dense label masks over two reef photomosaics, cut into tiles.
 
-**Source:** Yuval, M., Alonso, I., Eyal, G., Tchernov, D., Loya, Y., Murillo, A. C., Treibitz, T. (2021). Repeatable Semantic Reef-Mapping through Photogrammetry and Label-Augmentation. Remote Sensing 13(4): 659. [doi:10.3390/rs13040659](https://doi.org/10.3390/rs13040659). The data is on Dryad at [doi:10.5061/dryad.8cz8w9gm3](https://datadryad.org/dataset/doi:10.5061/dryad.8cz8w9gm3). It has fully labelled photomosaics of three sites, over eight classes (`Algae`, `Calcareous Algae`, `Coral`, `Other`, `Rock`, `Sand`, `Soft Coral`, `Sponge`). Pixels outside the labelled area are `unlabeled`.
+**Source:** Yuval, M., Alonso, I., Eyal, G., Tchernov, D., Loya, Y., Murillo, A. C., Treibitz, T. (2021). Repeatable Semantic Reef-Mapping through Photogrammetry and Label-Augmentation. Remote Sensing 13(4): 659. [doi:10.3390/rs13040659](https://doi.org/10.3390/rs13040659). The data is on Dryad at [doi:10.5061/dryad.8cz8w9gm3](https://datadryad.org/dataset/doi:10.5061/dryad.8cz8w9gm3). Cite the data as: Yuval, M., Alonso, I., Murillo, A. C., Treibitz, T. (2021). Repeatable semantic reef-mapping through photogrammetry and label-augmentation. Dryad. doi:10.5061/dryad.8cz8w9gm3. It has fully labelled photomosaics of three sites, over eight classes (`Algae`, `Calcareous Algae`, `Coral`, `Other`, `Rock`, `Sand`, `Soft Coral`, `Sponge`). Pixels outside the labelled area are `unlabeled`.
 **Licence:** CC0 1.0 (Dryad).
 
 | Site | Region | Depth (m) | Mosaic size (px) | Loaded |
@@ -767,8 +585,6 @@ Dense label masks over two reef photomosaics, cut into tiles.
 | `MD_spartan` | Spartan Reef, offshore Haifa, Mediterranean | 20 | — | No |
 
 `MD_spartan` is excluded because it is a rocky Mediterranean site with no scleractinian coral community.
-
-**Ingest prefix:** `external_validation_datasets/benthos_yuval/` holds `benthos_yuval_annotations.parquet` (one row for each class present in a tile; columns include `site`, `image_id`, `source_label_name`, `tile_height` and `tile_width`), `images/<site>/<image_id>.png` (RGB tiles), `labels/<site>/<image_id>.png` (single-channel masks, with pixel values from `classes.json`) and `classes.json`. Each mosaic is cut into 2048x2048 tiles with no overlap. `image_id` is `<y0>_<x0>`, the pixel position of the tile's top-left corner in the mosaic. The tiles on the bottom and right edges are smaller than 2048 and are not padded.
 
 **Rebuild:** the Dryad download needs a login, so download these six files by hand from the source link into one directory:
 
@@ -791,7 +607,7 @@ The run writes the tiles to `--workdir` (default `outputs/external-datasets/bent
 
 Dense label masks over 95 classes for video frames of Red Sea reefs.
 
-**Source:** CoralscapesV2: Panoptic and Fine-Grained Visual Scene Understanding in Coral Reefs (ECCV 2026 Workshop on Marine Vision), [arXiv:2609.12826](https://arxiv.org/abs/2609.12826). It extends [Coralscapes](https://huggingface.co/datasets/EPFL-ECEO/coralscapes) from 39 to 95 classes. Each of the 95 classes maps onto one of the 39 Coralscapes classes. The build reads the `instances` configuration of the Hugging Face dataset [`josauder/coralscapesV2`](https://huggingface.co/datasets/josauder/coralscapesV2) at a pinned revision. The dataset card gives 2433 frames at 1024x2048 px from 41 dive sites.
+**Source:** CoralscapesV2: Panoptic and Fine-Grained Visual Scene Understanding in Coral Reefs (ECCV 2026 Workshop on Marine Vision), [arXiv:2609.12826](https://arxiv.org/abs/2609.12826). It extends [Coralscapes](https://huggingface.co/datasets/EPFL-ECEO/coralscapes) from 39 to 95 classes. Each of the 95 classes maps onto one of the 39 Coralscapes classes. The ingest reads the `instances` configuration of the Hugging Face dataset [`josauder/coralscapesV2`](https://huggingface.co/datasets/josauder/coralscapesV2) at a pinned revision. The dataset card gives 2433 frames at 1024x2048 px from 41 dive sites.
 **Licence:** Apache 2.0, as stated on the Hugging Face dataset card.
 
 | Split | Images | Dive sites |
@@ -800,7 +616,7 @@ Dense label masks over 95 classes for video frames of Red Sea reefs.
 | `validation` | 170 | 3 |
 | `test` | 473 | 5 |
 
-**Rebuild:** there is no ingest step. `segdata build coralscapes_v2` reads the Hugging Face dataset. See [Uniform datasets](#uniform-datasets).
+**Rebuild:** there is no `segdata ingest` step. `segdata pool ingest coralscapes_v2` reads the Hugging Face dataset. See [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool).
 
 ### UCSD Mosaics
 
@@ -860,13 +676,13 @@ Dense label masks over 34 classes, in 512x512 patches cut from reef mosaics of 1
 | PALWave40 | `palwave40` | 238 | 194 | 44 |
 | **Total** | | **4670** | **3974** | **696** |
 
-The build reads the Hugging Face dataset [`josauder/UCSD-mosaics-mirror`](https://huggingface.co/datasets/josauder/UCSD-mosaics-mirror) at a pinned revision. It has one split for each dive site, named by the lowercased site ID. The columns are `image` (RGB, 512x512), `label` (single channel, 512x512, values 0 to 34) and `original_split` (`train` or `test` in GT-Clean). `classes.json` at the top of the repo lists the 34 classes with `id`, `raw_legend_id`, `name`, `description` and `color_rgb`. Label value 0 is the ignore label. It includes the `Unidentified` row of the source legend (raw mosaic ID 34).
+The ingest reads the Hugging Face dataset [`josauder/UCSD-mosaics-mirror`](https://huggingface.co/datasets/josauder/UCSD-mosaics-mirror) at a pinned revision. It has one split for each dive site, named by the lowercased site ID. The columns are `image` (RGB, 512x512), `label` (single channel, 512x512, values 0 to 34), `filename`, `site` and `original_split` (`train` or `test` in GT-Clean). `classes.json` at the top of the repo lists the 34 classes with `id`, `raw_legend_id`, `name`, `description` and `color_rgb`. Label value 0 is the ignore label. It includes the `Unidentified` row of the source legend (raw mosaic ID 34).
 
-**Rebuild:** there is no ingest step. `segdata build ucsd_mosaics` reads the Hugging Face dataset. See [Uniform datasets](#uniform-datasets). The mirror was uploaded by hand. The data and the processing are the GT-Clean release, unchanged. No script in this repository builds or uploads it.
+**Rebuild:** there is no `segdata ingest` step. `segdata pool ingest ucsd_mosaics` reads the Hugging Face dataset. See [Ingest a dataset into the pool](#ingest-a-dataset-into-the-pool). The mirror was uploaded by hand. The data and the processing are the GT-Clean release, unchanged. No script in this repository builds or uploads it.
 
 ### CoralNet sources
 
-Point-annotated images from the public sources on [CoralNet](https://coralnet.ucsd.edu/), an online repository of coral reef images with expert point annotations. A source groups the images of one project, survey, site or contributor. The labels are CoralNet Label IDs, mapped to MERMAID benthic attributes by `segdata curate coralnet`.
+Point-annotated images from the public sources on [CoralNet](https://coralnet.ucsd.edu/), an online repository of coral reef images with expert point annotations. A source groups the images of one project, survey, site or contributor.
 
 **Rebuild:** [`coralnet-scraper`](../coralnet-scraper/README.md) downloads the sources to S3. The [CoralNet](#coralnet) and [CoralNet dataset versions](#coralnet-dataset-versions) sections of this README build and stage them. The order of the steps is in the [CoralNet data runbook](../../docs/runbooks/coralnet-data.md).
 
@@ -874,27 +690,24 @@ Point-annotated images from the public sources on [CoralNet](https://coralnet.uc
 
 Point-annotated images confirmed by users of the [MERMAID platform](https://datamermaid.org/). Users upload images and confirm annotations, so the dataset grows over time. Each image has 25 points on a 5x5 grid. The labels are MERMAID benthic attributes, the target label space of the project.
 
-**Source:** the bucket `coral-reef-training` holds `mermaid/mermaid_confirmed_annotations.parquet` (columns include `image_id`, `row`, `col`, `benthic_attribute_name`, `updated_on`, `region_id` and `region_name`) and `mermaid/<image_id>.png`. All image keys end in `.png`, but some objects hold JPEG data. A check on 2026-07-24 found 14,258 JPEG and 2,423 PNG objects among the 16,681 that the parquet references. The parquet changes in place, so `--annotation-date-cutoff` freezes a version: it keeps only annotations with `updated_on` on or before that date, in UTC.
+**Source:** the bucket `coral-reef-training` holds `mermaid/mermaid_confirmed_annotations.parquet` (columns include `image_id`, `row`, `col`, `benthic_attribute_name`, `updated_on`, `region_id` and `region_name`) and `mermaid/<image_id>.png`, or `mermaid/<image_id>.jpg` when no `.png` exists. Some `.png` objects hold JPEG data. A check on 2026-07-24 found 14,258 JPEG and 2,423 PNG objects among the 16,681 that the parquet references. The parquet changes in place, so `--annotation-date-cutoff` freezes a part: it keeps only annotations with `updated_on` on or before that date, in UTC.
 
 **Rebuild:** this repository does not write the parquet or the images. The MERMAID platform exports them. To stage a version of newer annotations, see [Update the MERMAID data](../../docs/runbooks/training-datasets.md#update-the-mermaid-data).
 
 ## Taxonomy snapshot
 
-`segdata taxonomy` stages the MERMAID benthic hierarchy, from `/v1/benthicattributes/` and the growth forms in `/v1/choices/`, as `taxonomy/mermaid-benthic/<version>/` under `<stage>/mermaid-ic-datasets/`. It writes no S3 object. The version string follows the same `YYYYMMDD-<sha7>[-N]` form, and is named against the stage and the bucket, so the staged name is the name `promote` publishes. The command prints the version and its manifest sha256, which are the taxonomy pin for `segdata build` and `segdata curate`.
+`segdata taxonomy` stages the MERMAID benthic hierarchy, from `/v1/benthicattributes/` and the growth forms in `/v1/choices/`, as `taxonomy/mermaid-benthic/<version>/` under `<stage>/mermaid-ic-datasets/`. The command prints the version and its manifest sha256, which are the taxonomy pin for every `segdata pool ingest` except `coralnet`, for `segdata split build`, and for the `taxonomy` key of a selection.
+
+Run it from a clean, pushed checkout. It needs network access to `api.datamermaid.org` and S3 read access to `mermaid-ic-datasets`, where it checks that the version name is free. `<version>` in the promote command is the `version:` it prints.
 
 ```bash
 uv run --package segdata-etl segdata taxonomy --stage-dir <stage>
 uv run --package segdata-etl segdata promote --stage-dir <stage> --taxonomy mermaid-benthic --version <version>
 ```
 
-| Flag | Effect |
-|---|---|
-| `--stage-dir <dir>` | Required. Fetch the API and stage a version in this local directory. |
-| `-v`, `--verbose` | Debug logging. |
+Publishing is irreversible: get approval first, as for [Promote a version](#promote-a-version).
 
-`promote --taxonomy` takes the place of `--dataset`; the two flags are mutually exclusive. It checks the staged tables against the staged manifest, refuses a version already in the bucket or a destination key that holds other content, then writes the tables and `manifest.json` last. Publishing is irreversible: get approval first, as for [Promote a version](#promote-a-version).
-
-A taxonomy pin that is only staged or cached is refused by `segdata build`, `segdata curate`, `segdata split build` and `promote` of a dataset that pins it.
+A taxonomy pin that is only staged or cached is refused by every `segdata pool ingest` except `coralnet`, by `segdata version build` of a `mapped` selection, by `segdata split build`, and by `promote` of a dataset version that pins it.
 
 ## Tests
 
@@ -902,6 +715,6 @@ A taxonomy pin that is only staged or cached is refused by `segdata build`, `seg
 uv run --package segdata-etl --group tests pytest packages/segdata-etl/tests
 ```
 
-The CoralNet suite is in `packages/segdata-etl/tests/coralnet/`, the raw-release ingest suite in `packages/segdata-etl/tests/ingest/`, the external dataset builder suite in `packages/segdata-etl/tests/datasets/`, the split suite in `packages/segdata-etl/tests/splits/`, the uniform dataset suite in `packages/segdata-etl/tests/uniform/`, the release, label and ingest-prefix helper suite in `packages/segdata-etl/tests/common/` and the label map suite in `packages/segdata-etl/tests/label_maps/`. `test_taxonomy.py` and `test_promote_taxonomy.py` sit directly in `packages/segdata-etl/tests/`. Pass one directory to run one suite.
+Pass one directory to run one suite.
 
-The CoralNet tests are offline and use no network. The ingest and external builder tests use an in-memory S3 fake (`FakeS3`, defined in `tests/s3_fake.py`) and synthetic raw trees. `pytest-socket` blocks every host except localhost.
+`pytest-socket` blocks every host except localhost.

@@ -19,6 +19,7 @@ from segdata_spec.errors import ExtractorMismatch, FeatureIndexInvalid
 from segdata_spec.layout import (
     EXTRACTOR_SPEC_NAME,
     FEATURE_EXTENSION,
+    check_segment,
     feature_key,
     feature_store_prefix,
     image_store_segment,
@@ -85,11 +86,23 @@ def feature_file_key(
 ) -> str:
     """Return one image's feature file key, ``features/<store>/<family>/<image_id>[~<suffix>].featurevector``.
 
+    A ``suffix`` is one or more lowercase key segments joined by ``~``, such as
+    ``0a1b2c3d~p9f8e7d6c``.
+
     Raises:
-        ValueError: The image store is not a valid store in ``bucket``, or ``family`` or
-            ``suffix`` is not a lowercase key segment.
+        ValueError: The image store is not a valid store in ``bucket``, or ``family`` or a
+            part of ``suffix`` is not a lowercase key segment.
     """
-    return feature_key(feature_store_name(image_store, bucket), family, image_id, suffix)
+    return _suffixed_key(feature_store_name(image_store, bucket), family, image_id, suffix)
+
+
+def _suffixed_key(store: str, family: str, image_id: str, suffix: str | None) -> str:
+    """Return ``image_id``'s feature file key, with the ``~``-joined parts of ``suffix``."""
+    if suffix is None:
+        return feature_key(store, family, image_id)
+    first, *rest = suffix.split("~")
+    stem = feature_key(store, family, image_id, first)[: -len(FEATURE_EXTENSION)]
+    return stem + "".join(f"~{check_segment(part, 'suffix')}" for part in rest) + FEATURE_EXTENSION
 
 
 def _is_feature_key(key: str, store: str, family: str, image_id: str) -> bool:
@@ -101,7 +114,7 @@ def _is_feature_key(key: str, store: str, family: str, image_id: str) -> bool:
         return False
     suffix = key[len(stem) : -len(FEATURE_EXTENSION)]
     try:
-        return key == feature_key(store, family, image_id, suffix)
+        return key == _suffixed_key(store, family, image_id, suffix)
     except ValueError:
         return False
 

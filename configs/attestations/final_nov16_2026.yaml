@@ -1,0 +1,92 @@
+# Attestation for the one model exported without a lineage of its own.
+#
+# The model trained before the code recorded lineage, data pins or label spaces. Its export
+# checkpoint records the clean, pushed commit that holds this file and the configs below as
+# lineage.git_sha, and copies this record into lineage.attestation. This is the only attested model;
+# every other bundle comes from a run that recorded its own lineage.
+model: final_nov16_2026
+ruling: >-
+  A single exception, approved 2026-12-04: this is the model that the refactor of main was built
+  to serve. No further attested bundles.
+
+source_checkpoint:
+  file: model_epoch3
+  sha256: 5e3c1c14a81f4bd2c67f734c48271afa637259673538947e53554774f76a4e80
+  epoch: 3            # from the file name; the checkpoint stores epoch_complete as a bool
+  global_step: 100000
+  id2label_json_sha256: 92aa151e536824c2a08bf358a5c6ab533858ce160a9a89d7e32b35b3df24fdab
+  concept_id2name_json_sha256: 7f7f74afc8412ff69ccc59e3c5bdf425338af2f449d1e50af4c62bb5fa091f45
+
+trained_from:
+  run_name: cbm_duration_peak
+  launcher: slurm/launch_duration.sh -> slurm/train.sbatch
+  branch: cleaned_up_rerun
+  git_sha: e0d387684ac86e13262e917d9d82aab5e22f0c9d
+  training_config: configs/training_config_cbm_duration_peak.yaml
+  data_config: configs/data_config.yaml
+  basis: >-
+    The only commit whose configs match the configuration stored in the checkpoint: the
+    duration-peak training config with the concept removal and source mask keys, and CoralNet
+    whitelists of 585 train, 102 val and 139 test sources.
+  caveat: >-
+    The commit is dated 2026-11-16 08:15 PT and the checkpoint 10:46 PT, too little time for
+    100k updates. The run most likely started from this tree before it was committed. The
+    attestation is content equivalence of the configs, not a recorded revision; the W&B run
+    was not checked.
+
+describing_configs:
+  training_config: configs/training_config_final_nov16_2026.yaml
+  data_config: configs/data_config_final_nov16_2026.yaml
+  concept_removal: configs/concept_removals/final_nov16_2026.csv
+  concept_source_mask: configs/concept_source_masks/coralnet_only_false.csv
+  label_space: configs/label_spaces/final_nov16_2026
+
+data_version: >-
+  Published equivalents. The run read a pre-versioning cache on the Slurm cluster, which no
+  published version reproduces exactly. The bundle's lineage.data_version records the pins of
+  configs/data_config.yaml at its export commit, the closest published versions; differences
+  are listed below, and the Pins entry relates them to the current pins.
+
+differences:
+  data:
+    - >-
+      CoralNet v1 (20261124-cfc389d) applies the same frozen CoralNet-to-MERMAID name mapping
+      (blob 4f37f59e at the trained commit), image blacklist and annotation overrides
+      (byte-identical). The published version holds more annotations in the same sources.
+    - >-
+      CoralNet split: val (102) and test (139) sources are identical. The 585 trained sources
+      are the 500 train sources of configs/splits/coralnet.csv plus 85 now marked excluded,
+      all of whose images are blacklisted.
+    - >-
+      MERMAID: the run used annotations up to 2026-08-12 from the live source; the published
+      version is the 2026-11-24 snapshot.
+    - >-
+      Other datasets: the published groups equal the run's whitelists (Catlin 9 regions,
+      Moorea 2008-2010, UCSD 16 sites, Benthos RS24 and CR_DoubleWreck).
+    - >-
+      Pins: the seven non-CoralNet datasets are pinned at 20261207-9b3e1d0, their pool
+      republications, whose tables equal those of the versions the bundle was exported against
+      (20261124-cfc389d, and 20261127-4a6492a for Catlin). CoralNet keeps its v1 pin.
+  concepts:
+    - >-
+      The model has 349 concept channels. The removal list the run used (357 rows) equals
+      main's min_coverage_trainval.csv plus family__tubiporidae, genus__tubipora and
+      genus__chondria, which pass main's rule on the published counts. Its label space equals
+      cbm_final's minus those three channels, in the same order.
+    - >-
+      class_to_concepts.csv: the trained copy (sha1 3a037104) still had the Coralscapes v1
+      rows that main dropped; both give the same 706 channels.
+  concept_source_mask:
+    - >-
+      The run's mask (13,510 pairs over 481 sources) was built from an older 566-source train
+      split, so 19 trained sources were unmasked. The describing config names main's mask, a
+      strict superset (the same pairs plus 120 sources); it affects only train-split
+      evaluation.
+  training_config:
+    - >-
+      Scheduler: the run's ConstantLR(factor=1.0) after a 4k linear warmup is written as
+      LinearLR from 1.0 to 1.0 with the same warmup.
+    - "Taxonomic loss: the run had no coherence term; kl_weight is 0."
+    - >-
+      Not recorded by the run, so cbm_final's values: seed, loader, stall_dump_sec,
+      world_size, train_metrics_every, checkpoint_every_steps.

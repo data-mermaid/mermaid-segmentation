@@ -8,14 +8,24 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
+from v1_fixture import stage_v1_version
 
 from segdata_spec.git import GitState, Publishable
-from segdata_spec.manifest import ImageStore, ParentRef, Pin, SourceInfo
+from segdata_spec.manifest import (
+    ImageStore,
+    IngestRef,
+    ParentRef,
+    Pin,
+    RegistryRef,
+    Selection,
+    SourceInfo,
+)
 from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_dataset, stage_taxonomy
 
@@ -23,6 +33,19 @@ BUCKET = "seg-bucket"
 CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
 STORE = ImageStore(bucket="img-bucket", prefix="images/", owner="segdata")
 SOURCE = SourceInfo(type="test", uri="s3://src/", revision="r1")
+SELECTION = Selection(
+    path="configs/datasets/test.yaml", git_sha="abc", sha256="d" * 64, policy="latest"
+)
+
+
+def pool_fields(ingests: tuple[IngestRef, ...]) -> dict[str, object]:
+    """The ``stage_dataset`` keywords that make a version schema_version 3, resolved from ``ingests``."""
+    return {
+        "pool": "test-pool",
+        "ingests": ingests,
+        "labels_ingest": RegistryRef(ingest_id="20261206-fedcba9", sha256="e" * 64),
+        "selection": SELECTION,
+    }
 
 
 def images_table(rows: list[tuple[str, str, str | None, int]]) -> pa.Table:
@@ -104,10 +127,17 @@ class FixtureCache:
         labels: pa.Table | None = None,
         label_counts: pa.Table | None = None,
         parents: tuple[ParentRef, ...] = (),
+        ingests: tuple[IngestRef, ...] = (),
     ) -> Pin:
-        _, sha = stage_dataset(
+        """Stage a version; a non-empty ``ingests`` makes it schema_version 3, otherwise 1."""
+        assert not (parents and ingests), "a schema_version 3 version has no parents"
+        stage = (
+            partial(stage_dataset, **pool_fields(ingests))
+            if ingests
+            else partial(stage_v1_version, parents=parents)
+        )
+        _, sha = stage(
             self.cache_dir,
-            parent_dirs=(self.cache_dir,),
             bucket=BUCKET,
             dataset=name,
             version=version,
@@ -130,7 +160,6 @@ class FixtureCache:
             etl_package="segdata-etl",
             etl_command="test",
             source=SOURCE,
-            parents=parents,
             repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
         )
         return Pin(name=name, version=version, manifest_sha256=sha)

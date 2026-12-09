@@ -14,10 +14,9 @@ def test_get_workers_rejects_invalid_env(monkeypatch, value):
         config.get_workers()
 
 
-@pytest.mark.parametrize(("args", "expected"), [((), 16)], ids=["module-default"])
-def test_get_workers_falls_back_to_the_default_when_unset(monkeypatch, args, expected):
+def test_get_workers_falls_back_to_the_default_when_unset(monkeypatch):
     monkeypatch.delenv("MERMAID_CORALNET_ETL_WORKERS", raising=False)
-    assert config.get_workers(*args) == expected
+    assert config.get_workers() == 16
 
 
 def test_get_workers_returns_env_value(monkeypatch):

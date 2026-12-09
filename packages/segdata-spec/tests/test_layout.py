@@ -9,6 +9,10 @@ from segdata_spec.layout import (
     feature_store_prefix,
     image_prefix,
     image_store_segment,
+    pool_group_prefix,
+    pool_labels_prefix,
+    pool_part_prefix,
+    pool_prefix,
 )
 
 
@@ -51,3 +55,41 @@ def test_image_store_segment_inverts_image_prefix(dataset):
 def test_image_store_segment_refuses_a_prefix_not_of_the_form_images_segment(prefix):
     with pytest.raises(ValueError, match="image store"):
         image_store_segment(prefix)
+
+
+def test_pool_keys_nest_parts_by_group_and_registries_under_labels():
+    assert pool_prefix("coralnet") == "pool/coralnet/"
+    assert pool_group_prefix("coralnet", "s123") == "pool/coralnet/s123/"
+    assert (
+        pool_part_prefix("coralnet", "s123", "20261206-abcdef0")
+        == "pool/coralnet/s123/20261206-abcdef0/"
+    )
+    assert (
+        pool_labels_prefix("coralnet", "20261206-abcdef0")
+        == "pool/coralnet/_labels/20261206-abcdef0/"
+    )
+
+
+@pytest.mark.parametrize("group", ["ATL", "PAC_USA", "CR_DoubleWreck"])
+def test_pool_part_prefix_keeps_a_group_with_uppercase_letters(group):
+    assert pool_part_prefix("catlin", group, "20261206-abcdef0") == (
+        f"pool/catlin/{group}/20261206-abcdef0/"
+    )
+
+
+@pytest.mark.parametrize(
+    ("family", "group"),
+    [
+        ("coralnet", "-a"),
+        ("coralnet", "/x"),
+        ("coralnet", "_labels"),
+        ("coralnet", "a/b"),
+        ("coralnet", ".."),
+        ("CoralNet", "s123"),
+        ("ATL", "s123"),
+        ("_labels", "s123"),
+    ],
+)
+def test_pool_part_prefix_refuses_a_family_or_group_that_is_not_a_key_segment(family, group):
+    with pytest.raises(ValueError, match="segment"):
+        pool_part_prefix(family, group, "20261206-abcdef0")

@@ -36,8 +36,8 @@ data:
                  s4451, s4715, s4732, s4904, s4909, s4963, s5013, s5411, s5453, s5546,
                  s5752, s6210, s6218, s6447, s6794, s7054, s7063, s7104, s7176, s7212]
     coralscapes_v2:
-      version: 20261124-cfc389d
-      manifest_sha256: ec8c584a21bb71bff0d4894dfb62a9d273f2abf9ce24b9666a59617b4a9d208d
+      version: 20261207-9b3e1d0
+      manifest_sha256: 0e2df9bfdc3cabf03db91cb6c76d98053c7695abb821bfaff835e4c838a3c455
       train:
         groups: [train, validation]
         repeat: 6
@@ -56,18 +56,18 @@ data:
             saturation: 0.1
             hue: 0.03
     benthos_yuval:
-      version: 20261124-cfc389d
-      manifest_sha256: 66b77129bcdea58706f04c16084146ff3519db1ab4f0b6afdc06c7dcbb33ec38
+      version: 20261207-9b3e1d0
+      manifest_sha256: dbbf4b63b16bdfb36fbee9668f56b5e49a347215ed048dc731d433aa6f3a9c2e
       val: {groups: all}
     moorea_labeled_corals:
-      version: 20261124-cfc389d
-      manifest_sha256: 0f5d7ad98c478558d1018bfff293257fca9179c09b60f9932d846a6fb21d0230
+      version: 20261207-9b3e1d0
+      manifest_sha256: b44da588d6e3356bd4207a365c5e888be4f3ea88e8125b7061a3247f77dcbfa0
       train: {groups: all}
     pacific_labeled_corals:
-      version: 20261124-cfc389d
-      manifest_sha256: 9b4d482e96a7a6d1fd9266c3a46acce9f0c8a4759bc5222921d200ea9b26cd6a
+      version: 20261207-9b3e1d0
+      manifest_sha256: e26d0a9c7de6fedc7fc3d9e36f93d3be6f1e03db0cff1cd9e94f20ef72f5c071
       val: {groups: all, annotators: [host, archived]}
     ucsd_mosaics:
-      version: 20261124-cfc389d
-      manifest_sha256: cba5e5c2a58f3dea6b59f825e3d963cc13a934f19988e6c8b7563e3f7f370a27
+      version: 20261207-9b3e1d0
+      manifest_sha256: 3444aec73537ca14d374812b21a519acb44bf0d25df6050544a8a5259f5822af
       train: {groups: all}

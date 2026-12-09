@@ -57,13 +57,6 @@ class _WalkProgress:
     page_size: int = 0
     complete: bool = False
 
-    def add_page(self, thumbs: list[tuple[int, str]]) -> None:
-        """Record the next page's thumbnails; an id already seen keeps its first page."""
-        self.last_page += 1
-        self.page_size = self.page_size or len(thumbs)
-        for image_id, name in thumbs:
-            self.refs.setdefault(image_id, ImageRef(image_id, name, self.last_page))
-
     def to_json(self) -> dict[str, Any]:
         """Return the JSON document of this progress."""
         return {
@@ -72,12 +65,6 @@ class _WalkProgress:
             "complete": self.complete,
             "refs": [{"id": r.id, "name": r.name, "page": r.page} for r in self.refs.values()],
         }
-
-    @classmethod
-    def from_json(cls, doc: dict[str, Any]) -> _WalkProgress:
-        """Return the progress saved as ``doc`` by :meth:`to_json`."""
-        refs = {r["id"]: ImageRef(r["id"], r["name"], r["page"]) for r in doc["refs"]}
-        return cls(refs, doc["last_page"], doc["page_size"], doc["complete"])
 
 
 def _check_walk_page(
@@ -177,7 +164,12 @@ class SourceWalker:
         """
         key = s3_io.partial_key(s3_prefix, source_id, _WALK_FILE)
         saved = s3_io.read_json_s3(self.s3, bucket_name, key)
-        progress = _WalkProgress.from_json(saved) if saved is not None else _WalkProgress()
+        progress = _WalkProgress()
+        if saved is not None:
+            refs = {r["id"]: ImageRef(r["id"], r["name"], r["page"]) for r in saved["refs"]}
+            progress = _WalkProgress(
+                refs, saved["last_page"], saved["page_size"], saved["complete"]
+            )
         if progress.complete:
             return list(progress.refs.values())
         if progress.last_page:
@@ -210,7 +202,10 @@ class SourceWalker:
                     f"browse page {progress.last_page + 1} of source {source_id} has no export form"
                 )
             _check_walk_page(progress, page.thumbs, has_next=page.next_href is not None)
-            progress.add_page(page.thumbs)
+            progress.last_page += 1
+            progress.page_size = progress.page_size or len(page.thumbs)
+            for image_id, name in page.thumbs:
+                progress.refs[image_id] = ImageRef(image_id, name, progress.last_page)
             url = urllib.parse.urljoin(url, page.next_href) if page.next_href else None
             if url is not None and progress.last_page % _WALK_CHECKPOINT_EVERY_PAGES == 0:
                 s3_io.write_json_s3(self.s3, bucket_name, key, progress.to_json())

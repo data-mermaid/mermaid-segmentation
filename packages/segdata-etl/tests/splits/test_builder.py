@@ -14,7 +14,7 @@ from segdata_etl.splits.anneal import anneal
 from segdata_etl.splits.builder import SplitParams, _best_assignment, build_split
 from segdata_spec.errors import DirtyTree, PublishRefused
 from segdata_spec.git import GitState
-from segdata_spec.manifest import ParentRef
+from segdata_spec.manifest import IngestRef, ParentRef
 from segdata_spec.splits import check_coverage
 
 from .conftest import (
@@ -68,6 +68,8 @@ def _publish(
     *,
     raw_extra: list[tuple[str, str, str | None, int]] = (),
     declare_parent: bool = True,
+    curated_ingests: tuple[IngestRef, ...] = (),
+    raw_ingests: tuple[IngestRef, ...] = (),
 ) -> dict[str, str]:
     curated_rows = [(f"i{s}{c}", f"s{s}", f"C{s}{c}=", 100) for s in SOURCES for c in "ab"]
     counts = [(image_id, 1 + 2 * (i % 2), 10) for i, (image_id, *_) in enumerate(curated_rows)]
@@ -78,14 +80,19 @@ def _publish(
         ("r11", "s11", "SHARED=", 7),
         *raw_extra,
     ]
-    raw = cache.dataset("coralnet-raw", "20261119-bbbbbbb", images=images_table(raw_rows))
+    raw = cache.dataset(
+        "coralnet-raw",
+        "20261119-bbbbbbb",
+        images=images_table(raw_rows),
+        ingests=raw_ingests,
+    )
     parents = (
         (
             ParentRef(
                 dataset="coralnet-raw", version=raw.version, manifest_sha256=raw.manifest_sha256
             ),
         )
-        if declare_parent
+        if declare_parent and not curated_ingests
         else ()
     )
     curated = cache.dataset(
@@ -95,6 +102,7 @@ def _publish(
         labels=labels_table([(1, "Acropora"), (3, "Sand")]),
         label_counts=label_counts_table(counts),
         parents=parents,
+        ingests=curated_ingests,
     )
     taxonomy = cache.taxonomy(
         "20261120-1234567",
@@ -229,6 +237,41 @@ def test_raw_pin_that_is_not_the_curated_parent_stops_the_build(tmp_path, fixtur
     argv, _, _ = _argv(tmp_path, fixture_cache, pins)
     with pytest.raises(ValueError, match="20261118-ccccccc"):
         cli.main(argv)
+
+
+def _ingests(*ids: str) -> tuple[IngestRef, ...]:
+    return tuple(
+        IngestRef(group=f"g{i}", ingest_id=ingest_id, sha256="a" * 64)
+        for i, ingest_id in enumerate(ids)
+    )
+
+
+def test_pooled_curated_and_raw_versions_with_identical_ingests_build(tmp_path, fixture_cache):
+    ingests = _ingests("20261201-1111111", "20261201-2222222")
+    pins = _publish(fixture_cache, curated_ingests=ingests, raw_ingests=ingests)
+    argv, out_dir, _ = _argv(tmp_path, fixture_cache, pins)
+    assert cli.main(argv) == 0
+    assert (out_dir / "coralnet.csv").exists()
+
+
+def test_pooled_versions_with_different_ingests_stop_the_build(tmp_path, fixture_cache):
+    pins = _publish(
+        fixture_cache,
+        curated_ingests=_ingests("20261201-1111111", "20261201-2222222"),
+        raw_ingests=_ingests("20261201-1111111", "20261201-3333333"),
+    )
+    argv, out_dir, _ = _argv(tmp_path, fixture_cache, pins)
+    with pytest.raises(ValueError, match="20261120-aaaaaaa.*20261119-bbbbbbb"):
+        cli.main(argv)
+    assert not out_dir.exists()
+
+
+def test_pooled_curated_version_with_a_v1_raw_version_stops_the_build(tmp_path, fixture_cache):
+    pins = _publish(fixture_cache, curated_ingests=_ingests("20261201-1111111"))
+    argv, out_dir, _ = _argv(tmp_path, fixture_cache, pins)
+    with pytest.raises(ValueError, match="schema_version"):
+        cli.main(argv)
+    assert not out_dir.exists()
 
 
 # build_split: eligibility and grouping, with no CLI and no published versions.

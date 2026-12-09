@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Any
 
 import requests
 
@@ -50,18 +49,9 @@ class CoralNetSession:
         )
         self.session = self.sessions.coralnet()
         self.media = self.sessions.media()
-        self.logged_in = False
         self._login_lock = threading.Lock()
         self._thread_local = threading.local()
         self._export_thread_local = threading.local()
-
-    def transport_stats(self) -> dict[str, Any]:
-        """Return the request accounting of every session of this client."""
-        return self.sessions.stats()
-
-    def _source_main_url(self, source_id: int) -> str:
-        """Return the URL of a source's overview page."""
-        return f"{self.CORALNET_URL}/source/{source_id}/"
 
     def source_overview_html(self, source_id: int) -> str:
         """Return the HTML of a source's overview page, fetched with the main session.
@@ -69,7 +59,7 @@ class CoralNetSession:
         Raises:
             requests.HTTPError: On any non-2xx response, including 403 and 404.
         """
-        url = self._source_main_url(source_id)
+        url = f"{self.CORALNET_URL}/source/{source_id}/"
         response = self.session.get(url, timeout=_PAGE_GET_TIMEOUT)
         response.raise_for_status()
         return response.text
@@ -122,21 +112,15 @@ class CoralNetSession:
             session.cookies.clear()
             self._perform_login(session)
 
-    def login(self) -> bool:
+    def login(self) -> None:
         """Log the main session in to CoralNet.
 
-        Returns:
-            True on success; False when the login fails, after logging the error.
+        Raises:
+            RuntimeError: If the login page has no CSRF token or the login fails.
         """
-        try:
-            with self._login_lock:
-                self._perform_login(self.session)
-            self.logged_in = True
-            logger.info("CoralNet login successful for %s", self.username)
-            return True
-        except Exception:
-            logger.exception("CoralNet login failed for %s", self.username)
-            return False
+        with self._login_lock:
+            self._perform_login(self.session)
+        logger.info("CoralNet login successful for %s", self.username)
 
     def thread_session(self) -> requests.Session:
         """Return this thread's own session, with cookies copied from the main session.

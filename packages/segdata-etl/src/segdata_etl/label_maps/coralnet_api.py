@@ -12,6 +12,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Final, Literal, TypedDict
 
 import pyarrow as pa
@@ -62,7 +63,8 @@ class CoralNetLabelMappings:
     @property
     def sha256(self) -> str:
         """Digest of the records, independent of their order."""
-        return coralnet_mapping_digest(self.records)
+        canonical = json.dumps([self.records[k] for k in sorted(self.records)], sort_keys=True)
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
     def to_json(self) -> dict[str, Any]:
         """The snapshot JSON shape: ``fetched_at``, ``sha256`` and the records by id."""
@@ -106,19 +108,8 @@ def _fetch_paginated_results(url: str) -> list[dict]:
             response.raise_for_status()
             data = response.json()
             records.extend(data["results"])
-            next_url = data.get("next")
+            next_url = data["next"]
     return records
-
-
-def _normalize_provider_id(provider_id: object) -> int | None:
-    """Return ``provider_id`` as an int (``82``, ``82.0`` and ``"82.0"`` give 82), else None."""
-    try:
-        value = float(provider_id)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    if not value.is_integer():
-        return None
-    return int(value)
 
 
 def parse_coralnet_label_mappings(rows: list[dict]) -> dict[int, CoralNetLabelMapping]:
@@ -130,30 +121,27 @@ def parse_coralnet_label_mappings(rows: list[dict]) -> dict[int, CoralNetLabelMa
     """
     records: dict[int, CoralNetLabelMapping] = {}
     for row in rows:
-        provider_id = _normalize_provider_id(row.get("provider_id"))
-        if provider_id is None:
-            raise ValueError(
-                f"CoralNet label mapping has non-integer provider_id {row.get('provider_id')!r}"
-            )
+        raw = row["provider_id"]
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"CoralNet label mapping has non-integer provider_id {raw!r}") from exc
+        if not value.is_integer():
+            raise ValueError(f"CoralNet label mapping has non-integer provider_id {raw!r}")
+        provider_id = int(value)
         if provider_id in records:
             raise ValueError(f"Duplicate CoralNet label mapping for provider_id {provider_id}")
         records[provider_id] = CoralNetLabelMapping(
-            id=row.get("id"),
-            benthic_attribute_id=row.get("benthic_attribute_id"),
-            benthic_attribute_name=row.get("benthic_attribute_name"),
-            growth_form_id=row.get("growth_form_id"),
-            growth_form_name=row.get("growth_form_name"),
-            provider=row.get("provider"),
+            id=row["id"],
+            benthic_attribute_id=row["benthic_attribute_id"],
+            benthic_attribute_name=row["benthic_attribute_name"],
+            growth_form_id=row["growth_form_id"],
+            growth_form_name=row["growth_form_name"],
+            provider=row["provider"],
             provider_id=provider_id,
-            provider_label=row.get("provider_label"),
+            provider_label=row["provider_label"],
         )
     return records
-
-
-def coralnet_mapping_digest(records: Mapping[int, CoralNetLabelMapping]) -> str:
-    """sha256 of the records as canonical JSON (sorted ids and keys)."""
-    canonical = json.dumps([records[k] for k in sorted(records)], sort_keys=True)
-    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def fetch_coralnet_label_mappings(url: str = CORALNET_LABELMAPPINGS_URL) -> CoralNetLabelMappings:
@@ -166,6 +154,25 @@ def fetch_coralnet_label_mappings(url: str = CORALNET_LABELMAPPINGS_URL) -> Cora
     return CoralNetLabelMappings(
         records=records, source="api", fetched_at=datetime.now(UTC).isoformat()
     )
+
+
+def load_coralnet_label_mappings(path: Path) -> CoralNetLabelMappings:
+    """Read a snapshot JSON file (``fetched_at``, ``sha256``, ``records``) as source ``snapshot``.
+
+    Raises:
+        ValueError: The records' digest differs from the recorded ``sha256``, or a record's
+            ``provider_id`` is not an integer or repeats.
+        KeyError: A top-level key is missing.
+    """
+    data = json.loads(path.read_text(encoding="utf-8"))
+    mappings = CoralNetLabelMappings(
+        records=parse_coralnet_label_mappings(data["records"]),
+        source="snapshot",
+        fetched_at=data["fetched_at"],
+    )
+    if mappings.sha256 != data["sha256"]:
+        raise ValueError(f"label mapping snapshot {path}: records do not match its sha256")
+    return mappings
 
 
 def api_labels(

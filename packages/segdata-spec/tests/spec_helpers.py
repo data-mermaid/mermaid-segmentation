@@ -17,16 +17,59 @@ from botocore.exceptions import ClientError
 from PIL import Image
 
 from segdata_spec.git import GitState, Publishable
+from segdata_spec.layout import MANIFEST_NAME, cache_path, dataset_prefix
 from segdata_spec.manifest import (
     FeatureSetPin,
     ImageStore,
+    IngestRef,
     Manifest,
     ParentRef,
     Pin,
+    RegistryRef,
+    Selection,
     SourceInfo,
+    dump_manifest,
+    manifest_sha256,
 )
 from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_dataset, stage_feature_set, stage_taxonomy
+
+# Pool fields stage_v1_version stages with, then drops from the manifest.
+_PLACEHOLDER_POOL = {
+    "pool": "placeholder",
+    "ingests": (IngestRef(group="g", ingest_id="20261101-0000000", sha256="0" * 64),),
+    "labels_ingest": RegistryRef(ingest_id="20261101-0000000", sha256="0" * 64),
+    "selection": Selection(path="placeholder.yaml", git_sha="0", sha256="0" * 64, policy="latest"),
+}
+
+
+def stage_v1_version(
+    stage_dir: Path,
+    *,
+    parents: Sequence[ParentRef] = (),
+    **kwargs: Any,
+) -> tuple[Manifest, str]:
+    """Stage a schema version 1 dataset version, like the ones published before the pool.
+
+    ``kwargs`` go to ``stage_dataset``, which stages schema version 3 only; the manifest is then
+    rewritten as version 1. Returns the version 1 manifest and its sha256.
+    """
+    staged, _ = stage_dataset(stage_dir, **kwargs, **_PLACEHOLDER_POOL)
+    manifest = Manifest.model_validate(
+        {
+            **staged.model_dump(),
+            "schema_version": 1,
+            "pool": None,
+            "ingests": (),
+            "labels_ingest": None,
+            "selection": None,
+            "parents": tuple(parents),
+        }
+    )
+    data = dump_manifest(manifest)
+    prefix = dataset_prefix(kwargs["dataset"], kwargs["version"])
+    (cache_path(stage_dir, kwargs["bucket"], prefix) / MANIFEST_NAME).write_bytes(data)
+    return manifest, manifest_sha256(data)
 
 
 def _client_error(code: str, status: int, op: str) -> ClientError:
@@ -249,8 +292,8 @@ def publish_version(
     sizes: dict[str, tuple[int, int]] | None = None,
     media_types: dict[str, str] | None = None,
     source_names: dict[str, str] | None = None,
-    parents: Sequence[ParentRef] = (),
     image_store: ImageStore = STORE,
+    pool_fields: dict[str, Any] | None = None,
 ) -> tuple[Manifest, Pin]:
     """Store the images (and masks) and publish dataset ``ds``; clear the call log.
 
@@ -258,7 +301,9 @@ def publish_version(
     ``crcs`` and ``mask_crcs`` record base64 CRC64NVME values by image id; ``sizes`` records
     ``(width, height)`` by image id (default 4x4); ``media_types`` sets the media type by image id
     (default ``image/jpeg``); ``source_names`` sets ``source_name`` by image id (default null);
-    ``image_store`` is where the images live (default: ``STORE``, outside ``BUCKET``).
+    ``image_store`` is where the images live (default: ``STORE``, outside ``BUCKET``);
+    ``pool_fields`` passes ``pool``, ``ingests``, ``labels_ingest`` and ``selection`` through to
+    publish a schema version 3 manifest; without it the version is schema version 1.
     """
     etags = etags or {}
     for image_id, (data, _) in images.items():
@@ -305,21 +350,22 @@ def publish_version(
         points=points_table,
     )
     stage_dir = tmp_path / "fixture-stage"
-    manifest, sha = stage_dataset(
-        stage_dir,
-        parent_dirs=(stage_dir,),
-        bucket=BUCKET,
-        dataset="ds",
-        version=version,
-        kind="points" if points is not None else "dense",
-        tables=tables,
-        image_store=image_store,
-        etl_package="segdata-etl",
-        etl_command="segdata build ds",
-        source=SOURCE,
-        parents=parents,
-        repo=_publishable(),
-    )
+    kwargs: dict[str, Any] = {
+        "bucket": BUCKET,
+        "dataset": "ds",
+        "version": version,
+        "kind": "points" if points is not None else "dense",
+        "tables": tables,
+        "image_store": image_store,
+        "etl_package": "segdata-etl",
+        "etl_command": "segdata build ds",
+        "source": SOURCE,
+        "repo": _publishable(),
+    }
+    if pool_fields is None:
+        manifest, sha = stage_v1_version(stage_dir, **kwargs)
+    else:
+        manifest, sha = stage_dataset(stage_dir, **kwargs, **pool_fields)
     _upload_staged(client, stage_dir)
     client.calls.clear()
     return manifest, Pin(name="ds", version=version, manifest_sha256=sha)

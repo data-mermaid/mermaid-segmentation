@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,8 +14,6 @@ from conftest import FakeS3
 from coralnet_scraper import scrape_coralnet_s3 as cli
 from coralnet_scraper.batch_download import BatchOutcome
 from coralnet_scraper.models import DownloadResult, Failure, FailureCode, ImageFailures
-from coralnet_scraper.pin import RawPin
-from segdata_spec.errors import PinMismatch
 
 _MOD = "coralnet_scraper.scrape_coralnet_s3"
 
@@ -39,29 +36,31 @@ class _FakeDownloader:
         max_workers: int | None,
         export_workers: int | None,
         requests_per_second: float | None,
-        login_ok: bool = True,
-        pin: RawPin | None = None,
+        login_error: Exception | None = None,
+        skip: dict[int, frozenset[int]] | None = None,
+        skip_reason: str = "",
     ) -> None:
-        self.pin = pin
+        self.skip = skip
+        self.skip_reason = skip_reason
         self.max_workers = max_workers if max_workers is not None else 4
         self.export_workers = export_workers if export_workers is not None else 3
         self.requests_per_second = requests_per_second
-        self.session = object()
-        self._login_ok = login_ok
+        self._login_error = login_error
         self.totals: dict[int, int | None] = {}
         self.verify_results: dict[int, DownloadResult | Exception] = {}
         self.verified: list[int] = []
         self.login_calls = 0
+        self.auth = SimpleNamespace(
+            login=self._login,
+            session=object(),
+            sessions=SimpleNamespace(stats=lambda: _TRANSPORT),
+            fetch_total_images=lambda source_id: self.totals[source_id],
+        )
 
-    def login(self) -> bool:
+    def _login(self) -> None:
         self.login_calls += 1
-        return self._login_ok
-
-    def transport_stats(self) -> dict[str, Any]:
-        return _TRANSPORT
-
-    def fetch_total_images(self, source_id: int) -> int | None:
-        return self.totals[source_id]
+        if self._login_error is not None:
+            raise self._login_error
 
     def verify_existing(self, source_id: int, bucket_name: str, s3_prefix: str) -> DownloadResult:
         self.verified.append(source_id)
@@ -83,10 +82,6 @@ def test_main_raises_before_any_network_call_when_bucket_unset(monkeypatch):
     downloader_cls.assert_not_called()
 
 
-def _no_pin(*args, **kwargs):
-    raise AssertionError("load_raw_pin must not be called without pin flags")
-
-
 def _run_main(
     monkeypatch,
     argv,
@@ -96,12 +91,8 @@ def _run_main(
     stopped=None,
     discovered=(1,),
     fake_s3=None,
-    load_pin=None,
 ):
-    """Run ``main`` with the network pieces faked; return (downloader_cls, run_batch, discover).
-
-    ``load_pin`` replaces ``load_raw_pin`` when given.
-    """
+    """Run ``main`` with the network pieces faked; return (downloader_cls, run_batch, discover)."""
     monkeypatch.setenv("MERMAID_CORALNET_BUCKET", "my-bucket")
     monkeypatch.setenv("MERMAID_CORALNET_PREFIX", "my-prefix")
     outcome = BatchOutcome(results=results or {}, stopped=stopped)
@@ -111,7 +102,6 @@ def _run_main(
         patch(f"{_MOD}.boto3.client", return_value=fake_s3 if fake_s3 is not None else FakeS3()),
         patch(f"{_MOD}.discover_public_source_ids", return_value=list(discovered)) as discover,
         patch(f"{_MOD}.run_batch_download", return_value=outcome) as run,
-        patch(f"{_MOD}.load_raw_pin", new=load_pin if load_pin is not None else _no_pin),
     ):
         assert cli.main(argv) == expected_code
     return downloader_cls, run, discover
@@ -125,7 +115,7 @@ def test_main_passes_configured_bucket_prefix_and_discovered_ids(monkeypatch, fa
     assert kwargs["s3_prefix"] == "my-prefix"
     assert kwargs["s3_client"] is fake_s3
     assert run.call_args.args[0] == [1, 2]
-    assert discover.call_args.args[0] is kwargs["downloader"].session
+    assert discover.call_args.args[0] is kwargs["downloader"].auth.session
 
 
 @pytest.mark.parametrize(
@@ -198,11 +188,11 @@ def test_main_logs_failure_summary_and_returns_1(monkeypatch, caplog):
     assert errors == _MIXED_LINES
 
 
-def test_main_returns_1_without_discovery_or_report_when_login_fails(monkeypatch, fake_s3):
+def test_main_raises_without_discovery_or_report_when_login_fails(monkeypatch, fake_s3):
     monkeypatch.setenv("MERMAID_CORALNET_BUCKET", "my-bucket")
 
     def failing_login(*args, **kwargs):
-        return _FakeDownloader(*args, **kwargs, login_ok=False)
+        return _FakeDownloader(*args, **kwargs, login_error=RuntimeError("login"))
 
     with (
         patch(f"{_MOD}.load_coralnet_credentials", return_value=("u", "p")),
@@ -210,8 +200,9 @@ def test_main_returns_1_without_discovery_or_report_when_login_fails(monkeypatch
         patch(f"{_MOD}.boto3.client", return_value=fake_s3),
         patch(f"{_MOD}.discover_public_source_ids") as discover,
         patch(f"{_MOD}.run_batch_download") as run,
+        pytest.raises(RuntimeError, match="login"),
     ):
-        assert cli.main([]) == 1
+        cli.main([])
     discover.assert_not_called()
     run.assert_not_called()
     assert fake_s3.objects == {}
@@ -246,8 +237,8 @@ def test_main_reports_a_circuit_breaker_stop(monkeypatch, caplog, fake_s3):
         "dry_run": False,
         "allow_source_drop": True,
         "breaker_cooldown_s": 600.0,
-        "parent_version": None,
-        "parent_manifest_sha256": None,
+        "skip_images": None,
+        "skip_reason": None,
     }
     assert report["transport"] == _TRANSPORT
     assert report["sources"] == {"5": {"ok": False, "errors": ["walk_count_mismatch:5!=6"]}}
@@ -264,29 +255,16 @@ def _put_failing_for_run_reports(fake_s3):
     return put
 
 
-def test_main_logs_the_summary_and_returns_1_when_the_report_write_fails(
-    monkeypatch, caplog, fake_s3
-):
+def test_main_logs_the_summary_and_raises_when_the_report_write_fails(monkeypatch, caplog, fake_s3):
     monkeypatch.setattr(fake_s3, "put_object", _put_failing_for_run_reports(fake_s3))
     caplog.set_level("INFO")
 
-    _run_main(monkeypatch, [], _MIXED_RESULTS, 1, fake_s3=fake_s3)
+    with pytest.raises(ClientError):
+        _run_main(monkeypatch, [], _MIXED_RESULTS, 1, fake_s3=fake_s3)
 
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
-    assert errors[:-1] == _MIXED_LINES
-    assert errors[-1].startswith("Could not write run report s3://my-bucket/my-prefix/_runs/")
+    assert errors == _MIXED_LINES
     assert any(r.getMessage().startswith("Transport: ") for r in caplog.records)
-
-
-def test_main_returns_1_when_the_report_write_fails_after_an_all_ok_run(
-    monkeypatch, caplog, fake_s3
-):
-    monkeypatch.setattr(fake_s3, "put_object", _put_failing_for_run_reports(fake_s3))
-
-    _run_main(monkeypatch, [], {1: DownloadResult(ok=True)}, 1, fake_s3=fake_s3)
-
-    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
-    assert any(e.startswith("Could not write run report") for e in errors)
 
 
 def test_main_reports_a_finished_run_as_not_stopped(monkeypatch, fake_s3):
@@ -368,17 +346,6 @@ def test_an_empty_discovery_stops_the_run_and_keeps_the_baseline(
         ["--breaker-cooldown", "-1"],
         ["--breaker-cooldown", "nan"],
         ["--breaker-cooldown", "inf"],
-        ["--parent-version", "v1"],
-        ["--parent-manifest-sha256", "abc"],
-        [
-            "--parent-version",
-            "v1",
-            "--parent-manifest-sha256",
-            "abc",
-            "invalidate",
-            "--all",
-            "--yes",
-        ],
     ],
 )
 def test_batch_only_flags_are_rejected_with_a_subcommand_or_a_negative_value(argv):
@@ -429,23 +396,24 @@ def _run_command(
     discovered=(),
     totals=None,
     verify_results=None,
-    load_pin=None,
+    made: list[_FakeDownloader] | None = None,
 ) -> tuple[int, _FakeDownloader, MagicMock]:
     """Run a subcommand of ``main`` with no CoralNet credentials anywhere.
 
-    Returns its exit code, the downloader and the batch mock.
+    Returns its exit code, the downloader and the batch mock. Each downloader
+    built is also appended to ``made`` when the caller passes one.
     """
     monkeypatch.delenv("CORALNET_USERNAME", raising=False)
     monkeypatch.delenv("CORALNET_PASSWORD", raising=False)
     monkeypatch.setenv("MERMAID_CORALNET_BUCKET", "my-bucket")
     monkeypatch.setenv("MERMAID_CORALNET_PREFIX", "my-prefix")
-    made: list[_FakeDownloader] = []
+    downloaders: list[_FakeDownloader] = [] if made is None else made
 
     def make(*args, **kwargs):
         dl = _FakeDownloader(*args, **kwargs)
         dl.totals = totals or {}
         dl.verify_results = verify_results or {}
-        made.append(dl)
+        downloaders.append(dl)
         return dl
 
     with (
@@ -454,11 +422,10 @@ def _run_command(
         patch(f"{_MOD}.boto3.client", return_value=fake_s3),
         patch(f"{_MOD}.discover_public_source_ids", return_value=list(discovered)),
         patch(f"{_MOD}.run_batch_download") as run,
-        patch(f"{_MOD}.load_raw_pin", new=load_pin if load_pin is not None else _no_pin),
     ):
         code = cli.main(argv)
     credentials.assert_not_called()
-    return code, made[0], run
+    return code, downloaders[0], run
 
 
 def _store_source(fake_s3, sid: int, total: int) -> None:
@@ -619,8 +586,8 @@ def test_verify_existing_checks_only_the_given_source_ids(monkeypatch, fake_s3):
     assert dl.verified == [1, 2]
 
 
-def test_invalidate_changed_continues_past_an_unreadable_source_and_exits_1(
-    monkeypatch, fake_s3, caplog
+def test_invalidate_changed_raises_before_any_deletion_on_an_unreadable_source(
+    monkeypatch, fake_s3
 ):
     _store_source(fake_s3, 1, 5)
     _store_source(fake_s3, 10, 7)
@@ -628,106 +595,75 @@ def test_invalidate_changed_continues_past_an_unreadable_source_and_exits_1(
     fake_s3.put("my-bucket", "my-prefix/s2/annotations.csv", b"Name\n")
     fake_s3.put("my-bucket", "my-prefix/s2/_partial/state.json", b"{}")
 
-    code, _, _ = _run_command(
-        monkeypatch, fake_s3, ["invalidate", "--changed"], totals={1: 6, 3: 9}
-    )
+    with pytest.raises(KeyError):
+        _run_command(monkeypatch, fake_s3, ["invalidate", "--changed"], totals={1: 6, 3: 9})
 
-    assert code == 1
-    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
-    assert any("Source 10" in e for e in errors)
-    assert any("[10]" in e for e in errors)
-    assert _remaining(fake_s3) == [
-        "s1/annotations.csv",
-        "s10/_complete.json",
-        "s10/_partial/state.json",
-        "s10/annotations.csv",
-        "s2/_partial/state.json",
-        "s2/annotations.csv",
-        "s3/annotations.csv",
+    assert [k for (_b, k) in fake_s3.objects if k.endswith("_complete.json")] == [
+        "my-prefix/s1/_complete.json",
+        "my-prefix/s10/_complete.json",
+        "my-prefix/s3/_complete.json",
     ]
 
 
-def test_verify_existing_reports_a_raising_source_by_exception_name_and_goes_on(
-    monkeypatch, fake_s3, caplog
-):
-    code, dl, _ = _run_command(
-        monkeypatch,
-        fake_s3,
-        ["verify-existing"],
-        discovered=[2, 3],
-        verify_results={2: RuntimeError("boom"), 3: DownloadResult(True)},
-    )
+def test_verify_existing_stops_at_the_first_source_that_raises(monkeypatch, fake_s3):
+    made: list[_FakeDownloader] = []
 
-    assert code == 1
-    assert dl.verified == [2, 3]
-    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
-    assert "Source 2 not verified: source_raised:RuntimeError" in errors
+    with pytest.raises(RuntimeError, match="boom"):
+        _run_command(
+            monkeypatch,
+            fake_s3,
+            ["verify-existing"],
+            discovered=[2, 3],
+            verify_results={2: RuntimeError("boom"), 3: DownloadResult(True)},
+            made=made,
+        )
 
-
-_RAW_PIN = RawPin("20261124-abc", "deadbeef", {1: frozenset({7})})
-_PIN_FLAGS = ["--parent-version", "20261124-abc", "--parent-manifest-sha256", "deadbeef"]
-
-
-def test_a_default_run_with_pin_flags_loads_the_pin_and_reports_it(monkeypatch, fake_s3, tmp_path):
-    load_pin = MagicMock(return_value=_RAW_PIN)
-    argv = [*_PIN_FLAGS, "--cache-dir", str(tmp_path)]
-
-    downloader_cls, _, _ = _run_main(
-        monkeypatch, argv, {1: DownloadResult(ok=True)}, fake_s3=fake_s3, load_pin=load_pin
-    )
-
-    load_pin.assert_called_once_with(fake_s3, "20261124-abc", "deadbeef", tmp_path)
-    assert downloader_cls.call_args.kwargs["pin"] is _RAW_PIN
-    settings = _run_report(fake_s3)["settings"]
-    assert settings["parent_version"] == "20261124-abc"
-    assert settings["parent_manifest_sha256"] == "deadbeef"
-
-
-def test_verify_existing_with_pin_flags_loads_the_pin_with_the_default_cache_dir(
-    monkeypatch, fake_s3
-):
-    load_pin = MagicMock(return_value=_RAW_PIN)
-
-    code, dl, _ = _run_command(
-        monkeypatch,
-        fake_s3,
-        [
-            "--parent-version",
-            "20261124-abc",
-            "--parent-manifest-sha256",
-            "deadbeef",
-            "verify-existing",
-        ],
-        load_pin=load_pin,
-    )
-
-    assert code == 0
-    load_pin.assert_called_once_with(
-        fake_s3, "20261124-abc", "deadbeef", Path("outputs") / "segdata-cache"
-    )
-    assert dl.pin is _RAW_PIN
+    assert made[0].verified == [2]
 
 
 @pytest.mark.parametrize(
-    "error",
+    "argv",
     [
-        PinMismatch("manifest differs from the pin"),
-        ClientError({"Error": {"Code": "403", "Message": "Forbidden"}}, "GetObject"),
-        ValueError("unparseable group 'x1'"),
+        ["--skip-images", "3371:1"],
+        ["--skip-reason", "404 on CoralNet"],
+        ["--skip-images", "3371:1", "--skip-reason", "  "],
+        ["--skip-images", "3371", "--skip-reason", "r"],
+        ["--skip-images", "a:1", "--skip-reason", "r"],
+        ["--skip-images", ",", "--skip-reason", "r"],
+        ["--skip-images", "3371:1", "--skip-reason", "r", "invalidate", "--all", "--yes"],
     ],
-    ids=["pin-mismatch", "client-error", "value-error"],
 )
-def test_an_unloadable_pin_returns_1_before_login_and_writes_no_run_report(
-    monkeypatch, fake_s3, caplog, error
-):
-    load_pin = MagicMock(side_effect=error)
+def test_bad_skip_flags_are_rejected(argv):
+    with pytest.raises(SystemExit) as exc:
+        cli._parse_args(argv)
 
-    downloader_cls, run, discover = _run_main(
-        monkeypatch, _PIN_FLAGS, expected_code=1, fake_s3=fake_s3, load_pin=load_pin
+    assert exc.value.code == 2
+
+
+def test_skip_images_parse_into_image_ids_per_source():
+    args = cli._parse_args(
+        ["--skip-images", "3371:20, 3371:10,5:1", "--skip-reason", "r", "verify-existing"]
     )
 
-    downloader_cls.assert_not_called()
-    run.assert_not_called()
-    assert fake_s3.objects == {}
-    messages = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
-    assert messages == [f"cannot load coralnet-raw pin 20261124-abc: {error}"]
+    assert args.skip_images == {3371: frozenset({10, 20}), 5: frozenset({1})}
+
+
+def test_verify_existing_hands_the_skip_flags_to_the_downloader(monkeypatch, fake_s3):
+    code, dl, _ = _run_command(
+        monkeypatch,
+        fake_s3,
+        ["--skip-images", "1:7", "--skip-reason", "404 on CoralNet", "verify-existing"],
+    )
+
+    assert code == 0
+    assert (dl.skip, dl.skip_reason) == ({1: frozenset({7})}, "404 on CoralNet")
+
+
+def test_a_default_run_reports_the_skip_flags(monkeypatch, fake_s3):
+    argv = ["--skip-images", "1:9,1:7", "--skip-reason", "404 on CoralNet"]
+
+    _run_main(monkeypatch, argv, {1: DownloadResult(ok=True)}, fake_s3=fake_s3)
+
+    settings = _run_report(fake_s3)["settings"]
+    assert settings["skip_images"] == {"1": [7, 9]}
+    assert settings["skip_reason"] == "404 on CoralNet"

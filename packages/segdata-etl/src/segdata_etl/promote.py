@@ -6,15 +6,14 @@ The bucket denies deletes, so everything is checked before the first write. Imag
 the tables, and ``manifest.json`` last: a version is visible only once its manifest exists, and a
 rerun after a crash finds the written objects already present and carries on.
 
-A staged version carries ``copies.jsonl``, ``uploads.jsonl``, or both (a dense dataset copies its
-images from S3 and uploads its masks). Together the two files name each image and mask key in
-``images.parquet`` at most once, and no other key. Every image and mask is written in the
-Intelligent-Tiering storage class; the tables and the manifest keep the bucket default.
+A staged version may carry ``copies.jsonl``, which names each image key in ``images.parquet`` at
+most once, and no other key; a version that stages ``uploads.jsonl`` is refused, because only pool
+parts upload. Every image and mask is written in the Intelligent-Tiering storage class; the tables
+and the manifest keep the bucket default.
 
-A key in ``images.parquet`` that no plan names is carried: the image is already published. A
-version with carried keys needs a published parent on the same image store, and each carried key
-must already exist there with the row's ETag, size and CRC64NVME. A version with neither file is
-tables-only: every key is carried.
+A key in ``images.parquet`` that no plan names is carried: the image is already published, and
+must exist in the image store with the row's ETag, size and CRC64NVME. A version without
+``copies.jsonl`` is tables-only: every key is carried.
 
 A version folder may also stage feature sets, one per ``features/<family>/`` with ``index.parquet``,
 ``manifest.json`` and ``copies.jsonl``. Each is a unit of its own, written after the dataset
@@ -26,6 +25,15 @@ exist in the dataset bucket with the row's fingerprint.
 A unit whose manifest is already published with the staged bytes is done and skipped, so a rerun
 writes only what remains; one published with other bytes is refused. The dataset manifest need not
 be staged when the version is published: the stage then holds only feature sets.
+
+Only a schema version 3 version is published. It resolves from the pool: each part it names must
+be published with the ``ingest.json`` bytes its ref pins, and its label registry with the bytes
+its ``RegistryRef`` pins.
+
+``promote_pool`` publishes the parts and label registries staged under ``pool/<family>/``. Each is a
+unit of its own: images (when its folder holds plans), then tables, then ``ingest.json`` last. A
+unit published with its staged ``ingest.json`` bytes is skipped; one published with other bytes is
+refused before any write.
 """
 
 from __future__ import annotations
@@ -53,29 +61,35 @@ from segdata_etl.common.s3_objects import (
     put_new,
 )
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import ManifestNotFound, PinMismatch, PublishRefused
+from segdata_spec.errors import PublishRefused
 from segdata_spec.features import check_claimed_extractor, claim_extractor
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
     FEATURE_SETS_DIR,
+    INGEST_NAME,
+    LABELS_DIR,
     MANIFEST_NAME,
     cache_path,
     dataset_prefix,
     feature_set_prefix,
+    pool_labels_prefix,
+    pool_part_prefix,
+    pool_prefix,
     taxonomy_prefix,
 )
 from segdata_spec.manifest import (
     FeatureSetManifest,
     ImageStore,
     Manifest,
-    Pin,
+    RegistryRef,
     TaxonomyManifest,
     check_file_entry,
     manifest_sha256,
 )
+from segdata_spec.pool import IngestPart, LabelRegistry
 from segdata_spec.s3 import crc64nvme_b64, exists, get_bytes, is_not_found, norm_etag
 from segdata_spec.schema import IMAGES_TABLE
-from segdata_spec.sync import check_published_manifest, require_published_taxonomy
+from segdata_spec.sync import require_published_taxonomy
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +118,7 @@ class _Copy:
     src_etag: str
     dst_key: str
     expect: _Expected
-    storage_class: str = IMAGE_STORAGE_CLASS
+    storage_class: str
 
 
 @dataclass(frozen=True)
@@ -146,8 +160,6 @@ class _Plan:
 
 def _read_manifest(version_dir: Path, dataset: str, version: str) -> tuple[bytes, Manifest]:
     path = version_dir / MANIFEST_NAME
-    if not path.is_file():
-        raise PublishRefused(f"{path} is not staged")
     data = path.read_bytes()
     manifest = Manifest.model_validate_json(data)
     if (manifest.dataset, manifest.version) != (dataset, version):
@@ -157,14 +169,6 @@ def _read_manifest(version_dir: Path, dataset: str, version: str) -> tuple[bytes
     if manifest.stats.n_images == 0:
         raise PublishRefused(f"{path} holds no images")
     return data, manifest
-
-
-def _verify_tables(version_dir: Path, manifest: Manifest) -> dict[str, bytes]:
-    """Check each listed table against the manifest; return the staged bytes by table name."""
-    tables = {name: _read_table(version_dir, name, manifest) for name in manifest.files}
-    if IMAGES_TABLE not in tables:
-        raise PublishRefused("the manifest lists no images.parquet")
-    return tables
 
 
 def _table_expectations(tables: Mapping[str, bytes], prefix: str) -> dict[str, _Expected]:
@@ -178,7 +182,9 @@ def _table_expectations(tables: Mapping[str, bytes], prefix: str) -> dict[str, _
 
 
 def _read_table(
-    version_dir: Path, name: str, manifest: Manifest | TaxonomyManifest | FeatureSetManifest
+    version_dir: Path,
+    name: str,
+    manifest: Manifest | TaxonomyManifest | FeatureSetManifest | IngestPart | LabelRegistry,
 ) -> bytes:
     """Return the staged bytes of table ``name`` after checking them against the manifest."""
     entry = manifest.files[name]
@@ -198,10 +204,6 @@ def _image_expectations(images: bytes, prefix: str) -> dict[str, _Expected]:
                 row["mask_etag"], row["mask_size"], row["mask_crc64nvme"]
             )
     return expected
-
-
-def _read_lines(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def _require_filled(line: Mapping[str, Any], fields: Iterable[str], where: str) -> None:
@@ -269,7 +271,8 @@ def _plan_steps(
     present = [n for n in (COPIES_NAME, UPLOADS_NAME) if (plan_dir / n).is_file()]
     steps: list[_Copy | _Upload] = []
     for name in present:
-        for number, line in enumerate(_read_lines(plan_dir / name), start=1):
+        lines = map(json.loads, (plan_dir / name).read_text().splitlines())
+        for number, line in enumerate(lines, start=1):
             where = f"{name} line {number}"
             if line.get("dst_bucket") != DATASET_BUCKET:
                 raise PublishRefused(f"{where}: destination bucket is not {DATASET_BUCKET}")
@@ -291,44 +294,6 @@ def _index_expectations(index: bytes) -> dict[str, _Expected]:
         row["key"]: _Expected(row["etag"], row["size"], row["crc64nvme"])
         for row in pq.read_table(BytesIO(index)).to_pylist()
     }
-
-
-def _manifest_published(client: Any, prefix: str) -> bool:
-    """Return whether ``manifest.json`` exists under the version folder ``prefix`` in the dataset bucket."""
-    return exists(client, DATASET_BUCKET, prefix + MANIFEST_NAME)
-
-
-def _check_parents(client: Any, manifest: Manifest) -> list[bytes]:
-    """Refuse unless every parent's published ``manifest.json`` has the pinned bytes; return them."""
-    bodies: list[bytes] = []
-    for parent in manifest.parents:
-        pin = Pin(
-            name=parent.dataset, version=parent.version, manifest_sha256=parent.manifest_sha256
-        )
-        try:
-            bodies.append(check_published_manifest(client, DATASET_BUCKET, pin))
-        except ManifestNotFound as exc:
-            raise PublishRefused(
-                f"parent {parent.dataset} {parent.version} is not published in {DATASET_BUCKET}"
-            ) from exc
-        except PinMismatch as exc:
-            key = dataset_prefix(parent.dataset, parent.version) + MANIFEST_NAME
-            raise PublishRefused(
-                f"parent manifest s3://{DATASET_BUCKET}/{key} does not match its pin"
-            ) from exc
-    return bodies
-
-
-def _check_shared_store(manifest: Manifest, parent_bodies: Iterable[bytes]) -> None:
-    """Refuse a version with carried keys unless one parent publishes the same image store."""
-    if not manifest.parents:
-        raise PublishRefused(
-            f"a version with images no plan names, or neither {COPIES_NAME} nor {UPLOADS_NAME}, "
-            "needs a published parent"
-        )
-    stores = [Manifest.model_validate_json(body).image_store for body in parent_bodies]
-    if manifest.image_store not in stores:
-        raise PublishRefused("no parent shares this version's image store")
 
 
 def _matches(head: Mapping[str, Any], expect: _Expected) -> bool:
@@ -402,9 +367,13 @@ def _published_status(client: Any, key: str, staged: bytes, what: str) -> bool:
 
 
 def _staged_dataset(stage_dir: Path, version_dir: Path, dataset: str, version: str) -> _DatasetUnit:
-    """Read and check the staged dataset version and its plans, with no S3 call."""
+    """Read and check the staged dataset version and its plan, with no S3 call."""
+    if (version_dir / UPLOADS_NAME).is_file():
+        raise PublishRefused(f"{version_dir / UPLOADS_NAME}: a dataset version stages copies only")
     manifest_bytes, manifest = _read_manifest(version_dir, dataset, version)
-    tables = _verify_tables(version_dir, manifest)
+    tables = {name: _read_table(version_dir, name, manifest) for name in manifest.files}
+    if IMAGES_TABLE not in tables:
+        raise PublishRefused("the manifest lists no images.parquet")
     expected = _image_expectations(tables[IMAGES_TABLE], manifest.image_store.prefix)
     steps = _plan_steps(stage_dir, version_dir, expected, IMAGES_TABLE, IMAGE_STORAGE_CLASS)
     return _DatasetUnit(manifest, manifest_bytes, steps, tables, expected)
@@ -465,18 +434,61 @@ def _published_dataset(client: Any, version_dir: Path, dataset: str, version: st
         raise
 
 
+def _published_ingest(client: Any, key: str) -> bytes:
+    """Return the published bytes of ``key``.
+
+    Raises:
+        PublishRefused: ``key`` is not published.
+    """
+    try:
+        return get_bytes(client, DATASET_BUCKET, key)
+    except ClientError as exc:
+        if is_not_found(exc):
+            raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} is not published") from exc
+        raise
+
+
+def _check_ingests(client: Any, manifest: Manifest) -> None:
+    """Refuse unless every part the manifest resolves from, and its label registry, is published.
+
+    Each part's and the registry's ``ingest.json`` must hold the bytes its ref pins, and each
+    part must have the manifest's kind and image store.
+    """
+    pool, registry = manifest.pool, manifest.labels_ingest
+    # `Manifest` requires both, and a RegistryRef, on schema_version 3.
+    assert pool is not None and isinstance(registry, RegistryRef)
+    for ref in manifest.ingests:
+        key = pool_part_prefix(pool, ref.group, ref.ingest_id) + INGEST_NAME
+        data = _published_ingest(client, key)
+        if manifest_sha256(data) != ref.sha256:
+            raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} does not match its ref")
+        part = IngestPart.model_validate_json(data)
+        if (part.kind, part.image_store) != (manifest.kind, manifest.image_store):
+            raise PublishRefused(
+                f"s3://{DATASET_BUCKET}/{key} is a {part.kind} part on "
+                f"{part.image_store.model_dump_json()}; the manifest is {manifest.kind} on "
+                f"{manifest.image_store.model_dump_json()}"
+            )
+    key = pool_labels_prefix(pool, registry.ingest_id) + INGEST_NAME
+    if manifest_sha256(_published_ingest(client, key)) != registry.sha256:
+        raise PublishRefused(f"s3://{DATASET_BUCKET}/{key} does not match its ref")
+
+
 def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:
-    """Check the dataset unit's taxonomy, parents, carried images and destinations."""
+    """Check the dataset unit's taxonomy, pool ingests, carried images and destinations."""
     manifest = unit.manifest
     prefix = dataset_prefix(manifest.dataset, manifest.version)
+    if manifest.schema_version != 3:
+        raise PublishRefused(
+            f"{manifest.dataset} {manifest.version} is schema_version {manifest.schema_version}; "
+            "only a schema_version 3 version is published: build it with `segdata version build`"
+        )
     if manifest.taxonomy is not None:
         require_published_taxonomy(client, DATASET_BUCKET, manifest.taxonomy)
-    parent_bodies = _check_parents(client, manifest)
     planned = {s.dst_key for s in unit.steps}
     carried = {k: v for k, v in unit.expected.items() if k not in planned}
-    if carried:
-        _check_shared_store(manifest, parent_bodies)
-        _check_present(client, manifest.image_store.bucket, carried, workers)
+    _check_ingests(client, manifest)
+    _check_present(client, manifest.image_store.bucket, carried, workers)
     destinations = {s.dst_key: s.expect for s in unit.steps}
     _check_destinations(
         client, {**destinations, **_table_expectations(unit.tables, prefix)}, workers
@@ -495,8 +507,7 @@ def _check_family(
     check_claimed_extractor(client, DATASET_BUCKET, store, manifest.family, manifest.extractor)
     planned = {s.dst_key for s in unit.steps}
     carried = {k: v for k, v in unit.expected.items() if k not in planned}
-    if carried:
-        _check_present(client, DATASET_BUCKET, carried, workers)
+    _check_present(client, DATASET_BUCKET, carried, workers)
     destinations = {s.dst_key: s.expect for s in unit.steps}
     tables = _table_expectations({FEATURE_INDEX_NAME: unit.index}, prefix)
     _check_destinations(client, {**destinations, **tables}, workers)
@@ -696,8 +707,8 @@ def promote(client: Any, *, stage_dir: Path, dataset: str, version: str, workers
             folder has no ``manifest.json``, a feature set manifest lists files other than
             ``index.parquet``, every staged unit is already
             published, a unit is published with other bytes, a planned key holds other content, a
-            carried image or vector is absent or differs, or a version with carried images lacks a
-            parent on its image store; nothing was written.
+            carried image or vector is absent or differs, or the version is not schema version 3;
+            nothing was written.
         ChecksumMismatch: A staged table differs from its manifest; raised from preflight, before
             any write.
         ExtractorMismatch: Raised from preflight when a family's stored spec names another
@@ -769,7 +780,7 @@ def _taxonomy_preflight(
     version_dir = cache_path(stage_dir, DATASET_BUCKET, prefix)
     manifest_bytes, manifest = _read_taxonomy_manifest(version_dir, name, version)
     tables = {table: _read_table(version_dir, table, manifest) for table in manifest.files}
-    if _manifest_published(client, prefix):
+    if exists(client, DATASET_BUCKET, prefix + MANIFEST_NAME):
         raise PublishRefused(f"taxonomy {name} {version} is already published in {DATASET_BUCKET}")
     _check_destinations(client, _table_expectations(tables, prefix), workers)
     return _TaxonomyPlan(manifest, manifest_bytes, prefix, tables)
@@ -801,4 +812,157 @@ def promote_taxonomy(
         name,
         version,
         manifest_sha256(plan.manifest_bytes),
+    )
+
+
+@dataclass(frozen=True)
+class _PoolUnit:
+    """A staged part or label registry: its key prefix, ``ingest.json``, steps and checked tables."""
+
+    prefix: str
+    ingest_bytes: bytes
+    image_bucket: str
+    steps: tuple[_Copy | _Upload, ...]
+    tables: dict[str, bytes]
+    expected: dict[str, _Expected]
+
+
+def _read_ingest(ingest_dir: Path) -> bytes:
+    path = ingest_dir / INGEST_NAME
+    if not path.is_file():
+        raise PublishRefused(f"{ingest_dir} holds no {INGEST_NAME}: it was not fully staged")
+    return path.read_bytes()
+
+
+def _staged_part(stage_dir: Path, part_dir: Path, family: str) -> _PoolUnit:
+    """Read and check one staged part and its plans, with no S3 call."""
+    data = _read_ingest(part_dir)
+    part = IngestPart.model_validate_json(data)
+    group, ingest = part_dir.parent.name, part_dir.name
+    if (part.family, part.group, part.ingest_id) != (family, group, ingest):
+        raise PublishRefused(
+            f"{part_dir / INGEST_NAME} describes {part.family} {part.group} {part.ingest_id}"
+        )
+    tables = {name: _read_table(part_dir, name, part) for name in part.files}
+    if IMAGES_TABLE not in tables:
+        raise PublishRefused(f"{part_dir / INGEST_NAME} lists no {IMAGES_TABLE}")
+    expected = _image_expectations(tables[IMAGES_TABLE], part.image_store.prefix)
+    steps = _plan_steps(stage_dir, part_dir, expected, IMAGES_TABLE, IMAGE_STORAGE_CLASS)
+    prefix = pool_part_prefix(family, group, ingest)
+    return _PoolUnit(prefix, data, part.image_store.bucket, steps, tables, expected)
+
+
+def _staged_registry(registry_dir: Path, family: str) -> _PoolUnit:
+    """Read and check one staged label registry, with no S3 call."""
+    data = _read_ingest(registry_dir)
+    registry = LabelRegistry.model_validate_json(data)
+    if (registry.family, registry.ingest_id) != (family, registry_dir.name):
+        raise PublishRefused(
+            f"{registry_dir / INGEST_NAME} describes {registry.family} {registry.ingest_id}"
+        )
+    tables = {name: _read_table(registry_dir, name, registry) for name in registry.files}
+    prefix = pool_labels_prefix(family, registry.ingest_id)
+    return _PoolUnit(prefix, data, DATASET_BUCKET, (), tables, {})
+
+
+def _staged_pool_units(stage_dir: Path, family: str) -> list[_PoolUnit]:
+    """Read and check every part and registry staged under ``pool/<family>/``, with no S3 call.
+
+    The label registries come first, then the groups' parts in group order.
+
+    Raises:
+        PublishRefused: Nothing is staged for ``family``, or a staged unit is inconsistent.
+    """
+    root = cache_path(stage_dir, DATASET_BUCKET, pool_prefix(family))
+    dirs = [p for p in root.iterdir() if p.is_dir()] if root.is_dir() else []
+    groups = sorted(dirs, key=lambda p: (p.name != LABELS_DIR, p.name))
+    ingest_dirs = [d for g in groups for d in sorted(g.iterdir()) if d.is_dir()]
+    if not ingest_dirs:
+        raise PublishRefused(f"{root} holds no staged part or label registry")
+    return [
+        _staged_registry(d, family)
+        if d.parent.name == LABELS_DIR
+        else _staged_part(stage_dir, d, family)
+        for d in ingest_dirs
+    ]
+
+
+def _check_pool_unit(client: Any, unit: _PoolUnit, workers: int) -> None:
+    """Check the unit's carried images and its destinations."""
+    planned = {s.dst_key for s in unit.steps}
+    carried = {k: v for k, v in unit.expected.items() if k not in planned}
+    _check_present(client, unit.image_bucket, carried, workers)
+    destinations = {s.dst_key: s.expect for s in unit.steps}
+    tables = _table_expectations(unit.tables, unit.prefix)
+    _check_destinations(client, {**destinations, **tables}, workers)
+
+
+def _pool_preflight(
+    client: Any, stage_dir: Path, family: str, workers: int
+) -> tuple[list[_PoolUnit], int]:
+    """Check every staged unit before the first write; return the units to publish and the skipped count.
+
+    A unit published with its staged ``ingest.json`` bytes is skipped.
+
+    Raises:
+        PublishRefused: Nothing is staged, a unit is inconsistent or published with other bytes, a
+            planned key holds other content, or a carried image is absent or differs.
+        ChecksumMismatch: A staged table differs from its ``ingest.json``.
+    """
+    units = _staged_pool_units(stage_dir, family)
+    pending = [
+        unit
+        for unit in units
+        if not _published_status(
+            client, unit.prefix + INGEST_NAME, unit.ingest_bytes, unit.prefix + INGEST_NAME
+        )
+    ]
+    for unit in pending:
+        _check_pool_unit(client, unit, workers)
+    return pending, len(units) - len(pending)
+
+
+def promote_pool(client: Any, *, stage_dir: Path, family: str, workers: int) -> None:
+    """Upload the parts and label registries staged under ``pool/<family>/``, write-once.
+
+    Each unit goes up as images, then tables, then ``ingest.json``. A unit already published with
+    its staged ``ingest.json`` bytes is skipped.
+
+    Raises:
+        PublishRefused: Nothing is staged, a unit is inconsistent or published with other bytes, a
+            planned key holds other content, or a carried image is absent or differs; nothing was
+            written.
+        ChecksumMismatch: A staged table differs from its ``ingest.json``; raised from preflight,
+            before any write.
+        ObjectConflict: An object landed with, or already holds, other content than planned.
+        SourceChanged: A copy source no longer has the planned ETag.
+    """
+    pending, skipped = _pool_preflight(client, stage_dir, family, workers)
+    tally: Counter[str] = Counter()
+    try:
+        for unit in pending:
+            _write_images(client, unit.steps, workers, tally)
+            _write_tables(client, unit.tables, unit.prefix, tally)
+            _put_manifest(client, unit.prefix + INGEST_NAME, unit.ingest_bytes)
+            tally["ingests"] += 1
+    except BaseException:
+        logger.error(
+            "promote of pool %s failed: %d objects and %d tables written, %d of %d ingests "
+            "published; rerun to continue",
+            family,
+            tally["copied"] + tally["uploaded"] + tally["present"],
+            tally["tables"],
+            tally["ingests"],
+            len(pending),
+        )
+        raise
+    logger.info(
+        "promoted pool %s: %d ingests published, %d already published; %d copied, %d uploaded, "
+        "%d already present",
+        family,
+        len(pending),
+        skipped,
+        tally["copied"],
+        tally["uploaded"],
+        tally["present"],
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 
@@ -12,10 +13,12 @@ import pandas as pd
 import pytest
 from PIL import Image
 
+from coralnet_scraper.s3_io import read_csv_s3
 from segdata_etl import cli
 from segdata_etl.datasets.coralnet import build
-from segdata_etl.datasets.coralnet.io import make_csv_reader_s3
+from segdata_etl.datasets.coralnet.known_exclusions import KnownExclusion
 from segdata_etl.datasets.coralnet.schemas import ANNOTATIONS_SCHEMA
+from segdata_spec import DATASET_BUCKET
 
 _BUCKET = "b"
 _PREFIX = "coralnet-public-images"
@@ -36,7 +39,7 @@ def _patch_to_fake_s3(monkeypatch, fake_s3):
     )
     monkeypatch.setattr(
         "segdata_etl.datasets.coralnet.annotations.make_csv_reader_ibis",
-        lambda _con, _client: make_csv_reader_s3(fake_s3),
+        lambda _con, _client: partial(read_csv_s3, fake_s3),
     )
     monkeypatch.setattr("segdata_etl.datasets.coralnet.images._get_thread_client", lambda: fake_s3)
     monkeypatch.setattr(
@@ -106,9 +109,8 @@ def test_build_images_exits_1_on_missing_object_and_still_writes(
     assert images["image_id"].tolist() == ["10", "11"]
 
 
-def _pin_source_1(fake_s3) -> None:
-    pin = {"dataset": "coralnet-raw", "version": "v", "manifest_sha256": "sha"}
-    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/_complete.json", json.dumps({"parent": pin}).encode())
+def _pool_image(fake_s3, source_id: int, image_id: int) -> None:
+    fake_s3.put(DATASET_BUCKET, f"images/coralnet/s{source_id}/{image_id}~0a1b2c3d.jpg", b"x")
 
 
 def _build_images_rc(tmp_path: Path, ann_path: Path) -> int:
@@ -116,32 +118,98 @@ def _build_images_rc(tmp_path: Path, ann_path: Path) -> int:
     return cli.main([*argv, *_common(tmp_path)])
 
 
-def test_build_images_exits_0_when_only_a_pinned_source_lacks_objects(
+def test_build_images_exits_0_when_a_not_found_image_is_in_the_pool(
     monkeypatch, fake_s3, make_jpeg, tmp_path, caplog
 ):
     ann_path = tmp_path / "ann.parquet"
     _write_annotations(ann_path, ["10", "11"])
     fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
-    _pin_source_1(fake_s3)
+    _pool_image(fake_s3, 1, 11)
     _patch_to_fake_s3(monkeypatch, fake_s3)
     caplog.set_level("INFO", logger="segdata_etl.datasets.coralnet")
 
     rc = _build_images_rc(tmp_path, ann_path)
 
     assert rc == 0
-    assert "not_found in pinned sources: 1" in caplog.text
+    assert "not_found in the scrape bucket but pooled: 1" in caplog.text
     images = pd.read_parquet(tmp_path / "v1" / "coralnet_images_v1.parquet")
     assert images["header_status"].tolist() == ["ok", "not_found"]
 
 
-def test_build_images_exits_1_on_a_corrupt_image_in_a_pinned_source(
+def test_build_images_exits_1_when_a_not_found_image_is_neither_pooled_nor_skipped(
+    monkeypatch, fake_s3, make_jpeg, tmp_path
+):
+    ann_path = tmp_path / "ann.parquet"
+    _write_annotations(ann_path, ["10", "11", "12"])
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
+    _pool_image(fake_s3, 1, 11)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    assert _build_images_rc(tmp_path, ann_path) == 1
+
+
+def test_build_images_lists_the_pool_only_for_sources_with_not_found_images(
+    monkeypatch, fake_s3, make_jpeg, tmp_path
+):
+    ann_path = tmp_path / "ann.parquet"
+    _write_annotations(ann_path, ["10"])
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    assert _build_images_rc(tmp_path, ann_path) == 0
+    assert not [c for c in fake_s3.ops("list") if c[1] == DATASET_BUCKET]
+
+
+def test_build_images_exits_1_on_a_corrupt_image_that_is_also_pooled(
     monkeypatch, fake_s3, make_jpeg, tmp_path
 ):
     ann_path = tmp_path / "ann.parquet"
     _write_annotations(ann_path, ["10", "11"])
     fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
     fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/11.jpg", b"not an image at all")
-    _pin_source_1(fake_s3)
+    _pool_image(fake_s3, 1, 11)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    assert _build_images_rc(tmp_path, ann_path) == 1
+
+
+def _skip_in_source_1(fake_s3, *image_ids: int) -> None:
+    marker = {"skipped_image_ids": list(image_ids), "skip_reason": "404 on CoralNet"}
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/_complete.json", json.dumps(marker).encode())
+
+
+def test_build_images_exits_0_when_only_skipped_images_lack_objects(
+    monkeypatch, fake_s3, make_jpeg, tmp_path, caplog
+):
+    ann_path = tmp_path / "ann.parquet"
+    _write_annotations(ann_path, ["10", "11"])
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
+    _skip_in_source_1(fake_s3, 11)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+    caplog.set_level("INFO", logger="segdata_etl.datasets.coralnet")
+
+    assert _build_images_rc(tmp_path, ann_path) == 0
+    assert "not_found and skipped by the scraper: 1" in caplog.text
+
+
+def test_build_images_exits_1_when_an_image_beside_the_skipped_one_lacks_its_object(
+    monkeypatch, fake_s3, make_jpeg, tmp_path
+):
+    ann_path = tmp_path / "ann.parquet"
+    _write_annotations(ann_path, ["10", "11", "12"])
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
+    _skip_in_source_1(fake_s3, 11)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    assert _build_images_rc(tmp_path, ann_path) == 1
+
+
+def test_build_images_exits_1_on_a_corrupt_skipped_image(monkeypatch, fake_s3, make_jpeg, tmp_path):
+    ann_path = tmp_path / "ann.parquet"
+    _write_annotations(ann_path, ["10", "11"])
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/10.jpg", make_jpeg(800, 600))
+    fake_s3.put(_BUCKET, f"{_PREFIX}/s1/images/11.jpg", b"not an image at all")
+    _skip_in_source_1(fake_s3, 11)
     _patch_to_fake_s3(monkeypatch, fake_s3)
 
     assert _build_images_rc(tmp_path, ann_path) == 1
@@ -312,6 +380,82 @@ def test_build_annotations_logs_exclusion_summary_and_exits_1(
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     assert "3 source(s) excluded" in errors
     assert "labelset_missing: [3, 4]" in errors
+
+
+def _exclude_sources_2_and_3(fake_s3, sample_csv_factory, populate) -> None:
+    for sid in (1, 2, 3):
+        files = sample_csv_factory(source_id=sid, n_images=1, n_points_per_image=1)
+        if sid > 1:
+            files.pop("labelset.csv")
+        populate(fake_s3, _BUCKET, _PREFIX, sid, files)
+
+
+def test_build_annotations_exits_0_when_every_exclusion_is_listed(
+    monkeypatch, fake_s3, sample_csv_factory, populate, tmp_path, caplog
+):
+    _exclude_sources_2_and_3(fake_s3, sample_csv_factory, populate)
+    known = {sid: KnownExclusion(sid, "content_error", "r") for sid in (2, 3)}
+    monkeypatch.setattr(build, "load_known_exclusions", lambda: known)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+    caplog.set_level("INFO", logger="segdata_etl.datasets.coralnet")
+
+    rc = cli.main(["build", "coralnet", "build-annotations", *_common(tmp_path)])
+
+    assert rc == 0
+    assert "2 source(s) excluded as listed in known_exclusions.csv" in caplog.text
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_build_annotations_exits_1_and_prints_rows_for_an_unlisted_exclusion(
+    monkeypatch, fake_s3, sample_csv_factory, populate, tmp_path, caplog
+):
+    _exclude_sources_2_and_3(fake_s3, sample_csv_factory, populate)
+    known = {2: KnownExclusion(2, "content_error", "r")}
+    monkeypatch.setattr(build, "load_known_exclusions", lambda: known)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    rc = cli.main(["build", "coralnet", "build-annotations", *_common(tmp_path)])
+
+    assert rc == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert "labelset_missing: [3]" in errors
+    assert "3,<kind>,labelset_missing" in errors
+    assert "2,<kind>,labelset_missing" not in errors
+
+
+def test_build_annotations_drops_a_rejected_source_and_exits_0(
+    monkeypatch, fake_s3, sample_csv_factory, populate, tmp_path, caplog
+):
+    for sid in (1, 2):
+        files = sample_csv_factory(source_id=sid, n_images=1, n_points_per_image=1)
+        populate(fake_s3, _BUCKET, _PREFIX, sid, files)
+    known = {2: KnownExclusion(2, "rejected", "r")}
+    monkeypatch.setattr(build, "load_known_exclusions", lambda: known)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+    caplog.set_level("INFO", logger="segdata_etl.datasets.coralnet")
+
+    rc = cli.main(["build", "coralnet", "build-annotations", *_common(tmp_path)])
+
+    assert rc == 0
+    written = pd.read_parquet(tmp_path / "v1" / "coralnet_annotations_v1.parquet")
+    assert set(written["source_id"]) == {1}
+    assert "rejected: [2]" in caplog.text
+    assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+
+
+def test_build_annotations_warns_about_a_listed_source_it_included(
+    monkeypatch, fake_s3, sample_csv_factory, populate, tmp_path, caplog
+):
+    _exclude_sources_2_and_3(fake_s3, sample_csv_factory, populate)
+    known = {sid: KnownExclusion(sid, "private", "r") for sid in (1, 2, 3)}
+    monkeypatch.setattr(build, "load_known_exclusions", lambda: known)
+    _patch_to_fake_s3(monkeypatch, fake_s3)
+
+    rc = cli.main(["build", "coralnet", "build-annotations", *_common(tmp_path)])
+
+    assert rc == 0
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "known_exclusions.csv lists sources the build included: [1]" in warnings
 
 
 @pytest.mark.parametrize(

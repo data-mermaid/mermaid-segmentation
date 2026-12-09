@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import resources
 from importlib.resources.abc import Traversable
@@ -57,16 +57,6 @@ def _row_key(dataset: str, row: Mapping[str, Any], key: CuratedKey) -> str:
     return f"{key} {value!r}" if key == "name" else f"{key} {value}"
 
 
-def _validate(dataset: str, rows: Iterable[Mapping[str, Any]], key: CuratedKey) -> None:
-    """Refuse a row without a valid key, or a key that repeats; a null target is unmapped."""
-    seen: set[str] = set()
-    for row in rows:
-        label = _row_key(dataset, row, key)
-        if label in seen:
-            raise ValueError(f"curated map {dataset}: duplicate {label}")
-        seen.add(label)
-
-
 def load_curated(dataset: str, *, key: CuratedKey, root: Path | None = None) -> pa.Table:
     """Read ``<dataset>.csv`` from the packaged ``curated`` directory, or from ``root`` when given.
 
@@ -84,7 +74,12 @@ def load_curated(dataset: str, *, key: CuratedKey, root: Path | None = None) -> 
                 column_types=CURATED_SCHEMA, strings_can_be_null=True
             ),
         )
-    _validate(dataset, table.to_pylist(), key)
+    seen: set[str] = set()
+    for row in table.to_pylist():
+        label = _row_key(dataset, row, key)
+        if label in seen:
+            raise ValueError(f"curated map {dataset}: duplicate {label}")
+        seen.add(label)
     return table
 
 

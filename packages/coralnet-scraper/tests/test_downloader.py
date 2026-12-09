@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 import requests
+from botocore.exceptions import ClientError
 from conftest import (
     _BASE,
     _CSV_HEADERS,
@@ -34,10 +35,10 @@ from conftest import (
 
 from coralnet_scraper import downloader as downloader_mod
 from coralnet_scraper import walker as walker_mod
+from coralnet_scraper.batch_download import CIRCUIT_BREAKER_THRESHOLD, run_batch_download
 from coralnet_scraper.downloader import CoralNetDownloader
 from coralnet_scraper.errors import ContentError, ExportEmpty
 from coralnet_scraper.models import Failure, FailureCode
-from coralnet_scraper.pin import RawPin
 from coralnet_scraper.verify import Verification
 
 _FIXTURES = Path(__file__).resolve().parent / "fixtures" / "coralnet_html"
@@ -59,7 +60,6 @@ def test_download_source_skips_a_source_without_confirmed_images_or_images(
     fake_s3, overview, no_confirmed, no_images
 ):
     dl = CoralNetDownloader("u", "p", s3=fake_s3)
-    dl.auth.logged_in = True
     with (
         patch.object(dl.auth, "source_overview_html", return_value=overview),
         patch.object(dl, "download_metadata") as mock_meta,
@@ -83,7 +83,6 @@ def _failing_step_downloader(
     An override is the exception its step raises.
     """
     dl = CoralNetDownloader("u", "p", max_workers=2, s3=fake_s3)
-    dl.auth.logged_in = True
     mocks = {
         name: MagicMock(return_value=None, side_effect=overrides.get(name))
         for name in ("download_metadata", "download_labelset", "download_annotations")
@@ -106,17 +105,6 @@ def _failing_step_downloader(
     dl.images._resolve_one_image_url = MagicMock(return_value="http://x/1")  # type: ignore[method-assign]
     dl.images.download_image_to_s3 = MagicMock(return_value=1)  # type: ignore[method-assign]
     return dl, mocks
-
-
-def test_download_source_returns_login_failed_when_login_fails(fake_s3):
-    dl, mocks = _failing_step_downloader(fake_s3)
-    dl.auth.logged_in = False
-    with patch.object(dl, "login", return_value=False):
-        res = dl.download_source(1, bucket_name="b", s3_prefix="p")
-
-    assert res.ok is False
-    assert res.errors == [Failure(FailureCode.LOGIN_FAILED)]
-    dl.auth.source_overview_html.assert_not_called()  # type: ignore[attr-defined]
 
 
 def test_download_source_fails_when_the_overview_has_no_image_count(fake_s3):
@@ -236,7 +224,9 @@ _LABEL_TABLE_HTML = """\
 def test_download_labelset_uploads_label_ids_names_and_short_codes(fake_s3):
     dl = _downloader_on(fake_s3)
 
-    with patch.object(dl.session, "get", return_value=_http_response(_LABEL_TABLE_HTML)) as get:
+    with patch.object(
+        dl.auth.session, "get", return_value=_http_response(_LABEL_TABLE_HTML)
+    ) as get:
         dl.download_labelset(9, "b", "p")
 
     assert get.call_args.args == ("https://coralnet.ucsd.edu/source/9/labelset/",)
@@ -251,7 +241,7 @@ def test_download_labelset_uploads_nothing_without_labels(fake_s3):
     dl = _downloader_on(fake_s3)
     html = '<table id="label-table"><tr><th>Name</th></tr></table>'
 
-    with patch.object(dl.session, "get", return_value=_http_response(html)):
+    with patch.object(dl.auth.session, "get", return_value=_http_response(html)):
         dl.download_labelset(9, "b", "p")
 
     assert fake_s3.objects == {}
@@ -271,7 +261,7 @@ def test_download_labelset_raises_and_uploads_nothing_when_the_page_fails(
     dl = _downloader_on(fake_s3)
 
     with (
-        patch.object(dl.session, "get", return_value=_http_response(html, status)),
+        patch.object(dl.auth.session, "get", return_value=_http_response(html, status)),
         pytest.raises(error),
     ):
         dl.download_labelset(9, "b", "p")
@@ -678,13 +668,12 @@ def test_prune_deletes_nothing_when_a_stage_before_verification_fails(
     assert ("b", _MARKER) not in fake_s3.objects
 
 
-_PARENT = {"dataset": "coralnet-raw", "version": "20261124-abc", "manifest_sha256": "deadbeef"}
+_POOL_BUCKET = "mermaid-ic-datasets"
 
 
-def _pinned(http_server, fake_s3, ids: dict[int, frozenset[int]]) -> CoralNetDownloader:
-    dl = _site_downloader(http_server, fake_s3)
-    dl.pin = RawPin("20261124-abc", "deadbeef", ids)
-    return dl
+def _pooled(fake_s3, *image_ids: int) -> None:
+    for image_id in image_ids:
+        fake_s3.put(_POOL_BUCKET, f"images/coralnet/s1/{image_id}~0a1b2c3d.png", b"PNG")
 
 
 def _store_one_image_source(fake_s3, *, image: bool) -> None:
@@ -696,35 +685,28 @@ def _store_one_image_source(fake_s3, *, image: bool) -> None:
         fake_s3.put("b", "p/s1/images/1.jpg", b"JPEG1")
 
 
-def test_verify_existing_marks_a_source_whose_image_is_only_in_the_pin(http_server, fake_s3):
+def test_verify_existing_marks_a_source_whose_image_is_only_in_the_pool(http_server, fake_s3):
     _script_source(http_server, [[1]])
     _store_one_image_source(fake_s3, image=False)
+    _pooled(fake_s3, 1)
 
-    res = _pinned(http_server, fake_s3, {1: frozenset({1})}).verify_existing(1, "b", "p")
-
-    assert res.ok is True
-    marker = json.loads(fake_s3.objects[("b", _MARKER)])
-    assert marker["parent"] == _PARENT
-    assert marker["pinned_images"] == 1
-
-
-def test_a_pinned_source_that_needs_no_pin_gets_no_parent(http_server, fake_s3):
-    _script_source(http_server, [[1]])
-    _store_one_image_source(fake_s3, image=True)
-
-    res = _pinned(http_server, fake_s3, {1: frozenset({1})}).verify_existing(1, "b", "p")
+    res = _site_downloader(http_server, fake_s3).verify_existing(1, "b", "p")
 
     assert res.ok is True
     marker = json.loads(fake_s3.objects[("b", _MARKER)])
-    assert marker["pinned_images"] == 0
-    assert "parent" not in marker
+    assert marker["pooled_images"] == 1
 
 
-def test_a_download_skips_the_pinned_image_and_records_the_parent(http_server, fake_s3):
+def test_a_download_skips_the_pooled_image_and_lists_the_pool_once(http_server, fake_s3):
     _script_source(http_server, [[1, 2]])
-    dl = _pinned(http_server, fake_s3, {1: frozenset({1})})
+    _pooled(fake_s3, 1)
+    dl = _site_downloader(http_server, fake_s3)
 
-    res = dl.download_source(1, bucket_name="b", s3_prefix="p")
+    with patch.object(
+        downloader_mod.s3_io, "pooled_image_ids", wraps=downloader_mod.s3_io.pooled_image_ids
+    ) as listing:
+        res = dl.download_source(1, bucket_name="b", s3_prefix="p")
+        dl.verify_existing(1, "b", "p")
 
     assert (res.ok, res.errors) == (True, [])
     assert http_server.requests_to("/image/1/view/") == []
@@ -732,5 +714,92 @@ def test_a_download_skips_the_pinned_image_and_records_the_parent(http_server, f
     assert len(http_server.requests_to("/image/2/view/")) == 1
     assert ("b", "p/s1/images/1.jpg") not in fake_s3.objects
     marker = json.loads(fake_s3.objects[("b", _MARKER)])
-    assert marker["parent"] == _PARENT
-    assert marker["pinned_images"] == 1
+    assert marker["pooled_images"] == 1
+    assert listing.call_count == 1
+
+
+def _pool_listing_fails_for_source_1() -> ClientError:
+    return ClientError({"Error": {"Code": "AccessDenied", "Message": "m"}}, "ListObjectsV2")
+
+
+def test_a_pool_listing_failure_on_verify_existing_is_a_pool_listing_failure(http_server, fake_s3):
+    _script_source(http_server, [[1]])
+    _store_one_image_source(fake_s3, image=False)
+    dl = _site_downloader(http_server, fake_s3)
+
+    with patch.object(
+        downloader_mod.s3_io, "pooled_image_ids", side_effect=_pool_listing_fails_for_source_1()
+    ):
+        res = dl.verify_existing(1, "b", "p")
+
+    assert (res.ok, res.errors) == (False, [Failure(FailureCode.POOL_LISTING_FAILED)])
+    assert ("b", _MARKER) not in fake_s3.objects
+
+
+def test_pool_listing_failures_never_trip_the_circuit_breaker(http_server, fake_s3):
+    count = CIRCUIT_BREAKER_THRESHOLD + 2
+    for sid in range(1, count + 1):
+        http_server.script(f"/source/{sid}/", Reply(200, _overview_html(3, 3).encode()))
+    dl = _site_downloader(http_server, fake_s3)
+
+    with patch.object(
+        downloader_mod.s3_io, "pooled_image_ids", side_effect=_pool_listing_fails_for_source_1()
+    ):
+        outcome = run_batch_download(
+            list(range(1, count + 1)),
+            downloader=dl,
+            bucket="b",
+            s3_prefix="p",
+            s3_client=fake_s3,
+            breaker_cooldown_s=0,
+        )
+
+    assert outcome.stopped is None
+    assert sorted(outcome.results) == list(range(1, count + 1))
+    assert all(
+        r.errors == [Failure(FailureCode.POOL_LISTING_FAILED)] for r in outcome.results.values()
+    )
+
+
+def _skipping(http_server, fake_s3, ids: dict[int, frozenset[int]]) -> CoralNetDownloader:
+    dl = _site_downloader(http_server, fake_s3)
+    dl.skip, dl.skip_reason = ids, "404 on CoralNet"
+    return dl
+
+
+def test_verify_existing_marks_a_source_and_records_its_skipped_image(http_server, fake_s3):
+    _script_source(http_server, [[1]])
+    _store_one_image_source(fake_s3, image=False)
+
+    res = _skipping(http_server, fake_s3, {1: frozenset({1})}).verify_existing(1, "b", "p")
+
+    assert res.ok is True
+    marker = json.loads(fake_s3.objects[("b", _MARKER)])
+    assert marker["skipped_image_ids"] == [1]
+    assert marker["skip_reason"] == "404 on CoralNet"
+    assert marker["skipped_images"] == 1
+
+
+def test_a_marker_without_a_skipped_image_records_no_skip(http_server, fake_s3):
+    _script_source(http_server, [[1]])
+    _store_one_image_source(fake_s3, image=True)
+
+    res = _skipping(http_server, fake_s3, {1: frozenset({1})}).verify_existing(1, "b", "p")
+
+    assert res.ok is True
+    marker = json.loads(fake_s3.objects[("b", _MARKER)])
+    assert "skipped_image_ids" not in marker
+    assert "skip_reason" not in marker
+
+
+def test_a_download_does_not_fetch_the_skipped_image_and_records_it(http_server, fake_s3):
+    _script_source(http_server, [[1, 2]])
+    dl = _skipping(http_server, fake_s3, {1: frozenset({1})})
+
+    res = dl.download_source(1, bucket_name="b", s3_prefix="p")
+
+    assert (res.ok, res.errors) == (True, [])
+    assert http_server.requests_to("/image/1/view/") == []
+    assert len(http_server.requests_to("/image/2/view/")) == 1
+    marker = json.loads(fake_s3.objects[("b", _MARKER)])
+    assert marker["skipped_image_ids"] == [1]

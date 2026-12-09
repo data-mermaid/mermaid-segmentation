@@ -14,6 +14,7 @@ _SOURCE = _PACKAGE_ROOT / "src"
 _DATA_GLOBS = (
     "segdata_etl/datasets/coralnet/curate/data/*.parquet",
     "segdata_etl/label_maps/curated/*.csv",
+    "segdata_etl/datasets/coralnet/data/*.csv",
 )
 
 

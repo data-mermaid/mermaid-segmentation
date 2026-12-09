@@ -1,17 +1,16 @@
-"""``segdata build pacific_labeled_corals``: stage the ingested Pacific prefix as a dataset version."""
+"""``segdata pool ingest pacific_labeled_corals``: stage a pool part per site of the ingested Pacific prefix."""
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
 from dataclasses import replace
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from typing import Any
 
 import pandas as pd
 
-from segdata_etl.common import versions
 from segdata_etl.common.labels import label_mapping_record
+from segdata_etl.common.points import drop_points_outside
 from segdata_etl.datasets import external
 from segdata_etl.label_maps.curated import curated_source
 
@@ -21,9 +20,8 @@ _IMAGES_FOLDER = "images"
 _SHOWN = 5
 
 
-def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
-    """Add the shared external-builder options; Pacific needs no others and no ``workdir``."""
-    del workdir
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the shared external-ingest options; Pacific needs no others."""
     external.add_build_arguments(parser)
 
 
@@ -41,10 +39,6 @@ def pacific_identity(key: str) -> tuple[str, str] | None:
     if len(parts) != 4:
         raise ValueError(f"ingested image {key!r} is not at images/<site>/<subset>/<file>")
     return PurePosixPath(parts[3]).stem, parts[1]
-
-
-def _key_subset(image: external.IngestedImage) -> str:
-    return PurePosixPath(image.key).parts[2]
 
 
 def _long_annotations(annotations: pd.DataFrame) -> pd.DataFrame:
@@ -94,50 +88,47 @@ def _require_unique_positions(annotations: pd.DataFrame) -> None:
         raise ValueError(f"{len(duplicated)} duplicated positions (image_id, row, col): {first}")
 
 
-def _annotated_images(annotations: pd.DataFrame) -> set[tuple[str, str, str]]:
-    columns = (annotations[c].astype(str) for c in ("site", "subset", "image_id"))
-    return set(zip(*columns, strict=True))
-
-
-def _with_attrs(
-    images: Sequence[external.IngestedImage], attrs: dict[str, dict[str, Any]]
-) -> list[external.IngestedImage]:
-    return [replace(image, attrs=attrs[image.image_id]) for image in images]
-
-
 def run(args: argparse.Namespace, client: Any) -> int:
-    """Stage a new ``pacific_labeled_corals`` version and print its version and manifest sha256.
+    """Stage a ``pacific_labeled_corals`` pool part per site and the family's label registry.
 
-    Points are long form, one row per annotator label; label counts count every such row.
+    Points are long form, one row per annotator label.
+
+    Returns:
+        0 when every group's part is staged or reused, 1 when some group lost every image.
 
     Raises:
         PublishRefused: The git tree is dirty or unpushed.
     """
     inputs = external.read_external_inputs(args, client, DATASET)
     repo, ingested, source = inputs.repo, inputs.ingested, inputs.source
-    dropped, labels = inputs.dropped, inputs.labels
+    labels = inputs.labels
     mapping_file = curated_source(DATASET)
     points = external.build_points(_long_annotations(ingested.annotations), ingested.classes)
     _require_unique_positions(ingested.annotations)
     images = external.ingested_images(ingested.objects, pacific_identity)
     external.require_same_ids(
-        {(image.group, _key_subset(image), image.image_id) for image in images},
-        _annotated_images(ingested.annotations),
+        {(image.group, PurePosixPath(image.key).parts[2], image.image_id) for image in images},
+        set(
+            zip(
+                *(ingested.annotations[c].astype(str) for c in ("site", "subset", "image_id")),
+                strict=True,
+            )
+        ),
         what="pacific images",
     )
-    images = _with_attrs(images, _image_attrs(ingested.annotations))
+    attrs = _image_attrs(ingested.annotations)
+    images = [replace(image, attrs=attrs[image.image_id]) for image in images]
     external.require_known_labels(points, labels)
     probe = external.probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
     points = external.drop_unreadable_points(points, probe)
     # Bounds depend only on (image_id, row, col), so a position leaves with all its annotator
-    # rows; points_out_of_bounds counts point rows, as in the other builders.
-    points, dropped = external.drop_points_outside(points, probe.images, probe.sniffed, dropped)
-    return external.publish_version(
+    # rows; points_out_of_bounds counts point rows, as in the other external ingests.
+    points, out_of_bounds, emptied = drop_points_outside(points, external.probe_sizes(probe))
+    return external.stage_external_ingest(
         dataset=DATASET,
         kind="points",
         points=points,
         labels=labels,
-        label_counts=versions.count_labels(points),
         source=source,
         label_mapping=label_mapping_record(
             labels,
@@ -145,10 +136,10 @@ def run(args: argparse.Namespace, client: Any) -> int:
             path=mapping_file.path,
             git_sha=repo.git.sha,
         ),
-        dropped=dropped,
+        dropped_by_group=external.drops_by_group(images, probe.unreadable, out_of_bounds, emptied),
         repo=repo,
         client=client,
-        probe=probe,
+        probe=external.drop_emptied_images(probe, emptied),
         ingested=ingested,
         args=args,
     )

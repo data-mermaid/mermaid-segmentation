@@ -2,24 +2,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
 
 import pyarrow as pa
 import pytest
 from s3_fake import FakeS3
+from v1_fixture import PLACEHOLDER_POOL
 
 from segdata_etl.common import stage
-from segdata_etl.common.copy_plan import StagedFile
-from segdata_etl.common.stage import (
-    next_version,
-    stage_version,
-)
+from segdata_etl.common.stage import next_free_version, stage_version
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import ManifestNotFound
 from segdata_spec.git import GitState, Publishable
-from segdata_spec.manifest import ImageStore, ParentRef, SourceInfo
+from segdata_spec.layout import dataset_prefix
+from segdata_spec.manifest import ImageStore, SourceInfo
 from segdata_spec.schema import DatasetTables
 
 GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
@@ -82,25 +79,21 @@ def _tables() -> DatasetTables:
     return DatasetTables(images=images, points=points, labels=labels, label_counts=counts)
 
 
-def _stage(
-    stage_dir: Path,
-    repo_root: Path,
-    *,
-    client: Any = None,
-    tables: DatasetTables | None = None,
-    **kwargs,
-):
+def _stage(stage_dir: Path, repo_root: Path):
     return stage_version(
         stage_dir,
         repo=Publishable(git=GIT, uv_lock_sha256="0" * 64),
-        client=client,
+        client=FakeS3(),
         dataset="ds",
         kind="points",
-        tables=_tables() if tables is None else tables,
+        tables=_tables(),
         image_store=STORE,
         etl_command="segdata build ds",
         source=SOURCE,
-        **kwargs,
+        label_mapping=None,
+        dropped=None,
+        taxonomy=None,
+        **PLACEHOLDER_POOL,
     )
 
 
@@ -112,7 +105,7 @@ def repo_root(tmp_path: Path) -> Path:
     return root
 
 
-def test_stage_version_stages_names_plans_and_prints(
+def test_stage_version_stages_names_and_prints(
     tmp_path: Path,
     repo_root: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -120,56 +113,40 @@ def test_stage_version_stages_names_plans_and_prints(
 ):
     monkeypatch.setattr(stage, "datetime", _Clock)
     stage_dir = tmp_path / "stage"
-    copies = [{"src_bucket": "src", "src_key": "a.jpg", "dst_key": "images/ds/a.jpg"}]
-    uploads = [StagedFile("images/ds/m.png", 3, "crc", "image/png")]
 
-    staged = _stage(stage_dir, repo_root, copies=copies, uploads=uploads)
+    staged = _stage(stage_dir, repo_root)
 
     assert staged.version == "20261124-abcdef1"
     version_dir = stage_dir / DATASET_BUCKET / "datasets" / "ds" / staged.version
     manifest_bytes = (version_dir / "manifest.json").read_bytes()
     assert staged.sha256 == hashlib.sha256(manifest_bytes).hexdigest()
-    plan = [json.loads(line) for line in (version_dir / "copies.jsonl").read_text().splitlines()]
-    assert [(p["src_key"], p["src_bucket"]) for p in plan] == [("a.jpg", "src")]
-    (upload,) = (json.loads(x) for x in (version_dir / "uploads.jsonl").read_text().splitlines())
-    assert upload["dst_key"] == "images/ds/m.png"
     assert capsys.readouterr().out == (
         f"version: {staged.version}\nmanifest_sha256: {staged.sha256}\n"
     )
 
 
-def test_stage_version_reads_a_parent_from_the_extra_parent_dirs(tmp_path: Path, repo_root: Path):
-    extra = tmp_path / "cache"
-    parent = _stage(extra, repo_root)
-    ref = ParentRef(dataset="ds", version=parent.version, manifest_sha256=parent.sha256)
-
-    child = _stage(tmp_path / "stage", repo_root, parents=(ref,), extra_parent_dirs=(extra,))
-
-    assert child.manifest.diff_from_parent is not None
-    with pytest.raises(ManifestNotFound):
-        _stage(tmp_path / "other", repo_root, parents=(ref,))
+def _next(tmp_path: Path, client: FakeS3) -> str:
+    return next_free_version(
+        tmp_path, "bkt", partial(dataset_prefix, "ds"), git_sha="abc1234def5678", client=client
+    )
 
 
-def test_next_version_appends_first_free_counter(tmp_path: Path):
-    kwargs = {"today": date(2026, 11, 23), "git_sha": "abc1234def5678"}
-    assert next_version(tmp_path, "bkt", "ds", **kwargs) == "20261123-abc1234"
+def test_next_version_appends_first_free_counter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(stage, "datetime", _Clock)
+    assert _next(tmp_path, FakeS3()) == "20261124-abc1234"
     base = tmp_path / "bkt" / "datasets" / "ds"
-    (base / "20261123-abc1234").mkdir(parents=True)
-    assert next_version(tmp_path, "bkt", "ds", **kwargs) == "20261123-abc1234-2"
-    (base / "20261123-abc1234-2").mkdir()
-    assert next_version(tmp_path, "bkt", "ds", **kwargs) == "20261123-abc1234-3"
+    (base / "20261124-abc1234").mkdir(parents=True)
+    assert _next(tmp_path, FakeS3()) == "20261124-abc1234-2"
+    (base / "20261124-abc1234-2").mkdir()
+    assert _next(tmp_path, FakeS3()) == "20261124-abc1234-3"
 
 
-def test_next_version_counts_a_version_published_in_the_bucket_as_taken(tmp_path: Path):
+def test_next_version_counts_a_version_published_in_the_bucket_as_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(stage, "datetime", _Clock)
     client = FakeS3()
-    kwargs = {"today": date(2026, 11, 23), "git_sha": "abc1234def5678", "client": client}
-    client.put("bkt", "datasets/ds/20261123-abc1234/manifest.json", b"{}")
-    assert next_version(tmp_path, "bkt", "ds", **kwargs) == "20261123-abc1234-2"
-    client.put("bkt", "datasets/ds/20261123-abc1234-2/manifest.json", b"{}")
-    assert next_version(tmp_path, "bkt", "ds", **kwargs) == "20261123-abc1234-3"
-
-
-def test_next_version_with_a_client_still_honours_the_staged_dir(tmp_path: Path):
-    kwargs = {"today": date(2026, 11, 23), "git_sha": "abc1234def5678", "client": FakeS3()}
-    (tmp_path / "bkt" / "datasets" / "ds" / "20261123-abc1234").mkdir(parents=True)
-    assert next_version(tmp_path, "bkt", "ds", **kwargs) == "20261123-abc1234-2"
+    client.put("bkt", "datasets/ds/20261124-abc1234/manifest.json", b"{}")
+    assert _next(tmp_path, client) == "20261124-abc1234-2"
+    client.put("bkt", "datasets/ds/20261124-abc1234-2/manifest.json", b"{}")
+    assert _next(tmp_path, client) == "20261124-abc1234-3"

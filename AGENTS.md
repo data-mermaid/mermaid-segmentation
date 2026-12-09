@@ -9,6 +9,37 @@ concepts). The exported bundle is served to the MERMAID API through `mermaid-inf
 main is both the production path and the base that research experiments branch from. Step-by-step
 procedures are in `docs/runbooks/`. This file covers what you need to change code safely.
 
+## Fail-fast policy (hard rule)
+
+This section overrides any other guidance in this repository that conflicts with it. Where other
+guidance is stricter, follow that guidance.
+
+Defensive code is not production quality here. In data and ML pipelines a silent fallback hides
+broken upstream data and poisons features, labels and metrics without anyone noticing. A crash is
+the cheap outcome; a quietly wrong dataset or model is the expensive one.
+
+- **Validate once, at the ingestion boundary.** Check schema, dtypes, required columns, and value
+  ranges where data enters the system: a file or table read, an API response, a request payload.
+  Use Pydantic, Pandera, or a short block of explicit checks that raise. Fail with a message that
+  names the bad field and value.
+- **Trust validated data downstream.** After the boundary, assume the data is clean. Do not
+  re-check columns, re-coerce dtypes, or guard against states the boundary already rules out.
+- **Let unexpected states crash.** No `try`/`except` around transforms, loads, or model calls just
+  to keep going. Never `except Exception: pass`, never log-and-continue, never return `None`, an
+  empty frame, or a default in place of a failure. Catch an exception only to add context and
+  re-raise, or to handle one specific, expected case.
+- **No silent fallbacks.** No `.get(key, default)`, `fillna`, `errors="coerce"`, `dropna`, or "if
+  column missing, use X" for data that should be there. A missing or malformed input is an error,
+  not a case to handle.
+- **No guards for impossible states.** Don't check for `None` where the type forbids it, or add
+  `else` branches for values that cannot occur. If an invariant matters, `assert` it or raise;
+  don't route around it.
+- **No retries, fallbacks, or degraded modes unless explicitly requested.** This includes retry
+  loops, backoff, alternate data sources, and "best effort" flags. Existing retry logic that was
+  requested stays; don't add more by analogy.
+
+If a fallback seems genuinely needed, stop and ask. Don't add it and mention it afterwards.
+
 ## Commands
 
 All Python runs through `uv`. Never use system `python3` or bare `pip`.
@@ -75,12 +106,13 @@ Points that take more than one file to see:
 - **Label space is generated and committed.** `configs/label_spaces/<model>/` records, for every
   source label row, the target class and the concept channels it trains. Training builds its lookups
   from it. Regenerate it, and the concept removal list and source mask, with the `scripts/build_*`
-  scripts when data pins or `configs/class_to_concepts.csv` change (`docs/runbooks/derived-configs.md`).
-  Never hand-edit it. The CoralNet split (`configs/splits/coralnet.csv`) is also committed and is
-  never regenerated at train time.
+  scripts when a data or taxonomy pin, a split file or split selection, `class_subset`/`label_roll_up`, or `configs/class_to_concepts.csv` changes (`docs/runbooks/derived-configs.md`). CI does not catch a stale split.
+  Never hand-edit it. The CoralNet split (`configs/splits/coralnet.csv`) is committed and never regenerated at train time; editing it requires rebuilding the derived configs.
 - **Lineage.** `mermaidseg/lineage.py` records the git SHA, the dirty-tree flag, the resolved
   config, the data versions, the lockfile hash and the seed for every run. Build a deployable bundle
-  only from a clean tree.
+  only from a clean tree. One model, `final_nov16_2026`, trained before lineage existed and is
+  exported with an attested lineage (`configs/attestations/final_nov16_2026.yaml`). Do not attest
+  another model.
 - **Workspace packages** (`packages/`): `coralnet-scraper` (CoralNet → S3), `segdata-etl`
   (ingest, build, curate, split and promote dataset versions; the `segdata` CLI) and
   `segdata-spec` (the shared contract). Each package README documents its CLI, environment and tests.
@@ -145,8 +177,8 @@ evaluate, merge only what the model needs) is in `CONTRIBUTING.md`.
   SafeTensors for anything published, never `trust_remote_code=True`, and always `yaml.safe_load`.
 - **Model APIs.** Pass `forward` inputs by name and return a dataclass, not a dict of tensors. Keep
   `__init__` arguments flat.
-- **Style.** Annotate types (CI runs mypy with `disallow_untyped_defs` over `mermaidseg/`,
-  `scripts/`, `tests/` and the package sources) and write Google-style docstrings without
+- **Style.** Annotate types (CI runs mypy over `mermaidseg/`,
+  `scripts/`, `tests/` and the package sources, with `disallow_untyped_defs` everywhere except `tests/`) and write Google-style docstrings without
   duplicating types. Raise a concise error for unsupported input instead of guessing and correcting
   it. Skip defensive checks for cases
   the types already exclude. Declare all class state, with no dynamic `setattr` or `getattr` fields.
@@ -173,8 +205,8 @@ evaluate, merge only what the model needs) is in `CONTRIBUTING.md`.
 - Get the maintainers' agreement before you add a mandatory dependency. Keep dependencies current,
   and give any pin that holds a package back a tracked follow-up issue.
 - `.github/workflows/` is scanned by actionlint and zizmor. Keep actions pinned and token
-  permissions minimal so the scan passes. The SageMaker image (`docker/`) builds from the locked
-  environment, only in CI.
+  permissions minimal so the scan passes. Images that SageMaker jobs run are built from the locked
+  environment and pushed only by the `sagemaker-image` workflow; `make sm-smoke` builds a local, never-pushed image for checks.
 
 ## Making changes
 
@@ -189,7 +221,7 @@ evaluate, merge only what the model needs) is in `CONTRIBUTING.md`.
 
 | Need | Where |
 |---|---|
-| Setup, data cache, training (Slurm, SageMaker), export, evaluation | `docs/runbooks/` (index in its README) |
+| Setup, data cache, training (Slurm, SageMaker), export, evaluation | `docs/runbooks/` (listed in the README's Documentation table) |
 | Recreate or update the CoralNet data | `docs/runbooks/coralnet-data.md` |
 | Rebuild the label space and derived configs | `docs/runbooks/derived-configs.md` |
 | Scraper, ETL and dataset contract | `packages/*/README.md` |

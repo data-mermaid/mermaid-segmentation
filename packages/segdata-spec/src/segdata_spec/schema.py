@@ -109,6 +109,22 @@ TAXONOMY_TABLES: dict[str, pa.Schema] = {
 }
 
 
+def count_labels(points: pa.Table) -> pa.Table:
+    """Build ``stats/label_counts.parquet``: points per ``(image_id, label_id)``, sorted by both."""
+    counts = (
+        points.group_by(["image_id", "label_id"], use_threads=False)
+        .aggregate([("row", "count")])
+        .sort_by([("image_id", "ascending"), ("label_id", "ascending")])
+    )
+    return pa.table(
+        {
+            "image_id": counts.column("image_id"),
+            "label_id": counts.column("label_id"),
+            "n": counts.column("row_count"),
+        }
+    ).cast(LABEL_COUNTS_SCHEMA)
+
+
 @dataclass(frozen=True)
 class DatasetTables:
     """The tables of one dataset version; ``points`` is present exactly for a points dataset."""
@@ -161,7 +177,8 @@ def conform(table: pa.Table, schema: pa.Schema) -> pa.Table:
     return result
 
 
-_MAX_LISTED_IDS = 10
+# How many offending ids an error message names.
+MAX_LISTED_IDS = 10
 
 
 def _require_unique(table: pa.Table, column: str, file_name: str) -> None:
@@ -187,7 +204,7 @@ def _check_labels(labels: pa.Table) -> pa.ChunkedArray:
     below_one = sorted(set(ids.filter(pc.less(ids, 1)).to_pylist()))
     if below_one:
         raise SchemaValidationError(
-            f"{LABELS_TABLE}: label_ids {below_one[:_MAX_LISTED_IDS]} are below 1; "
+            f"{LABELS_TABLE}: label_ids {below_one[:MAX_LISTED_IDS]} are below 1; "
             "0 is background and ids start at 1"
         )
     by_folded: dict[str, list[tuple[str, int]]] = defaultdict(list)
@@ -197,7 +214,7 @@ def _check_labels(labels: pa.Table) -> pa.ChunkedArray:
     if repeated:
         raise SchemaValidationError(
             f"{LABELS_TABLE}: names repeat when case-folded, as (name, label_id): "
-            f"{repeated[:_MAX_LISTED_IDS]}"
+            f"{repeated[:MAX_LISTED_IDS]}"
         )
     return ids
 
@@ -214,7 +231,7 @@ def _check_known_label_ids(table: pa.Table, file_name: str, known: pa.ChunkedArr
     bad = sorted(set(ids.filter(pc.invert(pc.is_in(ids, value_set=known))).to_pylist()))
     if bad:
         raise SchemaValidationError(
-            f"{file_name}: label_ids {bad[:_MAX_LISTED_IDS]} are not label_ids of {LABELS_TABLE}"
+            f"{file_name}: label_ids {bad[:MAX_LISTED_IDS]} are not label_ids of {LABELS_TABLE}"
         )
 
 
