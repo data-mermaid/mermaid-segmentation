@@ -48,11 +48,11 @@ If you are not sure where to start, open an issue and ask.
 - Log to any tracker you like. Runs on SageMaker log to MLflow, which keeps a record that WCS can find later. Other lanes don't share a tracker, so the pull request in step 5 must hold all the evidence itself.
 - [Export a bundle](docs/runbooks/export-a-model.md), then evaluate it against the current `main` bundle on the same data. See [Compare two models](docs/runbooks/evaluate-a-model.md#compare-two-models).
 
-### 5. Open a pull request if the change is better
+### 5. Open a pull request if you can make the case for the change
 
 - Make a new branch from `main` and bring over only what the model needs: code, tests, configs and regenerated derived configs. Notebooks, analysis and model-comparison code stay on the `exp/` branch.
 - In the pull request, give the metrics, the baseline bundle and the evaluation data version they compare against, the config and commit you trained from, the lane you used, and where the new bundle is stored. Also link the `exp/` branch.
-- The maintainers review it. A model change needs a clear improvement, shown with newly trained weights.
+- The maintainers review it. Make the case with newly trained weights: say what improves, on which data, and what gets worse, if anything. The maintainers decide whether the trade-off is worth merging.
 - Add the branch to [Experiment branches](#experiment-branches), merged or not.
 
 ## Experiment branches
