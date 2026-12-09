@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .release import S3Target, annotations_parquet_name
+from .release import RawBuild, S3Target, annotations_parquet_name
 
 
 class _Model(BaseModel):
@@ -81,4 +83,44 @@ def build_manifest(
         ),
         schema=IngestSchema(parquet_columns=parquet_columns),
         ingestion=Ingestion(dropped=dropped, images_uploaded=images_uploaded, details=details),
+    )
+
+
+@dataclass(frozen=True)
+class RawIngestSpec:
+    """One raw dataset's ingest: what it publishes, and its read, build and details steps.
+
+    ``image_key_template`` is relative to the target prefix. ``read(data_dir, workers)`` reads
+    the raw tree, taking each param of ``read_params`` by keyword too; ``build(raw)`` turns it into
+    a ``RawBuild``, and
+    ``details(build, uploaded, prefix)`` returns the manifest's ``ingestion.details``, where
+    ``uploaded`` holds the files each upload group sent. A group in ``refreshed_on_overwrite`` is
+    uploaded again under ``overwrite``.
+    """
+
+    name: str
+    source: IngestSource
+    parquet_columns: dict[str, str]
+    sort_keys: list[str]
+    image_key_template: str
+    read: Callable[..., Any]
+    build: Callable[[Any], RawBuild]
+    details: Callable[[RawBuild, dict[str, int], str], dict[str, Any]]
+    refreshed_on_overwrite: frozenset[str] = frozenset()
+    read_params: tuple[str, ...] = ()
+
+
+def raw_manifest(
+    spec: RawIngestSpec, build: RawBuild, target: S3Target, uploaded: dict[str, int]
+) -> IngestManifest:
+    """Return the ``manifest.json`` of ``spec``'s dataset published to ``target``."""
+    return build_manifest(
+        spec.name,
+        spec.source,
+        target,
+        image_key_template=f"{target.prefix}/{spec.image_key_template}",
+        parquet_columns=spec.parquet_columns,
+        dropped=build.dropped,
+        images_uploaded=uploaded["images"],
+        details=spec.details(build, uploaded, target.prefix),
     )

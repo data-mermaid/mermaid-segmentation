@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import logging
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -21,8 +22,15 @@ from tqdm.auto import tqdm
 
 from ..common.images import find_undecodable
 from ..common.labels import build_classes_and_colors, canonicalize
-from ..common.manifest import IngestSource, build_manifest
-from ..common.release import S3Target, list_keys, preflight, put_raw_release, upload_files
+from ..common.manifest import IngestSource, RawIngestSpec, raw_manifest
+from ..common.release import (
+    RawBuild,
+    S3Target,
+    list_keys,
+    preflight,
+    put_raw_release,
+    upload_files,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -221,54 +229,91 @@ def _resolve_data_root(args: argparse.Namespace) -> Path:
     return _download_raw(args.workdir.expanduser().resolve(), force=args.force_download)
 
 
+@dataclass(frozen=True)
+class RawTree:
+    """The raw tree's root, its annotations, and ``{region: sorted image ids}`` that are damaged."""
+
+    data_root: Path
+    annotations: pd.DataFrame
+    damaged: dict[str, list[str]]
+
+
+def read(data_dir: Path, workers: int) -> RawTree:
+    """Read every region CSV and find the images that are missing or undecodable."""
+    annotations = build_annotations(data_dir)
+    return RawTree(data_dir, annotations, _find_damaged(annotations, data_dir, workers=workers))
+
+
+def build(raw: RawTree) -> RawBuild:
+    """Drop the damaged images' rows, merge label case variants, and list the image uploads."""
+    annotations = _drop_damaged(raw.annotations, raw.damaged)
+    logger.info(
+        "Dropped %d of %d annotation rows (damaged/missing images)",
+        len(raw.annotations) - len(annotations),
+        len(raw.annotations),
+    )
+    raw_to_canonical = canonicalize(set(annotations["source_label_name"]))
+    annotations["source_label_name"] = annotations["source_label_name"].map(raw_to_canonical)
+    merges = {name: canon for name, canon in raw_to_canonical.items() if name != canon}
+    classes, colors = build_classes_and_colors(annotations["source_label_name"])
+    pairs = annotations[["region", "image_id"]].drop_duplicates()
+    return RawBuild(
+        annotations=annotations,
+        classes=classes,
+        colors=colors,
+        uploads={
+            "images": [
+                (raw.data_root / region / f"{image_id}.jpg", f"images/{region}/{image_id}.jpg")
+                for region, image_id in pairs.itertuples(index=False)
+            ]
+        },
+        dropped={"damaged_images": sum(len(ids) for ids in raw.damaged.values())},
+        details_inputs={"damaged_images": raw.damaged, "case_merged_labels": merges},
+    )
+
+
+def details(build: RawBuild, uploaded: dict[str, int], prefix: str) -> dict[str, Any]:
+    """Return the damaged images by region and the case-merged labels."""
+    del uploaded, prefix
+    return build.details_inputs
+
+
+SPEC = RawIngestSpec(
+    name=DATASET_NAME,
+    source=SOURCE,
+    parquet_columns=PARQUET_COLUMNS,
+    sort_keys=_SORT_KEYS,
+    image_key_template="images/{region}/{image_id}.jpg",
+    read=read,
+    build=build,
+    details=details,
+)
+
+
 def run(args: argparse.Namespace, client: Any) -> int:
     """Ingest Catlin Seaview into S3; return the process exit code."""
     target = S3Target(args.bucket, args.prefix.strip("/"), args.dry_run)
     preflight(client, target, DATASET_NAME, overwrite=args.overwrite)
     data_root = _resolve_data_root(args)
 
-    annotations = build_annotations(data_root)
-    damaged = _find_damaged(annotations, data_root, workers=args.workers)
-    n_before = len(annotations)
-    annotations = _drop_damaged(annotations, damaged)
-    logger.info(
-        "Dropped %d of %d annotation rows (damaged/missing images)",
-        n_before - len(annotations),
-        n_before,
-    )
-
-    raw_to_canonical = canonicalize(set(annotations["source_label_name"]))
-    annotations["source_label_name"] = annotations["source_label_name"].map(raw_to_canonical)
-    merges = {raw: canon for raw, canon in raw_to_canonical.items() if raw != canon}
-    classes, colors = build_classes_and_colors(annotations["source_label_name"])
-
+    built = build(read(data_root, args.workers))
     uploaded = _upload_images(
         client,
         target,
-        annotations,
+        built.annotations,
         data_root,
         workers=args.workers,
         skip_existing=args.skip_existing_s3,
-    )
-    manifest = build_manifest(
-        DATASET_NAME,
-        SOURCE,
-        target,
-        image_key_template=f"{target.prefix}/images/{{region}}/{{image_id}}.jpg",
-        parquet_columns=PARQUET_COLUMNS,
-        dropped={"damaged_images": sum(len(ids) for ids in damaged.values())},
-        images_uploaded=sum(uploaded.values()),
-        details={"damaged_images": damaged, "case_merged_labels": merges},
     )
     put_raw_release(
         client,
         target,
         dataset_name=DATASET_NAME,
-        annotations=annotations,
+        annotations=built.annotations,
         sort_by=_SORT_KEYS,
-        classes=classes,
-        colors=colors,
-        manifest=manifest,
+        classes=built.classes,
+        colors=built.colors,
+        manifest=raw_manifest(SPEC, built, target, {"images": sum(uploaded.values())}),
         overwrite=args.overwrite,
     )
     return 0

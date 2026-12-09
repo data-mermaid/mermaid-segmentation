@@ -30,7 +30,8 @@ from segdata_etl.common.copy_plan import StagedFile, stage_bytes
 from segdata_etl.common.featurevector import GatheredFeatures, read_extractor_spec, stage_features
 from segdata_etl.common.ingested import IngestedDataset, read_ingested
 from segdata_etl.common.labels import load_taxonomy
-from segdata_etl.common.release import INGEST_BUCKET
+from segdata_etl.common.manifest import IngestManifest
+from segdata_etl.common.release import INGEST_BUCKET, S3Target, ingest_prefix, put_raw_release
 from segdata_etl.common.s3_objects import SourceChanged, make_s3_client
 from segdata_etl.common.stage import ETL_PACKAGE, stage_version
 from segdata_etl.common.versions import image_store
@@ -1250,3 +1251,71 @@ class CoralNetStagedIngestDataset(AbstractDataset[CoralNetIngestPlan, StagedInge
 
     def _describe(self) -> dict[str, Any]:
         return {"stage_dir": str(self._stage_dir)}
+
+
+@dataclass(frozen=True)
+class RawIngestRun:
+    """One raw ingest's params, checked: ``data_dir`` is absolute."""
+
+    data_dir: Path
+    overwrite: bool
+    skip_existing: bool
+    workers: int
+
+
+class RawTargetDataset(_LoadOnly):
+    """The ingest bucket and the key prefix that ``dataset``'s raw release is published under."""
+
+    def __init__(self, *, dataset: str) -> None:
+        """Publish ``dataset``."""
+        self._dataset = dataset
+
+    def load(self) -> S3Target:
+        """Return the target."""
+        return S3Target(INGEST_BUCKET, ingest_prefix(self._dataset), dry_run=False)
+
+    def _describe(self) -> dict[str, Any]:
+        return {"dataset": self._dataset}
+
+
+@dataclass(frozen=True)
+class RawRelease:
+    """A raw release's files, and the target they are written to."""
+
+    target: S3Target
+    dataset_name: str
+    annotations: pd.DataFrame
+    sort_by: list[str]
+    classes: dict[str, Any]
+    colors: dict[str, Any]
+    manifest: IngestManifest
+    overwrite: bool
+
+
+class RawReleaseDataset(AbstractDataset[RawRelease, None]):
+    """A raw release: the annotations parquet, classes, colours, and the manifest last."""
+
+    def save(self, data: RawRelease) -> None:
+        """Write the release.
+
+        Raises:
+            FileExistsError: A release file exists and ``data.overwrite`` is false.
+        """
+        put_raw_release(
+            make_s3_client(),
+            data.target,
+            dataset_name=data.dataset_name,
+            annotations=data.annotations,
+            sort_by=data.sort_by,
+            classes=data.classes,
+            colors=data.colors,
+            manifest=data.manifest,
+            overwrite=data.overwrite,
+        )
+
+    def load(self) -> None:
+        """Refuse: the release is only written."""
+        raise DatasetError(f"{type(self).__name__} is write-only")
+
+    def _describe(self) -> dict[str, Any]:
+        return {}

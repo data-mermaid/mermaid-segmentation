@@ -24,12 +24,14 @@ from segdata_etl.catalog_datasets import (
     CoralNetBuildRun,
     CoralNetIngestRun,
     PoolFamilyState,
+    RawIngestRun,
     ScrapeLocation,
 )
 from segdata_etl.common.copy_plan import ImageOutcome
 from segdata_etl.common.featurevector import GatheredFeatures, gather_features
 from segdata_etl.common.ingested import IngestedDataset
 from segdata_etl.common.labels import load_taxonomy
+from segdata_etl.common.release import S3Target, UploadBatch, preflight, upload_batches
 from segdata_etl.common.s3_objects import SourceChanged
 from segdata_etl.datasets import mermaid
 from segdata_etl.datasets.coralnet import ingest as coralnet_ingest
@@ -485,3 +487,22 @@ def read_coralnet_markers(
         RuntimeError: A source's completion marker is unreadable or malformed.
     """
     return read_markers(client, scrape.bucket, scrape.prefix, source_ids, workers=run.workers)
+
+
+def preflight_raw_release(
+    client: Any, target: S3Target, dataset_name: str, run: RawIngestRun
+) -> RawIngestRun:
+    """Refuse a release whose files exist, unless ``run.overwrite``; return ``run``.
+
+    Raises:
+        FileExistsError: A release file exists and ``run.overwrite`` is false.
+    """
+    preflight(client, target, dataset_name, overwrite=run.overwrite)
+    return run
+
+
+def upload_raw_files(
+    client: Any, target: S3Target, batches: list[UploadBatch], run: RawIngestRun
+) -> dict[str, int]:
+    """Upload each batch to the target bucket; return how many files each group sent."""
+    return upload_batches(client, target, batches, workers=run.workers)

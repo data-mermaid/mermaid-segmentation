@@ -41,6 +41,16 @@ s3_client:
 clock:
   type: segdata_etl.catalog_datasets.ClockDataset
 
+# <name>_raw_ingest: the ingest bucket and prefix of each dataset's raw release, in the dataset's
+# namespace, and the release itself
+
+"{name}.raw_target":
+  type: segdata_etl.catalog_datasets.RawTargetDataset
+  dataset: "{name}"
+
+"{name}.raw_release":
+  type: segdata_etl.catalog_datasets.RawReleaseDataset
+
 # <family>_pool_ingest: each family's datasets, in the family's namespace
 
 "{family}.ingested":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,55 @@ class S3Target:
     bucket: str
     prefix: str
     dry_run: bool
+
+
+@dataclass(frozen=True)
+class RawBuild:
+    """What a raw ingest publishes, built from its raw tree before any upload.
+
+    ``uploads`` maps an upload group (``images``, and Benthos's ``labels``) to its ``(local path,
+    key under the prefix)`` pairs. ``details_inputs`` holds what the dataset's ``details`` step
+    reads.
+    """
+
+    annotations: pd.DataFrame
+    classes: dict[str, Any]
+    colors: dict[str, Any]
+    uploads: dict[str, list[tuple[Path, str]]]
+    dropped: dict[str, int]
+    details_inputs: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class UploadBatch:
+    """One upload group's ``(local path, key)`` pairs, and whether keys already stored are skipped."""
+
+    group: str
+    files: list[tuple[Path, str]]
+    skip_existing: bool
+
+
+def plan_uploads(
+    build: RawBuild,
+    prefix: str,
+    *,
+    skip_existing: bool,
+    overwrite: bool,
+    refreshed_on_overwrite: Collection[str],
+) -> list[UploadBatch]:
+    """Return one batch per upload group of ``build``, its keys under ``prefix``.
+
+    A group in ``refreshed_on_overwrite`` is derived from the class mapping, so ``overwrite``
+    uploads it again even where ``skip_existing`` would skip it.
+    """
+    return [
+        UploadBatch(
+            group,
+            [(path, f"{prefix}/{suffix}") for path, suffix in files],
+            skip_existing and not (overwrite and group in refreshed_on_overwrite),
+        )
+        for group, files in build.uploads.items()
+    ]
 
 
 def annotations_parquet_name(dataset_name: str) -> str:
@@ -166,3 +216,15 @@ def upload_files(
             pool.map(lambda item: client.upload_file(str(item[0]), target.bucket, item[1]), pending)
         )
     return len(pending)
+
+
+def upload_batches(
+    client: Any, target: S3Target, batches: list[UploadBatch], *, workers: int
+) -> dict[str, int]:
+    """Upload each batch in order; return how many files each group sent."""
+    return {
+        batch.group: upload_files(
+            client, target, batch.files, workers=workers, skip_existing=batch.skip_existing
+        )
+        for batch in batches
+    }

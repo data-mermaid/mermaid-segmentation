@@ -24,3 +24,9 @@ overwrite: ${runtime_params:overwrite,false}
 # coralnet_pool_ingest: the required build run under etl-outputs/coralnet/; it also reads source_ids,
 # workers, stage_dir and cache_dir.
 build_run: ${runtime_params:build_run,null}
+# <name>_raw_ingest: the required raw tree, as an absolute path, and whether images already
+# stored are skipped. It also reads overwrite and workers.
+data_dir: ${runtime_params:data_dir,null}
+skip_existing: ${runtime_params:skip_existing,true}
+# benthos_yuval_raw_ingest only: where the tiles are written before upload.
+workdir: ${runtime_params:workdir,outputs/external-datasets/benthos_yuval}

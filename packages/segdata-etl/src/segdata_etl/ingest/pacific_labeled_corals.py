@@ -23,8 +23,15 @@ import pandas as pd
 
 from ..common.images import find_undecodable
 from ..common.labels import build_classes_and_colors
-from ..common.manifest import IngestSource, build_manifest
-from ..common.release import S3Target, preflight, put_raw_release, upload_files
+from ..common.manifest import IngestSource, RawIngestSpec, raw_manifest
+from ..common.release import (
+    RawBuild,
+    S3Target,
+    plan_uploads,
+    preflight,
+    put_raw_release,
+    upload_batches,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -230,8 +237,8 @@ def _build_annotations_df(
     return df, dropped
 
 
-def _image_uploads(df: pd.DataFrame, subsets: list[_Subset], prefix: str) -> list[tuple[Path, str]]:
-    """Return ``(local path, key)`` for each distinct annotated image."""
+def _image_uploads(df: pd.DataFrame, subsets: list[_Subset]) -> list[tuple[Path, str]]:
+    """Return ``(local path, key under the prefix)`` for each distinct annotated image."""
     by_key = {(s.site, s.subset): s for s in subsets}
     unique = df.drop_duplicates(["site", "subset", "image_id"])
     uploads = []
@@ -240,8 +247,59 @@ def _image_uploads(df: pd.DataFrame, subsets: list[_Subset], prefix: str) -> lis
     ].itertuples(index=False):
         s = by_key[(site, subset)]
         local = s.subset_dir / "imgs" / s.imagemap[imageid]
-        uploads.append((local, f"{prefix}/images/{site}/{subset}/{image_id}{ext}"))
+        uploads.append((local, f"images/{site}/{subset}/{image_id}{ext}"))
     return uploads
+
+
+@dataclass(frozen=True)
+class RawTree:
+    """The label map every site shares, and each site's subsets."""
+
+    labelid_to_name: dict[int, str]
+    subsets: list[_Subset]
+
+
+def read(data_dir: Path, workers: int) -> RawTree:
+    """Read the label maps and subsets; raise if any mapped image does not decode."""
+    labelid_to_name = _read_shared_labelmap(data_dir)
+    subsets = _collect_subsets(data_dir)
+    _assert_images_decode(subsets, workers=workers)
+    return RawTree(labelid_to_name, subsets)
+
+
+def build(raw: RawTree) -> RawBuild:
+    """Build the annotations, classes, colours and image uploads of ``raw``."""
+    annotations, dropped = _build_annotations_df(raw.subsets, raw.labelid_to_name)
+    classes, colors = build_classes_and_colors(raw.labelid_to_name.values())
+    return RawBuild(
+        annotations=annotations,
+        classes=classes,
+        colors=colors,
+        uploads={"images": _image_uploads(annotations, raw.subsets)},
+        dropped={
+            "annotations_unknown_archived": dropped[_DROP_UNKNOWN_ARCHIVED],
+            "annotations_unmapped_imageid": dropped[_DROP_UNMAPPED_IMAGEID],
+        },
+        details_inputs={},
+    )
+
+
+def details(build: RawBuild, uploaded: dict[str, int], prefix: str) -> dict[str, Any]:
+    """Return the excluded Moorea site."""
+    del build, uploaded, prefix
+    return {"excluded_sites": ["moorea"]}
+
+
+SPEC = RawIngestSpec(
+    name=DATASET_NAME,
+    source=SOURCE,
+    parquet_columns=PARQUET_COLUMNS,
+    sort_keys=_SORT_KEYS,
+    image_key_template="images/{site}/{subset}/{image_id}{image_ext}",
+    read=read,
+    build=build,
+    details=details,
+)
 
 
 def run(args: argparse.Namespace, client: Any) -> int:
@@ -252,41 +310,24 @@ def run(args: argparse.Namespace, client: Any) -> int:
     if not data_root.is_dir():
         raise FileNotFoundError(f"--data-dir does not exist: {data_root}")
 
-    labelid_to_name = _read_shared_labelmap(data_root)
-    subsets = _collect_subsets(data_root)
-    _assert_images_decode(subsets, workers=args.workers)
-    annotations, dropped = _build_annotations_df(subsets, labelid_to_name)
-    classes, colors = build_classes_and_colors(labelid_to_name.values())
-
-    uploaded = upload_files(
-        client,
-        target,
-        _image_uploads(annotations, subsets, target.prefix),
-        workers=args.workers,
+    built = build(read(data_root, args.workers))
+    batches = plan_uploads(
+        built,
+        target.prefix,
         skip_existing=args.skip_existing_s3,
+        overwrite=args.overwrite,
+        refreshed_on_overwrite=SPEC.refreshed_on_overwrite,
     )
-    manifest = build_manifest(
-        DATASET_NAME,
-        SOURCE,
-        target,
-        image_key_template=f"{target.prefix}/images/{{site}}/{{subset}}/{{image_id}}{{image_ext}}",
-        parquet_columns=PARQUET_COLUMNS,
-        dropped={
-            "annotations_unknown_archived": dropped[_DROP_UNKNOWN_ARCHIVED],
-            "annotations_unmapped_imageid": dropped[_DROP_UNMAPPED_IMAGEID],
-        },
-        images_uploaded=uploaded,
-        details={"excluded_sites": ["moorea"]},
-    )
+    uploaded = upload_batches(client, target, batches, workers=args.workers)
     put_raw_release(
         client,
         target,
         dataset_name=DATASET_NAME,
-        annotations=annotations,
+        annotations=built.annotations,
         sort_by=_SORT_KEYS,
-        classes=classes,
-        colors=colors,
-        manifest=manifest,
+        classes=built.classes,
+        colors=built.colors,
+        manifest=raw_manifest(SPEC, built, target, uploaded),
         overwrite=args.overwrite,
     )
     return 0

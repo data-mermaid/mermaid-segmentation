@@ -12,6 +12,7 @@ import ast
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,15 @@ import pandas as pd
 from PIL import Image
 
 from ..common.labels import build_classes_and_colors
-from ..common.manifest import IngestSource, build_manifest
-from ..common.release import S3Target, preflight, put_raw_release, upload_files
+from ..common.manifest import IngestSource, RawIngestSpec, raw_manifest
+from ..common.release import (
+    RawBuild,
+    S3Target,
+    plan_uploads,
+    preflight,
+    put_raw_release,
+    upload_batches,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +229,76 @@ def tile_mosaics(
     return files, _annotations_frame(rows)
 
 
+@dataclass(frozen=True)
+class RawTree:
+    """The classes and colours, and the tiles written locally with their annotations.
+
+    ``files`` holds ``(local path, key suffix)`` pairs.
+    """
+
+    classes: dict[str, int]
+    colors: dict[str, Any]
+    files: list[tuple[Path, str]]
+    annotations: pd.DataFrame
+
+
+def read(data_dir: Path, workdir: Path | str, workers: int) -> RawTree:
+    """Read the label dictionaries and tile the mosaics under ``<workdir>/tiles``."""
+    del workers  # the mosaics are decoded one at a time
+    label_dictionaries = load_label_dictionaries(data_dir)
+    names: set[str] = set().union(*(d.keys() for d in label_dictionaries.values()))
+    # The tiles' label masks hold classes.json ids, so the classes are built before tiling.
+    classes, colors = build_classes_and_colors(names)
+    tiles_root = Path(workdir).expanduser().resolve() / "tiles"
+    files, annotations = tile_mosaics(data_dir, tiles_root, classes, label_dictionaries)
+    return RawTree(classes, colors, files, annotations)
+
+
+def build(raw: RawTree) -> RawBuild:
+    """Split the tiles into image and label uploads, and count each site's tiles."""
+    num_tiles = {
+        site: sum(1 for _, suffix in raw.files if suffix.startswith(f"images/{site}/"))
+        for site in MOSAICS
+    }
+    return RawBuild(
+        annotations=raw.annotations,
+        classes=raw.classes,
+        colors=raw.colors,
+        uploads={
+            "images": [(p, s) for p, s in raw.files if s.startswith("images/")],
+            "labels": [(p, s) for p, s in raw.files if s.startswith("labels/")],
+        },
+        dropped={},
+        details_inputs={"num_tiles": num_tiles},
+    )
+
+
+def details(build: RawBuild, uploaded: dict[str, int], prefix: str) -> dict[str, Any]:
+    """Return the excluded sites, the tiling, the label key template and the label uploads."""
+    return {
+        "excluded_sites": EXCLUDED_SITES,
+        "tile_size": TILE,
+        "label_key_template": f"{prefix}/labels/{{site}}/{{image_id}}.png",
+        "num_tiles": build.details_inputs["num_tiles"],
+        "labels_uploaded": uploaded["labels"],
+    }
+
+
+# Label masks are derived from the class mapping, so overwrite must refresh them.
+SPEC = RawIngestSpec(
+    name=DATASET_NAME,
+    source=SOURCE,
+    parquet_columns=PARQUET_COLUMNS,
+    sort_keys=_SORT_KEYS,
+    image_key_template="images/{site}/{image_id}.png",
+    read=read,
+    build=build,
+    details=details,
+    refreshed_on_overwrite=frozenset({"labels"}),
+    read_params=("workdir",),
+)
+
+
 def run(args: argparse.Namespace, client: Any) -> int:
     """Tile the Benthos Yuval mosaics and publish them to S3; return the exit code."""
     target = S3Target(args.bucket, args.prefix.strip("/"), args.dry_run)
@@ -229,55 +307,24 @@ def run(args: argparse.Namespace, client: Any) -> int:
     if not data_root.is_dir():
         raise FileNotFoundError(f"--data-dir does not exist: {data_root}")
 
-    label_dictionaries = load_label_dictionaries(data_root)
-    names: set[str] = set().union(*(d.keys() for d in label_dictionaries.values()))
-    classes, colors = build_classes_and_colors(names)
-
-    tiles_root = args.workdir.expanduser().resolve() / "tiles"
-    files, annotations = tile_mosaics(data_root, tiles_root, classes, label_dictionaries)
-    num_tiles = {
-        site: sum(1 for _, suffix in files if suffix.startswith(f"images/{site}/"))
-        for site in MOSAICS
-    }
-
-    image_uploads = [(p, f"{target.prefix}/{s}") for p, s in files if s.startswith("images/")]
-    label_uploads = [(p, f"{target.prefix}/{s}") for p, s in files if s.startswith("labels/")]
-    images_uploaded = upload_files(
-        client, target, image_uploads, workers=args.workers, skip_existing=args.skip_existing_s3
+    built = build(read(data_root, args.workdir, args.workers))
+    batches = plan_uploads(
+        built,
+        target.prefix,
+        skip_existing=args.skip_existing_s3,
+        overwrite=args.overwrite,
+        refreshed_on_overwrite=SPEC.refreshed_on_overwrite,
     )
-    # Label masks are derived from the class mapping, so --overwrite must refresh them.
-    labels_uploaded = upload_files(
-        client,
-        target,
-        label_uploads,
-        workers=args.workers,
-        skip_existing=args.skip_existing_s3 and not args.overwrite,
-    )
-    manifest = build_manifest(
-        DATASET_NAME,
-        SOURCE,
-        target,
-        image_key_template=f"{target.prefix}/images/{{site}}/{{image_id}}.png",
-        parquet_columns=PARQUET_COLUMNS,
-        dropped={},
-        images_uploaded=images_uploaded,
-        details={
-            "excluded_sites": EXCLUDED_SITES,
-            "tile_size": TILE,
-            "label_key_template": f"{target.prefix}/labels/{{site}}/{{image_id}}.png",
-            "num_tiles": num_tiles,
-            "labels_uploaded": labels_uploaded,
-        },
-    )
+    uploaded = upload_batches(client, target, batches, workers=args.workers)
     put_raw_release(
         client,
         target,
         dataset_name=DATASET_NAME,
-        annotations=annotations,
+        annotations=built.annotations,
         sort_by=_SORT_KEYS,
-        classes=classes,
-        colors=colors,
-        manifest=manifest,
+        classes=built.classes,
+        colors=built.colors,
+        manifest=raw_manifest(SPEC, built, target, uploaded),
         overwrite=args.overwrite,
     )
     return 0

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +19,15 @@ import pandas as pd
 
 from ..common.images import find_undecodable
 from ..common.labels import build_classes_and_colors, canonicalize
-from ..common.manifest import IngestSource, build_manifest
-from ..common.release import S3Target, preflight, put_raw_release, upload_files
+from ..common.manifest import IngestSource, RawIngestSpec, raw_manifest
+from ..common.release import (
+    RawBuild,
+    S3Target,
+    plan_uploads,
+    preflight,
+    put_raw_release,
+    upload_batches,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +55,16 @@ SOURCE = IngestSource(
 )
 
 _Pair = tuple[str, Path, Path]
+# (year, image path, parsed ``(row, col, label)`` points) of one decodable image.
+_ParsedImage = tuple[str, Path, list[tuple[int, int, str]]]
+
+
+@dataclass(frozen=True)
+class RawTree:
+    """The decodable images with their parsed points, and the ``<year>/<filename>`` of the rest."""
+
+    images: list[_ParsedImage]
+    damaged: list[str]
 
 
 def add_arguments(parser: argparse.ArgumentParser, *, workdir: Path) -> None:
@@ -99,12 +117,14 @@ def _find_damaged(pairs: list[_Pair], *, workers: int) -> tuple[list[_Pair], lis
     return valid, damaged
 
 
-def _build_annotations(pairs: list[_Pair]) -> tuple[pd.DataFrame, dict[str, str], int]:
+def _build_annotations(
+    images: list[_ParsedImage],
+) -> tuple[pd.DataFrame, dict[str, str], int]:
     """Return the annotations frame, the raw-to-canonical label map, and the OFF-point count."""
     raw_rows: list[tuple[str, str, str, int, int, str]] = []
     n_off = 0
-    for year, image_path, ann_path in pairs:
-        for row, col, label in parse_annotations(ann_path):
+    for year, image_path, points in images:
+        for row, col, label in points:
             if label.lower() == _OFF_LABEL_TOKEN:
                 n_off += 1
                 continue
@@ -118,6 +138,48 @@ def _build_annotations(pairs: list[_Pair]) -> tuple[pd.DataFrame, dict[str, str]
     return df[_COLUMNS], raw_to_canonical, n_off
 
 
+def read(data_dir: Path, workers: int) -> RawTree:
+    """Pair each image with its annotation file, drop the undecodable ones, parse the rest."""
+    pairs = collect_pairs(data_dir)
+    valid, damaged = _find_damaged(pairs, workers=workers)
+    for name in damaged:
+        logger.warning("Dropping damaged image %s and its annotations", name)
+    return RawTree([(year, path, parse_annotations(ann)) for year, path, ann in valid], damaged)
+
+
+def build(raw: RawTree) -> RawBuild:
+    """Build the annotations, classes, colours and image uploads of ``raw``."""
+    annotations, raw_to_canonical, n_off = _build_annotations(raw.images)
+    merges = {name: canon for name, canon in raw_to_canonical.items() if name != canon}
+    classes, colors = build_classes_and_colors(annotations["source_label_name"])
+    return RawBuild(
+        annotations=annotations,
+        classes=classes,
+        colors=colors,
+        uploads={"images": [(path, f"images/{year}/{path.name}") for year, path, _ in raw.images]},
+        dropped={"damaged_images": len(raw.damaged), "off_annotations": n_off},
+        details_inputs={"damaged_images": raw.damaged, "case_merged_labels": merges},
+    )
+
+
+def details(build: RawBuild, uploaded: dict[str, int], prefix: str) -> dict[str, Any]:
+    """Return the damaged images and the case-merged labels."""
+    del uploaded, prefix
+    return build.details_inputs
+
+
+SPEC = RawIngestSpec(
+    name=DATASET_NAME,
+    source=SOURCE,
+    parquet_columns=PARQUET_COLUMNS,
+    sort_keys=_SORT_KEYS,
+    image_key_template="images/{year}/{image_id}{image_ext}",
+    read=read,
+    build=build,
+    details=details,
+)
+
+
 def run(args: argparse.Namespace, client: Any) -> int:
     """Ingest Moorea Labeled Corals into S3; return the process exit code."""
     target = S3Target(args.bucket, args.prefix.strip("/"), args.dry_run)
@@ -126,37 +188,24 @@ def run(args: argparse.Namespace, client: Any) -> int:
     if not data_dir.is_dir():
         raise FileNotFoundError(f"--data-dir does not exist: {data_dir}")
 
-    pairs = collect_pairs(data_dir)
-    valid, damaged = _find_damaged(pairs, workers=args.workers)
-    for name in damaged:
-        logger.warning("Dropping damaged image %s and its annotations", name)
-    annotations, raw_to_canonical, n_off = _build_annotations(valid)
-    merges = {raw: canon for raw, canon in raw_to_canonical.items() if raw != canon}
-    classes, colors = build_classes_and_colors(annotations["source_label_name"])
-
-    uploads = [(path, f"{target.prefix}/images/{year}/{path.name}") for year, path, _ in valid]
-    uploaded = upload_files(
-        client, target, uploads, workers=args.workers, skip_existing=args.skip_existing_s3
+    built = build(read(data_dir, args.workers))
+    batches = plan_uploads(
+        built,
+        target.prefix,
+        skip_existing=args.skip_existing_s3,
+        overwrite=args.overwrite,
+        refreshed_on_overwrite=SPEC.refreshed_on_overwrite,
     )
-    manifest = build_manifest(
-        DATASET_NAME,
-        SOURCE,
-        target,
-        image_key_template=f"{target.prefix}/images/{{year}}/{{image_id}}{{image_ext}}",
-        parquet_columns=PARQUET_COLUMNS,
-        dropped={"damaged_images": len(damaged), "off_annotations": n_off},
-        images_uploaded=uploaded,
-        details={"damaged_images": damaged, "case_merged_labels": merges},
-    )
+    uploaded = upload_batches(client, target, batches, workers=args.workers)
     put_raw_release(
         client,
         target,
         dataset_name=DATASET_NAME,
-        annotations=annotations,
+        annotations=built.annotations,
         sort_by=_SORT_KEYS,
-        classes=classes,
-        colors=colors,
-        manifest=manifest,
+        classes=built.classes,
+        colors=built.colors,
+        manifest=raw_manifest(SPEC, built, target, uploaded),
         overwrite=args.overwrite,
     )
     return 0
