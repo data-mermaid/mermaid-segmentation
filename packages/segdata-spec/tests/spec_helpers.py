@@ -16,7 +16,7 @@ import pyarrow as pa
 from botocore.exceptions import ClientError
 from PIL import Image
 
-from segdata_spec.git import GitState, Publishable
+from segdata_spec.git import GitState, RepoState
 from segdata_spec.layout import MANIFEST_NAME, cache_path, dataset_prefix
 from segdata_spec.manifest import (
     FeatureSetPin,
@@ -257,8 +257,8 @@ def _images_table(
     )
 
 
-def _publishable() -> Publishable:
-    return Publishable(git=CLEAN_GIT, uv_lock_sha256=hashlib.sha256(b"lock-bytes").hexdigest())
+def _publishable() -> RepoState:
+    return RepoState(git=CLEAN_GIT, uv_lock_sha256=hashlib.sha256(b"lock-bytes").hexdigest())
 
 
 def _upload_staged(client: FakeS3, stage_dir: Path) -> None:
@@ -285,6 +285,7 @@ def publish_version(
     source_names: dict[str, str] | None = None,
     image_store: ImageStore = STORE,
     pool_fields: dict[str, Any] | None = None,
+    label_mappings: bytes | None = None,
 ) -> tuple[Manifest, Pin]:
     """Store the images (and masks) and publish dataset ``ds``; clear the call log.
 
@@ -294,7 +295,8 @@ def publish_version(
     (default ``image/jpeg``); ``source_names`` sets ``source_name`` by image id (default null);
     ``image_store`` is where the images live (default: ``STORE``, outside ``BUCKET``);
     ``pool_fields`` sets ``pool``, ``ingests``, ``labels_ingest`` and ``selection`` on a schema
-    version 3 manifest; without it the version is schema version 1.
+    version 3 manifest; without it the version is schema version 1; ``label_mappings`` is staged
+    as ``label_mappings.json``.
     """
     etags = etags or {}
     for image_id, (data, _) in images.items():
@@ -352,6 +354,7 @@ def publish_version(
         "etl_command": "segdata build ds",
         "source": SOURCE,
         "repo": _publishable(),
+        "label_mappings": label_mappings,
     }
     manifest, sha = stage_dataset(stage_dir, **kwargs)
     if pool_fields is not None:

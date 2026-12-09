@@ -15,7 +15,7 @@ import pytest
 from s3_fake import FakeS3
 from v1_fixture import rewrite_staged_manifest, stage_v1_version
 
-from segdata_spec.git import GitState, Publishable
+from segdata_spec.git import GitState, RepoState
 from segdata_spec.manifest import (
     ImageStore,
     IngestRef,
@@ -155,7 +155,7 @@ class FixtureCache:
             etl_package="segdata-etl",
             etl_command="test",
             source=SOURCE,
-            repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+            repo=RepoState(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
         )
         if ingests:
             _, sha = rewrite_staged_manifest(
@@ -176,7 +176,7 @@ class FixtureCache:
             etl_package="segdata-etl",
             etl_command="test",
             source=SOURCE,
-            repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+            repo=RepoState(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
         )
         pin = Pin(name="mermaid-benthic", version=version, manifest_sha256=sha)
         manifest = self.cache_dir / BUCKET / "taxonomy" / pin.name / version / "manifest.json"

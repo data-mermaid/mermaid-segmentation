@@ -8,7 +8,7 @@ from typing import Any
 import pyarrow as pa
 
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.git import GitState, Publishable
+from segdata_spec.git import GitState, RepoState
 from segdata_spec.manifest import SourceInfo
 from segdata_spec.schema import TaxonomyTables
 from segdata_spec.stage import stage_taxonomy
@@ -40,7 +40,7 @@ def publish_fixture_taxonomy(client: Any, repo: Path, tables: TaxonomyTables | N
         etl_package="segdata-etl",
         etl_command="segdata taxonomy",
         source=SourceInfo(type="mermaid-api", uri="https://api.test", revision="r1"),
-        repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+        repo=RepoState(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
     )
     root = stage_dir / DATASET_BUCKET
     for path in sorted(p for p in root.rglob("*") if p.is_file()):

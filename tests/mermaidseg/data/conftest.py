@@ -20,7 +20,7 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.git import GitState, Publishable
+from segdata_spec.git import GitState, RepoState
 from segdata_spec.manifest import (
     EtlInfo,
     FileEntry,
@@ -369,7 +369,7 @@ def publish_taxonomy_version(
         etl_package="segdata-etl",
         etl_command="segdata taxonomy",
         source=SourceInfo(type="test", uri="s3://src/", revision="r1"),
-        repo=Publishable(
+        repo=RepoState(
             git=GitState(sha="abcdef1234567", dirty=False, pushed=True),
             uv_lock_sha256=hashlib.sha256(b"lock-bytes").hexdigest(),
         ),

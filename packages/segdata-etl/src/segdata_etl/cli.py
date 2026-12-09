@@ -1,8 +1,8 @@
-"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``promote`` and ``features``.
+"""``segdata`` console script: ``build``, ``ingest``, ``taxonomy``, ``split``, ``publish`` and ``features``.
 
 ``build coralnet`` builds the CoralNet annotations and images parquets.
 ``taxonomy`` stages the MERMAID benthic taxonomy.
-``promote`` publishes a staged dataset or taxonomy version.
+``publish`` publishes a staged dataset or taxonomy version.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from typing import Any
 from segdata_spec import DATASET_BUCKET
 
 from . import features, taxonomy
-from . import promote as promote_module
+from . import publish as publish_module
 from .common.cli_flags import pin_flags
 from .common.release import INGEST_BUCKET, ingest_prefix
 from .common.s3_objects import make_s3_client
@@ -137,21 +137,21 @@ def _add_taxonomy_subcommand(top: Any) -> None:
     )
 
 
-def _add_promote_subcommand(top: Any) -> None:
-    promote = top.add_parser(
-        "promote",
+def _add_publish_subcommand(top: Any) -> None:
+    publish = top.add_parser(
+        "publish",
         help="Upload a staged dataset or taxonomy version write-once",
     )
-    promote.add_argument("--stage-dir", type=Path, required=True, help="Local stage directory")
-    target = promote.add_mutually_exclusive_group(required=True)
-    target.add_argument("--dataset", help="Dataset name to promote")
-    target.add_argument("--taxonomy", help="Taxonomy name to promote")
-    promote.add_argument(
-        "--version", help="Version to promote; required with --dataset or --taxonomy"
+    publish.add_argument("--stage-dir", type=Path, required=True, help="Local stage directory")
+    target = publish.add_mutually_exclusive_group(required=True)
+    target.add_argument("--dataset", help="Dataset name to publish")
+    target.add_argument("--taxonomy", help="Taxonomy name to publish")
+    publish.add_argument(
+        "--version", help="Version to publish; required with --dataset or --taxonomy"
     )
-    promote.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
-    promote.add_argument("-v", "--verbose", action="store_true")
-    promote.set_defaults(run=_run_promote)
+    publish.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
+    publish.add_argument("-v", "--verbose", action="store_true")
+    publish.set_defaults(run=_run_publish)
 
 
 def _add_features_subcommand(top: Any) -> None:
@@ -164,16 +164,16 @@ def _add_features_subcommand(top: Any) -> None:
     attach.set_defaults(run=features.run)
 
 
-def _promote_usage_error(args: argparse.Namespace) -> str | None:
+def _publish_usage_error(args: argparse.Namespace) -> str | None:
     """A usage error when ``--version`` is missing, else None."""
     if args.version is None:
         return "--version is required with --dataset or --taxonomy"
     return None
 
 
-def _run_promote(args: argparse.Namespace, client: Any) -> int:
+def _run_publish(args: argparse.Namespace, client: Any) -> int:
     if args.taxonomy is not None:
-        promote_module.promote_taxonomy(
+        publish_module.publish_taxonomy(
             client,
             stage_dir=args.stage_dir,
             name=args.taxonomy,
@@ -181,7 +181,7 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
             workers=args.workers,
         )
         return 0
-    promote_module.promote(
+    publish_module.publish(
         client,
         stage_dir=args.stage_dir,
         dataset=args.dataset,
@@ -192,7 +192,7 @@ def _run_promote(args: argparse.Namespace, client: Any) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``promote`` and ``features``.
+    """Build the top-level parser: ``build``, one ``ingest`` entry per dataset, ``taxonomy``, ``split``, ``publish`` and ``features``.
 
     ``build`` holds the CoralNet stages.
     """
@@ -213,7 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
         dataset_parser.set_defaults(run=module.run)
     _add_split_subcommands(top)
     _add_taxonomy_subcommand(top)
-    _add_promote_subcommand(top)
+    _add_publish_subcommand(top)
     _add_features_subcommand(top)
     return parser
 
@@ -235,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.action == "promote" and (error := _promote_usage_error(args)):
+    if args.action == "publish" and (error := _publish_usage_error(args)):
         parser.error(error)
     _configure_logging(args.verbose)
     if hasattr(args, "func"):

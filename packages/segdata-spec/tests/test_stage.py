@@ -14,7 +14,7 @@ from segdata_spec.errors import (
     PublishRefused,
     SchemaValidationError,
 )
-from segdata_spec.git import GitState, Publishable
+from segdata_spec.git import GitState, RepoState
 from segdata_spec.layout import cache_path
 from segdata_spec.manifest import ImageStore, Pin, SourceInfo
 from segdata_spec.schema import DatasetTables, TaxonomyTables
@@ -100,8 +100,8 @@ def _dataset_tables(
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> Publishable:
-    return Publishable(git=CLEAN, uv_lock_sha256=hashlib.sha256(LOCK).hexdigest())
+def repo(tmp_path: Path) -> RepoState:
+    return RepoState(git=CLEAN, uv_lock_sha256=hashlib.sha256(LOCK).hexdigest())
 
 
 @pytest.fixture
@@ -109,7 +109,7 @@ def stage_dir(tmp_path: Path) -> Path:
     return tmp_path / "stage"
 
 
-def _stage(stage_dir: Path, repo: Publishable, **overrides):
+def _stage(stage_dir: Path, repo: RepoState, **overrides):
     kwargs = {
         "bucket": BUCKET,
         "dataset": "ds",
@@ -189,7 +189,7 @@ def test_existing_different_table_raises_and_manifest_is_not_written(stage_dir, 
     assert not (version_dir / "manifest.json").exists()
 
 
-def _taxonomy_kwargs(repo: Publishable, tables: TaxonomyTables) -> dict:
+def _taxonomy_kwargs(repo: RepoState, tables: TaxonomyTables) -> dict:
     return {
         "bucket": BUCKET,
         "name": "mermaid-benthic",
@@ -259,13 +259,13 @@ def test_rerun_after_a_partial_stage_adopts_identical_tables(stage_dir, repo):
     assert len(_files(stage_dir)) == 5
 
 
-def _stage_dataset_for_features(stage_dir: Path, repo: Publishable) -> Pin:
+def _stage_dataset_for_features(stage_dir: Path, repo: RepoState) -> Pin:
     store = ImageStore(bucket=BUCKET, prefix="images/ds/", owner="segdata")
     _, sha = _stage(stage_dir, repo, image_store=store)
     return Pin(name="ds", version=VERSION, manifest_sha256=sha)
 
 
-def _stage_features(stage_dir: Path, repo: Publishable, dataset: Pin):
+def _stage_features(stage_dir: Path, repo: RepoState, dataset: Pin):
     return stage_feature_set(
         stage_dir,
         dataset_dirs=(stage_dir,),
@@ -282,26 +282,43 @@ def _stage_features(stage_dir: Path, repo: Publishable, dataset: Pin):
 
 
 @pytest.mark.parametrize("which", ["dataset", "taxonomy", "feature_set"])
-def test_a_dirty_publishable_is_refused_and_nothing_is_written(which, stage_dir, repo):
-    dirty = Publishable(
-        git=GitState(sha="abcdef1234567", dirty=True, pushed=True),
+def test_a_dirty_repo_state_is_recorded_not_refused(which, stage_dir, repo):
+    dirty = RepoState(
+        git=GitState(sha="abcdef1234567", dirty=True, pushed=False),
         uv_lock_sha256=repo.uv_lock_sha256,
     )
     if which == "feature_set":
         dataset = _stage_dataset_for_features(stage_dir, repo)
-    before = _files(stage_dir)
+        _stage_features(stage_dir, dirty, dataset)
+        manifest_dir = _version_dir(stage_dir, f"{PREFIX}features/effnet/")
+    elif which == "dataset":
+        _stage(stage_dir, dirty)
+        manifest_dir = _version_dir(stage_dir)
+    else:
+        stage_taxonomy(stage_dir, **_taxonomy_kwargs(dirty, _taxonomy_tables()))
+        manifest_dir = _version_dir(stage_dir, f"taxonomy/mermaid-benthic/{VERSION}/")
 
-    with pytest.raises(PublishRefused, match="uncommitted"):
-        if which == "dataset":
-            _stage(stage_dir, dirty)
-        elif which == "taxonomy":
-            stage_taxonomy(stage_dir, **_taxonomy_kwargs(dirty, _taxonomy_tables()))
-        else:
-            _stage_features(stage_dir, dirty, dataset)
+    etl = json.loads((manifest_dir / "manifest.json").read_bytes())["etl"]
+    assert (etl["git_dirty"], etl["git_sha"]) == (True, "abcdef1234567")
 
-    assert _files(stage_dir) == before
-    if which != "feature_set":
-        assert before == []
+
+def test_stage_dataset_writes_label_mappings_bytes_and_lists_them(stage_dir, repo):
+    data = b'{"x":1}'
+
+    manifest, _ = _stage(stage_dir, repo, label_mappings=data)
+
+    assert (_version_dir(stage_dir) / "label_mappings.json").read_bytes() == data
+    entry = manifest.files["label_mappings.json"]
+    assert (entry.bytes, entry.sha256) == (len(data), hashlib.sha256(data).hexdigest())
+    stored = json.loads((_version_dir(stage_dir) / "manifest.json").read_bytes())
+    assert "label_mappings.json" in stored["files"]
+
+
+def test_stage_dataset_without_label_mappings_writes_no_file_and_no_entry(stage_dir, repo):
+    manifest, _ = _stage(stage_dir, repo)
+
+    assert not (_version_dir(stage_dir) / "label_mappings.json").exists()
+    assert "label_mappings.json" not in manifest.files
 
 
 @pytest.mark.parametrize("which", ["dataset", "taxonomy"])

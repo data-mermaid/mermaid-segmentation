@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import re
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import PurePosixPath
 from typing import Any
 
 from segdata_etl.common.release import list_keys
@@ -26,11 +27,16 @@ IMAGE_COLUMNS = ("key", "size", "crc64nvme")
 MASK_COLUMNS = ("mask_key", "mask_size", "mask_crc64nvme")
 
 
-def stored_ids(client: Any, image_prefix: str) -> frozenset[str]:
-    """Return the stored keys under ``image_prefix``, each less its extension and CRC suffix.
+def _stem(key: str) -> str:
+    """Return ``key`` less its extension, the form ``stored_ids`` returns."""
+    return PurePosixPath(key).with_suffix("").as_posix()
 
-    A key directly under the prefix gives its image id; a mask key keeps its ``_mask`` or
-    ``_label`` tail, so ``g/a~0a1b2c3d_mask.png`` gives ``g/a_mask``.
+
+def stored_ids(client: Any, image_prefix: str) -> frozenset[str]:
+    """Return the key stems stored under ``image_prefix``, each less its extension and CRC suffix.
+
+    A mask key keeps its ``_mask`` or ``_label`` tail, so ``g/a~0a1b2c3d_mask.png`` gives
+    ``g/a_mask``.
     """
     return frozenset(
         _EXTENSION.sub("", _CRC_SUFFIX.sub("", key[len(image_prefix) :]))
@@ -49,14 +55,14 @@ def stored_matches(
     """Return the ids whose unsuffixed key in the image store holds the probed bytes.
 
     ``columns`` name the key, size and CRC64NVME of the object compared, the image by default.
-    Only an id ``stored`` holds is checked, by a HEAD of ``image_prefix`` plus its unsuffixed key;
-    equal bytes are an equal size and CRC64NVME.
+    Only a row whose key stem ``stored`` holds is checked, by a HEAD of ``image_prefix`` plus its
+    unsuffixed key; equal bytes are an equal size and CRC64NVME.
     """
     key_column, size_column, crc_column = columns
     matches = set()
     for row in rows:
         image_id = str(row["image_id"])
-        if image_id not in stored:
+        if _stem(row[key_column]) not in stored:
             continue
         head = head_with_checksum(client, DATASET_BUCKET, image_prefix + row[key_column])
         if head is not None and (head["ContentLength"], head["ChecksumCRC64NVME"]) == (
@@ -67,7 +73,7 @@ def stored_matches(
     return frozenset(matches)
 
 
-def assign_pool_keys(
+def assign_store_keys(
     rows: Sequence[Mapping[str, Any]],
     stored: frozenset[str],
     matches: frozenset[str],
@@ -78,15 +84,15 @@ def assign_pool_keys(
     """Return one key per probed row, such that a published object is never replaced.
 
     ``columns`` name the row's key, size and CRC64NVME of the object keyed, the image by default.
-    An object keeps its unsuffixed key when ``stored``, the ids the image store holds it for,
-    lacks the id or ``matches`` holds it. Any other object gets ``make_key(row, suffix)``, the
+    An object keeps its unsuffixed key when ``stored``, the key stems the image store holds,
+    lacks its key's stem or ``matches`` holds its id. Any other object gets ``make_key(row, suffix)``, the
     suffix being the first hex digits of its CRC64NVME.
     """
     key_column, _, crc_column = columns
     keys = []
     for row in rows:
         image_id = str(row["image_id"])
-        if image_id not in stored or image_id in matches:
+        if _stem(row[key_column]) not in stored or image_id in matches:
             keys.append(row[key_column])
         else:
             keys.append(make_key(row, base64.b64decode(row[crc_column]).hex()[:_CRC_SUFFIX_LENGTH]))

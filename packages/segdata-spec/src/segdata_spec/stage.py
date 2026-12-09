@@ -27,9 +27,10 @@ from segdata_spec.errors import (
     PublishRefused,
 )
 from segdata_spec.features import check_index, extractor_identity, feature_store_name
-from segdata_spec.git import Publishable, refuse_unpublished
+from segdata_spec.git import RepoState
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
+    LABEL_MAPPINGS_NAME,
     MANIFEST_NAME,
     cache_path,
     dataset_prefix,
@@ -138,13 +139,12 @@ def _write_version(
     _write_new(version_dir / MANIFEST_NAME, manifest_bytes)
 
 
-def _etl_info(package: str, command: str, repo: Publishable) -> EtlInfo:
-    refuse_unpublished(repo.git)
+def _etl_info(package: str, command: str, repo: RepoState) -> EtlInfo:
     return EtlInfo(
         package=package,
         command=command,
         git_sha=repo.git.sha,
-        git_dirty=False,
+        git_dirty=repo.git.dirty,
         uv_lock_sha256=repo.uv_lock_sha256,
     )
 
@@ -222,23 +222,31 @@ def stage_dataset(
     label_mapping: LabelMapping | None = None,
     dropped: Mapping[str, int] | None = None,
     taxonomy: Pin | None = None,
-    repo: Publishable,
+    label_mappings: bytes | None = None,
+    repo: RepoState,
 ) -> tuple[Manifest, str]:
     """Stage a dataset version under ``<stage_dir>/<bucket>/datasets/<dataset>/<version>/``.
 
     Returns the manifest and its sha256. The manifest is schema version 1 with no parents. The
-    tables are written before the manifest. A rerun after a partial stage adopts tables whose
-    bytes are identical.
+    tables and ``label_mappings`` (written as ``label_mappings.json`` and listed in
+    ``manifest.files`` with ``rows`` 0) are written before the manifest. A rerun after a partial
+    stage adopts files whose bytes are identical. ``repo`` is recorded as found, dirty or not.
 
     Raises:
         SchemaValidationError: A table fails its schema or the cross-table rules.
-        PublishRefused: The version is already staged, or ``repo`` is dirty or unpushed.
-        ObjectExists: A staged table already exists with different bytes; the manifest is then
+        PublishRefused: The version is already staged.
+        ObjectExists: A staged file already exists with different bytes; the manifest is then
             not written.
     """
     conformed = _conform_all(tables.by_file_name(), DATASET_TABLES)
     validate_dataset_tables(kind, conformed)
     blobs = {name: table_bytes(table) for name, table in conformed.items()}
+    files = _file_entries(conformed, blobs)
+    if label_mappings is not None:
+        blobs[LABEL_MAPPINGS_NAME] = label_mappings
+        files[LABEL_MAPPINGS_NAME] = FileEntry(
+            sha256=hashlib.sha256(label_mappings).hexdigest(), bytes=len(label_mappings), rows=0
+        )
     version_dir = cache_path(stage_dir, bucket, dataset_prefix(dataset, version))
     refuse_if_staged(version_dir)
     manifest = Manifest(
@@ -251,7 +259,7 @@ def stage_dataset(
         etl=_etl_info(etl_package, etl_command, repo),
         source=source,
         label_mapping=label_mapping,
-        files=_file_entries(conformed, blobs),
+        files=files,
         stats=_dataset_stats(conformed, dropped or {}),
         taxonomy=taxonomy,
     )
@@ -270,7 +278,7 @@ def stage_taxonomy(
     etl_package: str,
     etl_command: str,
     source: SourceInfo,
-    repo: Publishable,
+    repo: RepoState,
 ) -> tuple[TaxonomyManifest, str]:
     """Stage a taxonomy version under ``<stage_dir>/<bucket>/taxonomy/<name>/<version>/``.
 
@@ -279,7 +287,7 @@ def stage_taxonomy(
     Raises:
         SchemaValidationError: A table fails its schema, ids repeat in a
             table, a ``parent_id`` is not a benthic attribute id, or the parent graph holds a cycle.
-        PublishRefused: The version is already staged, or ``repo`` is dirty or unpushed.
+        PublishRefused: The version is already staged.
         ObjectExists: A staged table already exists with different bytes; the manifest is then
             not written.
     """
@@ -314,7 +322,7 @@ def stage_feature_set(
     allow_missing: bool = False,
     etl_package: str,
     etl_command: str,
-    repo: Publishable,
+    repo: RepoState,
 ) -> FeatureSetPin:
     """Stage a feature set under ``<stage_dir>/<bucket>/datasets/<d>/<v>/features/<family>/``.
 
@@ -330,7 +338,7 @@ def stage_feature_set(
     Raises:
         ValueError: ``extractor`` lacks an identity key, ``family`` is not a key segment, or the
             dataset's image store is not ``images/<segment>/`` in ``bucket``.
-        PublishRefused: The set's manifest is already staged, or ``repo`` is dirty or unpushed.
+        PublishRefused: The set's manifest is already staged.
         ManifestNotFound: No directory in ``dataset_dirs`` holds the dataset manifest.
         PinMismatch: The dataset manifest differs from ``dataset``.
         ChecksumMismatch: The dataset's ``images.parquet`` differs from its manifest.

@@ -21,7 +21,7 @@ from segdata_etl.common.stage import DEFAULT_CACHE_DIR
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.features import check_claimed_extractor
-from segdata_spec.git import Publishable, publishable_repo
+from segdata_spec.git import RepoState, probe_repo
 from segdata_spec.layout import MANIFEST_NAME, cache_path, feature_set_prefix
 from segdata_spec.manifest import FeatureSetPin, Pin
 from segdata_spec.read import open_tables
@@ -81,7 +81,7 @@ def attach(
     workers: int,
     allow_missing: bool,
     command: str,
-    repo: Publishable,
+    repo: RepoState,
 ) -> FeatureSetPin:
     """Stage the existing vectors of a published version as feature set ``family``; write nothing to S3.
 
@@ -182,10 +182,9 @@ def run(args: argparse.Namespace, client: Any) -> int:
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed; raised before any S3 call.
     """
     extractor = read_extractor_spec(args.extractor_spec)
-    repo = publishable_repo(Path(__file__).resolve().parent)
+    repo = probe_repo(Path(__file__).resolve().parent)
     attach(
         client,
         Pin(name=args.dataset, version=args.version, manifest_sha256=args.manifest_sha256),

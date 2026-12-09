@@ -172,3 +172,22 @@ def publishable_repo(start: Path) -> Publishable:
     root = find_repo_root(start)
     git = probe_git(root)
     return Publishable(git=git, uv_lock_sha256=_refuse_unpublishable(git, root))
+
+
+@dataclass(frozen=True)
+class RepoState:
+    """The git state and ``uv.lock`` hash of the ETL repo at stage time; staging records them as found."""
+
+    git: GitState
+    uv_lock_sha256: str
+
+
+def probe_repo(start: Path) -> RepoState:
+    """Find the repo root above ``start`` and record its git state and ``uv.lock`` hash; never refuses.
+
+    Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
+    """
+    root = find_repo_root(start)
+    lock = hashlib.sha256((root / "uv.lock").read_bytes()).hexdigest()
+    return RepoState(git=probe_git(root), uv_lock_sha256=lock)

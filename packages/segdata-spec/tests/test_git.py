@@ -11,6 +11,7 @@ from segdata_spec.git import (
     is_tracked,
     on_remote,
     probe_git,
+    probe_repo,
     publishable_repo,
 )
 
@@ -254,3 +255,16 @@ def test_is_tracked_is_false_when_git_cannot_answer(tmp_path, monkeypatch, error
     monkeypatch.setattr("segdata_spec.git.subprocess.run", _raise)
 
     assert is_tracked(work, work / "f.txt") is False
+
+
+def test_probe_repo_returns_a_dirty_unpushed_state_without_refusing(tmp_path):
+    work, lock = _repo_with_lock(tmp_path)
+    (work / "f.txt").write_text("changed")
+    nested = work / "pkg"
+    nested.mkdir()
+
+    state = probe_repo(nested)
+
+    assert state.git.dirty is True
+    assert state.git.sha == _head(work)
+    assert state.uv_lock_sha256 == lock

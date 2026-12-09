@@ -47,7 +47,7 @@ from segdata_etl.common.s3_objects import (
 )
 from segdata_etl.label_maps.curated import load_curated
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.git import Publishable, publishable_repo
+from segdata_spec.git import RepoState, probe_repo
 from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import SourceInfo
 from segdata_spec.read import Taxonomy
@@ -406,7 +406,7 @@ class ExternalInputs:
     ``curated`` is the dataset's curated label map.
     """
 
-    repo: Publishable
+    repo: RepoState
     taxonomy: Taxonomy
     ingested: IngestedDataset
     source: SourceInfo
@@ -415,13 +415,13 @@ class ExternalInputs:
 
 
 def read_external_inputs(args: argparse.Namespace, client: Any, dataset: str) -> ExternalInputs:
-    """Check the tree is publishable, then read the taxonomy, ingest prefix and curated labels.
+    """Probe the repo state, then read the taxonomy, ingest prefix and curated labels.
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed, or the pinned taxonomy is not published.
+        PublishRefused: The pinned taxonomy is not published.
     """
-    repo = publishable_repo(Path(__file__).resolve().parent)
+    repo = probe_repo(Path(__file__).resolve().parent)
     taxonomy = load_taxonomy(
         client, DATASET_BUCKET, taxonomy_pin_from_args(args), cache_dir=args.cache_dir
     )
