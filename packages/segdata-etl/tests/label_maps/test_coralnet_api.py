@@ -7,8 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from segdata_etl import cli
-from segdata_etl.label_maps import coralnet_api
 from segdata_etl.label_maps.coralnet_api import (
     CoralNetLabelMapping,
     CoralNetLabelMappings,
@@ -186,17 +184,13 @@ def test_api_labels_raise_listing_every_growth_form_id_absent_from_the_taxonomy(
         api_labels({i: f"L{i}" for i in records}, _mappings(records), {"b1"}, {"g1"})  # type: ignore[arg-type]
 
 
-def _write_snapshot(monkeypatch: pytest.MonkeyPatch, out: Path) -> None:
-    rows = [dict(record) for record in _DIGEST_RECORDS.values()]
-    monkeypatch.setattr(coralnet_api, "_fetch_paginated_results", lambda _url: rows)
-    assert cli.main(["pool", "snapshot-mappings", "coralnet", "--out", str(out)]) == 0
+def _write_snapshot(out: Path) -> None:
+    out.write_text(json.dumps(_mappings(_DIGEST_RECORDS).to_json(), indent=2) + "\n")
 
 
-def test_snapshot_written_by_the_command_reloads_with_its_digest(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_snapshot_written_from_the_mappings_reloads_with_its_digest(tmp_path: Path) -> None:
     out = tmp_path / "mappings.json"
-    _write_snapshot(monkeypatch, out)
+    _write_snapshot(out)
 
     loaded = parse_label_mapping_snapshot(out.read_bytes(), str(out))
 
@@ -207,10 +201,10 @@ def test_snapshot_written_by_the_command_reloads_with_its_digest(
 
 @pytest.mark.parametrize("field", ["records", "sha256"])
 def test_snapshot_whose_records_disagree_with_its_sha256_is_refused(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, field: str
+    tmp_path: Path, field: str
 ) -> None:
     out = tmp_path / "mappings.json"
-    _write_snapshot(monkeypatch, out)
+    _write_snapshot(out)
     data = json.loads(out.read_text())
     if field == "records":
         data["records"][0]["benthic_attribute_name"] = "Porites"

@@ -4,14 +4,12 @@
 ``taxonomy`` stages the MERMAID benthic taxonomy.
 ``promote`` publishes what ``kedro run --pipelines=version_build`` and ``taxonomy`` staged, and with
 ``--pool`` a family's staged pool parts. ``pool ingest coralnet`` stages a part for each changed
-CoralNet source, and ``pool snapshot-mappings coralnet`` writes a snapshot of the live CoralNet label
-mappings.
+CoralNet source.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import sys
 from pathlib import Path
@@ -31,7 +29,6 @@ from .ingest import (
     moorea_labeled_corals,
     pacific_labeled_corals,
 )
-from .label_maps import coralnet_api
 
 DEFAULT_WORKERS = 16
 
@@ -103,7 +100,7 @@ def _add_promote_subcommand(top: Any) -> None:
 
 
 def _add_pool_subcommands(top: Any) -> None:
-    pool = top.add_parser("pool", help="Ingest and snapshot the dataset pool")
+    pool = top.add_parser("pool", help="Ingest into the dataset pool")
     pool_sub = pool.add_subparsers(dest="command", required=True)
     ingest = pool_sub.add_parser("ingest", help="Stage pool parts from a source")
     ingest_sub = ingest.add_subparsers(dest="ingest_source", required=True)
@@ -113,25 +110,6 @@ def _add_pool_subcommands(top: Any) -> None:
     )
     coralnet_commands.add_ingest_arguments(coralnet)
     coralnet.set_defaults(run=_run_coralnet_ingest)
-    snapshot = pool_sub.add_parser(
-        "snapshot-mappings", help="Write a snapshot of a provider's live MERMAID label mappings"
-    )
-    snapshot_sub = snapshot.add_subparsers(dest="mapping_provider", required=True)
-    snapshot_coralnet = snapshot_sub.add_parser(
-        "coralnet", help="Fetch the CoralNet label mappings and write their snapshot JSON"
-    )
-    snapshot_coralnet.add_argument(
-        "--out", type=Path, required=True, help="Path the snapshot JSON is written to"
-    )
-    snapshot_coralnet.add_argument("-v", "--verbose", action="store_true")
-    snapshot_coralnet.set_defaults(func=_run_snapshot_coralnet_mappings)
-
-
-def _run_snapshot_coralnet_mappings(args: argparse.Namespace) -> int:
-    """Fetch the live CoralNet label mappings and write them to ``args.out``."""
-    mappings = coralnet_api.fetch_coralnet_label_mappings()
-    args.out.write_text(json.dumps(mappings.to_json(), indent=2) + "\n", encoding="utf-8")
-    return 0
 
 
 def _run_coralnet_ingest(args: argparse.Namespace, client: Any) -> int:

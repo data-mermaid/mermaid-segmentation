@@ -26,7 +26,7 @@ See [Add a dataset](../../docs/runbooks/training-datasets.md#add-a-dataset).
 | `segdata promote` | Uploads a staged dataset or taxonomy version to `mermaid-ic-datasets` (see [Promote a version](#promote-a-version)). |
 | `segdata promote --pool <family>` | Uploads a family's staged pool parts and label registries (see [Promote pool parts](#promote-pool-parts)). |
 | `segdata pool ingest coralnet` | Stages one pool part per changed CoralNet source of a build run, and the label registry (see [Ingest CoralNet into the pool](#ingest-coralnet-into-the-pool)). |
-| `segdata pool snapshot-mappings coralnet` | Writes the live MERMAID LabelMapping API's CoralNet rows as a snapshot JSON (see [Write the curated selection](#write-the-curated-selection)). |
+| `kedro run --pipelines=coralnet_mappings_snapshot` | Writes the live MERMAID LabelMapping API's CoralNet rows as a snapshot JSON (see [Write the curated selection](#write-the-curated-selection)). |
 | `kedro run --pipelines=pool_seed` | Splits a dataset version into per-group pool parts and a label registry (see [Seed the pool from a version](#seed-the-pool-from-a-version)). |
 | `kedro run --pipelines=version_build` | Stages a schema version 3 version resolved from pool parts by a committed selection (see [Build a version from a selection](#build-a-version-from-a-selection)). |
 | `kedro run --pipelines=verify_republish` | Compares an old version's tables with its republished version (see [Compare a republished version](#compare-a-republished-version)). |
@@ -197,14 +197,17 @@ cd ../..
 The curated selection names its curation inputs and a label-mapping snapshot, both committed, and a published taxonomy:
 
 1. Publish a `mermaid-benthic` taxonomy version; see [Taxonomy snapshot](#taxonomy-snapshot).
-2. Write a snapshot of the live MERMAID LabelMapping API (`/v1/classification/labelmappings/?provider=CoralNet` on `api.datamermaid.org`) to `configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json`, where `<YYYYMMDD>` is the UTC date of the fetch. The command does not create the folder:
+2. Write a snapshot of the live MERMAID LabelMapping API (`/v1/classification/labelmappings/?provider=CoralNet` on `api.datamermaid.org`) to `configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json`, where `<YYYYMMDD>` is the UTC date of the fetch. The run does not create the folder, and `snapshot_out` is relative to the repo root:
 
    ```bash
    mkdir -p configs/datasets/coralnet
-   uv run --package segdata-etl segdata pool snapshot-mappings coralnet --out configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json
+   cd packages/segdata-etl
+   KEDRO_DISABLE_TELEMETRY=1 uv run --package segdata-etl kedro run --pipelines=coralnet_mappings_snapshot \
+     --params=snapshot_out=configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json
+   cd ../..
    ```
 
-   The file holds `fetched_at`, `sha256` (a digest of the records) and `records`, a list sorted by CoralNet label id (`provider_id`). An unreachable API or an HTTP error stops the command before it writes the file.
+   The file holds `fetched_at`, `sha256` (a digest of the records) and `records`, a list sorted by CoralNet label id (`provider_id`). An unreachable API or an HTTP error stops the run before it writes the file.
 3. Compute the sha256 of the snapshot file's bytes, for example with `shasum -a 256 configs/datasets/coralnet/label_mappings_<YYYYMMDD>.json`. This is not the `sha256` inside the file.
 4. Write `configs/datasets/coralnet.yaml`:
 

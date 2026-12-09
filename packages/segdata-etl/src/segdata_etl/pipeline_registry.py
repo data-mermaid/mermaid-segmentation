@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from kedro.pipeline import Pipeline
 
+from segdata_etl.pipelines.coralnet_mappings_snapshot import pipeline as coralnet_mappings_snapshot
 from segdata_etl.pipelines.external_pool_ingest import pipeline as external_pool_ingest
 from segdata_etl.pipelines.features_attach import pipeline as features_attach
 from segdata_etl.pipelines.hf_dense_pool_ingest import pipeline as hf_dense_pool_ingest
@@ -26,6 +27,7 @@ def register_pipelines() -> dict[str, Pipeline]:
             f"{dataset}_pool_ingest": hf_dense_pool_ingest.create_pipeline(dataset)
             for dataset in hf_dense_pool_ingest.DATASETS
         },
+        "coralnet_mappings_snapshot": coralnet_mappings_snapshot.create_pipeline(),
         "features_attach": features_attach.create_pipeline(),
         "mermaid_pool_ingest": mermaid_pool_ingest.create_pipeline(),
         "pool_seed": pool_seed.create_pipeline(),

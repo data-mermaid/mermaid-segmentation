@@ -15,6 +15,7 @@
 #   dataset_version, manifest_sha256: pool_seed's and features_attach's version pin, of `dataset`
 #   extractor_spec: features_attach's extractor spec JSON, an absolute path
 #   selection_out: pool_seed's pinned selection YAML, written relative to the repo root
+#   snapshot_out: coralnet_mappings_snapshot's snapshot JSON, written relative to the repo root
 
 repo:
   type: segdata_etl.catalog_datasets.PublishableRepoDataset
@@ -219,6 +220,15 @@ staged_seed:
   type: segdata_etl.catalog_datasets.SeedStageDataset
   stage_dir: ${runtime_params:stage_dir,null}
   selection_out: ${runtime_params:selection_out,null}
+
+# coralnet_mappings_snapshot
+
+coralnet.label_mappings_api:
+  type: segdata_etl.catalog_datasets.CoralNetMappingsApiDataset
+
+coralnet.label_mappings_snapshot:
+  type: segdata_etl.catalog_datasets.RepoTextDataset
+  target: ${runtime_params:snapshot_out,null}
 
 # features_attach
 

@@ -34,6 +34,10 @@ from segdata_etl.common.stage import ETL_PACKAGE, stage_version
 from segdata_etl.datasets import coralscapes_v2, hf_dense, mermaid, ucsd_mosaics
 from segdata_etl.datasets.hf_dense import DenseSource
 from segdata_etl.datasets.mermaid import AnnotationsFile
+from segdata_etl.label_maps.coralnet_api import (
+    CoralNetLabelMappings,
+    fetch_coralnet_label_mappings,
+)
 from segdata_etl.label_maps.curated import (
     CuratedKey,
     CuratedSource,
@@ -906,6 +910,38 @@ class SeedStageDataset(AbstractDataset[SeedPlan, None]):
 
     def _describe(self) -> dict[str, Any]:
         return {"stage_dir": str(self._stage_dir), "selection_out": self._selection_out}
+
+
+class CoralNetMappingsApiDataset(_LoadOnly):
+    """The live CoralNet rows of the MERMAID LabelMapping API."""
+
+    def load(self) -> CoralNetLabelMappings:
+        """Fetch every CoralNet label mapping; network and HTTP errors propagate."""
+        return fetch_coralnet_label_mappings()
+
+
+class RepoTextDataset(AbstractDataset[str, None]):
+    """Text written to ``target`` relative to the repo root, as committed files are."""
+
+    def __init__(self, *, target: str | None) -> None:
+        """Write to repo-relative ``target``."""
+        self._target = _required(self, "target", target)
+
+    def save(self, data: str) -> None:
+        """Write ``data`` to ``target``.
+
+        Raises:
+            FileNotFoundError: No repo root holding ``uv.lock`` is found, or ``target``'s directory is missing.
+        """
+        root = spec_git.find_repo_root(Path(__file__).resolve().parent)
+        (root / self._target).write_text(data, encoding="utf-8")
+
+    def load(self) -> None:
+        """Refuse: the text is only written."""
+        raise DatasetError(f"{type(self).__name__} is write-only")
+
+    def _describe(self) -> dict[str, Any]:
+        return {"target": self._target}
 
 
 class ExtractorSpecDataset(_LoadOnly):

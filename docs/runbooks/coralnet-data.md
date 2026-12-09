@@ -179,7 +179,7 @@ This procedure takes a CoralNet build into the dataset pool in `s3://mermaid-ic-
 - A git checkout of this repository. Commit and push before you stage: every stage command refuses a tree with uncommitted changes to tracked files, and a HEAD that no remote branch contains. `promote` does not check the tree; it publishes what was staged. `pool ingest coralnet` checks this before it probes any image.
 - The environment from [Before you start](#before-you-start). `pool ingest coralnet` requires `MERMAID_CORALNET_BUCKET` (it raises `ValueError` when unset) and reads `MERMAID_CORALNET_PREFIX`.
 - AWS credentials that read the scrape bucket and `mermaid-ic-datasets`. `promote` also needs credentials that write `mermaid-ic-datasets`.
-- Network access to `api.datamermaid.org`, for the taxonomy and for `pool snapshot-mappings coralnet`.
+- Network access to `api.datamermaid.org`, for the taxonomy and for `kedro run --pipelines=coralnet_mappings_snapshot`.
 - A local stage directory, `<stage>` below. Every `pool ingest`, `version_build` and `taxonomy` command writes there and nothing to S3. Use one stage directory for the whole procedure. It must be an absolute path; the `version_build` run takes it as `stage_dir`, and the reason is in [Ingest a dataset into the pool](../../packages/segdata-etl/README.md#ingest-a-dataset-into-the-pool).
 
 `version_build` and `taxonomy` print `version:` and `manifest_sha256:`. Record both: they are the pin that the next step takes. `promote` publishes the version you staged, under the same name, so the pin of a staged version is the pin of the published one.
@@ -314,7 +314,7 @@ Each version folder holds `manifest.json` and the tables. The `split_build` pipe
 | `PinMismatch: label mapping ... does not match its sha256` (`version_build`) | The snapshot's bytes differ from `label_mapping.sha256` in the selection. Recompute the sha256 of the committed snapshot and update the selection. |
 | `ValueError` from `version_build` listing benthic attribute or growth form ids missing from the taxonomy | The snapshot maps a label to an attribute or growth form that the pinned taxonomy lacks. Nothing was staged. Stage and publish a newer taxonomy, then pin it in the selection. |
 | `PinMismatch` | A pin's sha256 does not match the manifest in the store. Copy the pin again from the output of the command that published it. |
-| `pool snapshot-mappings coralnet` stops on a connection error or an HTTP error from `api.datamermaid.org` | The label mapping could not be fetched. No snapshot was written. Check network access, then run again. |
+| `coralnet_mappings_snapshot` stops on a connection error or an HTTP error from `api.datamermaid.org` | The label mapping could not be fetched. No snapshot was written. Check network access, then run again. |
 | HTTP or connection error from `api.datamermaid.org` (taxonomy) | Run again when the API answers. |
 | `split_build` raises `ValueError: ... resolve from different ingests` | The curated and raw versions were built from different pool states. Build both again from the same published parts. |
 
