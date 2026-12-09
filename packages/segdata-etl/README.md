@@ -56,7 +56,7 @@ uv run --package segdata-etl segdata build <dataset> --stage-dir <stage> \
   --taxonomy-version <tv> --taxonomy-manifest-sha256 <tsha> [dataset flags] [--workers N] [-v]
 ```
 
-`<stage>` is an absolute local directory. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` pin of `configs/data_config.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). Every build refuses a taxonomy pin that is not published (`PublishRefused`) and syncs it into `<stage>/cache`. `--workers` sets the S3 threads (default 16).
+`<stage>` is an absolute local directory. `<tv>` and `<tsha>` are a published `mermaid-benthic` pin: the `taxonomy` pin of `configs/data_config.yaml`, or a newer one from [Taxonomy snapshot](#taxonomy-snapshot). Every build refuses a taxonomy pin that is not published (`PublishRefused`) and syncs it into `<stage>/cache`. `--workers` sets the S3 threads (default 16) for every dataset except `coralscapes_v2` and `ucsd_mosaics`. Those two accept the flag but use it only to size the S3 client's connection pool.
 
 | `<dataset>` | Reads | Dataset flags |
 |---|---|---|
@@ -138,9 +138,12 @@ The build raises `RuntimeError`, and stages nothing, when a source that `known_e
 After a published `coralnet` version holds an image, `images/coralnet/s<source-id>/` in `mermaid-ic-datasets` holds a copy, and a later build reads the image there. No command deletes originals. To delete one safely:
 
 1. Publish a `coralnet` version whose `images.parquet` holds the image.
-2. Delete the original at the `source_key` in the row's `attrs`.
+2. Skip every row whose `key` has a `~<crc8>` suffix.
+3. Delete the original at the `source_key` in the row's `attrs`.
 
-Keep each source's CSVs, `image_list.csv` and `_complete.json`: the build reads them. The credentials need delete on `MERMAID_CORALNET_BUCKET`. When the image store holds more than one key for an image whose original is gone, the build raises `ValueError`.
+Keep the original of a `~<crc8>` row: the image store then holds that image under two keys, and with the original gone every later `build coralnet` that includes the source raises `ValueError`, because the scraper does not download an id it has already stored.
+
+Keep each source's CSVs, `image_list.csv` and `_complete.json`: the build reads them. The credentials need delete on `MERMAID_CORALNET_BUCKET`.
 
 ### Known gaps
 
