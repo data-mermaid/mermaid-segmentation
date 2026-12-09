@@ -36,6 +36,8 @@ def read_csv_via_ibis(con: Any, client: Any, bucket: str, key: str) -> pd.DataFr
       (e.g. "YS-D2" in a column DuckDB would otherwise infer as BIGINT).
     - ``quote='"'``: forces double-quote recognition so commas inside quoted free-text fields
       (e.g. ``"Sheltered fringing reef, steep"``) don't split into extra columns.
+    - ``parallel=False``: DuckDB's parallel scanner refuses ``null_padding`` on a file with a
+      quoted field spanning lines, such as a multi-line ``Comments`` value.
 
     Downstream stages select and cast only the columns they need.
 
@@ -53,7 +55,9 @@ def read_csv_via_ibis(con: Any, client: Any, bucket: str, key: str) -> pd.DataFr
     """
     if not exists(client, bucket, key):
         return None
-    table = con.read_csv(f"s3://{bucket}/{key}", null_padding=True, all_varchar=True, quote='"')
+    table = con.read_csv(
+        f"s3://{bucket}/{key}", null_padding=True, all_varchar=True, quote='"', parallel=False
+    )
     return table.execute()
 
 
