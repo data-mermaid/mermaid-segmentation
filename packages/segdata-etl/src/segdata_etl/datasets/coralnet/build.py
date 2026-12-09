@@ -1,8 +1,9 @@
-"""``segdata build coralnet``: build the CoralNet dataset parquets.
+"""``segdata build coralnet``: stage one curated, mapped ``coralnet`` version from the scrape.
 
-Subcommands run one stage each (``build-annotations``, ``build-images``) or both in order
-(``all``). Outputs are written under ``<output-dir>/<version>/`` and uploaded to
-``etl-outputs/coralnet/<version>/`` with ``--upload-to-s3``.
+The scrape's CSVs give the annotations, one probe per annotated image gives its object facts and
+size, the committed curation inputs apply, and the MERMAID LabelMapping API maps the labels onto
+the pinned taxonomy. The version is staged under ``--stage-dir`` for ``segdata publish``, with a
+``copies.jsonl`` from the scrape bucket for each image the image store lacks.
 """
 
 from __future__ import annotations
@@ -10,97 +11,61 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from collections.abc import Mapping
-from dataclasses import dataclass
-from pathlib import Path
+import shlex
+from collections.abc import Mapping, Sequence
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 import pandas as pd
+import pyarrow as pa
 
-from coralnet_scraper.config import validate_workers
-from coralnet_scraper.s3_io import pooled_image_ids
-from segdata_spec.s3 import exists
+from coralnet_scraper.config import get_bucket, get_prefix
+from segdata_etl.common import versions
+from segdata_etl.common.copy_plan import copy_plan
+from segdata_etl.common.labels import load_taxonomy, taxonomy_pin_from_args
+from segdata_etl.common.release import list_keys
+from segdata_etl.common.s3_objects import EXTENSIONS
+from segdata_etl.common.stage import stage_version
+from segdata_etl.common.store_keys import assign_store_keys, stored_matches
+from segdata_etl.datasets.external import build_command
+from segdata_etl.label_maps.coralnet_api import (
+    CoralNetLabelMappings,
+    api_labels,
+    fetch_coralnet_label_mappings,
+)
+from segdata_spec import DATASET_BUCKET
+from segdata_spec.git import probe_repo
+from segdata_spec.manifest import LabelMapping, SourceInfo
+from segdata_spec.read import Taxonomy
+from segdata_spec.schema import IMAGES_SCHEMA, DatasetTables
 
-from ...common.jpeg_header import STATUSES_WITH_DIMENSIONS
-from ...common.s3_objects import make_s3_client
-from .annotations import build_annotations, list_source_folders
-from .config import (
-    DEFAULT_OUTPUT_S3_PREFIX,
-    get_bucket,
-    get_prefix,
-    get_workers,
+from .annotations import AnnotationsBuild, build_annotations, list_source_folders
+from .curate.build import CuratedTables, curate_frames
+from .ingest import (
+    FAMILY,
+    IMAGE_PREFIX,
+    SOURCE_TYPE,
+    _revisions,
+    _source_key,
+    labels_table,
+    scrape_tables,
+    stored_by_stem,
 )
-from .images import build_images
-from .io import compute_version_tag, write_parquet_deterministic
-from .known_exclusions import REJECTED, KnownExclusion, load_known_exclusions, split_exclusions
-from .markers import read_markers, skipped_mask, skipped_of
-from .schemas import (
-    ANNOTATIONS_PRIMARY_KEY,
-    ANNOTATIONS_SCHEMA,
-    IMAGES_PRIMARY_KEY,
-    IMAGES_SCHEMA,
+from .known_exclusions import (
+    LEFT_OUT_KINDS,
+    KnownExclusion,
+    load_known_exclusions,
+    split_exclusions,
 )
+from .markers import read_markers, skipped_of
 
 logger = logging.getLogger("segdata_etl.datasets.coralnet")
 
-
-@dataclass(frozen=True)
-class _Run:
-    """Settings shared by every stage of one invocation."""
-
-    version: str
-    out_dir: Path
-    workers: int
-    upload: bool
-    # True when --overwrite was passed, which allows replacing existing S3 objects.
-    overwrite: bool
-    bucket: str
-    prefix: str
-
-    def path(self, kind: str, suffix: str = "parquet") -> Path:
-        """Return the local path of this run's ``coralnet_<kind>_<version>.<suffix>``."""
-        return self.out_dir / f"coralnet_{kind}_{self.version}.{suffix}"
-
-
-def _resolve_workers(flag: int | None) -> int:
-    """Return ``--workers`` when given, else the environment's worker count."""
-    if flag is None:
-        return get_workers()
-    try:
-        return validate_workers(flag)
-    except ValueError:
-        raise ValueError(f"--workers must be >= 1, got {flag}") from None
-
-
-def _resolve_run(args: argparse.Namespace) -> _Run:
-    """Build the run settings from the common flags and the environment."""
-    version = compute_version_tag(args.version_tag)
-    return _Run(
-        version=version,
-        out_dir=Path(args.output_dir) / version,
-        workers=_resolve_workers(args.workers),
-        upload=args.upload_to_s3,
-        overwrite=args.overwrite,
-        bucket=get_bucket(),
-        prefix=get_prefix(),
-    )
-
-
-def _maybe_upload(run: _Run, local_path: Path) -> None:
-    """Upload ``local_path`` to ``etl-outputs/coralnet/<version>/`` when ``--upload-to-s3``.
-
-    Raises:
-        RuntimeError: If the target key exists and ``--overwrite`` was not passed.
-    """
-    if not run.upload:
-        return
-    key = f"{DEFAULT_OUTPUT_S3_PREFIX}/{run.version}/{local_path.name}"
-    client = make_s3_client(workers=run.workers)
-    if not run.overwrite and exists(client, run.bucket, key):
-        raise RuntimeError(
-            f"s3://{run.bucket}/{key} already exists; pass --overwrite to replace it"
-        )
-    logger.info("Uploading %s -> s3://%s/%s", local_path, run.bucket, key)
-    client.upload_file(str(local_path), run.bucket, key)
+_CURATE_DATA = Path(__file__).resolve().parent / "curate" / "data"
+OVERRIDES_PATH = _CURATE_DATA / "annotation_overrides.parquet"
+BLACKLIST_PATH = _CURATE_DATA / "image_blacklist.parquet"
+# Under ``--stage-dir``: where the pinned taxonomy is synced.
+_TAXONOMY_CACHE = "cache"
 
 
 def _summarize_exclusions(exclusions: dict[str, list[int]], what: str = "excluded") -> list[str]:
@@ -145,136 +110,189 @@ def _log_exclusions(
     return bool(unexpected)
 
 
-def _step_build_annotations(run: _Run, source_ids: list[int] | None) -> int:
-    """Write the annotations parquet and the id2name JSON.
-
-    Returns:
-        1 when a source not listed in ``known_exclusions.csv`` was excluded or no source
-        produced annotation rows, else 0. Sources listed as ``rejected`` are dropped unread
-        and count as listed exclusions.
-    """
-    known = load_known_exclusions()
-    if source_ids is None:
-        source_ids = list_source_folders(
-            make_s3_client(workers=run.workers), run.bucket, run.prefix
-        )
-    rejected = sorted(sid for sid in source_ids if sid in known and known[sid].kind == REJECTED)
-    build = build_annotations(
-        [sid for sid in source_ids if sid not in rejected],
-        bucket=run.bucket,
-        prefix=run.prefix,
-        workers=run.workers,
-    )
-    exclusions = {**build.exclusions, REJECTED: rejected} if rejected else build.exclusions
-    out_path = run.path("annotations")
-    write_parquet_deterministic(
-        build.annotations, out_path, ANNOTATIONS_SCHEMA, ANNOTATIONS_PRIMARY_KEY
-    )
-    logger.info("Wrote annotations parquet: %s (%d rows)", out_path, len(build.annotations))
-    json_path = run.path("id2name", suffix="json")
-    json_path.write_text(json.dumps(build.id2name, sort_keys=True, indent=2) + "\n")
-    logger.info("Wrote id2name: %s (%d labels)", json_path, len(build.id2name))
-    _maybe_upload(run, out_path)
-    _maybe_upload(run, json_path)
-    included = {int(sid) for sid in build.annotations["source_id"].unique()}
-    unlisted = _log_exclusions(exclusions, known, included)
-    if build.annotations.empty:
-        logger.error("No annotation rows built from s3://%s/%s/", run.bucket, run.prefix)
-        return 1
-    return 1 if unlisted else 0
+def _left_out(
+    source_ids: Sequence[int], known: Mapping[int, KnownExclusion]
+) -> dict[str, list[int]]:
+    """Map each left-out kind to the ids among ``source_ids`` that ``known`` lists under it."""
+    left_out: dict[str, list[int]] = {}
+    for sid in sorted(source_ids):
+        if sid in known and known[sid].kind in LEFT_OUT_KINDS:
+            left_out.setdefault(known[sid].kind, []).append(sid)
+    return left_out
 
 
-def _pooled_mask(images_df: pd.DataFrame, pooled: Mapping[int, frozenset[int]]) -> pd.Series:
-    """Whether each row's ``image_id`` is among the pooled ids of its ``source_id``."""
-    return pd.Series(
-        [
-            int(iid) in pooled.get(int(sid), frozenset())
-            for sid, iid in zip(images_df["source_id"], images_df["image_id"], strict=True)
-        ],
-        index=images_df.index,
-        dtype=bool,
-    )
-
-
-def _log_header_statuses(
-    images_df: pd.DataFrame,
-    pooled: Mapping[int, frozenset[int]],
-    skipped: Mapping[int, frozenset[str]],
-) -> bool:
-    """Log the image count per ``header_status``; return whether every image is accounted for.
-
-    An image is accounted for when it has dimensions, is ``not_found`` in the scrape bucket but
-    present in the dataset pool (``pooled`` maps a source id to its pooled image ids), or is
-    ``not_found`` and listed as skipped in its source's marker (CoralNet could not serve it).
-    The last two are logged as their own counts.
-    """
-    counts = images_df["header_status"].astype(str).value_counts().sort_index()
-    for status, count in counts.items():
-        logger.info("header_status %s: %d", status, count)
-    status = images_df["header_status"].astype(str)
-    no_dimensions = ~status.isin(STATUSES_WITH_DIMENSIONS)
-    not_found = status == "not_found"
-    in_pool = not_found & _pooled_mask(images_df, pooled)
-    skip = not_found & skipped_mask(images_df, skipped)
-    if in_pool.any():
-        logger.info("not_found in the scrape bucket but pooled: %d", int(in_pool.sum()))
-    if (skip & ~in_pool).any():
-        logger.info("not_found and skipped by the scraper: %d", int((skip & ~in_pool).sum()))
-    return not (no_dimensions & ~in_pool & ~skip).any()
-
-
-def _step_build_images(run: _Run, annotations_path: Path) -> int:
-    """Write the images parquet; return 1 when any image has no dimensions, else 0.
-
-    Those images have statuses such as ``not_found`` or ``corrupt``. A ``not_found`` image that
-    is in the dataset pool, or that its source's marker lists as skipped (see ``read_markers``),
-    is expected and does not count. The pool is listed only for sources with a ``not_found``
-    image.
+def _read_annotations(
+    bucket: str, prefix: str, source_ids: Sequence[int], *, workers: int
+) -> AnnotationsBuild:
+    """Merge the CSVs of ``source_ids``; sources of a left-out kind are dropped unread.
 
     Raises:
-        RuntimeError: A source's completion marker is unreadable.
+        RuntimeError: A source not listed in ``known_exclusions.csv`` was excluded, or no
+            source produced annotation rows.
+        ValueError: Two included sources give one Label ID different names.
     """
-    annotations_df = pd.read_parquet(annotations_path)
-    images_df = build_images(
-        annotations_df, bucket=run.bucket, prefix=run.prefix, workers=run.workers
+    known = load_known_exclusions()
+    left_out = _left_out(source_ids, known)
+    skip = {sid for ids in left_out.values() for sid in ids}
+    build = build_annotations(
+        [sid for sid in source_ids if sid not in skip],
+        bucket=bucket,
+        prefix=prefix,
+        workers=workers,
     )
-    out_path = run.path("images")
-    write_parquet_deterministic(images_df, out_path, IMAGES_SCHEMA, IMAGES_PRIMARY_KEY)
-    logger.info("Wrote images parquet: %s (%d rows)", out_path, len(images_df))
-    _maybe_upload(run, out_path)
-    client = make_s3_client(workers=run.workers)
-    markers = read_markers(
+    included = {int(sid) for sid in build.annotations["source_id"].unique()}
+    if _log_exclusions({**build.exclusions, **left_out}, known, included):
+        raise RuntimeError("sources not listed in known_exclusions.csv were excluded; see the log")
+    if build.annotations.empty:
+        raise RuntimeError(f"no annotation rows built from s3://{bucket}/{prefix}/")
+    return build
+
+
+def _mapped_labels(
+    id2name: dict[str, Any], mappings: CoralNetLabelMappings, taxonomy: Taxonomy
+) -> tuple[pa.Table, LabelMapping]:
+    """Map the build's labels by ``mappings`` onto the taxonomy's benthic attributes.
+
+    Raises:
+        ValueError: A mapped benthic attribute or growth form is absent from the taxonomy.
+    """
+    names = labels_table(id2name).select(["label_id", "name"]).to_pylist()
+    return api_labels(
+        {row["label_id"]: row["name"] or None for row in names},
+        mappings,
+        set(taxonomy.benthic_attributes.column("id").to_pylist()),
+        set(taxonomy.growth_forms.column("id").to_pylist()),
+    )
+
+
+def _suffixed_key(row: Mapping[str, Any], suffix: str) -> str:
+    return f"{row['group']}/{row['image_id']}~{suffix}.{EXTENSIONS[row['media_type']]}"
+
+
+def _store_keyed(
+    client: Any, images: pa.Table, stored: frozenset[str], from_store: frozenset[str]
+) -> tuple[pa.Table, frozenset[str]]:
+    """Key each image so no published object is replaced; return the rows and the stored ids.
+
+    ``stored`` holds the image store's key stems. An image of ``from_store`` was probed in the
+    store and keeps its stored key. The stored ids are those images, and the images whose
+    unsuffixed key the store holds with the same bytes.
+    """
+    rows = [row for row in images.to_pylist() if row["image_id"] not in from_store]
+    matches = stored_matches(client, rows, stored, IMAGE_PREFIX)
+    keys = assign_store_keys(rows, stored, matches, _suffixed_key)
+    keyed = [{**row, "key": key} for row, key in zip(rows, keys, strict=True)]
+    kept = [row for row in images.to_pylist() if row["image_id"] in from_store]
+    table = pa.Table.from_pylist(keyed + kept, schema=IMAGES_SCHEMA).sort_by("image_id")
+    return table, matches | from_store
+
+
+def _curated(
+    images: pa.Table, points: pa.Table, overrides: pd.DataFrame, blacklist_ids: set[str]
+) -> CuratedTables:
+    """Apply ``overrides`` and drop the ``blacklist_ids`` images with their points.
+
+    Raises:
+        ValueError: An overridden image has a suffixed key.
+    """
+    frame = images.to_pandas()
+    overridden = frame[frame["image_id"].isin(set(overrides["image_id"].astype(str)))]
+    suffixed = sorted(k for k in overridden["key"] if "~" in PurePosixPath(k).stem)
+    if suffixed:
+        raise ValueError(f"overrides name images whose bytes changed since: {suffixed}")
+    return curate_frames(frame, points.to_pandas(), overrides, blacklist_ids)
+
+
+def _source_ids(
+    client: Any, bucket: str, prefix: str, requested: tuple[int, ...] | None
+) -> list[int]:
+    """Return the requested source ids, else every ``s<id>/`` folder under the scrape prefix."""
+    if requested is not None:
+        return list(requested)
+    return list_source_folders(client, bucket, prefix)
+
+
+def _command(args: argparse.Namespace) -> str:
+    """Reconstruct ``segdata build coralnet`` from the options that shape the version."""
+    ids = "all" if args.source_ids is None else ";".join(str(sid) for sid in args.source_ids)
+    return f"{build_command(FAMILY, args)} {shlex.join(['--source-ids', ids])}"
+
+
+def _label_mappings_bytes(mappings: CoralNetLabelMappings) -> bytes:
+    return (json.dumps(mappings.to_json(), sort_keys=True, indent=2) + "\n").encode()
+
+
+def build(args: argparse.Namespace, client: Any) -> int:
+    """Stage one ``coralnet`` version of the scrape under ``args.stage_dir``.
+
+    Returns:
+        0 once the version is staged.
+
+    Raises:
+        FileNotFoundError: No repo root holding ``uv.lock`` is found.
+        PublishRefused: The pinned taxonomy is not published; nothing of the scrape is read.
+        ValueError: ``MERMAID_CORALNET_BUCKET`` is unset, a mapped label is absent from the
+            pinned taxonomy, or an overridden image has a suffixed key; nothing is staged.
+        RuntimeError: An unlisted source was excluded, no annotation row was built, or a source's
+            completion marker has no ``completed_at``.
+        SourceChanged: An original was replaced between its HEAD and its read.
+    """
+    repo = probe_repo(Path(__file__).resolve().parent)
+    pin = taxonomy_pin_from_args(args)
+    taxonomy = load_taxonomy(
+        client, DATASET_BUCKET, pin, cache_dir=args.stage_dir / _TAXONOMY_CACHE
+    )
+    bucket, prefix = get_bucket(), get_prefix()
+    source_ids = _source_ids(client, bucket, prefix, args.source_ids)
+    annotations = _read_annotations(bucket, prefix, source_ids, workers=args.workers)
+    included = sorted(int(sid) for sid in annotations.annotations["source_id"].unique())
+    markers = read_markers(client, bucket, prefix, included, workers=args.workers)
+    revisions = _revisions(markers, included)
+    mappings = fetch_coralnet_label_mappings()
+    labels, label_mapping = _mapped_labels(annotations.id2name, mappings, taxonomy)
+    stored = stored_by_stem(list_keys(client, DATASET_BUCKET, IMAGE_PREFIX))
+    scrape = scrape_tables(
         client,
-        run.bucket,
-        run.prefix,
-        sorted(int(sid) for sid in images_df["source_id"].unique()),
-        workers=run.workers,
+        bucket,
+        prefix,
+        annotations.annotations,
+        skipped_of(markers),
+        stored,
+        workers=args.workers,
     )
-    missing_sources = sorted(
-        int(sid)
-        for sid in images_df.loc[
-            images_df["header_status"].astype(str) == "not_found", "source_id"
-        ].unique()
+    images, matches = _store_keyed(client, scrape.images, frozenset(stored), scrape.from_store)
+    curated = _curated(
+        images,
+        scrape.points,
+        pd.read_parquet(OVERRIDES_PATH),
+        set(pd.read_parquet(BLACKLIST_PATH, columns=["image_id"])["image_id"].astype(str)),
     )
-    pooled = {sid: pooled_image_ids(client, sid) for sid in missing_sources}
-    accounted = _log_header_statuses(images_df, pooled, skipped_of(markers))
-    return 0 if accounted else 1
-
-
-def _cmd_build_annotations(args: argparse.Namespace) -> int:
-    return _step_build_annotations(_resolve_run(args), args.source_ids)
-
-
-def _cmd_build_images(args: argparse.Namespace) -> int:
-    return _step_build_images(_resolve_run(args), args.annotations)
-
-
-def _cmd_all(args: argparse.Namespace) -> int:
-    """Run both stages in order with one version tag; return 1 if any stage returned 1."""
-    run = _resolve_run(args)
-    annotations_path = run.path("annotations")
-    return_codes = [
-        _step_build_annotations(run, args.source_ids),
-        _step_build_images(run, annotations_path),
-    ]
-    return max(return_codes)
+    stage_version(
+        args.stage_dir,
+        repo=repo,
+        client=client,
+        dataset=FAMILY,
+        kind="points",
+        tables=DatasetTables(
+            images=curated.images,
+            points=curated.points,
+            labels=labels,
+            label_counts=curated.label_counts,
+        ),
+        image_store=versions.image_store(DATASET_BUCKET, FAMILY),
+        etl_command=_command(args),
+        source=SourceInfo(
+            type=SOURCE_TYPE, uri=f"s3://{bucket}/{prefix}/", revision=max(revisions.values())
+        ),
+        label_mapping=label_mapping,
+        dropped=dict(sorted({**scrape.dropped, **curated.dropped}.items())),
+        taxonomy=pin,
+        label_mappings=_label_mappings_bytes(mappings),
+        copies=copy_plan(
+            [row for row in curated.images.to_pylist() if row["image_id"] not in matches],
+            src_bucket=bucket,
+            src_key=_source_key,
+            dst_prefix=IMAGE_PREFIX,
+        ),
+    )
+    return 0

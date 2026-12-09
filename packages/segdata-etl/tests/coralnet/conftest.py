@@ -6,7 +6,9 @@ Image-byte and CSV builders for the scraped-source tests; ``fake_s3`` is in the 
 from __future__ import annotations
 
 import struct
+from pathlib import Path
 
+import pandas as pd
 import pytest
 from s3_fake import FakeS3
 
@@ -19,6 +21,22 @@ def _no_known_exclusions(monkeypatch: pytest.MonkeyPatch) -> None:
     from segdata_etl.datasets.coralnet import build
 
     monkeypatch.setattr(build, "load_known_exclusions", dict)
+
+
+@pytest.fixture(autouse=True)
+def _no_curation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the packaged curation inputs out of tests; a test that needs rows writes its own."""
+    from segdata_etl.datasets.coralnet import build
+
+    overrides = tmp_path / "no_overrides.parquet"
+    columns = {"image_id": [], "row": [], "col": [], "coralnet_id": []}
+    pd.DataFrame(columns).astype(
+        {"image_id": str, "row": "int64", "col": "int64", "coralnet_id": "int64"}
+    ).to_parquet(overrides)
+    blacklist = tmp_path / "no_blacklist.parquet"
+    pd.DataFrame({"image_id": pd.Series(dtype=str)}).to_parquet(blacklist)
+    monkeypatch.setattr(build, "OVERRIDES_PATH", overrides)
+    monkeypatch.setattr(build, "BLACKLIST_PATH", blacklist)
 
 
 def _make_jpeg_bytes(width: int, height: int, *, sof_marker: int = 0xC0, padding: int = 0) -> bytes:

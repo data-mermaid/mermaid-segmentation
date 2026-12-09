@@ -1,19 +1,11 @@
-"""Low-level I/O helpers for the CoralNet dataset build.
-
-S3 CSV reads via ibis-on-duckdb-httpfs, deterministic parquet writes and version-tag generation.
-"""
+"""S3 CSV reads for the CoralNet dataset build, via ibis-on-duckdb-httpfs."""
 
 from __future__ import annotations
 
-import subprocess
 from collections.abc import Callable
-from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 from segdata_spec.s3 import exists
 
@@ -72,68 +64,3 @@ def make_csv_reader_ibis(con: Any, client: Any) -> CsvReader:
         return read_csv_via_ibis(con, client, bucket, key)
 
     return _reader
-
-
-def write_parquet_deterministic(
-    df: pd.DataFrame,
-    output_path: str | Path,
-    schema: pa.Schema,
-    primary_key: tuple[str, ...],
-) -> None:
-    """Write ``df`` to a parquet file with deterministic, content-addressable bytes.
-
-    Sorts rows by ``primary_key``, casts every column to the declared pyarrow type, and writes with
-    stable parquet settings (zstd-3, no statistics, no ``created_by`` metadata).
-
-    Args:
-        df: Frame holding at least the columns of ``schema``.
-        output_path: Destination file; parent directories are created.
-        schema: Declared output schema.
-        primary_key: Columns the rows are sorted by.
-    """
-    df = df.sort_values(list(primary_key), kind="mergesort").reset_index(drop=True)
-    df = df[[field.name for field in schema]]
-    table = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
-    table = table.replace_schema_metadata({})
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(
-        table,
-        output_path,
-        compression="zstd",
-        compression_level=3,
-        use_dictionary=True,
-        write_statistics=False,
-        data_page_size=1 << 20,
-    )
-
-
-def _git_short_sha() -> str | None:
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return None
-    return result.stdout.strip()
-
-
-def compute_version_tag(override: str | None = None) -> str:
-    """Return a version tag of the form ``YYYYMMDD_<sha>`` or ``YYYYMMDD_nogit``.
-
-    Args:
-        override: Returned unchanged when given.
-
-    Returns:
-        ``override`` when set; otherwise the current UTC date plus ``git rev-parse --short HEAD``,
-        or ``YYYYMMDD_nogit`` when git is unavailable.
-    """
-    if override:
-        return override
-    today = datetime.now(UTC).strftime("%Y%m%d")
-    sha = _git_short_sha()
-    return f"{today}_{sha}" if sha else f"{today}_nogit"

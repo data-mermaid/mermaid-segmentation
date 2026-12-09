@@ -1,17 +1,17 @@
-"""The CoralNet dataset tables of a frozen build run, one group ``s<id>`` per source.
+"""The CoralNet dataset tables of a scrape, one group ``s<id>`` per source.
 
-A build run's kept images are listed at their source, probed (HEAD, plus a full read for a
-multipart or CRC-less object) for the values their server-side copy will carry, and turned into
-``images.parquet``, ``points.parquet`` and ``labels.parquet`` rows.
+Each annotated image is listed at its source and probed once (a HEAD, then its header, or a full
+read for a multipart or CRC-less object) for the values its server-side copy will carry, and
+turned into ``images.parquet``, ``points.parquet`` and ``labels.parquet`` rows.
 """
 
 from __future__ import annotations
 
-import io
 import json
 import logging
+import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -19,10 +19,10 @@ from typing import Any
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from coralnet_scraper.s3_io import (
     images_prefix,
+    object_key_image,
     object_key_image_list_csv,
     read_csv_s3,
 )
@@ -30,21 +30,14 @@ from segdata_etl.common.copy_plan import (
     ImageHeader,
     ImageOutcome,
     ObjectFacts,
-    needs_full_read,
-    read_full,
-    read_image_header,
+    probe_image,
 )
-from segdata_etl.common.jpeg_header import STATUSES_WITH_DIMENSIONS
 from segdata_etl.common.points import drop_points_outside
-from segdata_etl.common.s3_objects import (
-    EXTENSIONS,
-    head_with_checksum,
-    md5_hex,
-    sniff_media_type,
-)
+from segdata_etl.common.s3_objects import EXTENSIONS, head_with_checksum
 from segdata_etl.datasets.coralnet.known_exclusions import group_of
+from segdata_spec import DATASET_BUCKET
 from segdata_spec.layout import image_prefix
-from segdata_spec.s3 import crc64nvme_b64, get_bytes, norm_etag
+from segdata_spec.s3 import norm_etag
 from segdata_spec.schema import (
     IMAGES_SCHEMA,
     LABELS_SCHEMA,
@@ -52,7 +45,6 @@ from segdata_spec.schema import (
 )
 
 from .annotations import _IMAGE_LIST_NAME, derive_image_id
-from .config import DEFAULT_OUTPUT_S3_PREFIX
 from .io import CsvReader
 from .markers import MarkerInfo, skipped_mask
 
@@ -66,18 +58,16 @@ ANNOTATOR = "default"
 _NONE_NAMED_LABEL = "2474"
 # Probes per batch, the unit of progress logging.
 _PROBE_BATCH = 1000
-# Bytes read to recognise a PNG signature, the longer of the two supported magic numbers.
-_SNIFF_BYTES = 8
 _SOURCE_MISSING = "source_missing"
 _SKIPPED = "skipped_by_scraper"
-_NOT_FOUND = "not_found"
-_UNSUPPORTED = "unsupported_format"
-_NO_DIMENSIONS = "no_dimensions"
+# The reason ``probe_image`` drops an image under.
+_UNREADABLE = "image_unreadable_header"
 # The reason the external ingests count a point outside its image under.
 _OUT_OF_BOUNDS = "points_out_of_bounds"
 # Images, every point of which was out of bounds.
 _ALL_OUT_OF_BOUNDS = "all_points_out_of_bounds"
-# width and height are set only for an image whose header the probe read.
+# A stored key: its stem, an optional CRC suffix, then the extension.
+_STORED_KEY = re.compile(r"(?P<stem>.+?)(?:~[0-9a-f]{8})?\.[^./]+")
 _OBJECT_COLUMNS = [
     "image_id",
     "key",
@@ -92,12 +82,34 @@ _OBJECT_COLUMNS = [
 
 
 @dataclass(frozen=True)
-class BuildTables:
-    """A CoralNet build run's annotations and images frames and its id2name map."""
+class ScrapeTables:
+    """The probed images and their points, at each image's probed size, and the dropped counts.
 
-    annotations: pd.DataFrame
-    images: pd.DataFrame
-    id2name: dict[str, Any]
+    ``from_store`` holds the ids of the images probed in the image store, under their stored key.
+    """
+
+    images: pa.Table
+    points: pa.Table
+    dropped: dict[str, int]
+    from_store: frozenset[str]
+
+
+def stored_by_stem(keys: Iterable[str]) -> dict[str, list[str]]:
+    """Group image-store keys, relative to ``IMAGE_PREFIX``, by ``s<id>/<image_id>`` stem.
+
+    A key's stem drops its extension and any ``~<crc8>`` suffix; each stem's keys are sorted.
+
+    Raises:
+        ValueError: A key has no extension.
+    """
+    by_stem: dict[str, list[str]] = {}
+    for key in sorted(keys):
+        relative = key[len(IMAGE_PREFIX) :]
+        match = _STORED_KEY.fullmatch(relative)
+        if match is None:
+            raise ValueError(f"image store key {key!r} has no extension")
+        by_stem.setdefault(match["stem"], []).append(relative)
+    return by_stem
 
 
 def labels_table(id2name: dict[str, Any]) -> pa.Table:
@@ -116,32 +128,14 @@ def labels_table(id2name: dict[str, Any]) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=LABELS_SCHEMA)
 
 
-def _select_images(
-    build: BuildTables, skipped: Mapping[int, frozenset[str]]
-) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, int]]:
-    """Return the annotated images with dimensions, their annotations and the dropped counts.
-
-    An image with no dimensions is dropped with its points: counted as ``skipped_by_scraper`` when
-    the build reads it as ``not_found`` and its source's marker lists it in ``skipped``; else as
-    ``no_dimensions``.
-    """
-    images, annotations = build.images, build.annotations
-    status = images["header_status"].astype(str)
-    has_dims = status.isin(STATUSES_WITH_DIMENSIONS)
-    keys = ["source_id", "image_id"]
-    listed = annotations.merge(images[keys], on=keys, how="left", indicator=True)
-    with_image = (listed["_merge"] == "both").to_numpy()
-    with_dims = images[has_dims]
-    kept = with_dims[with_dims["image_id"].isin(annotations["image_id"][with_image])]
-    skip = ~has_dims & (status == _NOT_FOUND) & skipped_mask(images, skipped)
-    points = annotations[annotations["image_id"].isin(kept["image_id"]) & with_image]
-    dropped = {
-        _NO_DIMENSIONS: int((~has_dims & ~skip).sum()),
-        _SKIPPED: int(skip.sum()),
-        "no_annotations": len(with_dims) - len(kept),
-        "annotations_without_image": int((~with_image).sum()),
-    }
-    return kept, points, dropped
+def _annotated_images(annotations: pd.DataFrame, prefix: str) -> pd.DataFrame:
+    """One row per annotated image: its ``source_id``, ``image_id`` and scrape key ``s3_key``."""
+    images = annotations[["source_id", "image_id"]].drop_duplicates().reset_index(drop=True)
+    keys = [
+        object_key_image(prefix, int(sid), str(iid))
+        for sid, iid in zip(images["source_id"], images["image_id"], strict=True)
+    ]
+    return images.assign(image_id=images["image_id"].astype(str), s3_key=keys)
 
 
 def _source_names(image_list: pd.DataFrame, source_id: int) -> pd.DataFrame:
@@ -263,31 +257,16 @@ def _gather_sources(
     return etags, names
 
 
-def _count_unnamed(rows: pd.DataFrame) -> int:
-    """Count the rows with no source name, logging their image ids."""
-    absent = rows["source_name"].isna()
-    if absent.any():
-        logger.warning(
-            "%d images are absent from their image_list.csv; source names stay null for ids: %s",
-            int(absent.sum()),
-            sorted(rows["image_id"][absent].astype(str).tolist()),
-        )
-    return int(absent.sum())
-
-
 def _object_row(
-    source_id: int,
-    image_id: str,
-    facts: ObjectFacts,
-    media_type: str,
-    header: ImageHeader | None = None,
+    source_id: int, image_id: str, facts: ObjectFacts, header: ImageHeader, key: str | None
 ) -> dict[str, Any]:
+    """The probed object's row; ``key`` is the stored key of an image the store holds, else None."""
     return {
-        "width": None if header is None else header.width,
-        "height": None if header is None else header.height,
+        "width": header.width,
+        "height": header.height,
         "image_id": image_id,
-        "key": _image_key(source_id, image_id, media_type),
-        "media_type": media_type,
+        "key": key or _image_key(source_id, image_id, header.media_type),
+        "media_type": header.media_type,
         "etag": facts.etag,
         "size": facts.size,
         "crc64nvme": facts.crc64nvme,
@@ -295,58 +274,26 @@ def _object_row(
     }
 
 
-def _media_type(
-    client: Any, bucket: str, key: str, header_status: str, head: Mapping[str, Any]
-) -> str | None:
-    """JPEG for a header the JPEG parser read; otherwise sniffed from the first bytes.
+def _probe_one(client: Any, image: Mapping[str, Any]) -> ImageOutcome:
+    """Probe one image once where it is held; a drop is ``source_missing`` or ``image_unreadable_header``.
 
-    None when the sniffed bytes are neither JPEG nor PNG.
+    ``image`` names the ``probe_bucket`` and ``probe_key`` it is read from, and its ``stored_key``
+    when it is read from the image store.
     """
-    if header_status == "ok":
-        return "image/jpeg"
-    if head["ContentLength"] == 0:
-        return None  # S3 answers a ranged GET on an empty object with 416
-    response = client.get_object(Bucket=bucket, Key=key, Range=f"bytes=0-{_SNIFF_BYTES - 1}")
-    return sniff_media_type(response["Body"].read())
-
-
-def _object_facts(client: Any, bucket: str, key: str, head: Mapping[str, Any]) -> ObjectFacts:
-    """The values the copy will carry: the HEAD's, or a whole read's for a multipart or CRC-less object.
-
-    The whole read needs no parseable image header; width and height come from the build run,
-    or from the header ``_probe_one`` reads.
-    """
-    source_etag = norm_etag(head["ETag"])
-    if needs_full_read(head):
-        data = read_full(client, bucket, key, head["ETag"])
-        return ObjectFacts(md5_hex(data), len(data), crc64nvme_b64(data), source_etag)
-    return ObjectFacts(source_etag, head["ContentLength"], head["ChecksumCRC64NVME"], source_etag)
-
-
-def _probe_one(client: Any, bucket: str, image: Mapping[str, Any]) -> ImageOutcome:
-    """Probe one original; a drop is ``source_missing``, ``unsupported_format`` or ``no_dimensions``.
-
-    An image with no build width, or whose size changed since the build, has its header read from
-    the HEAD's object version, for its media type, width and height; an unreadable header is
-    ``no_dimensions``.
-    """
-    image_id, key = str(image["image_id"]), str(image["s3_key"])
+    image_id, source_id = str(image["image_id"]), int(image["source_id"])
+    bucket, key, stored_key = image["probe_bucket"], image["probe_key"], image["stored_key"]
     head = head_with_checksum(client, bucket, key)
     if head is None:
         return ImageOutcome(image_id, dropped=_SOURCE_MISSING)
-    header = None
-    if pd.isna(image["width"]) or image["file_size"] != head["ContentLength"]:
-        header = read_image_header(client, bucket, key, head["ETag"], head["ContentLength"])
-        if header is None:
-            return ImageOutcome(image_id, dropped=_NO_DIMENSIONS)
-        media_type: str | None = header.media_type
-    else:
-        media_type = _media_type(client, bucket, key, str(image["header_status"]), head)
-    if media_type is None:
-        return ImageOutcome(image_id, dropped=_UNSUPPORTED)
-    facts = _object_facts(client, bucket, key, head)
-    row = _object_row(int(image["source_id"]), image_id, facts, media_type, header)
-    return ImageOutcome(image_id, row=row)
+    return probe_image(
+        client,
+        bucket,
+        image_id,
+        key,
+        head,
+        {},
+        lambda facts, header: _object_row(source_id, image_id, facts, header, stored_key),
+    )
 
 
 def _kept_frame(outcomes: Sequence[ImageOutcome]) -> pd.DataFrame:
@@ -354,66 +301,61 @@ def _kept_frame(outcomes: Sequence[ImageOutcome]) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=_OBJECT_COLUMNS)
 
 
-def _probe_pending(
-    client: Any, bucket: str, pending: pd.DataFrame, *, workers: int
-) -> list[ImageOutcome]:
+def _probe_pending(client: Any, pending: pd.DataFrame, *, workers: int) -> list[ImageOutcome]:
     """Probe ``pending`` in batches on ``workers`` threads; return every outcome."""
-    columns = ["image_id", "source_id", "s3_key", "header_status", "width", "file_size"]
+    columns = ["image_id", "source_id", "probe_bucket", "probe_key", "stored_key"]
     images = pending[columns].to_dict("records")
     outcomes: list[ImageOutcome] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for start in range(0, len(images), _PROBE_BATCH):
             batch = images[start : start + _PROBE_BATCH]
-            outcomes += pool.map(lambda image: _probe_one(client, bucket, image), batch)
+            outcomes += pool.map(lambda image: _probe_one(client, image), batch)
             logger.info("probed %d of %d images", start + len(batch), len(images))
     return outcomes
 
 
-def _record_drops(outcomes: Sequence[ImageOutcome], dropped: dict[str, int]) -> None:
+def _scrape_targets(rows: pd.DataFrame, bucket: str) -> pd.DataFrame:
+    """Point each listed row's probe at its scrape object."""
+    return rows.drop(columns=["source_fingerprint"]).assign(
+        probe_bucket=bucket, probe_key=rows["s3_key"], stored_key=None
+    )
+
+
+def _store_targets(
+    missing: pd.DataFrame, names: pd.DataFrame, stored: Mapping[str, list[str]]
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split ``missing`` into the images the store holds, pointed at their stored key, and the rest.
+
+    Raises:
+        ValueError: The store holds more than one key for an image.
+    """
+    stems = [
+        f"{group_of(int(sid))}/{iid}"
+        for sid, iid in zip(missing["source_id"], missing["image_id"], strict=True)
+    ]
+    ambiguous = {stem: stored[stem] for stem in stems if stem in stored and len(stored[stem]) > 1}
+    if ambiguous:
+        raise ValueError(f"the image store holds more than one key for images: {ambiguous}")
+    held = pd.Series([stem in stored for stem in stems], index=missing.index, dtype=bool)
+    keys = [stored[stem][0] for stem in stems if stem in stored]
+    targets = missing[held].assign(
+        probe_bucket=DATASET_BUCKET, probe_key=[IMAGE_PREFIX + k for k in keys], stored_key=keys
+    )
+    return targets.merge(names, on="image_id", how="left"), missing[~held]
+
+
+def _record_drops(outcomes: Sequence[ImageOutcome], dropped: Counter[str]) -> None:
     """Add the probe's drops to ``dropped`` by reason, logging the image ids of each reason."""
-    reasons = Counter(o.dropped for o in outcomes if o.dropped is not None)
-    for reason in (_SOURCE_MISSING, _UNSUPPORTED, _NO_DIMENSIONS):
+    for reason in (_SOURCE_MISSING, _UNREADABLE):
         ids = sorted(o.image_id for o in outcomes if o.dropped == reason)
         if ids:
             logger.warning("%d images dropped as %s: %s", len(ids), reason, ids)
-        dropped[reason] = dropped.get(reason, 0) + reasons[reason]
+        dropped[reason] += len(ids)
 
 
 def _with_objects(rows: pd.DataFrame, objects: pd.DataFrame) -> pd.DataFrame:
-    """Join each row to its object fields by image id; rows without them are dropped.
-
-    A width and height the probe read replace the row's.
-    """
-    keyed = rows.drop(columns=["source_fingerprint"]).assign(_id=rows["image_id"].astype(str))
-    found = objects.drop(columns=["image_id"]).assign(_id=objects["image_id"].astype(str))
-    joined = keyed.merge(found, on="_id", how="inner", suffixes=("", "_read"))
-    for column in ("width", "height"):
-        read = joined.pop(f"{column}_read")
-        joined[column] = read.where(read.notna(), joined[column])
-    return joined.drop(columns=["_id"])
-
-
-def _build_key(build_run: str, kind: str, suffix: str) -> str:
-    return f"{DEFAULT_OUTPUT_S3_PREFIX}/{build_run}/coralnet_{kind}_{build_run}.{suffix}"
-
-
-def read_build(
-    client: Any, bucket: str, build_run: str, source_ids: Sequence[int] | None = None
-) -> BuildTables:
-    """Read a build run's tables, keeping only ``source_ids`` when given.
-
-    id2name is read as JSON so string names stay strings.
-    """
-    frames = {
-        kind: pq.read_table(
-            io.BytesIO(get_bytes(client, bucket, _build_key(build_run, kind, "parquet")))
-        ).to_pandas()
-        for kind in ("annotations", "images")
-    }
-    id2name = json.loads(get_bytes(client, bucket, _build_key(build_run, "id2name", "json")))
-    if source_ids is not None:
-        frames = {k: f[f["source_id"].isin(source_ids)] for k, f in frames.items()}
-    return BuildTables(annotations=frames["annotations"], images=frames["images"], id2name=id2name)
+    """Join each row to its probed object fields by image id; rows without them are dropped."""
+    return rows.merge(objects, on="image_id", how="inner")
 
 
 def _source_key(row: Mapping[str, Any]) -> str:
@@ -421,31 +363,81 @@ def _source_key(row: Mapping[str, Any]) -> str:
     return source_key
 
 
-def _record_missing(missing: Sequence[str], dropped: dict[str, int]) -> None:
-    """Count the images the listing lacks as ``source_missing``, logging their ids."""
-    if missing:
-        logger.warning(
-            "%d source originals are missing; dropped image ids: %s", len(missing), missing
-        )
-    dropped[_SOURCE_MISSING] = len(missing)
+def _record_missing(
+    missing: pd.DataFrame, skipped: Mapping[int, frozenset[str]], dropped: Counter[str]
+) -> None:
+    """Count the images the scrape listing lacks, logging their ids.
+
+    An image its source's marker lists as skipped counts as ``skipped_by_scraper``; the rest as
+    ``source_missing``.
+    """
+    skip = skipped_mask(missing, skipped)
+    lost = sorted(missing["image_id"][~skip].tolist())
+    if lost:
+        logger.warning("%d source originals are missing; dropped image ids: %s", len(lost), lost)
+    dropped[_SKIPPED] += int(skip.sum())
+    dropped[_SOURCE_MISSING] += len(lost)
 
 
 def _drop_points_outside_images(
-    points: pa.Table, images: pa.Table, dropped: dict[str, int]
+    points: pa.Table, images: pa.Table, dropped: Counter[str]
 ) -> tuple[pa.Table, pa.Table]:
-    """Drop the points outside their image's final size, then the images left with no point.
+    """Drop the points outside their image's size, then the images left with no point.
 
-    ``images`` holds every row of the part, probed and reused, at its final width and height.
     Returns the kept points, in order, and the kept images. The points are counted in
     ``dropped`` as ``points_out_of_bounds``, the images as ``all_points_out_of_bounds``.
     """
     kept, by_group, emptied = drop_points_outside(points, images)
-    dropped[_OUT_OF_BOUNDS] = sum(by_group.values())
-    dropped[_ALL_OUT_OF_BOUNDS] = len(emptied)
+    dropped[_OUT_OF_BOUNDS] += sum(by_group.values())
+    dropped[_ALL_OUT_OF_BOUNDS] += len(emptied)
     in_bounds = pc.invert(
         pc.is_in(images.column("image_id"), pa.array(sorted(emptied), pa.string()))
     )
     return kept, images.filter(in_bounds)
+
+
+def scrape_tables(
+    client: Any,
+    bucket: str,
+    prefix: str,
+    annotations: pd.DataFrame,
+    skipped: Mapping[int, frozenset[str]],
+    stored: Mapping[str, list[str]],
+    *,
+    workers: int,
+) -> ScrapeTables:
+    """Probe each annotated image of ``annotations`` once and build its images and points rows.
+
+    An image the scrape listing lacks is probed in the image store when ``stored``, the store's
+    keys by stem (see ``stored_by_stem``), holds it, and keeps its stored key. An image neither
+    holds, or whose header is unreadable, is dropped with its points; so are points outside their
+    image and an image left with none.
+
+    Raises:
+        RuntimeError: A source has no image_list.csv.
+        ValueError: An image_list names an image twice, or the store holds more than one key for
+            an image the scrape lacks.
+        SourceChanged: An original was replaced between its HEAD and its read.
+    """
+    annotated = _annotated_images(annotations, prefix)
+    source_ids = sorted(int(sid) for sid in annotated["source_id"].unique())
+    etags, names = _gather_sources(client, bucket, prefix, source_ids)
+    rows, absent = _attach_sources(annotated, etags, names)
+    in_store, lost = _store_targets(annotated[annotated["image_id"].isin(absent)], names, stored)
+    dropped: Counter[str] = Counter()
+    _record_missing(lost, skipped, dropped)
+    targets = pd.concat([_scrape_targets(rows, bucket), in_store], ignore_index=True)
+    outcomes = _probe_pending(client, targets, workers=workers)
+    _record_drops(outcomes, dropped)
+    probed = _with_objects(targets, _kept_frame(outcomes))
+    kept = annotations[annotations["image_id"].astype(str).isin(set(probed["image_id"]))]
+    points, images = _drop_points_outside_images(
+        _points_table(kept), _images_table(probed), dropped
+    )
+    from_store = set(in_store["image_id"]) & set(images.column("image_id").to_pylist())
+    return ScrapeTables(
+        images=images, points=points, dropped=dict(dropped), from_store=frozenset(from_store)
+    )
 
 
 def _revisions(markers: Mapping[int, MarkerInfo], source_ids: Sequence[int]) -> dict[int, str]:
