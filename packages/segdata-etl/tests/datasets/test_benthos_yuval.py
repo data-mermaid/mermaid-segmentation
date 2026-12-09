@@ -17,7 +17,7 @@ from segdata_etl.datasets import benthos_yuval
 from segdata_etl.datasets.external import IngestedImage
 from segdata_spec import DATASET_BUCKET
 
-from .conftest import ingest_manifest_bytes, mask_png, png, stage_build
+from .conftest import ingest_manifest_bytes, ingested_etag, mask_png, png, stage_build
 
 PREFIX = "external_validation_datasets/benthos_yuval/"
 CLASSES = {"unlabeled": 0, "algae": 1, "coral": 3, "sand": 4}
@@ -77,6 +77,16 @@ def test_checked_counts_refuses_a_mask_holding_a_label_id_not_in_the_labels() ->
         )
 
 
+def test_checked_counts_refuses_a_mask_whose_labels_differ_from_the_tiles_rows() -> None:
+    image = IngestedImage(image_id="t", group="g", key="images/g/t.png", etag="e")
+    sniffed = {image.key: ImageHeader("image/png", 2, 1)}
+
+    with pytest.raises(ValueError, match=r"mask labels \[1\] differ from .* labels \[1, 3\]"):
+        benthos_yuval._checked_counts(
+            [image], sniffed, {"t": mask_png(np.array([[1, 1]]))}, {"t": {1, 3}}, [1, 3]
+        )
+
+
 def test_build_stages_each_mask_for_upload_and_counts_labels_from_mask_pixels(
     repo: Path, tmp_path: Path
 ) -> None:
@@ -109,4 +119,7 @@ def test_build_stages_each_mask_for_upload_and_counts_labels_from_mask_pixels(
             }
         )
     assert staged.uploads == expected
+    assert sorted(r["mask_etag"] for r in staged.images.to_pylist()) == sorted(
+        ingested_etag(mask_png(mask)) for _, _, mask in TILES.values()
+    )
     assert len(staged.copies) == 3

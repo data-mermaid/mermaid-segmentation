@@ -10,11 +10,16 @@ import pytest
 from s3_fake import FakeS3, crc64nvme
 from taxonomy_fixtures import publish_fixture_taxonomy
 
-from segdata_etl.datasets import coralscapes_v2
+from segdata_etl.datasets import coralscapes_v2, mermaid
 from segdata_spec import DATASET_BUCKET
+from segdata_spec.errors import PublishRefused
 
-from .conftest import Version, build_args, crc8, jpeg, open_version, png
+from .conftest import Version, build_args, crc8, ingested_etag, jpeg, open_version, png
 from .hf_helpers import image_col, install_hub, mask_png
+from .test_mermaid import IMAGES as MERMAID_IMAGES
+from .test_mermaid import ROWS as MERMAID_ROWS
+from .test_mermaid import _args as mermaid_args
+from .test_mermaid import _seed as seed_mermaid
 
 DATASET = "coralscapes_v2"
 PREFIX = f"images/{DATASET}/"
@@ -39,9 +44,12 @@ def _shard(stems: list[str], images: list[bytes], masks: list[bytes], site: str)
     }
 
 
-def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
+def _install(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, a1: tuple[bytes, bytes] = (A1, A1_MASK)
+) -> Any:
+    """Install the fixture hub; ``a1`` is the ``(image, mask)`` bytes of the train row."""
     shards = {
-        "instances/train-00000-of-00001.parquet": _shard(["a1"], [A1], [A1_MASK], "s1"),
+        "instances/train-00000-of-00001.parquet": _shard(["a1"], [a1[0]], [a1[1]], "s1"),
         "instances/validation-00000-of-00001.parquet": _shard(
             ["b1", "b2"], [B1, B2], [B1_MASK, B2_MASK], "s2"
         ),
@@ -90,6 +98,7 @@ def test_build_stages_a_v1_dense_version_keyed_by_group_and_stem(staged: Version
         4,
         3,
     )
+    assert (row["etag"], row["mask_etag"]) == (ingested_etag(A1), ingested_etag(A1_MASK))
     assert (row["size"], row["crc64nvme"]) == (len(A1), crc64nvme(A1))
     assert (row["mask_size"], row["mask_crc64nvme"]) == (len(A1_MASK), crc64nvme(A1_MASK))
 
@@ -188,3 +197,46 @@ def test_build_suffixes_the_key_of_stored_other_bytes_and_uploads_the_new_ones(
     assert PREFIX + f"validation/b1~{crc8(B1)}.png" in uploaded
     assert PREFIX + f"validation/b1~{crc8(B1_MASK)}_label.png" in uploaded
     assert PREFIX + "validation/b1.png" not in uploaded
+
+
+def test_build_drops_an_image_with_an_unreadable_header_and_counts_it(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install(monkeypatch, tmp_path, a1=(b"not an image", A1_MASK))
+
+    staged = _build(FakeS3(), repo, tmp_path)
+
+    assert sorted(_keys(staged)) == ["b1", "b2"]
+    assert staged.manifest.stats.dropped == {"image_unreadable_header": 1, "mask_invalid": 0}
+
+
+def test_build_drops_an_image_whose_mask_holds_an_id_outside_the_vocabulary_and_counts_it(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install(monkeypatch, tmp_path, a1=(A1, mask_png([0] * 5 + [9] * 7, 4, 3)))
+
+    staged = _build(FakeS3(), repo, tmp_path)
+
+    assert sorted(_keys(staged)) == ["b1", "b2"]
+    assert staged.manifest.stats.dropped == {"image_unreadable_header": 0, "mask_invalid": 1}
+
+
+@pytest.mark.parametrize("kind", ["mermaid", "dense"])
+def test_build_refuses_an_unpublished_taxonomy_pin_before_staging(
+    kind: str, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s3 = FakeS3()
+    stage = tmp_path / "stage"
+    if kind == "mermaid":
+        seed_mermaid(s3, MERMAID_ROWS, MERMAID_IMAGES)
+        args = mermaid_args(stage, "0" * 64)
+        build = mermaid.build
+    else:
+        _install(monkeypatch, tmp_path)
+        args = build_args(DATASET, stage, "0" * 64)
+        build = coralscapes_v2.build
+
+    with pytest.raises(PublishRefused, match="is not published"):
+        build(args, s3)
+
+    assert not stage.exists()

@@ -34,6 +34,7 @@ from segdata_etl.common.copy_plan import (
 )
 from segdata_etl.common.copy_plan import probe_image as probe_source_image
 from segdata_etl.common.labels import taxonomy_pin_from_args
+from segdata_etl.common.points import drop_points_outside
 from segdata_etl.common.s3_objects import EXTENSIONS, split_s3_uri
 from segdata_etl.common.stage import stage_version
 from segdata_etl.common.store_keys import stored_ids
@@ -83,6 +84,7 @@ def read_annotations(client: Any, uri: str) -> AnnotationsFile:
 
     Raises:
         AnnotationsChanged: The object was replaced between the HEAD and the GET.
+        ValueError: An annotation has a null ``updated_on``, so the cutoff cannot place it.
     """
     bucket, key = split_s3_uri(uri)
     head = client.head_object(Bucket=bucket, Key=key)
@@ -96,6 +98,9 @@ def read_annotations(client: Any, uri: str) -> AnnotationsFile:
             ) from exc
         raise
     frame = pq.read_table(io.BytesIO(body)).to_pandas()
+    n_null = int(frame["updated_on"].isna().sum())
+    if n_null:
+        raise ValueError(f"{uri}: {n_null} annotations have a null updated_on")
     return AnnotationsFile(frame, norm_etag(etag), head["LastModified"].isoformat())
 
 
@@ -271,8 +276,24 @@ def _suffixed_key(row: Mapping[str, Any], suffix: str) -> str:
     return f"{row['image_id']}~{suffix}.{EXTENSIONS[row['media_type']]}"
 
 
+def _image_sizes(rows: Sequence[Mapping[str, Any]]) -> pa.Table:
+    """Return the ``image_id``, ``group``, ``width`` and ``height`` of each image row."""
+    return pa.table(
+        {
+            "image_id": pa.array([r["image_id"] for r in rows], pa.string()),
+            "group": pa.array([r["group"] for r in rows], pa.string()),
+            "width": pa.array([r["width"] for r in rows], pa.int64()),
+            "height": pa.array([r["height"] for r in rows], pa.int64()),
+        }
+    )
+
+
 def _dropped_counts(
-    n_after_cutoff: int, outcomes: Sequence[ImageOutcome], points_per_image: Mapping[str, int]
+    n_after_cutoff: int,
+    outcomes: Sequence[ImageOutcome],
+    points_per_image: Mapping[str, int],
+    out_of_bounds: Mapping[str, int],
+    emptied: frozenset[str],
 ) -> dict[str, int]:
     deleted = [o.image_id for o in outcomes if o.dropped == "image_deleted_at_source"]
     return {
@@ -280,6 +301,8 @@ def _dropped_counts(
         "image_deleted_at_source": len(deleted),
         "points_of_deleted_images": sum(points_per_image[i] for i in deleted),
         "image_unreadable_header": sum(o.dropped == "image_unreadable_header" for o in outcomes),
+        "points_out_of_bounds": sum(out_of_bounds.values()),
+        "all_points_out_of_bounds": len(emptied),
     }
 
 
@@ -339,7 +362,8 @@ def build(args: argparse.Namespace, client: Any) -> int:
 
     Each image is planned as a copy from ``coral-reef-training`` to ``images/mermaid/``, unless the
     image store holds its bytes at the unsuffixed key; changed bytes get a ``~<crc8>`` key. An
-    image missing at the source or with an unreadable header is dropped with its points.
+    image missing at the source or with an unreadable header is dropped with its points. A point
+    outside its image is dropped, and an image left with no point is dropped with its copy.
 
     Returns:
         0 once the version is staged.
@@ -373,7 +397,10 @@ def build(args: argparse.Namespace, client: Any) -> int:
     labelled, pairs = with_label_ids(kept, {})
     _require_taxonomy_ids(pairs, taxonomy)
     labels = pa.Table.from_pylist(_pair_rows(pairs), schema=LABELS_SCHEMA)
-    points = points_table(labelled)
+    points, out_of_bounds, emptied = drop_points_outside(
+        points_table(labelled), _image_sizes(keyed)
+    )
+    keyed = [row for row in keyed if row["image_id"] not in emptied]
     points_per_image = annotations["image_id"].astype(str).value_counts().to_dict()
     stage_version(
         args.stage_dir,
@@ -409,7 +436,9 @@ def build(args: argparse.Namespace, client: Any) -> int:
             n_labels=labels.num_rows,
             n_mapped=labels.num_rows,
         ),
-        dropped=_dropped_counts(int(after_cutoff.sum()), outcomes, points_per_image),
+        dropped=_dropped_counts(
+            int(after_cutoff.sum()), outcomes, points_per_image, out_of_bounds, emptied
+        ),
         taxonomy=taxonomy_pin_from_args(args),
         copies=copy_plan(
             [row for row in keyed if row["image_id"] not in image_matches],

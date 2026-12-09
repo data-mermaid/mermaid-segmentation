@@ -17,15 +17,14 @@ from taxonomy_fixtures import TAXONOMY_VERSION, publish_fixture_taxonomy
 from segdata_etl import cli
 from segdata_etl.datasets import mermaid
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.schema import TaxonomyTables, count_labels
+from segdata_spec.schema import TaxonomyTables
 
-from .conftest import Version, copy_entry, open_version, png
+from .conftest import Version, copy_entry, crc8, open_version, png
 
 SOURCE_BUCKET = "coral-reef-training"
 PARQUET_KEY = "mermaid/mermaid_confirmed_annotations.parquet"
 CUTOFF = "2026-08-12"
 BEFORE = datetime(2026, 8, 1, tzinfo=UTC)
-AFTER = datetime(2026, 8, 20, tzinfo=UTC)
 
 # Sorted by (ba_id, gf_id or ""): Rubble, Encrusting, Massive; the name order differs.
 RUBBLE = ("aaa", "Rubble", None, None)
@@ -114,6 +113,19 @@ def test_annotations_replaced_between_their_head_and_get_raise_annotations_chang
         mermaid.read_annotations(fake, "s3://bucket/annotations.parquet")
 
 
+def test_annotations_with_a_null_updated_on_are_refused_naming_the_count() -> None:
+    fake = FakeS3()
+    rows = [ann("i1", "p1", 1, 1), ann("i1", "p2", 2, 2), ann("i1", "p3", 3, 3)]
+    rows[0]["updated_on"] = None
+    rows[2]["updated_on"] = None
+    sink = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist(rows, schema=ANNOTATION_SCHEMA), sink)
+    fake.put("bucket", "annotations.parquet", sink.getvalue())
+
+    with pytest.raises(ValueError, match="2 annotations have a null updated_on"):
+        mermaid.read_annotations(fake, "s3://bucket/annotations.parquet")
+
+
 def _seed(s3: FakeS3, rows: list[dict[str, Any]], images: dict[str, bytes]) -> None:
     """Put the annotations parquet and the source images (as ``mermaid/<id>.png``) into ``s3``."""
     sink = io.BytesIO()
@@ -138,8 +150,8 @@ def _build(s3: FakeS3, repo: Path, tmp_path: Path) -> Version:
 
 IMAGES = {"i1": png(8, 6), "i2": png(12, 9)}
 ROWS = [
-    ann("i1", "p1", 10, 20, ENCRUSTING),
-    ann("i1", "p2", 30, 40, RUBBLE),
+    ann("i1", "p1", 1, 2, ENCRUSTING),
+    ann("i1", "p2", 3, 4, RUBBLE),
     ann("i2", "p3", 1, 2, MASSIVE, region=("r2", "Pacific")),
 ]
 
@@ -166,11 +178,15 @@ def test_build_stages_a_v1_points_version_with_labels_numbered_in_pair_order(
         (p["image_id"], p["row"], p["col"], p["label_id"], p["annotator"])
         for p in staged.points.to_pylist()
     ] == [
-        ("i1", 10, 20, 2, "default"),
-        ("i1", 30, 40, 1, "default"),
+        ("i1", 1, 2, 2, "default"),
+        ("i1", 3, 4, 1, "default"),
         ("i2", 1, 2, 3, "default"),
     ]
-    assert staged.label_counts.to_pylist() == count_labels(staged.points).to_pylist()
+    assert [(c["image_id"], c["label_id"], c["n"]) for c in staged.label_counts.to_pylist()] == [
+        ("i1", 1, 1),
+        ("i1", 2, 1),
+        ("i2", 3, 1),
+    ]
 
 
 def test_build_plans_a_copy_of_each_source_image_into_the_mermaid_image_store(
@@ -197,18 +213,25 @@ def test_build_plans_a_copy_of_each_source_image_into_the_mermaid_image_store(
     assert staged.manifest.source.type == "mermaid-confirmed-annotations"
 
 
+@pytest.mark.parametrize(
+    ("updated_on", "kept", "after_cutoff"),
+    [
+        (datetime(2026, 8, 12, 23, 59, 59, 999999, tzinfo=UTC), True, 0),
+        (datetime(2026, 8, 13, tzinfo=UTC), False, 1),
+    ],
+)
 def test_build_leaves_out_annotations_updated_after_the_cutoff_day(
-    repo: Path, tmp_path: Path
+    updated_on: datetime, kept: bool, after_cutoff: int, repo: Path, tmp_path: Path
 ) -> None:
     s3 = FakeS3()
-    late = ann("i2", "p4", 5, 5, RUBBLE, updated_on=AFTER)
+    late = ann("i2", "p4", 5, 5, RUBBLE, updated_on=updated_on)
     _seed(s3, [*ROWS, late], IMAGES)
 
     staged = _build(s3, repo, tmp_path)
 
     assert staged.points is not None
-    assert (5, 5) not in {(p["row"], p["col"]) for p in staged.points.to_pylist()}
-    assert staged.manifest.stats.dropped["annotation_after_cutoff"] == 1
+    assert ((5, 5) in {(p["row"], p["col"]) for p in staged.points.to_pylist()}) is kept
+    assert staged.manifest.stats.dropped["annotation_after_cutoff"] == after_cutoff
 
 
 def test_build_drops_an_image_missing_at_the_source_with_its_points_and_counts_it(
@@ -227,6 +250,8 @@ def test_build_drops_an_image_missing_at_the_source_with_its_points_and_counts_i
         "image_deleted_at_source": 1,
         "points_of_deleted_images": 1,
         "image_unreadable_header": 0,
+        "points_out_of_bounds": 0,
+        "all_points_out_of_bounds": 0,
     }
 
 
@@ -242,6 +267,39 @@ def test_build_refuses_a_benthic_attribute_the_taxonomy_lacks_before_staging(
         mermaid.build(args, s3)
 
     assert not (stage / DATASET_BUCKET / "datasets").exists()
+
+
+def test_build_refuses_a_growth_form_the_taxonomy_lacks_before_staging(
+    repo: Path, tmp_path: Path
+) -> None:
+    s3 = FakeS3()
+    _seed(s3, [*ROWS, ann("i2", "p9", 3, 3, ("bbb", "Hard coral", "gzz", "Weird"))], IMAGES)
+    stage = tmp_path / "stage"
+    args = _args(stage, publish_fixture_taxonomy(s3, repo, TAXONOMY))
+
+    with pytest.raises(ValueError, match=r"growth form ids the taxonomy lacks: \['gzz'\]"):
+        mermaid.build(args, s3)
+
+    assert not (stage / DATASET_BUCKET / "datasets").exists()
+
+
+def test_build_keeps_the_key_of_stored_identical_bytes_and_suffixes_changed_ones(
+    repo: Path, tmp_path: Path
+) -> None:
+    s3 = FakeS3()
+    _seed(s3, ROWS, IMAGES)
+    s3.put(DATASET_BUCKET, "images/mermaid/i1.png", IMAGES["i1"])
+    s3.put(DATASET_BUCKET, "images/mermaid/i2.png", png(5, 5))
+
+    staged = _build(s3, repo, tmp_path)
+
+    assert {r["image_id"]: r["key"] for r in staged.images.to_pylist()} == {
+        "i1": "i1.png",
+        "i2": f"i2~{crc8(IMAGES['i2'])}.png",
+    }
+    assert [copy["dst_key"] for copy in staged.copies] == [
+        f"images/mermaid/i2~{crc8(IMAGES['i2'])}.png"
+    ]
 
 
 def test_pair_rows_name_each_pair_and_keep_the_trailing_separator_without_a_growth_form() -> None:
@@ -266,3 +324,37 @@ def test_pair_rows_name_each_pair_and_keep_the_trailing_separator_without_a_grow
             "mapping_source": "identity",
         },
     ]
+
+
+def test_build_drops_points_outside_their_image_and_an_image_left_with_none(
+    repo: Path, tmp_path: Path
+) -> None:
+    s3 = FakeS3()
+    rows = [
+        *ROWS,
+        ann("i1", "p4", 6, 0, RUBBLE),
+        ann("i3", "p5", 0, 8, RUBBLE),
+    ]
+    _seed(s3, rows, {**IMAGES, "i3": png(8, 6)})
+
+    staged = _build(s3, repo, tmp_path)
+
+    assert staged.images.column("image_id").to_pylist() == ["i1", "i2"]
+    assert staged.points is not None
+    assert [(p["image_id"], p["row"], p["col"]) for p in staged.points.to_pylist()] == [
+        ("i1", 1, 2),
+        ("i1", 3, 4),
+        ("i2", 1, 2),
+    ]
+    assert [copy["dst_key"] for copy in staged.copies] == [
+        "images/mermaid/i1.png",
+        "images/mermaid/i2.png",
+    ]
+    assert staged.manifest.stats.dropped == {
+        "annotation_after_cutoff": 0,
+        "image_deleted_at_source": 0,
+        "points_of_deleted_images": 0,
+        "image_unreadable_header": 0,
+        "points_out_of_bounds": 2,
+        "all_points_out_of_bounds": 1,
+    }

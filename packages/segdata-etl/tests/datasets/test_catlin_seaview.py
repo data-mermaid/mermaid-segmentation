@@ -16,7 +16,6 @@ from segdata_etl.datasets import catlin_seaview
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import PublishRefused
 from segdata_spec.layout import taxonomy_prefix
-from segdata_spec.schema import count_labels
 
 from .conftest import (
     Version,
@@ -54,12 +53,16 @@ def _images() -> dict[tuple[str, str], bytes]:
     return {pair: jpeg(*size) for pair, size in IMAGE_SIZES.items()}
 
 
-def _ingested(s3: FakeS3, images: dict[tuple[str, str], bytes] | None = None) -> None:
-    """Write a Catlin-shaped ingest prefix into ``s3``; ``images`` replaces the image bytes."""
+def _ingested(
+    s3: FakeS3,
+    images: dict[tuple[str, str], bytes] | None = None,
+    annotations: list[tuple[str, str, int, int, str]] | None = None,
+) -> None:
+    """Write a Catlin-shaped ingest prefix into ``s3``; the arguments replace the defaults."""
     files = {
         "manifest.json": ingest_manifest_bytes("catlin_seaview", {"damaged_images": 2}),
         "classes.json": json.dumps(CLASSES).encode(),
-        "catlin_seaview_annotations.parquet": _parquet(ANNOTATIONS),
+        "catlin_seaview_annotations.parquet": _parquet(annotations or ANNOTATIONS),
     }
     for (region, image_id), data in (images or _images()).items():
         files[f"images/{region}/{image_id}.jpg"] = data
@@ -110,7 +113,12 @@ def test_build_stages_the_points_and_counts_labels_from_them(staged: Version) ->
         {"image_id": "1002", "row": 0, "col": 0, "label_id": 5, "annotator": "default"},
         {"image_id": "2001", "row": 2, "col": 1, "label_id": 12, "annotator": "default"},
     ]
-    assert staged.label_counts.to_pylist() == count_labels(staged.points).to_pylist()
+    assert [(c["image_id"], c["label_id"], c["n"]) for c in staged.label_counts.to_pylist()] == [
+        ("1001", 5, 1),
+        ("1001", 9, 1),
+        ("1002", 5, 1),
+        ("2001", 12, 1),
+    ]
     assert staged.labels.column("label_id").to_pylist() == [5, 9, 12]
 
 
@@ -159,6 +167,44 @@ def test_build_drops_an_undecodable_image_with_its_points_and_counts_it(
         "images/catlin_seaview/PAC_USA/2001.jpg",
     ]
     assert staged.manifest.stats.dropped == {"damaged_images": 2, "image_unreadable_header": 1}
+
+
+def test_build_drops_points_outside_their_image_and_an_image_left_with_none(
+    repo: Path, tmp_path: Path
+) -> None:
+    s3 = FakeS3()
+    # 1001 is 7x5 and 1002 is 4 rows tall: (5, 0) and (4, 0) fall below their images.
+    annotations = [
+        ("ATL", "1001", 1, 2, "Acropora digitate"),
+        ("ATL", "1001", 3, 4, "Loose Substrate: Sand"),
+        ("ATL", "1001", 5, 0, "Water"),
+        ("ATL", "1002", 4, 0, "Acropora digitate"),
+        ("PAC_USA", "2001", 2, 1, "Water"),
+    ]
+    _ingested(s3, annotations=annotations)
+
+    staged = stage_build(catlin_seaview.DATASET, s3, repo, tmp_path)
+
+    assert staged.images.column("image_id").to_pylist() == ["1001", "2001"]
+    assert staged.points is not None
+    assert [
+        (p["image_id"], p["row"], p["col"], p["label_id"]) for p in staged.points.to_pylist()
+    ] == [("1001", 1, 2, 5), ("1001", 3, 4, 9), ("2001", 2, 1, 12)]
+    assert [(c["image_id"], c["label_id"], c["n"]) for c in staged.label_counts.to_pylist()] == [
+        ("1001", 5, 1),
+        ("1001", 9, 1),
+        ("2001", 12, 1),
+    ]
+    assert [copy["dst_key"] for copy in staged.copies] == [
+        "images/catlin_seaview/ATL/1001.jpg",
+        "images/catlin_seaview/PAC_USA/2001.jpg",
+    ]
+    assert staged.manifest.stats.dropped == {
+        "all_points_out_of_bounds": 1,
+        "damaged_images": 2,
+        "image_unreadable_header": 0,
+        "points_out_of_bounds": 2,
+    }
 
 
 def test_build_keeps_a_stored_image_key_and_suffixes_one_whose_bytes_changed(
