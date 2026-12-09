@@ -41,6 +41,7 @@ def _empty_blacklist(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     path = tmp_path / "image_blacklist.parquet"
     _blacklist([]).to_parquet(path)
     monkeypatch.setattr(builder, "BLACKLIST_PATH", path)
+    monkeypatch.setattr(builder, "REPO_ROOT", tmp_path)
 
 
 @pytest.fixture(autouse=True)
@@ -164,6 +165,7 @@ def test_meta_records_each_input_sha256(built):
     expected = {name: sha256_of(path) for name, path in inputs.items()}
     expected["image_blacklist"] = sha256_of(builder.BLACKLIST_PATH)
     assert recorded == expected
+    assert meta["inputs"]["image_blacklist"]["path"] == "image_blacklist.parquet"
 
 
 def test_meta_records_the_git_sha_and_no_dirty_flag(built):

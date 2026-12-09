@@ -84,26 +84,34 @@ def shared_image_edges(keys: pd.DataFrame, sources: Iterable[int]) -> tuple[set[
 
 
 def blacklist_edges(blacklist: pd.DataFrame, sources: Iterable[int]) -> tuple[set[Edge], set[int]]:
-    """Link the removed and the kept source of every ``exact`` curation blacklist row.
+    """Link the universe sources that hold the same kept image of an ``exact`` blacklist row.
 
-    ``near_dup`` rows, rows within one source and rows with a source outside ``sources`` are ignored.
+    The sources of a kept image are its kept source and the source of each ``exact`` row pointing at
+    it, restricted to ``sources``; the kept source may lie outside the universe. They are chained
+    like :func:`shared_image_edges`. ``near_dup`` rows are ignored, and a set of one source links
+    nothing.
 
     Args:
-        blacklist: ``source_id``, ``kept_source_id`` and ``reason`` per removed image.
+        blacklist: ``source_id``, ``kept_source_id``, ``kept_image_id`` and ``reason`` per removed image.
         sources: The universe.
 
     Returns:
-        The edges, and the sources at either end of one.
+        The edges, and the sources in a set of at least two.
     """
-    universe = set(sources)
-    exact = blacklist[
-        (blacklist["reason"] == "exact")
-        & (blacklist["source_id"] != blacklist["kept_source_id"])
-        & blacklist["source_id"].isin(universe)
-        & blacklist["kept_source_id"].isin(universe)
-    ]
-    pairs = exact[["source_id", "kept_source_id"]].to_numpy().tolist()
-    edges = {(int(min(a, b)), int(max(a, b))) for a, b in pairs}
+    exact = blacklist[blacklist["reason"] == "exact"]
+    holders = pd.concat(
+        [
+            exact[["kept_image_id", "kept_source_id"]].rename(
+                columns={"kept_source_id": "source_id"}
+            ),
+            exact[["kept_image_id", "source_id"]],
+        ]
+    )
+    holders = holders[holders["source_id"].isin(set(sources))].drop_duplicates()
+    edges: set[Edge] = set()
+    for _, ids in holders.groupby("kept_image_id")["source_id"]:
+        ordered = sorted(int(i) for i in ids)
+        edges.update(zip(ordered[:-1], ordered[1:], strict=False))
     return edges, {s for e in edges for s in e}
 
 

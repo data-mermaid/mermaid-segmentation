@@ -65,12 +65,15 @@ def test_near_dup_blacklist_row_links_nothing():
     assert blacklist_edges(_blacklist([(1, 2, "near_dup")]), [1, 2]) == (set(), set())
 
 
-def test_exact_blacklist_row_with_a_source_outside_the_universe_links_nothing():
-    assert blacklist_edges(_blacklist([(1, 2, "exact")]), [1]) == (set(), set())
+@pytest.mark.parametrize("universe", [[1], [2]])
+def test_exact_blacklist_row_with_a_source_outside_the_universe_links_nothing(universe):
+    assert blacklist_edges(_blacklist([(1, 2, "exact")]), universe) == (set(), set())
 
 
-def test_empty_blacklist_links_nothing():
-    assert blacklist_edges(_blacklist([]), [1, 2]) == (set(), set())
+def test_sources_whose_exact_rows_share_an_out_of_universe_kept_image_are_linked():
+    rows = [(1, 9, "exact"), (2, 9, "exact")]
+    # _blacklist keys kept_image_id by kept source, so both rows point at kept image k9.
+    assert blacklist_edges(_blacklist(rows), [1, 2]) == ({(1, 2)}, {1, 2})
 
 
 @pytest.fixture

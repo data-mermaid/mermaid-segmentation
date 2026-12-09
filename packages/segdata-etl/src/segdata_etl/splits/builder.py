@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 
 SPLITS = ("train", "val", "test")
 DATASET = "coralnet"
+REPO_ROOT = Path(__file__).resolve().parents[5]
 BLACKLIST_PATH = (
     Path(__file__).resolve().parents[1]
     / "datasets"
@@ -393,7 +394,7 @@ def _meta(
         }
         | {
             "image_blacklist": {
-                "path": str(BLACKLIST_PATH),
+                "path": str(BLACKLIST_PATH.relative_to(REPO_ROOT)),
                 "sha256": hashlib.sha256(BLACKLIST_PATH.read_bytes()).hexdigest(),
             }
         },
