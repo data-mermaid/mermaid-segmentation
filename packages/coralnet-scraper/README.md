@@ -6,7 +6,7 @@ Downloads public CoralNet sources (images, labelsets, annotations) to S3. Import
 
 - **Does not own:** turning a scrape into the dataset versions that training reads. That is [`segdata-etl`](../segdata-etl/README.md).
 - **End to end:** to recreate or update the CoralNet data, scrape through training, follow the [CoralNet data runbook](../../docs/runbooks/coralnet-data.md).
-- **Dataset pool:** The scraper reads the pool prefix `images/coralnet/s<source_id>/`, so it needs S3 read access to `mermaid-ic-datasets`. See [Pool images](#pool-images).
+- **Image store:** The scraper reads the image store prefix `images/coralnet/s<source_id>/`, so it needs S3 read access to `mermaid-ic-datasets`. See [Images in the image store](#images-in-the-image-store).
 - **Boundary:** A root `uv sync` does not install it.
 
 ## S3 layout
@@ -59,11 +59,11 @@ S3 access uses the default boto3 credential chain, for example `AWS_PROFILE`.
 
 The failure codes and warnings are in `src/coralnet_scraper/verify.py`. `_mark_complete` in `src/coralnet_scraper/downloader.py` writes the `_complete.json` marker.
 
-### Pool images
+### Images in the image store
 
-A listed image that has no scrape object and whose id the pool holds counts as present: [verification](#verification) passes without a scrape object for it, and the run does not download it.
+A listed image that has no scrape object and whose id the image store holds counts as present: [verification](#verification) passes without a scrape object for it, and the run does not download it. A failed listing of the image store fails the source as `pool_listing_failed`.
 
-Because a pooled image needs no scrape object, a scrape original can be deleted once the group's latest published pool part holds its image. See [Delete scrape originals](../segdata-etl/README.md#delete-scrape-originals).
+Because such an image needs no scrape object, a scrape original can be deleted once a published `coralnet` version holds its image. See [Delete scrape originals](../segdata-etl/README.md#delete-scrape-originals).
 
 ## Tests
 

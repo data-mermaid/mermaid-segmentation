@@ -114,7 +114,7 @@ Points that take more than one file to see:
   exported with an attested lineage (`configs/attestations/final_nov16_2026.yaml`). Do not attest
   another model.
 - **Workspace packages** (`packages/`): `coralnet-scraper` (CoralNet → S3), `segdata-etl`
-  (ingest, build, curate, split and promote dataset versions; the `segdata` CLI) and
+  (ingest, build, curate, split and publish dataset versions; the `segdata` CLI) and
   `segdata-spec` (the shared contract). Each package README documents its CLI, environment and tests.
 
 ## The deployed model
