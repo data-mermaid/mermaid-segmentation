@@ -336,6 +336,7 @@ def publish_version(
                 "mermaid_benthic_attribute_id": pa.nulls(2, pa.string()),
                 "mermaid_benthic_attribute": pa.nulls(2, pa.string()),
                 "mermaid_growth_form": pa.nulls(2, pa.string()),
+                "mermaid_growth_form_id": pa.nulls(2, pa.string()),
                 "mapping_source": ["curated", "curated"],
             }
         ),

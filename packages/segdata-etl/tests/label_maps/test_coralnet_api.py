@@ -124,12 +124,14 @@ def test_api_labels_carry_attribute_growth_form_and_unmapped_ids() -> None:
         "mermaid_benthic_attribute_id": "b1",
         "mermaid_benthic_attribute": "Acropora",
         "mermaid_growth_form": "Branching",
+        "mermaid_growth_form_id": "g1",
         "mapping_source": "mermaid_api",
     }
     for unmapped in (7, 99, 5):
         assert rows[unmapped]["mermaid_benthic_attribute"] is None
         assert rows[unmapped]["mermaid_benthic_attribute_id"] is None
         assert rows[unmapped]["mermaid_growth_form"] is None
+        assert rows[unmapped]["mermaid_growth_form_id"] is None
     assert mapping.source == "mermaid_api"
     assert mapping.sha256 == MAIN_DIGEST
     assert mapping.fetched_at is not None
@@ -143,6 +145,12 @@ def test_api_labels_treat_a_label_without_a_name_as_unmapped_even_with_a_record(
     assert row["mermaid_benthic_attribute_id"] is None
     assert row["mermaid_growth_form"] is None
     assert (mapping.n_labels, mapping.n_mapped) == (1, 0)
+
+
+def test_api_labels_store_an_empty_growth_form_id_for_a_mapping_without_a_growth_form() -> None:
+    record = _ACROPORA | {"growth_form_id": None, "growth_form_name": None}
+    table, _ = api_labels({82: "Acropora"}, _mappings({82: record}), {"b1"}, set())  # type: ignore[dict-item]
+    assert table.to_pylist()[0]["mermaid_growth_form_id"] == ""
 
 
 def test_api_labels_raise_listing_every_attribute_id_absent_from_the_taxonomy() -> None:

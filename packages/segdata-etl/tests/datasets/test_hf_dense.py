@@ -38,6 +38,7 @@ def test_labels_table_resolves_vocabulary_names_through_the_curated_map_to_taxon
             "mermaid_benthic_attribute_id": "ba-hc",
             "mermaid_benthic_attribute": "Hard coral",
             "mermaid_growth_form": None,
+            "mermaid_growth_form_id": None,
             "mapping_source": "curated",
         },
         {
@@ -46,6 +47,7 @@ def test_labels_table_resolves_vocabulary_names_through_the_curated_map_to_taxon
             "mermaid_benthic_attribute_id": None,
             "mermaid_benthic_attribute": None,
             "mermaid_growth_form": None,
+            "mermaid_growth_form_id": None,
             "mapping_source": "curated",
         },
         {
@@ -54,6 +56,7 @@ def test_labels_table_resolves_vocabulary_names_through_the_curated_map_to_taxon
             "mermaid_benthic_attribute_id": None,
             "mermaid_benthic_attribute": "unobtainium",
             "mermaid_growth_form": None,
+            "mermaid_growth_form_id": None,
             "mapping_source": "curated",
         },
     ]

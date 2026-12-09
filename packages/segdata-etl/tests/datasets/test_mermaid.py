@@ -146,12 +146,18 @@ def test_build_stages_a_v1_points_version_with_labels_numbered_in_pair_order(
 
     assert (staged.manifest.schema_version, staged.manifest.kind) == (1, "points")
     assert [
-        (r["label_id"], r["name"], r["mermaid_benthic_attribute_id"], r["mermaid_growth_form"])
+        (
+            r["label_id"],
+            r["name"],
+            r["mermaid_benthic_attribute_id"],
+            r["mermaid_growth_form"],
+            r["mermaid_growth_form_id"],
+        )
         for r in staged.labels.to_pylist()
     ] == [
-        (1, "Rubble::", "aaa", ""),
-        (2, "Hard coral::Encrusting", "bbb", "Encrusting"),
-        (3, "Hard coral::Massive", "bbb", "Massive"),
+        (1, "Rubble::", "aaa", "", ""),
+        (2, "Hard coral::Encrusting", "bbb", "Encrusting", "g2"),
+        (3, "Hard coral::Massive", "bbb", "Massive", "g5"),
     ]
     assert staged.points is not None
     assert [
@@ -293,6 +299,7 @@ def test_pair_rows_name_each_pair_and_keep_the_trailing_separator_without_a_grow
             "mermaid_benthic_attribute_id": "aaa",
             "mermaid_benthic_attribute": "Rubble",
             "mermaid_growth_form": "",
+            "mermaid_growth_form_id": "",
             "mapping_source": "identity",
         },
         {
@@ -301,6 +308,7 @@ def test_pair_rows_name_each_pair_and_keep_the_trailing_separator_without_a_grow
             "mermaid_benthic_attribute_id": "bbb",
             "mermaid_benthic_attribute": "Hard coral",
             "mermaid_growth_form": "Encrusting",
+            "mermaid_growth_form_id": "g2",
             "mapping_source": "identity",
         },
     ]

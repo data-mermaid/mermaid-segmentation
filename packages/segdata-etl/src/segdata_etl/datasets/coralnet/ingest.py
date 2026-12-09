@@ -122,6 +122,7 @@ def labels_table(id2name: dict[str, Any]) -> pa.Table:
             "mermaid_benthic_attribute_id": None,
             "mermaid_benthic_attribute": None,
             "mermaid_growth_form": None,
+            "mermaid_growth_form_id": None,
             "mapping_source": "identity",
         }
         for label_id, value in sorted(id2name.items(), key=lambda item: int(item[0]))

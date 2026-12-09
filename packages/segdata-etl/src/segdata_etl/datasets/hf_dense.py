@@ -246,6 +246,7 @@ def labels_table(vocab: Mapping[int, str], curated: pa.Table, attributes: pa.Tab
             "mermaid_benthic_attribute_id": [attr_id for attr_id, _ in resolved],
             "mermaid_benthic_attribute": [name for _, name in resolved],
             "mermaid_growth_form": [None] * len(ids),
+            "mermaid_growth_form_id": [None] * len(ids),
             "mapping_source": ["curated"] * len(ids),
         },
         schema=LABELS_SCHEMA,

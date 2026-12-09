@@ -93,6 +93,7 @@ def _dataset_tables(
                 "mermaid_benthic_attribute_id": pa.nulls(2, pa.string()),
                 "mermaid_benthic_attribute": pa.nulls(2, pa.string()),
                 "mermaid_growth_form": pa.nulls(2, pa.string()),
+                "mermaid_growth_form_id": pa.nulls(2, pa.string()),
             }
         ),
         label_counts=pa.table({"image_id": ["a", "b"], "label_id": [5, 6], "n": [1, 1]}),

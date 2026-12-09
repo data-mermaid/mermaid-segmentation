@@ -213,13 +213,15 @@ def _pair_rows(pairs: pd.DataFrame) -> list[dict[str, Any]]:
             "mermaid_benthic_attribute_id": ba_id,
             "mermaid_benthic_attribute": ba_name,
             "mermaid_growth_form": gf or "",
+            "mermaid_growth_form_id": gf_id,
             "mapping_source": "identity",
         }
-        for label_id, ba_id, ba_name, gf in zip(
+        for label_id, ba_id, ba_name, gf, gf_id in zip(
             pairs["label_id"],
             pairs["benthic_attribute_id"],
             pairs["benthic_attribute_name"],
             gf_names,
+            pairs["_gf"],
             strict=True,
         )
     ]

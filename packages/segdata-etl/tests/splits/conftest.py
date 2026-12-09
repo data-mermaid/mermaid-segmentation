@@ -82,6 +82,7 @@ def labels_table(rows: list[tuple[int, str | None]]) -> pa.Table:
             "mermaid_benthic_attribute_id": pa.nulls(n, pa.string()),
             "mermaid_benthic_attribute": pa.array([r[1] for r in rows], pa.string()),
             "mermaid_growth_form": pa.nulls(n, pa.string()),
+            "mermaid_growth_form_id": pa.nulls(n, pa.string()),
             "mapping_source": ["curated"] * n,
         }
     )

@@ -73,6 +73,7 @@ def _tables() -> DatasetTables:
             "mermaid_benthic_attribute_id": pa.nulls(1, pa.string()),
             "mermaid_benthic_attribute": pa.nulls(1, pa.string()),
             "mermaid_growth_form": pa.nulls(1, pa.string()),
+            "mermaid_growth_form_id": pa.nulls(1, pa.string()),
             "mapping_source": ["identity"],
         }
     )

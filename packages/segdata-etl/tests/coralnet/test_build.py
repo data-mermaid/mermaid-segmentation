@@ -355,6 +355,7 @@ def test_labels_carry_the_api_mapping_and_the_fetched_mapping_is_staged(
             "mermaid_benthic_attribute_id": "ba-acro",
             "mermaid_benthic_attribute": "Acropora",
             "mermaid_growth_form": "Branching",
+            "mermaid_growth_form_id": "g1",
             "mapping_source": "mermaid_api",
         },
         {
@@ -363,6 +364,7 @@ def test_labels_carry_the_api_mapping_and_the_fetched_mapping_is_staged(
             "mermaid_benthic_attribute_id": "ba-sand",
             "mermaid_benthic_attribute": "Sand",
             "mermaid_growth_form": None,
+            "mermaid_growth_form_id": "",
             "mapping_source": "mermaid_api",
         },
     ]

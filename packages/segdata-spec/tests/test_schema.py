@@ -68,6 +68,7 @@ def _labels(ids=(7, 8), names=None) -> pa.Table:
             "mermaid_benthic_attribute_id": [None] * n,
             "mermaid_benthic_attribute": [None] * n,
             "mermaid_growth_form": [None] * n,
+            "mermaid_growth_form_id": [None] * n,
             "mapping_source": ["identity"] * n,
         }
     )

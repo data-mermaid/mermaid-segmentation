@@ -147,6 +147,7 @@ def build_labels(classes: Mapping[str, int], curated: pa.Table, attributes: pa.T
                 "mermaid_benthic_attribute_id": match[0] if match else None,
                 "mermaid_benthic_attribute": match[1] if match else target,
                 "mermaid_growth_form": None,
+                "mermaid_growth_form_id": None,
                 "mapping_source": "curated",
             }
         )

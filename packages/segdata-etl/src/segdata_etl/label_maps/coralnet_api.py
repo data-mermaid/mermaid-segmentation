@@ -204,6 +204,7 @@ def api_labels(
                 "mermaid_benthic_attribute_id": [r and r["benthic_attribute_id"] for r in mapped],
                 "mermaid_benthic_attribute": [r and r["benthic_attribute_name"] for r in mapped],
                 "mermaid_growth_form": [r and r["growth_form_name"] for r in mapped],
+                "mermaid_growth_form_id": [r and (r["growth_form_id"] or "") for r in mapped],
                 "mapping_source": [MAPPING_SOURCE] * len(label_ids),
             }
         ),

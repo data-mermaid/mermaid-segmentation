@@ -161,7 +161,7 @@ uv run --package segdata-etl segdata build mermaid --stage-dir <stage> \
 
 - `--annotation-date-cutoff` keeps the annotations whose `updated_on` is on or before that UTC day.
 - `--annotations-uri` is the `s3://` URI of the annotations parquet. The default is `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.parquet`.
-- Each benthic attribute and growth form pair is a label, numbered from 1 in sorted pair order. The numbering belongs to one version: the same `label_id` can name another pair in another `mermaid` version.
+- Each benthic attribute and growth form pair is a label, numbered from 1 in sorted pair order. The numbering belongs to one version: the same `label_id` can name another pair in another `mermaid` version. To follow a label across versions, key on `(mermaid_benthic_attribute_id, mermaid_growth_form_id)`; `mermaid_growth_form_id` is `''` when the pair has no growth form.
 - The build raises `ValueError` when a label's benthic attribute or growth form id is not in the pinned taxonomy.
 
 ### MERMAID feature set
