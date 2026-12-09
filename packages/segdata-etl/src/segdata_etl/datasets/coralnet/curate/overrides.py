@@ -27,7 +27,7 @@ class OverrideStats:
     points_exact: int
     points_inverted: int
     points_unscaled: int
-    override_images_not_in_raw: int
+    override_images_not_found: int
 
 
 def _forward(coord: int, orig: int, new: int) -> int:
@@ -130,7 +130,7 @@ def apply_overrides(
     sizes = images[["image_id", "width", "height"]].assign(image_id=images["image_id"].astype(str))
 
     known = ov["image_id"].isin(set(sizes["image_id"]))
-    not_in_raw = int(ov.loc[~known, "image_id"].nunique())
+    not_found = int(ov.loc[~known, "image_id"].nunique())
     ov = ov[known]
     needs_resize = sizes.assign(big=sizes[["width", "height"]].max(axis=1) > _LOAD_EDGE).set_index(
         "image_id"
@@ -157,6 +157,6 @@ def apply_overrides(
         points_exact=n_exact,
         points_inverted=n_inverted,
         points_unscaled=len(unscaled),
-        override_images_not_in_raw=not_in_raw,
+        override_images_not_found=not_found,
     )
     return out, stats

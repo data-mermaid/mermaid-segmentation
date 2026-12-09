@@ -4,14 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from segdata_spec.errors import DirtyTree, PublishRefused
+from segdata_spec.errors import DirtyTree
 from segdata_spec.git import (
-    Publishable,
     clean_git_state,
     is_tracked,
     on_remote,
     probe_git,
-    publishable_repo,
+    probe_repo,
 )
 
 
@@ -76,7 +75,7 @@ def test_on_remote_is_false_outside_a_git_checkout(tmp_path):
     assert on_remote(plain, "0123456789abcdef0123456789abcdef01234567") is False
 
 
-def test_probe_git_reports_dirty_and_pushed(tmp_path):
+def test_probe_git_reports_head_and_dirtiness(tmp_path):
     origin = tmp_path / "origin.git"
     work = tmp_path / "work"
     work.mkdir()
@@ -92,7 +91,7 @@ def test_probe_git_reports_dirty_and_pushed(tmp_path):
     _run(work, "push", "-u", "origin", "main")
 
     state = probe_git(work)
-    assert (state.dirty, state.pushed) == (False, True)
+    assert state.dirty is False
     assert len(state.sha) == 40
 
     (work / "untracked.txt").write_text("x")
@@ -102,8 +101,7 @@ def test_probe_git_reports_dirty_and_pushed(tmp_path):
     assert probe_git(work).dirty is True
 
     _run(work, "commit", "-am", "two")
-    local = probe_git(work)
-    assert (local.dirty, local.pushed) == (False, False)
+    assert probe_git(work).dirty is False
 
 
 def _repo_with_lock(tmp_path: Path) -> tuple[Path, str]:
@@ -116,19 +114,6 @@ def _repo_with_lock(tmp_path: Path) -> tuple[Path, str]:
     return work, hashlib.sha256(b"lock-bytes").hexdigest()
 
 
-def test_publishable_repo_returns_git_state_and_lock_hash_for_a_clean_pushed_repo(tmp_path):
-    work, lock = _repo_with_lock(tmp_path)
-    nested = work / "pkg" / "src"
-    nested.mkdir(parents=True)
-
-    repo = publishable_repo(nested)
-
-    assert isinstance(repo, Publishable)
-    assert (repo.git.dirty, repo.git.pushed) == (False, True)
-    assert repo.git.sha == _head(work)
-    assert repo.uv_lock_sha256 == lock
-
-
 def _make_dirty(work: Path) -> None:
     (work / "f.txt").write_text("changed")
 
@@ -137,38 +122,6 @@ def _make_unpushed(work: Path) -> None:
     (work / "g.txt").write_text("two")
     _run(work, "add", "g.txt")
     _run(work, "commit", "-m", "two")
-
-
-@pytest.mark.parametrize(
-    ("spoil", "keyword"),
-    [
-        (_make_dirty, "uncommitted"),
-        (_make_unpushed, "not contained in any remote branch"),
-    ],
-    ids=["dirty", "unpushed"],
-)
-def test_publishable_repo_refuses_an_unpublishable_tree(tmp_path, spoil, keyword):
-    work, _ = _repo_with_lock(tmp_path)
-    spoil(work)
-
-    with pytest.raises(PublishRefused, match=keyword):
-        publishable_repo(work)
-
-
-def test_publishable_repo_refuses_a_missing_uv_lock(tmp_path, monkeypatch):
-    work, _ = _repo_with_remote(tmp_path)
-    (work / "uv.lock").write_bytes(b"lock-bytes")
-    # find_repo_root requires the lock, so a lock deleted after the root is found models the gap.
-    monkeypatch.setattr("segdata_spec.git.find_repo_root", lambda _start: work)
-    (work / "uv.lock").unlink()
-
-    with pytest.raises(PublishRefused, match="no uv.lock"):
-        publishable_repo(work)
-
-
-def test_publishable_repo_raises_when_no_root_holds_git_and_uv_lock(tmp_path):
-    with pytest.raises(FileNotFoundError, match="uv.lock"):
-        publishable_repo(tmp_path)
 
 
 def test_clean_git_state_returns_head_for_a_clean_unpushed_repo_without_a_lock_check(tmp_path):
@@ -180,7 +133,6 @@ def test_clean_git_state_returns_head_for_a_clean_unpushed_repo_without_a_lock_c
     state = clean_git_state(nested)
 
     assert state.sha == _head(work)
-    assert state.pushed is False
 
 
 def test_clean_git_state_refuses_a_modified_tracked_file(tmp_path):
@@ -254,3 +206,16 @@ def test_is_tracked_is_false_when_git_cannot_answer(tmp_path, monkeypatch, error
     monkeypatch.setattr("segdata_spec.git.subprocess.run", _raise)
 
     assert is_tracked(work, work / "f.txt") is False
+
+
+def test_probe_repo_returns_a_dirty_unpushed_state_without_refusing(tmp_path):
+    work, lock = _repo_with_lock(tmp_path)
+    (work / "f.txt").write_text("changed")
+    nested = work / "pkg"
+    nested.mkdir()
+
+    state = probe_repo(nested)
+
+    assert state.git.dirty is True
+    assert state.git.sha == _head(work)
+    assert state.uv_lock_sha256 == lock

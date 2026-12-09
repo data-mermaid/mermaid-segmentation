@@ -1,6 +1,6 @@
 """``segdata taxonomy``: fetch the MERMAID benthic taxonomy and stage a version on disk.
 
-The version is named against S3, so the staged name is the published name; ``segdata promote --taxonomy``
+The version is named against S3, so the staged name is the published name; ``segdata publish --taxonomy``
 uploads the staged tables write-once.
 """
 
@@ -17,7 +17,7 @@ import pyarrow as pa
 import requests
 
 from segdata_etl.common.stage import stage_taxonomy_version
-from segdata_spec.git import publishable_repo
+from segdata_spec.git import probe_repo
 from segdata_spec.manifest import SourceInfo
 from segdata_spec.schema import (
     BENTHIC_ATTRIBUTES_SCHEMA,
@@ -102,14 +102,13 @@ def run_taxonomy(
     """Fetch the taxonomy and stage it under ``--stage-dir``; print the version and manifest sha256.
 
     The version is the first free name against the staged folders and the versions in S3
-    (``source_client``), so the staged name is the name ``segdata promote --taxonomy`` publishes.
+    (``source_client``), so the staged name is the name ``segdata publish --taxonomy`` publishes.
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed.
         ValueError: The API data fails its checks.
     """
-    repo = publishable_repo(Path(__file__).resolve().parent)
+    repo = probe_repo(Path(__file__).resolve().parent)
     fetched_at = datetime.now(UTC).isoformat()
     tables = fetch_taxonomy(session or requests.Session(), args.base_url)
     source = SourceInfo(type="mermaid-api", uri=args.base_url, revision=fetched_at)

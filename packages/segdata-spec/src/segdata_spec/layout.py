@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 MANIFEST_NAME = "manifest.json"
 EXTRACTOR_SPEC_NAME = "_extractor_spec.json"
 FEATURE_INDEX_NAME = "index.parquet"
+LABEL_MAPPINGS_NAME = "label_mappings.json"
 # The marker namespace of a tables-only sync, beside the resize ids.
 TABLES_MARKER_ID = "tables"
 # The marker namespace of feature-set syncs, beside the resize ids.

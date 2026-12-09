@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -13,13 +14,12 @@ from s3_fake import FakeS3
 
 from segdata_etl import cli, taxonomy
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.errors import PublishRefused
 from segdata_spec.git import GitState
 from segdata_spec.manifest import Pin
 from segdata_spec.read import open_taxonomy
 
 BASE = "https://api.test/v1"
-CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False)
 
 
 class _Response:
@@ -223,16 +223,17 @@ def test_taxonomy_subcommand_stages_the_taxonomy_through_cli_main(
     assert (_staged_dir(stage) / "manifest.json").is_file()
 
 
-@pytest.mark.parametrize("state", [GitState("abcdef1", True, True)])
-def test_a_dirty_or_unpushed_tree_is_refused_before_any_fetch(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: GitState
+def test_a_dirty_unpushed_tree_is_staged_and_recorded(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr("segdata_spec.git.probe_git", lambda _dir: state)
-    session = FakeSession({})
-    with pytest.raises(PublishRefused):
-        taxonomy.run_taxonomy(
-            _args(stage_dir=tmp_path / "stage"),
-            source_client=FakeS3(),
-            session=session,  # type: ignore[arg-type]
-        )
-    assert session.calls == []
+    monkeypatch.setattr("segdata_spec.git.probe_git", lambda _dir: GitState("abcdef1", True))
+    stage = tmp_path / "stage"
+
+    taxonomy.run_taxonomy(
+        _args(stage_dir=stage),
+        source_client=FakeS3(),
+        session=FakeSession(_routes()),  # type: ignore[arg-type]
+    )
+
+    etl = json.loads((_staged_dir(stage) / "manifest.json").read_text())["etl"]
+    assert (etl["git_dirty"], etl["git_sha"]) == (True, "abcdef1")

@@ -42,7 +42,7 @@ def clean_tree(monkeypatch) -> list[tuple[Path, ...]]:
 
     def clean(_start, *, inputs=()):
         checked.append(tuple(inputs))
-        return GitState("abc", False, True)
+        return GitState("abc", False)
 
     monkeypatch.setattr(script, "clean_git_state", clean)
     return checked

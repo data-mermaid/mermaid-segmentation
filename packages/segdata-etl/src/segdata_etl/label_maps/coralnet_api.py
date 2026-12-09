@@ -51,12 +51,12 @@ class CoralNetLabelMappings:
 
     Attributes:
         records: API rows keyed by integer CoralNet label id (``provider_id``).
-        source: ``"api"`` when fetched for this run, ``"snapshot"`` when read offline.
+        source: ``"api"``: the rows are fetched for this run.
         fetched_at: UTC ISO time the rows were fetched from the API.
     """
 
     records: dict[int, CoralNetLabelMapping]
-    source: Literal["api", "snapshot"]
+    source: Literal["api"]
     fetched_at: str
 
     @property
@@ -66,7 +66,7 @@ class CoralNetLabelMappings:
         return hashlib.sha256(canonical.encode()).hexdigest()
 
     def to_json(self) -> dict[str, Any]:
-        """The snapshot JSON shape: ``fetched_at``, ``sha256`` and the records by id."""
+        """The ``label_mappings.json`` shape: ``fetched_at``, ``sha256`` and the records by id."""
         return {
             "fetched_at": self.fetched_at,
             "sha256": self.sha256,
@@ -204,6 +204,7 @@ def api_labels(
                 "mermaid_benthic_attribute_id": [r and r["benthic_attribute_id"] for r in mapped],
                 "mermaid_benthic_attribute": [r and r["benthic_attribute_name"] for r in mapped],
                 "mermaid_growth_form": [r and r["growth_form_name"] for r in mapped],
+                "mermaid_growth_form_id": [r and (r["growth_form_id"] or "") for r in mapped],
                 "mapping_source": [MAPPING_SOURCE] * len(label_ids),
             }
         ),

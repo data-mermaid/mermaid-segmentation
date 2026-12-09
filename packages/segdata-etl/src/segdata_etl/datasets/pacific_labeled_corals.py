@@ -1,13 +1,27 @@
-"""The Pacific Labeled Corals dataset: one group per site, long-form points per annotator."""
+"""``segdata build pacific_labeled_corals``: one group per site, long-form points per annotator."""
 
 from __future__ import annotations
 
+import argparse
+from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any
 
 import pandas as pd
 
+from segdata_etl.common.points import drop_points_outside
+from segdata_etl.datasets import external
+from segdata_spec.schema import count_labels
+
 DATASET = "pacific_labeled_corals"
+CITATION = (
+    "Beijbom, O., Edmunds, P. J., Roelfsema, C., Smith, J., Kline, D. I., Neal, B. P., "
+    "Dunlap, M. J., Moriarty, V., Fan, T.-Y., Tan, C.-J., Chan, S., Treibitz, T., Gamst, A., "
+    "Mitchell, B. G., Kriegman, D. (2015). Towards Automated Annotation of Benthic Survey "
+    "Images: Variability of Human Experts and Operational Modes of Automation. PLOS ONE, "
+    "10(7): e0130312."
+)
+LICENSE = "CC0 1.0 (Dryad)"
 ANNOTATORS = ("archived", "host", *(f"visitor{i}" for i in range(1, 6)))
 _IMAGES_FOLDER = "images"
 _SHOWN = 5
@@ -74,3 +88,59 @@ def _require_unique_positions(annotations: pd.DataFrame) -> None:
     if len(duplicated):
         first = list(duplicated.head(_SHOWN).itertuples(index=False, name=None))
         raise ValueError(f"{len(duplicated)} duplicated positions (image_id, row, col): {first}")
+
+
+def add_build_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the shared external-build options; Pacific needs no others."""
+    external.add_build_arguments(parser)
+
+
+def build(args: argparse.Namespace, client: Any) -> int:
+    """Stage a ``pacific_labeled_corals`` version, one group per site.
+
+    Points are long form, one row per annotator label.
+
+    Returns:
+        0 once the version is staged.
+
+    Raises:
+        PublishRefused: The pinned taxonomy is not published.
+        ValueError: A position repeats, or the annotations and the ingested images disagree.
+    """
+    inputs = external.read_external_inputs(args, client, DATASET)
+    ingested = inputs.ingested
+    points = external.build_points(_long_annotations(ingested.annotations), ingested.classes)
+    _require_unique_positions(ingested.annotations)
+    images = external.ingested_images(ingested.objects, pacific_identity)
+    external.require_same_ids(
+        {(image.group, PurePosixPath(image.key).parts[2], image.image_id) for image in images},
+        set(
+            zip(
+                *(ingested.annotations[c].astype(str) for c in ("site", "subset", "image_id")),
+                strict=True,
+            )
+        ),
+        what="pacific images",
+    )
+    attrs = _image_attrs(ingested.annotations)
+    images = [replace(image, attrs=attrs[image.image_id]) for image in images]
+    external.require_known_labels(points, inputs.labels)
+    probe = external.probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
+    points = external.drop_unreadable_points(points, probe)
+    # Bounds depend only on (image_id, row, col), so a position leaves with all its annotator
+    # rows; points_out_of_bounds counts point rows.
+    points, out_of_bounds, emptied = drop_points_outside(points, external.probe_sizes(probe))
+    external.stage_external_version(
+        args,
+        client,
+        dataset=DATASET,
+        kind="points",
+        inputs=inputs,
+        citation=CITATION,
+        source_license=LICENSE,
+        points=points,
+        label_counts=count_labels(points),
+        probe=external.drop_emptied_images(probe, emptied),
+        dropped_by_group=external.drops_by_group(images, probe.unreadable, out_of_bounds, emptied),
+    )
+    return 0

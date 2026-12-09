@@ -39,6 +39,7 @@ from segdata_spec.manifest import (
 from segdata_spec.resize import ResizeSpec, scale_images, scale_points
 from segdata_spec.schema import (
     BENTHIC_ATTRIBUTES_TABLE,
+    DATASET_TABLES,
     GROWTH_FORMS_TABLE,
     IMAGES_TABLE,
     LABEL_COUNTS_TABLE,
@@ -172,7 +173,9 @@ def _read_version(cache_dir: Path, bucket: str, pin: Pin) -> tuple[Manifest, dic
     manifest = Manifest.model_validate_json(
         _read_pinned_manifest(cache_dir, bucket, prefix, pin.manifest_sha256)
     )
-    tables = _read_tables(cache_dir, bucket, prefix, manifest.files)
+    # A manifest may also list non-table files, such as label_mappings.json.
+    table_files = {name: entry for name, entry in manifest.files.items() if name in DATASET_TABLES}
+    tables = _read_tables(cache_dir, bucket, prefix, table_files)
     try:
         validate_dataset_tables(manifest.kind, tables)
     except SchemaValidationError as exc:

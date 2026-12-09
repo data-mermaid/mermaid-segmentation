@@ -246,6 +246,21 @@ def test_a_version_without_a_source_name_column_syncs_and_opens(fake_s3, tmp_pat
     assert version.images["image_id"].to_pylist() == ["a"]
 
 
+def test_a_version_listing_label_mappings_syncs_and_opens_with_unchanged_tables(
+    fake_s3, tmp_path, cache
+):
+    manifest, pin = publish_version(fake_s3, tmp_path, label_mappings=b'{"x":1}')
+    assert "label_mappings.json" in manifest.files
+
+    sync(fake_s3, {"ds": pin}, cache, bucket=BUCKET)
+    version = open_version(cache, BUCKET, pin)
+    tables = open_tables(cache, BUCKET, pin)
+
+    assert (cache / BUCKET / PREFIX / "label_mappings.json").read_bytes() == b'{"x":1}'
+    assert version.images.column("image_id").to_pylist() == ["a", "b", "c"]
+    assert tables.labels.column("name").to_pylist() == ["x", "y"]
+
+
 @pytest.mark.parametrize(
     ("syncs", "expected"),
     [

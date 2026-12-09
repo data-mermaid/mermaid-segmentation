@@ -82,11 +82,11 @@ def test_curate_applies_overrides_then_blacklist_and_derives_label_counts(raw) -
         (SMALL, 5, 2),
         (SMALL, 6, 1),
     ]
-    assert out.dropped == {"blacklisted_images": 1, "override_images_not_in_raw": 1}
+    assert out.dropped == {"blacklisted_images": 1, "override_images_not_found": 1}
     assert out.override_stats == OverrideStats(
         images_overridden=2,
         points_exact=1,
         points_inverted=0,
         points_unscaled=1,
-        override_images_not_in_raw=1,
+        override_images_not_found=1,
     )

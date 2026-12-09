@@ -41,13 +41,13 @@ def _empty_blacklist(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     path = tmp_path / "image_blacklist.parquet"
     _blacklist([]).to_parquet(path)
     monkeypatch.setattr(builder, "BLACKLIST_PATH", path)
-    monkeypatch.setattr(builder, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(builder, "find_repo_root", lambda _start: tmp_path)
 
 
 @pytest.fixture(autouse=True)
 def _clean_tree(monkeypatch: pytest.MonkeyPatch) -> None:
     """The builder records the sha of a clean tree; the test checkout may be dirty."""
-    monkeypatch.setattr(builder, "clean_git_state", lambda _start: GitState("abc1234", False, True))
+    monkeypatch.setattr(builder, "clean_git_state", lambda _start: GitState("abc1234", False))
 
 
 def _blacklist(rows: list[tuple[int, int, str]]) -> pd.DataFrame:

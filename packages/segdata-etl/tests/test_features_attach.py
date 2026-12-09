@@ -20,7 +20,7 @@ from segdata_etl import cli
 from segdata_etl.common.featurevector import FeatureVectorsInvalid, FeatureVectorsMissing
 from segdata_spec import DATASET_BUCKET
 from segdata_spec.errors import ExtractorMismatch, PinMismatch, PublishRefused
-from segdata_spec.git import GitState, Publishable
+from segdata_spec.git import GitState, RepoState
 from segdata_spec.manifest import ImageStore, SourceInfo
 from segdata_spec.schema import DatasetTables
 
@@ -35,7 +35,7 @@ EXTRACTOR = {
     "weights_uri": "s3://w/effnet.pt",
     "weights_sha256": "0" * 64,
 }
-CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False)
 # image_id -> (attrs source_id, points)
 IMAGES: dict[str, tuple[str, list[tuple[int, int]]]] = {
     "a": ("s1", [(1, 3), (2, 4)]),
@@ -49,6 +49,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root.mkdir()
     (root / "uv.lock").write_bytes(b"lock")
     monkeypatch.setattr("segdata_spec.git.find_repo_root", lambda _start: root)
+    monkeypatch.setattr("segdata_spec.git.on_remote", lambda _repo, _sha: True)
     monkeypatch.setattr("segdata_spec.git.probe_git", lambda _dir: CLEAN_GIT)
     return root
 
@@ -106,6 +107,7 @@ def publish_version(
                 "mermaid_benthic_attribute_id": pa.nulls(1, pa.string()),
                 "mermaid_benthic_attribute": pa.nulls(1, pa.string()),
                 "mermaid_growth_form": pa.nulls(1, pa.string()),
+                "mermaid_growth_form_id": pa.nulls(1, pa.string()),
                 "mapping_source": ["identity"],
             }
         ),
@@ -123,7 +125,7 @@ def publish_version(
         etl_package="segdata-etl",
         etl_command="segdata build ds",
         source=SourceInfo(type="test", uri="s3://src/", revision="r1"),
-        repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+        repo=RepoState(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
     )
     root = stage_dir / DATASET_BUCKET
     for path in sorted(root.rglob("*")):
@@ -172,7 +174,7 @@ def attach(
 
 
 def promote(fake: FakeS3, tmp_path: Path) -> int:
-    argv = ["promote", "--stage-dir", str(tmp_path / "stage"), "--dataset", "ds"]
+    argv = ["publish", "--stage-dir", str(tmp_path / "stage"), "--dataset", "ds"]
     args = cli.build_parser().parse_args([*argv, "--version", VERSION, "--workers", "2"])
     return int(args.run(args, fake))
 
@@ -180,7 +182,7 @@ def promote(fake: FakeS3, tmp_path: Path) -> int:
 def attach_and_promote(
     fake: FakeS3, tmp_path: Path, sha: str, *extra: str, template: str | None = TEMPLATE
 ) -> int:
-    """Stage the set with ``segdata features attach``, then publish it with ``segdata promote``."""
+    """Stage the set with ``segdata features attach``, then publish it with ``segdata publish``."""
     attach(fake, tmp_path, sha, *extra, template=template)
     return promote(fake, tmp_path)
 
@@ -536,12 +538,12 @@ def test_rerun_after_a_staged_set_refuses_before_any_vector_read(repo, tmp_path)
     assert [c for c in fake.calls if c[2].endswith(".featurevector")] == []
 
 
-def test_missing_uv_lock_refuses_before_any_s3_call(repo, tmp_path):
+def test_missing_uv_lock_fails_before_any_s3_call(repo, tmp_path):
     fake = FakeS3()
     sha = publish_version(fake, repo)
     (repo / "uv.lock").unlink()
 
-    with pytest.raises(PublishRefused, match="uv.lock"):
+    with pytest.raises(FileNotFoundError, match="uv.lock"):
         attach_and_promote(fake, tmp_path, sha)
 
     assert fake.calls == []

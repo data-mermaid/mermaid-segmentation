@@ -40,7 +40,7 @@ def curate_frames(
         label_counts=count_labels(points_table),
         dropped={
             "blacklisted_images": int(blacklisted.sum()),
-            "override_images_not_in_raw": stats.override_images_not_in_raw,
+            "override_images_not_found": stats.override_images_not_found,
         },
         override_stats=stats,
     )

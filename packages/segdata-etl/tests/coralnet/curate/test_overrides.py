@@ -107,7 +107,7 @@ def test_overridden_image_is_fully_replaced_and_others_are_untouched() -> None:
         points_exact=1,
         points_inverted=1,
         points_unscaled=0,
-        override_images_not_in_raw=0,
+        override_images_not_found=0,
     )
     assert out.dtypes.to_dict() == raw.dtypes.to_dict()
     assert set(out["annotator"]) == {"default"}
@@ -129,12 +129,12 @@ def test_several_matching_raw_points_resolve_to_the_smallest_coords() -> None:
     assert _tuples(out) == [(IMG, 97, 3158, 141)]
 
 
-def test_override_for_an_image_not_in_raw_is_dropped_and_counted() -> None:
+def test_override_for_an_image_not_found_is_dropped_and_counted() -> None:
     images = _images((IMG, 3486, 3469))
     raw = _points((IMG, 96, 3158, 141))
     out, stats = apply_overrides(raw, images, _overrides(("ghost", 1, 1, 5)))
     assert _tuples(out) == [(IMG, 96, 3158, 141)]
-    assert stats.override_images_not_in_raw == 1
+    assert stats.override_images_not_found == 1
     assert stats.images_overridden == 0
 
 

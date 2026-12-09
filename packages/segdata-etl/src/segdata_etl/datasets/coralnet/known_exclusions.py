@@ -1,11 +1,11 @@
 """CoralNet sources that are excluded from the build on purpose, read from a committed CSV.
 
 ``data/known_exclusions.csv`` lists one source per row: ``source_id``, ``kind`` (one of
-:data:`KINDS`) and ``reason``, sorted by ``source_id``. ``build-annotations`` treats the exclusion
-of a listed source as expected. A source of kind ``rejected`` is complete but kept out of the build
-until someone checks its data; ``build-annotations`` drops it without reading it. People edit the
-file by hand; the build prints rows to paste for any source it excludes that the file does not
-list.
+:data:`KINDS`) and ``reason``, sorted by ``source_id``. ``build coralnet`` treats the exclusion
+of a listed source as expected. A source of a :data:`LEFT_OUT_KINDS` kind is kept out of the
+build, which drops it without reading it; a ``rejected`` one is complete but waits until someone
+checks its data. People edit the file by hand; the build prints rows to paste for any source it
+excludes that the file does not list.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from pathlib import Path
 
 REJECTED = "rejected"
 KINDS: tuple[str, ...] = ("private", "deleted", "no_confirmed", "content_error", REJECTED)
-# Kinds whose groups a pool selection leaves out; the other kinds hold no new data.
+# Kinds the build leaves out unread; a source of another kind is kept when its data is present.
 LEFT_OUT_KINDS: frozenset[str] = frozenset({REJECTED, "content_error"})
 COLUMNS: tuple[str, ...] = ("source_id", "kind", "reason")
 PACKAGED_KNOWN_EXCLUSIONS: Traversable = (
@@ -97,15 +97,5 @@ def split_exclusions(
 
 
 def group_of(source_id: int) -> str:
-    """Return the pool group of CoralNet source ``source_id``."""
+    """Return the group of CoralNet source ``source_id``."""
     return f"s{source_id}"
-
-
-def excluded_groups(path: Path) -> set[str]:
-    """Return the pool groups of the sources the exclusions file at ``path`` leaves out.
-
-    Raises:
-        ValueError: The file is malformed; see :func:`parse_known_exclusions`.
-    """
-    known = load_known_exclusions(path)
-    return {group_of(sid) for sid, row in known.items() if row.kind in LEFT_OUT_KINDS}

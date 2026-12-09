@@ -10,7 +10,7 @@ from s3_fake import FakeS3, crc64nvme
 
 from segdata_etl.common.store_keys import (
     MASK_COLUMNS,
-    assign_pool_keys,
+    assign_store_keys,
     stored_ids,
     stored_matches,
 )
@@ -29,11 +29,11 @@ def _suffixed(row: Mapping[str, Any], suffix: str) -> str:
     ("stored", "matches", "expected"),
     [
         pytest.param(set(), set(), "s1/n.jpg", id="new-id-not-stored"),
-        pytest.param({"n"}, {"n"}, "s1/n.jpg", id="stored-with-same-bytes"),
-        pytest.param({"n"}, set(), "s1/n~0a1b2c3d.jpg", id="stored-other-bytes"),
+        pytest.param({"s1/n"}, {"n"}, "s1/n.jpg", id="stored-with-same-bytes"),
+        pytest.param({"s1/n"}, set(), "s1/n~0a1b2c3d.jpg", id="stored-other-bytes"),
     ],
 )
-def test_assign_pool_keys_never_points_a_new_byte_string_at_a_published_key(
+def test_assign_store_keys_never_points_a_new_byte_string_at_a_published_key(
     stored, matches, expected
 ):
     row = {
@@ -44,12 +44,12 @@ def test_assign_pool_keys_never_points_a_new_byte_string_at_a_published_key(
         "media_type": "image/jpeg",
     }
 
-    keys = assign_pool_keys([row], frozenset(stored), frozenset(matches), _suffixed)
+    keys = assign_store_keys([row], frozenset(stored), frozenset(matches), _suffixed)
 
     assert keys == [expected]
 
 
-def test_assign_pool_keys_keys_masks_by_the_mask_columns():
+def test_assign_store_keys_keys_masks_by_the_mask_columns():
     row = {
         "image_id": "a",
         "key": "s1/a.jpg",
@@ -60,9 +60,9 @@ def test_assign_pool_keys_keys_masks_by_the_mask_columns():
         "mask_crc64nvme": NEW_CRC,
     }
 
-    keys = assign_pool_keys(
+    keys = assign_store_keys(
         [row],
-        frozenset({"a"}),
+        frozenset({"s1/a_mask"}),
         frozenset(),
         lambda r, suffix: f"s1/{r['image_id']}~{suffix}_mask.png",
         columns=MASK_COLUMNS,
@@ -84,7 +84,9 @@ def test_stored_matches_compares_the_mask_columns_at_the_mask_key():
         "mask_crc64nvme": crc64nvme(b"mask"),
     }
 
-    matches = stored_matches(client, [row], frozenset({"n"}), "images/d/", columns=MASK_COLUMNS)
+    matches = stored_matches(
+        client, [row], frozenset({"g/n_mask"}), "images/d/", workers=2, columns=MASK_COLUMNS
+    )
 
     assert matches == {"n"}
 
@@ -103,7 +105,7 @@ def test_stored_matches_heads_the_unsuffixed_key_of_a_listed_id(stored_bytes, ex
         client.put(DATASET_BUCKET, "images/mermaid/n.jpg", stored_bytes)
     row = {"image_id": "n", "key": "n.jpg", "size": 4, "crc64nvme": crc64nvme(b"same")}
 
-    matches = stored_matches(client, [row], frozenset({"n"}), "images/mermaid/")
+    matches = stored_matches(client, [row], frozenset({"n"}), "images/mermaid/", workers=2)
 
     assert matches == expected
 
@@ -129,3 +131,17 @@ def test_stored_ids_strip_only_a_crc_suffix_and_the_extension():
         "g/e_mask",
         "g/f_label",
     }
+
+
+def _hf_row(key: str, image_id: str = "x") -> dict[str, Any]:
+    return {"image_id": image_id, "key": key, "size": 4, "crc64nvme": NEW_CRC}
+
+
+def test_stored_matches_makes_no_head_for_a_row_whose_stem_is_not_stored():
+    client = FakeS3()
+    client.calls.clear()
+
+    matches = stored_matches(client, [_hf_row("g/a.png")], frozenset({"x"}), "images/d/", workers=2)
+
+    assert matches == frozenset()
+    assert client.calls == []

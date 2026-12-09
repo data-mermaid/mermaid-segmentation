@@ -1,7 +1,7 @@
-"""Dataset-independent source probing and the promote plans shared by the staging builders.
+"""Dataset-independent source probing and the publish plans shared by the staging builders.
 
 ``copies.jsonl`` lists server-side copies from a source bucket; ``uploads.jsonl`` lists staged files.
-A pool part folder holds the plans of its images, a version folder its ``copies.jsonl``, and each
+A version folder holds its ``copies.jsonl``, and each
 ``features/<family>/`` folder the ``copies.jsonl`` of its feature vectors.
 """
 
@@ -47,11 +47,10 @@ class ImageHeader(NamedTuple):
 
 @dataclass(frozen=True)
 class ImageOutcome:
-    """What probing one source image decided: a row to keep, a row to reuse, or a drop reason."""
+    """What probing one source image decided: a row to keep or a drop reason."""
 
     image_id: str
     row: dict[str, Any] | None = None
-    reused: bool = False
     dropped: str | None = None
     found_as_jpg: bool = False
 
@@ -125,23 +124,17 @@ def probe_image(
     image_id: str,
     source_key: str,
     head: Mapping[str, Any],
-    pool_rows: Mapping[str, dict[str, Any]],
     build_row: Callable[[ObjectFacts, ImageHeader], dict[str, Any]],
     *,
     found_as_jpg: bool = False,
 ) -> ImageOutcome:
-    """Decide one image from its source HEAD and, unless a pool row matches, its bytes.
-
-    ``pool_rows`` hold bare source fingerprints, as ``versions.bare_fingerprints`` leaves them.
+    """Decide one image from its source HEAD and its bytes.
 
     A multipart ETag or a missing CRC64NVME means the whole object is read, so the row records the
     ETag and CRC64NVME a single-part copy will have; the source ETag stays the fingerprint.
     ``build_row`` turns the object facts and header into the dataset's ``images.parquet`` row.
     """
     source_etag = norm_etag(head["ETag"])
-    pooled = pool_rows.get(image_id)
-    if pooled is not None and pooled["source_fingerprint"] == source_etag:
-        return ImageOutcome(image_id, row=pooled, reused=True, found_as_jpg=found_as_jpg)
     if needs_full_read(head):
         data = read_full(client, bucket, source_key, head["ETag"])
         media_type, dims = sniff_media_type(data), image_size(data)
@@ -187,16 +180,21 @@ def copy_plan(
     return plan
 
 
-def write_copies(stage_dir: Path, prefix: str, plan: Sequence[Mapping[str, Any]]) -> None:
-    """Write ``copies.jsonl`` under the staged folder ``prefix``, one sorted-key JSON object per line.
+def copies_bytes(plan: Sequence[Mapping[str, Any]]) -> bytes:
+    """Return ``copies.jsonl`` of ``plan``: one sorted-key JSON object per line."""
+    return "".join(json.dumps(entry, sort_keys=True) + "\n" for entry in plan).encode()
 
-    ``prefix`` is a dataset version's prefix, a feature set's under it, or a pool part's. The file
+
+def write_copies(stage_dir: Path, prefix: str, plan: Sequence[Mapping[str, Any]]) -> None:
+    """Write ``copies.jsonl`` of ``plan`` under the staged folder ``prefix``.
+
+    ``prefix`` is a dataset version's prefix, a feature set's under it. The file
     is written through a temporary file, so a reader never sees a partial plan.
     """
     path = cache_path(stage_dir, DATASET_BUCKET, prefix + COPIES_NAME)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("".join(json.dumps(entry, sort_keys=True) + "\n" for entry in plan))
+    tmp.write_bytes(copies_bytes(plan))
     os.replace(tmp, path)
 
 
@@ -225,15 +223,8 @@ def stage_bytes(stage_dir: Path, key: str, data: bytes) -> None:
     path.write_bytes(data)
 
 
-def write_plan_uploads(stage_dir: Path, prefix: str, files: Sequence[StagedFile]) -> None:
-    """Write ``uploads.jsonl`` of ``files`` under the staged folder ``prefix``.
-
-    ``prefix`` is a pool part's. As with ``write_copies``, the file is written through a temporary
-    file, so a reader never sees a partial plan.
-    """
-    path = cache_path(stage_dir, DATASET_BUCKET, prefix + UPLOADS_NAME)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+def uploads_bytes(files: Sequence[StagedFile]) -> bytes:
+    """Return ``uploads.jsonl`` of ``files`` by key: one sorted-key JSON object per line."""
     entries = [
         {
             "local_path": f"{DATASET_BUCKET}/{f.key}",
@@ -245,5 +236,17 @@ def write_plan_uploads(stage_dir: Path, prefix: str, files: Sequence[StagedFile]
         }
         for f in sorted(files, key=lambda f: f.key)
     ]
-    tmp.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in entries))
+    return "".join(json.dumps(e, sort_keys=True) + "\n" for e in entries).encode()
+
+
+def write_plan_uploads(stage_dir: Path, prefix: str, files: Sequence[StagedFile]) -> None:
+    """Write ``uploads.jsonl`` of ``files`` under the staged folder ``prefix``.
+
+    ``prefix`` is a version's. As with ``write_copies``, the file is written through a temporary
+    file, so a reader never sees a partial plan.
+    """
+    path = cache_path(stage_dir, DATASET_BUCKET, prefix + UPLOADS_NAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(uploads_bytes(files))
     os.replace(tmp, path)

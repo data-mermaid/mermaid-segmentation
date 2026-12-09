@@ -3,87 +3,52 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
-from pathlib import Path
+import re
 from typing import Any
 
-_DEFAULT_OUTPUT_DIR = Path("outputs/coralnet-dataset")
+from segdata_etl.datasets.external import add_build_arguments
+
+# The --source-ids value that builds every s<id>/ folder under the scrape prefix.
+_ALL_SOURCES = "all"
+_SOURCE_ID_SEPARATOR = ";"
 
 
-def _stage(name: str) -> Callable[[argparse.Namespace], int]:
-    """Return a handler that runs ``build._cmd_<name>``, importing ``build`` on first call."""
+def _parse_source_ids(raw: str) -> tuple[int, ...] | None:
+    """Parse ``--source-ids``: ``all``, for every source (None), or ids joined by ``;``.
 
-    def run(args: argparse.Namespace) -> int:
-        from . import build
-
-        return int(getattr(build, f"_cmd_{name}")(args))
-
-    return run
-
-
-def _parse_source_ids(raw: str) -> list[int]:
-    """Parse ``--source-ids 1,2,3`` into a list of ints."""
-    return [int(x) for x in raw.split(",")]
-
-
-def _add_common_flags(p: argparse.ArgumentParser) -> None:
-    p.add_argument(
-        "--version-tag", default=None, help="Override version tag (default: YYYYMMDD_<sha>)"
-    )
-    p.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Replace files that already exist under etl-outputs/coralnet/<version>/",
-    )
-    p.add_argument(
-        "--output-dir",
-        type=Path,
-        default=_DEFAULT_OUTPUT_DIR,
-        help="Local output directory; files go under <output-dir>/<version>/",
-    )
-    p.add_argument(
-        "--upload-to-s3",
-        action="store_true",
-        help="Upload outputs to etl-outputs/coralnet/<version>/ after writing them locally",
-    )
-    p.add_argument(
-        "--workers",
-        type=int,
-        default=None,
-        help="Concurrent S3 workers (default: MERMAID_CORALNET_ETL_WORKERS, else 16)",
-    )
-    p.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
+    Raises:
+        argparse.ArgumentTypeError: ``raw`` is neither ``all`` nor ids joined by ``;``.
+    """
+    if raw == _ALL_SOURCES:
+        return None
+    pieces = raw.split(_SOURCE_ID_SEPARATOR)
+    if not all(re.fullmatch(r"\d+", piece) for piece in pieces):
+        raise argparse.ArgumentTypeError(
+            f"must be all or source ids joined by {_SOURCE_ID_SEPARATOR!r}, such as 3;12, "
+            f"not {raw!r}"
+        )
+    return tuple(int(piece) for piece in pieces)
 
 
-def _add_source_ids_flag(p: argparse.ArgumentParser) -> None:
-    p.add_argument(
-        "--source-ids",
-        type=_parse_source_ids,
-        default=None,
-        help="Comma-separated source ids (default: every s<id>/ folder under the prefix)",
-    )
+def _run(args: argparse.Namespace, client: Any) -> int:
+    """Run ``build.build``, importing ``build`` on first call."""
+    from . import build
+
+    return build.build(args, client)
 
 
 def add_subcommands(sub: Any) -> None:
-    """Register the ``coralnet`` command and its stage subcommands on ``sub``."""
-    coralnet = sub.add_parser(
+    """Register the ``coralnet`` build command on ``sub``."""
+    parser = sub.add_parser(
         "coralnet",
-        help="Build the CoralNet annotations and images parquets",
-        description="Build the CoralNet annotations and images parquets.",
+        help="Stage a coralnet version of the scrape for publish",
+        description="Stage one curated, mapped coralnet version of the scrape for publish.",
     )
-    stages = coralnet.add_subparsers(dest="command", required=True)
-
-    p_anns = stages.add_parser("build-annotations", help="Merge per-source CSVs into one parquet")
-    _add_common_flags(p_anns)
-    _add_source_ids_flag(p_anns)
-    p_anns.set_defaults(func=_stage("build_annotations"))
-
-    p_imgs = stages.add_parser("build-images", help="Scan JPEG headers into an images parquet")
-    _add_common_flags(p_imgs)
-    p_imgs.add_argument("--annotations", type=Path, required=True, help="Annotations parquet")
-    p_imgs.set_defaults(func=_stage("build_images"))
-
-    p_all = stages.add_parser("all", help="Run every stage in order with one version tag")
-    _add_common_flags(p_all)
-    _add_source_ids_flag(p_all)
-    p_all.set_defaults(func=_stage("all"))
+    add_build_arguments(parser)
+    parser.add_argument(
+        "--source-ids",
+        type=_parse_source_ids,
+        required=True,
+        help="'all' for every s<id>/ folder under the scrape prefix, or ids joined by ';'",
+    )
+    parser.set_defaults(run=_run)

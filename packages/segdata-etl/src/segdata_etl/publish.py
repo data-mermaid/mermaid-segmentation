@@ -1,4 +1,4 @@
-"""``segdata promote``: upload one staged dataset or taxonomy version to the write-once dataset bucket.
+"""``segdata publish``: upload one staged dataset or taxonomy version to the write-once dataset bucket.
 
 A taxonomy version has no images: its tables go first and ``manifest.json`` last.
 
@@ -6,9 +6,14 @@ The bucket denies deletes, so everything is checked before the first write. Imag
 the tables, and ``manifest.json`` last: a version is visible only once its manifest exists, and a
 rerun after a crash finds the written objects already present and carries on.
 
-A staged version may carry ``copies.jsonl``, which names each image key in ``images.parquet`` at
-most once, and no other key; a version that stages ``uploads.jsonl`` is refused. Every image and mask is written in the Intelligent-Tiering storage class; the tables
-and the manifest keep the bucket default.
+A staged version may carry ``copies.jsonl`` and ``uploads.jsonl``, which together name each image
+key in ``images.parquet`` at most once, and no other key. An upload puts the staged bytes of a
+dense version's image or mask; a copy reads them from a source bucket. Every image and mask is
+written in the Intelligent-Tiering storage class; the tables and the manifest keep the bucket
+default.
+
+This is the only gate on the code state: a unit whose manifest records a dirty tree, or a git sha
+that no remote branch contains, is refused before any S3 call.
 
 A key in ``images.parquet`` that no plan names is carried: the image is already published, and
 must exist in the image store with the row's ETag, size and CRC64NVME. A version without
@@ -52,12 +57,13 @@ from segdata_etl.common.s3_objects import (
     head_with_checksum,
     put_new,
 )
-from segdata_spec import DATASET_BUCKET
+from segdata_spec import DATASET_BUCKET, git
 from segdata_spec.errors import PublishRefused
 from segdata_spec.features import check_claimed_extractor, claim_extractor
 from segdata_spec.layout import (
     FEATURE_INDEX_NAME,
     FEATURE_SETS_DIR,
+    LABEL_MAPPINGS_NAME,
     MANIFEST_NAME,
     cache_path,
     dataset_prefix,
@@ -65,6 +71,7 @@ from segdata_spec.layout import (
     taxonomy_prefix,
 )
 from segdata_spec.manifest import (
+    EtlInfo,
     FeatureSetManifest,
     ImageStore,
     Manifest,
@@ -73,7 +80,7 @@ from segdata_spec.manifest import (
     manifest_sha256,
 )
 from segdata_spec.s3 import crc64nvme_b64, exists, get_bytes, is_not_found, norm_etag
-from segdata_spec.schema import IMAGES_TABLE
+from segdata_spec.schema import DATASET_TABLES, IMAGES_TABLE
 from segdata_spec.sync import require_published_taxonomy
 
 logger = logging.getLogger(__name__)
@@ -116,13 +123,17 @@ class _Upload:
 
 @dataclass(frozen=True)
 class _DatasetUnit:
-    """A staged dataset manifest still to publish: its steps and its checked table bytes."""
+    """A staged dataset manifest still to publish: its steps and its checked table bytes.
+
+    ``label_mappings`` holds the staged ``label_mappings.json`` bytes when the manifest lists it.
+    """
 
     manifest: Manifest
     manifest_bytes: bytes
     steps: tuple[_Copy | _Upload, ...]
     tables: dict[str, bytes]
     expected: dict[str, _Expected]
+    label_mappings: bytes | None
 
 
 @dataclass(frozen=True)
@@ -236,7 +247,12 @@ def _upload_step(
     _check_against_row(line, row, False, where, IMAGES_TABLE)
     path = cache_path(stage_dir, *line["local_path"].split("/", 1))
     data = path.read_bytes() if path.is_file() else None
-    if data is None or len(data) != line["size"] or crc64nvme_b64(data) != line["crc64nvme"]:
+    if (
+        data is None
+        or len(data) != line["size"]
+        or crc64nvme_b64(data) != line["crc64nvme"]
+        or hashlib.md5(data, usedforsecurity=False).hexdigest() != norm_etag(row.etag)
+    ):
         raise PublishRefused(f"{where}: staged file {path} does not match the plan")
     return _Upload(path, line["dst_key"], line["content_type"], row)
 
@@ -353,15 +369,27 @@ def _published_status(client: Any, key: str, staged: bytes, what: str) -> bool:
 
 def _staged_dataset(stage_dir: Path, version_dir: Path, dataset: str, version: str) -> _DatasetUnit:
     """Read and check the staged dataset version and its plan, with no S3 call."""
-    if (version_dir / UPLOADS_NAME).is_file():
-        raise PublishRefused(f"{version_dir / UPLOADS_NAME}: a dataset version stages copies only")
     manifest_bytes, manifest = _read_manifest(version_dir, dataset, version)
-    tables = {name: _read_table(version_dir, name, manifest) for name in manifest.files}
+    unknown = set(manifest.files) - set(DATASET_TABLES) - {LABEL_MAPPINGS_NAME}
+    if unknown:
+        raise PublishRefused(
+            f"{version_dir / MANIFEST_NAME} lists unknown files: {sorted(unknown)}"
+        )
+    tables = {
+        name: _read_table(version_dir, name, manifest)
+        for name in manifest.files
+        if name in DATASET_TABLES
+    }
+    label_mappings = (
+        _read_table(version_dir, LABEL_MAPPINGS_NAME, manifest)
+        if LABEL_MAPPINGS_NAME in manifest.files
+        else None
+    )
     if IMAGES_TABLE not in tables:
         raise PublishRefused("the manifest lists no images.parquet")
     expected = _image_expectations(tables[IMAGES_TABLE], manifest.image_store.prefix)
     steps = _plan_steps(stage_dir, version_dir, expected, IMAGES_TABLE, IMAGE_STORAGE_CLASS)
-    return _DatasetUnit(manifest, manifest_bytes, steps, tables, expected)
+    return _DatasetUnit(manifest, manifest_bytes, steps, tables, expected, label_mappings)
 
 
 def _staged_family(stage_dir: Path, set_dir: Path) -> _FamilyUnit:
@@ -434,9 +462,15 @@ def _check_dataset(client: Any, unit: _DatasetUnit, workers: int) -> None:
     carried = {k: v for k, v in unit.expected.items() if k not in planned}
     _check_present(client, manifest.image_store.bucket, carried, workers)
     destinations = {s.dst_key: s.expect for s in unit.steps}
-    _check_destinations(
-        client, {**destinations, **_table_expectations(unit.tables, prefix)}, workers
+    blobs = (
+        unit.tables
+        if unit.label_mappings is None
+        else {
+            **unit.tables,
+            LABEL_MAPPINGS_NAME: unit.label_mappings,
+        }
     )
+    _check_destinations(client, {**destinations, **_table_expectations(blobs, prefix)}, workers)
 
 
 def _check_family(
@@ -457,11 +491,26 @@ def _check_family(
     _check_destinations(client, {**destinations, **tables}, workers)
 
 
+def _refuse_unreviewable(repo_dir: Path, units: Iterable[tuple[str, EtlInfo]]) -> None:
+    """Refuse each unit staged from a dirty tree or at a git sha that no remote branch contains.
+
+    Raises:
+        PublishRefused: A unit's recorded ``etl.git_dirty`` is true or its ``etl.git_sha`` is on no
+            remote branch; the message names the unit and the sha.
+    """
+    for unit, etl in units:
+        if etl.git_dirty:
+            raise PublishRefused(f"{unit} was staged from a dirty tree (git sha {etl.git_sha})")
+        if not git.on_remote(repo_dir, etl.git_sha):
+            raise PublishRefused(f"{unit}: git sha {etl.git_sha} is on no remote branch")
+
+
 def _preflight(client: Any, stage_dir: Path, dataset: str, version: str, workers: int) -> _Plan:
     """Check every staged unit before the first write; return the units still to publish.
 
-    Every staged file is checked before the first S3 call. A unit published with its staged
-    manifest bytes is dropped from the plan.
+    A unit published with its staged manifest bytes is dropped from the plan. Each unit left is
+    refused when staged from a dirty tree or at a git sha on no remote branch, before its staged
+    files are checked against S3.
 
     Raises:
         PublishRefused: A unit is inconsistent or published with other bytes, a
@@ -495,19 +544,38 @@ def _preflight(client: Any, stage_dir: Path, dataset: str, version: str, workers
         manifest_bytes,
         f"{dataset} {version}",
     )
-    if write_dataset and staged is not None:
-        _check_dataset(client, staged, workers)
-    pending: list[_FamilyUnit] = []
-    for unit in families:
-        family = unit.manifest.family
-        key = feature_set_prefix(dataset, version, family) + MANIFEST_NAME
-        what = f"feature set {family} of {dataset} {version}"
-        if not _published_status(client, key, unit.manifest_bytes, what):
-            _check_family(client, unit, manifest.image_store, workers)
-            pending.append(unit)
+    pending = [
+        unit
+        for unit in families
+        if not _published_status(
+            client,
+            feature_set_prefix(dataset, version, unit.manifest.family) + MANIFEST_NAME,
+            unit.manifest_bytes,
+            f"feature set {unit.manifest.family} of {dataset} {version}",
+        )
+    ]
     if not write_dataset and not pending:
         raise PublishRefused(f"{dataset} {version} is already published in {DATASET_BUCKET}")
-    return _Plan(manifest.image_store, staged if write_dataset else None, tuple(pending))
+    dataset_unit = staged if write_dataset else None
+    _refuse_unreviewable(
+        git.find_repo_root(Path(__file__).resolve().parent),
+        [
+            *(
+                [(f"dataset {dataset} {version}", dataset_unit.manifest.etl)]
+                if dataset_unit
+                else []
+            ),
+            *(
+                (f"feature set {u.manifest.family} of {dataset} {version}", u.manifest.etl)
+                for u in pending
+            ),
+        ],
+    )
+    if dataset_unit is not None:
+        _check_dataset(client, dataset_unit, workers)
+    for unit in pending:
+        _check_family(client, unit, manifest.image_store, workers)
+    return _Plan(manifest.image_store, dataset_unit, tuple(pending))
 
 
 def _run_copy(client: Any, step: _Copy) -> bool:
@@ -527,15 +595,18 @@ def _run_copy(client: Any, step: _Copy) -> bool:
 
 
 def _run_upload(client: Any, step: _Upload) -> bool:
+    expect = step.expect
+    body = step.local_path.read_bytes()
+    if len(body) != expect.size or crc64nvme_b64(body) != expect.crc64nvme:
+        raise PublishRefused(f"staged file {step.local_path} changed since the preflight check")
     result = put_new(
         client,
         bucket=DATASET_BUCKET,
         key=step.dst_key,
-        body=step.local_path.read_bytes(),
+        body=body,
         content_type=step.content_type,
         storage_class=IMAGE_STORAGE_CLASS,
     )
-    expect = step.expect
     if (
         norm_etag(result.etag) != norm_etag(expect.etag)
         or result.size != expect.size
@@ -620,6 +691,15 @@ def _write_dataset(client: Any, unit: _DatasetUnit, workers: int, tally: Counter
     prefix = dataset_prefix(unit.manifest.dataset, unit.manifest.version)
     _write_images(client, unit.steps, workers, tally)
     _write_tables(client, unit.tables, prefix, tally)
+    if unit.label_mappings is not None:
+        put_new(
+            client,
+            bucket=DATASET_BUCKET,
+            key=prefix + LABEL_MAPPINGS_NAME,
+            body=unit.label_mappings,
+            content_type=_JSON,
+        )
+        tally["tables"] += 1
     _put_manifest(client, prefix + MANIFEST_NAME, unit.manifest_bytes)
     tally["manifest"] += 1
 
@@ -641,7 +721,7 @@ def _write_family(
     )
 
 
-def promote(client: Any, *, stage_dir: Path, dataset: str, version: str, workers: int) -> None:
+def publish(client: Any, *, stage_dir: Path, dataset: str, version: str, workers: int) -> None:
     """Upload the staged units of ``dataset`` ``version`` to the dataset bucket, exactly as staged.
 
     The dataset goes first when staged and unpublished, then each staged feature set in family order.
@@ -651,8 +731,8 @@ def promote(client: Any, *, stage_dir: Path, dataset: str, version: str, workers
             folder has no ``manifest.json``, a feature set manifest lists files other than
             ``index.parquet``, every staged unit is already
             published, a unit is published with other bytes, a planned key holds other content, a
-            carried image or vector is absent or differs, or the version is not schema version 3;
-            nothing was written.
+            carried image or vector is absent or differs, or the version is not schema version 1,
+            or a unit was staged from a dirty tree or a git sha on no remote branch; nothing was written.
         ChecksumMismatch: A staged table differs from its manifest; raised from preflight, before
             any write.
         ExtractorMismatch: Raised from preflight when a family's stored spec names another
@@ -670,7 +750,7 @@ def promote(client: Any, *, stage_dir: Path, dataset: str, version: str, workers
             _write_family(client, plan.image_store, unit, workers, tally)
     except BaseException:
         logger.error(
-            "promote of %s %s failed: %d objects and %d tables written, dataset manifest %s, "
+            "publish of %s %s failed: %d objects and %d tables written, dataset manifest %s, "
             "%d of %d feature sets published; rerun to continue",
             dataset,
             version,
@@ -682,7 +762,7 @@ def promote(client: Any, *, stage_dir: Path, dataset: str, version: str, workers
         )
         raise
     logger.info(
-        "promoted %s %s: dataset %s, %d feature sets; %d copied, %d uploaded, %d already present",
+        "published %s %s: dataset %s, %d feature sets; %d copied, %d uploaded, %d already present",
         dataset,
         version,
         "published" if plan.dataset is not None else "already published",
@@ -723,6 +803,10 @@ def _taxonomy_preflight(
     prefix = taxonomy_prefix(name, version)
     version_dir = cache_path(stage_dir, DATASET_BUCKET, prefix)
     manifest_bytes, manifest = _read_taxonomy_manifest(version_dir, name, version)
+    _refuse_unreviewable(
+        git.find_repo_root(Path(__file__).resolve().parent),
+        [(f"taxonomy {name} {version}", manifest.etl)],
+    )
     tables = {table: _read_table(version_dir, table, manifest) for table in manifest.files}
     if exists(client, DATASET_BUCKET, prefix + MANIFEST_NAME):
         raise PublishRefused(f"taxonomy {name} {version} is already published in {DATASET_BUCKET}")
@@ -730,7 +814,7 @@ def _taxonomy_preflight(
     return _TaxonomyPlan(manifest, manifest_bytes, prefix, tables)
 
 
-def promote_taxonomy(
+def publish_taxonomy(
     client: Any, *, stage_dir: Path, name: str, version: str, workers: int
 ) -> None:
     """Upload the staged taxonomy ``name`` ``version`` to the dataset bucket, tables then manifest.
@@ -752,7 +836,7 @@ def promote_taxonomy(
         content_type=_JSON,
     )
     logger.info(
-        "promoted taxonomy %s %s (manifest sha256 %s)",
+        "published taxonomy %s %s (manifest sha256 %s)",
         name,
         version,
         manifest_sha256(plan.manifest_bytes),

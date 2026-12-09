@@ -1,7 +1,8 @@
-"""Shared steps of the external datasets (Catlin, Moorea, Pacific, Benthos).
+"""Shared steps of the external dataset builds (Catlin, Moorea, Pacific, Benthos).
 
-Each reads its ingest ``external_validation_datasets/<name>/`` prefix, and these helpers build the
-uniform tables from it: labels, points, and the ``images.parquet`` rows of the probed images.
+Each reads its ingest ``external_validation_datasets/<name>/`` prefix and calls these helpers to
+build the uniform tables and stage, under ``--stage-dir``, one dataset version for
+``segdata publish``, with the ``copies.jsonl`` (and, for masks, ``uploads.jsonl``) of its images.
 """
 
 from __future__ import annotations
@@ -9,21 +10,26 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import shlex
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from segdata_etl.common import versions
+from segdata_etl.common.cli_flags import pin_command_parts, pin_flags
 from segdata_etl.common.copy_plan import (
     ImageHeader,
     ImageOutcome,
     ObjectFacts,
     StagedFile,
+    copy_plan,
     probe_image,
     stage_bytes,
 )
@@ -34,33 +40,49 @@ from segdata_etl.common.ingested import (
     source_info,
 )
 from segdata_etl.common.labels import (
+    label_mapping_record,
     load_taxonomy,
     resolve_taxonomy_name,
     taxonomy_name_index,
     taxonomy_pin_from_args,
 )
+from segdata_etl.common.points import drop_points_outside
+from segdata_etl.common.release import INGEST_BUCKET
 from segdata_etl.common.s3_objects import (
     EXTENSIONS,
     SourceChanged,
     head_with_checksum,
     md5_hex,
 )
-from segdata_etl.label_maps.curated import load_curated
+from segdata_etl.common.stage import stage_version
+from segdata_etl.common.store_keys import (
+    MASK_COLUMNS,
+    assign_store_keys,
+    stored_ids,
+    stored_matches,
+)
+from segdata_etl.label_maps.curated import curated_source, load_curated
 from segdata_spec import DATASET_BUCKET
-from segdata_spec.git import Publishable, publishable_repo
+from segdata_spec.git import RepoState, probe_repo
 from segdata_spec.layout import image_prefix
 from segdata_spec.manifest import SourceInfo
 from segdata_spec.read import Taxonomy
 from segdata_spec.s3 import crc64nvme_b64, norm_etag
 from segdata_spec.schema import (
+    IMAGES_SCHEMA,
     LABELS_SCHEMA,
     POINTS_SCHEMA,
+    DatasetTables,
+    count_labels,
 )
 
 logger = logging.getLogger(__name__)
 
 _IMAGES_FOLDER = "images"
 _PNG = "image/png"
+_DEFAULT_WORKERS = 16
+# Under ``--stage-dir``: where the pinned taxonomy is synced.
+_TAXONOMY_CACHE = "cache"
 
 
 Identify = Callable[[str], tuple[str, str] | None]
@@ -125,6 +147,7 @@ def build_labels(classes: Mapping[str, int], curated: pa.Table, attributes: pa.T
                 "mermaid_benthic_attribute_id": match[0] if match else None,
                 "mermaid_benthic_attribute": match[1] if match else target,
                 "mermaid_growth_form": None,
+                "mermaid_growth_form_id": "" if match else None,
                 "mapping_source": "curated",
             }
         )
@@ -315,7 +338,6 @@ def _probe_one(client: Any, ingested: IngestedDataset, image: IngestedImage) -> 
         image.image_id,
         ingested.prefix + image.key,
         _head_listed(client, ingested, image),
-        {},
         lambda facts, header: _image_row(image, facts, header),
     )
 
@@ -406,7 +428,7 @@ class ExternalInputs:
     ``curated`` is the dataset's curated label map.
     """
 
-    repo: Publishable
+    repo: RepoState
     taxonomy: Taxonomy
     ingested: IngestedDataset
     source: SourceInfo
@@ -414,18 +436,32 @@ class ExternalInputs:
     labels: pa.Table
 
 
+def load_pinned_taxonomy(args: argparse.Namespace, client: Any) -> Taxonomy:
+    """Load the taxonomy the ``--taxonomy-*`` flags pin, syncing it into ``<stage-dir>/cache``.
+
+    Raises:
+        PublishRefused: The pinned taxonomy is not published.
+    """
+    return load_taxonomy(
+        client,
+        DATASET_BUCKET,
+        taxonomy_pin_from_args(args),
+        cache_dir=args.stage_dir / _TAXONOMY_CACHE,
+    )
+
+
 def read_external_inputs(args: argparse.Namespace, client: Any, dataset: str) -> ExternalInputs:
-    """Check the tree is publishable, then read the taxonomy, ingest prefix and curated labels.
+    """Probe the repo state, then read the taxonomy, ingest prefix and curated labels.
+
+    The taxonomy syncs into ``<stage-dir>/cache``; the ingest prefix is read from ``INGEST_BUCKET``.
 
     Raises:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
-        PublishRefused: The git tree is dirty or unpushed, or the pinned taxonomy is not published.
+        PublishRefused: The pinned taxonomy is not published.
     """
-    repo = publishable_repo(Path(__file__).resolve().parent)
-    taxonomy = load_taxonomy(
-        client, DATASET_BUCKET, taxonomy_pin_from_args(args), cache_dir=args.cache_dir
-    )
-    ingested = read_ingested(client, dataset, bucket=args.ingest_bucket)
+    repo = probe_repo(Path(__file__).resolve().parent)
+    taxonomy = load_pinned_taxonomy(args, client)
+    ingested = read_ingested(client, dataset, bucket=INGEST_BUCKET)
     curated = load_curated(dataset, key="name")
     return ExternalInputs(
         repo=repo,
@@ -435,3 +471,203 @@ def read_external_inputs(args: argparse.Namespace, client: Any, dataset: str) ->
         curated=curated,
         labels=build_labels(ingested.classes, curated, taxonomy.benthic_attributes),
     )
+
+
+def _absolute_path(value: str) -> Path:
+    """Parse an absolute path for argparse.
+
+    Raises:
+        argparse.ArgumentTypeError: ``value`` is a relative path.
+    """
+    path = Path(value)
+    if not path.is_absolute():
+        raise argparse.ArgumentTypeError(f"{value!r} is not an absolute path")
+    return path
+
+
+def add_build_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add ``--stage-dir``, the taxonomy pin, ``--workers`` and ``-v`` every external build shares."""
+    parser.add_argument(
+        "--stage-dir",
+        type=_absolute_path,
+        required=True,
+        help="Absolute local directory the version is staged in",
+    )
+    pin_flags(parser, "taxonomy-", "the mermaid-benthic taxonomy")
+    parser.add_argument("--workers", type=int, default=_DEFAULT_WORKERS)
+    parser.add_argument("-v", "--verbose", action="store_true")
+
+
+def build_command(dataset: str, args: argparse.Namespace, extra: Sequence[str] = ()) -> str:
+    """Reconstruct ``segdata build <dataset>`` from the options that shape the version.
+
+    ``extra`` holds the dataset's own options, as command-line words, placed before the taxonomy pin.
+    """
+    parts = ["segdata", "build", dataset, "--stage-dir", str(args.stage_dir), *extra]
+    return shlex.join(parts + pin_command_parts(args, "taxonomy-"))
+
+
+def store_keyed_rows(
+    client: Any,
+    prefix: str,
+    stored: frozenset[str],
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    workers: int,
+    suffix_image: Callable[[Mapping[str, Any], str], str] = _suffixed_image_key,
+    suffix_mask: Callable[[Mapping[str, Any], str], str] = _suffixed_mask_key,
+) -> tuple[list[dict[str, Any]], frozenset[str], frozenset[str]]:
+    """Key each row's image, and its mask when it has one, so no published object is replaced.
+
+    ``prefix`` is the dataset's image store prefix and ``stored`` its ``stored_ids``; the HEADs
+    run on ``workers`` threads;
+    ``suffix_image`` and ``suffix_mask`` build the ``~<crc8>`` key of changed bytes.
+    Returns the keyed rows in input order, and the ids whose image, and whose mask, the image
+    store already holds at the unsuffixed key with the same bytes.
+    """
+    image_matches = stored_matches(client, rows, stored, prefix, workers=workers)
+    keys = assign_store_keys(rows, stored, image_matches, suffix_image)
+    keyed = [{**row, "key": key} for row, key in zip(rows, keys, strict=True)]
+    masked = [row for row in keyed if row["mask_key"] is not None]
+    mask_matches = stored_matches(
+        client, masked, stored, prefix, workers=workers, columns=MASK_COLUMNS
+    )
+    mask_keys = assign_store_keys(masked, stored, mask_matches, suffix_mask, columns=MASK_COLUMNS)
+    for row, key in zip(masked, mask_keys, strict=True):
+        row["mask_key"] = key
+    return keyed, image_matches, mask_matches
+
+
+def version_drops(
+    release: Mapping[str, int], by_group: Mapping[str, Mapping[str, int]]
+) -> dict[str, int]:
+    """Sum the ingest release's drops and every group's drops by reason, sorted by reason."""
+    dropped = Counter(release)
+    for counts in by_group.values():
+        dropped.update(counts)
+    return dict(sorted(dropped.items()))
+
+
+def stage_external_version(
+    args: argparse.Namespace,
+    client: Any,
+    *,
+    dataset: str,
+    kind: Literal["points", "dense"],
+    inputs: ExternalInputs,
+    citation: str,
+    source_license: str,
+    points: pa.Table | None,
+    label_counts: pa.Table,
+    probe: IngestedProbe,
+    dropped_by_group: Mapping[str, Mapping[str, int]],
+    masks: Mapping[str, bytes] | None = None,
+) -> None:
+    """Stage one ``dataset`` version of the probed images under ``args.stage_dir``.
+
+    Each image the store lacks at its key with the same bytes is planned as a copy from the
+    ingest prefix; ``masks`` holds each kept image's mask bytes by image id, and those the store
+    lacks are staged and planned as uploads. Changed bytes get a ``~<crc8>`` key. The masks are
+    staged before the version, so a refusal below can leave mask files no plan names.
+
+    Raises:
+        ObjectConflict: A staged mask file exists with other bytes.
+        SchemaValidationError: A table fails its schema or the cross-table rules.
+    """
+    prefix = image_prefix(dataset)
+    rows, image_matches, mask_matches = store_keyed_rows(
+        client,
+        prefix,
+        stored_ids(client, prefix),
+        _image_rows(probe, masks),
+        workers=args.workers,
+    )
+    uploads: list[StagedFile] = []
+    if masks is not None:
+        new_masks = [row for row in rows if row["image_id"] not in mask_matches]
+        uploads = _stage_masks(args.stage_dir, dataset, new_masks, masks)
+    ingested = inputs.ingested
+    source_keys = {image.image_id: ingested.prefix + image.key for image in probe.images}
+    mapping_file = curated_source(dataset)
+    stage_version(
+        args.stage_dir,
+        repo=inputs.repo,
+        client=client,
+        dataset=dataset,
+        kind=kind,
+        tables=DatasetTables(
+            images=pa.Table.from_pylist(rows, schema=IMAGES_SCHEMA),
+            labels=inputs.labels,
+            label_counts=label_counts,
+            points=points,
+        ),
+        image_store=versions.image_store(DATASET_BUCKET, dataset),
+        etl_command=build_command(dataset, args),
+        source=inputs.source.model_copy(update={"citation": citation, "license": source_license}),
+        label_mapping=label_mapping_record(
+            inputs.labels,
+            sha256=mapping_file.sha256,
+            path=mapping_file.path,
+            git_sha=inputs.repo.git.sha,
+        ),
+        dropped=version_drops(ingested.manifest.ingestion.dropped, dropped_by_group),
+        taxonomy=taxonomy_pin_from_args(args),
+        copies=copy_plan(
+            [row for row in rows if row["image_id"] not in image_matches],
+            src_bucket=ingested.bucket,
+            src_key=lambda row: source_keys[row["image_id"]],
+            dst_prefix=image_prefix(dataset),
+        ),
+        uploads=uploads,
+    )
+
+
+def build_point_dataset(
+    args: argparse.Namespace,
+    client: Any,
+    *,
+    dataset: str,
+    citation: str,
+    source_license: str,
+    annotated_ids: Callable[[pd.DataFrame], Iterable[tuple[str, str]]],
+    what: str,
+) -> int:
+    """Stage a version of a points dataset whose images sit at ``images/<group>/<image_id>.<ext>``.
+
+    ``annotated_ids`` maps the ingested annotations to the ``(group, image_id)`` pairs they
+    name; ``what`` labels them in the error when they differ from the images ingested.
+
+    Returns:
+        0 once the version is staged.
+
+    Raises:
+        PublishRefused: The pinned taxonomy is not published.
+        ValueError: The annotations and the ingested images disagree, or a label is unknown.
+    """
+    inputs = read_external_inputs(args, client, dataset)
+    ingested = inputs.ingested
+    points = build_points(ingested.annotations.assign(annotator="default"), ingested.classes)
+    images = ingested_images(ingested.objects, group_folder_identity)
+    require_same_ids(
+        {(image.group, image.image_id) for image in images},
+        set(annotated_ids(ingested.annotations)),
+        what=what,
+    )
+    require_known_labels(points, inputs.labels)
+    probe = probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
+    points = drop_unreadable_points(points, probe)
+    points, out_of_bounds, emptied = drop_points_outside(points, probe_sizes(probe))
+    stage_external_version(
+        args,
+        client,
+        dataset=dataset,
+        kind="points",
+        inputs=inputs,
+        citation=citation,
+        source_license=source_license,
+        points=points,
+        label_counts=count_labels(points),
+        probe=drop_emptied_images(probe, emptied),
+        dropped_by_group=drops_by_group(images, probe.unreadable, out_of_bounds, emptied),
+    )
+    return 0

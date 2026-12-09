@@ -43,7 +43,7 @@ from segdata_etl.splits.inputs import (
     read_source_list,
     require_crc64nvme,
 )
-from segdata_spec.git import GitState, clean_git_state
+from segdata_spec.git import GitState, clean_git_state, find_repo_root
 from segdata_spec.manifest import Pin
 from segdata_spec.read import open_tables, open_taxonomy
 from segdata_spec.splits import read_split_file
@@ -54,7 +54,6 @@ logger = logging.getLogger(__name__)
 
 SPLITS = ("train", "val", "test")
 DATASET = "coralnet"
-REPO_ROOT = Path(__file__).resolve().parents[5]
 BLACKLIST_PATH = (
     Path(__file__).resolve().parents[1]
     / "datasets"
@@ -376,6 +375,7 @@ def _meta(
     params: SplitParams,
     summary: dict[str, Any],
     git: GitState,
+    repo_root: Path,
 ) -> dict[str, Any]:
     return {
         "dataset": DATASET,
@@ -394,7 +394,7 @@ def _meta(
         }
         | {
             "image_blacklist": {
-                "path": str(BLACKLIST_PATH.relative_to(REPO_ROOT)),
+                "path": str(BLACKLIST_PATH.relative_to(repo_root)),
                 "sha256": hashlib.sha256(BLACKLIST_PATH.read_bytes()).hexdigest(),
             }
         },
@@ -425,7 +425,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
     Raises:
         ValueError: An image of a universe source has no CRC64NVME.
     """
-    git = clean_git_state(Path(__file__).resolve().parent)
+    here = Path(__file__).resolve().parent
+    git = clean_git_state(here)
     datasets, taxonomy = _pins(args)
     require_published_taxonomy(client, args.bucket, taxonomy)
     sync_tables(client, datasets, args.cache_dir, bucket=args.bucket, taxonomy=taxonomy)
@@ -459,7 +460,15 @@ def run(args: argparse.Namespace, client: Any) -> int:
         params=params,
     )
     split_table = _with_excluded(split_table, excluded & set(n_images.index))
-    meta = _meta(args, {**datasets, TAXONOMY_NAME: taxonomy}, excluded, params, summary, git)
+    meta = _meta(
+        args,
+        {**datasets, TAXONOMY_NAME: taxonomy},
+        excluded,
+        params,
+        summary,
+        git,
+        find_repo_root(here),
+    )
     split_file = write_outputs(args.out_dir, split_table, summary, dist, meta)
     logger.info("wrote %s", split_file)
     return 0

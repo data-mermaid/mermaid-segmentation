@@ -51,6 +51,9 @@ LABELS_SCHEMA: pa.Schema = pa.schema(
         pa.field("mermaid_benthic_attribute_id", pa.string(), nullable=True),
         pa.field("mermaid_benthic_attribute", pa.string(), nullable=True),
         pa.field("mermaid_growth_form", pa.string(), nullable=True),
+        # With mermaid_benthic_attribute_id, the key of a MERMAID label across versions: label_id
+        # belongs to one version. "" is no growth form; null is an unmapped label.
+        pa.field("mermaid_growth_form_id", pa.string(), nullable=True),
         pa.field("mapping_source", pa.string(), nullable=False),
     ]
 )

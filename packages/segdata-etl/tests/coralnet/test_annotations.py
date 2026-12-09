@@ -5,7 +5,6 @@ from __future__ import annotations
 from functools import partial
 
 import pandas as pd
-import pyarrow.parquet as pq
 import pytest
 
 from coralnet_scraper.s3_io import read_csv_s3
@@ -15,8 +14,7 @@ from segdata_etl.datasets.coralnet.annotations import (
     derive_image_id,
     list_source_folders,
 )
-from segdata_etl.datasets.coralnet.io import write_parquet_deterministic
-from segdata_etl.datasets.coralnet.schemas import ANNOTATIONS_PRIMARY_KEY, ANNOTATIONS_SCHEMA
+from segdata_etl.datasets.coralnet.schemas import ANNOTATIONS_SCHEMA
 
 _LABELSET_100S = b"Label ID,Name\n100,a\n101,b\n102,c\n"
 
@@ -203,14 +201,11 @@ def test_list_source_folders_keeps_only_numeric_source_folders(fake_s3):
     assert list_source_folders(fake_s3, bucket, prefix) == [3, 12]
 
 
-def test_build_annotations_without_producing_sources_writes_empty_parquet(fake_s3, tmp_path):
+def test_build_annotations_without_producing_sources_returns_an_empty_frame(fake_s3):
     ann = build_annotations([404], bucket="b", prefix="p", workers=1).annotations
 
     assert ann.empty
     assert list(ann.columns) == [f.name for f in ANNOTATIONS_SCHEMA]
-    out = tmp_path / "ann.parquet"
-    write_parquet_deterministic(ann, out, ANNOTATIONS_SCHEMA, ANNOTATIONS_PRIMARY_KEY)
-    assert pq.read_schema(out).names == [f.name for f in ANNOTATIONS_SCHEMA]
 
 
 def test_build_annotations_unions_labelsets_of_complete_sources(

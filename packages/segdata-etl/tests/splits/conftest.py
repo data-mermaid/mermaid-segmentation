@@ -15,7 +15,7 @@ import pytest
 from s3_fake import FakeS3
 from v1_fixture import rewrite_staged_manifest, stage_v1_version
 
-from segdata_spec.git import GitState, Publishable
+from segdata_spec.git import GitState, RepoState
 from segdata_spec.manifest import (
     ImageStore,
     IngestRef,
@@ -29,7 +29,7 @@ from segdata_spec.schema import DatasetTables, TaxonomyTables
 from segdata_spec.stage import stage_taxonomy
 
 BUCKET = "seg-bucket"
-CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False, pushed=True)
+CLEAN_GIT = GitState(sha="abcdef1234567", dirty=False)
 STORE = ImageStore(bucket="img-bucket", prefix="images/", owner="segdata")
 SOURCE = SourceInfo(type="test", uri="s3://src/", revision="r1")
 SELECTION = Selection(
@@ -82,6 +82,7 @@ def labels_table(rows: list[tuple[int, str | None]]) -> pa.Table:
             "mermaid_benthic_attribute_id": pa.nulls(n, pa.string()),
             "mermaid_benthic_attribute": pa.array([r[1] for r in rows], pa.string()),
             "mermaid_growth_form": pa.nulls(n, pa.string()),
+            "mermaid_growth_form_id": pa.nulls(n, pa.string()),
             "mapping_source": ["curated"] * n,
         }
     )
@@ -155,7 +156,7 @@ class FixtureCache:
             etl_package="segdata-etl",
             etl_command="test",
             source=SOURCE,
-            repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+            repo=RepoState(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
         )
         if ingests:
             _, sha = rewrite_staged_manifest(
@@ -176,7 +177,7 @@ class FixtureCache:
             etl_package="segdata-etl",
             etl_command="test",
             source=SOURCE,
-            repo=Publishable(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
+            repo=RepoState(git=CLEAN_GIT, uv_lock_sha256="0" * 64),
         )
         pin = Pin(name="mermaid-benthic", version=version, manifest_sha256=sha)
         manifest = self.cache_dir / BUCKET / "taxonomy" / pin.name / version / "manifest.json"
