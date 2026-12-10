@@ -90,3 +90,4 @@ uv run --group lint pre-commit run --all-files
 | [packages/segdata-spec/README.md](packages/segdata-spec/README.md) | The versioned dataset contract: manifest, S3 layout, publish and sync |
 | [docker/jobs/README.md](docker/jobs/README.md) | The SageMaker job image, its build, IAM and quota |
 | [AGENTS.md](AGENTS.md) | Guidance for coding agents: commands, architecture, conventions |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Ways to contribute, and how to propose a model change through an experiment branch |
