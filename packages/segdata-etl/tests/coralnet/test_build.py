@@ -512,13 +512,15 @@ def test_an_unpublished_taxonomy_pin_is_refused_before_the_scrape_is_read(
     assert not [call for call in scrape.calls if call[1] == SCRAPE]
 
 
-def _override_of(image_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _override_of(
+    image_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label_id: int = 20
+) -> None:
     overrides = pd.DataFrame(
         {
             "image_id": [image_id],
             "row": pd.array([0], dtype="int16"),
             "col": pd.array([0], dtype="int16"),
-            "coralnet_id": pd.array([20], dtype="int32"),
+            "coralnet_id": pd.array([label_id], dtype="int32"),
         }
     )
     monkeypatch.setattr(
@@ -548,6 +550,18 @@ def test_an_override_of_an_image_held_only_under_a_suffixed_key_is_refused_befor
         args.run(args, s3)
 
     assert _image_reads(s3) == []
+
+
+def test_an_override_label_no_included_labelset_names_is_refused_before_any_probe(
+    scrape: FakeS3, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _override_of("101", tmp_path, monkeypatch, label_id=99)
+    args = build_args(tmp_path / "stage", publish_fixture_taxonomy(scrape, repo))
+
+    with pytest.raises(ValueError, match=r"label_ids \[99\].*101"):
+        args.run(args, scrape)
+
+    assert _image_reads(scrape) == []
 
 
 def test_an_override_of_a_scraped_image_whose_bytes_differ_from_the_store_is_refused(
