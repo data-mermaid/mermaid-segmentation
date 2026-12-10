@@ -196,6 +196,25 @@ def _override_ids(overrides: pd.DataFrame) -> frozenset[str]:
     return frozenset(overrides["image_id"].astype(str))
 
 
+def _refuse_unnamed_override_labels(
+    overrides: pd.DataFrame, annotations: pd.DataFrame, id2name: Mapping[str, str]
+) -> None:
+    """Refuse override labels that no included labelset names, on images the build includes.
+
+    Raises:
+        ValueError: An override of an included image carries such a label; names the labels
+            and the images.
+    """
+    applied = overrides[overrides["image_id"].astype(str).isin(set(annotations["image_id"]))]
+    unnamed = applied[~applied["coralnet_id"].astype(str).isin(set(id2name))]
+    if len(unnamed):
+        raise ValueError(
+            f"overrides carry label_ids {sorted(set(unnamed['coralnet_id'].tolist()))} that no"
+            f" included labelset names, on images {sorted(set(unnamed['image_id'].astype(str)))};"
+            " update or remove those overrides"
+        )
+
+
 def _curated(
     images: pa.Table, points: pa.Table, overrides: pd.DataFrame, blacklist_ids: set[str]
 ) -> CuratedTables:
@@ -239,7 +258,8 @@ def build(args: argparse.Namespace, client: Any) -> int:
         FileNotFoundError: No repo root holding ``uv.lock`` is found.
         PublishRefused: The pinned taxonomy is not published; nothing of the scrape is read.
         ValueError: ``MERMAID_CORALNET_BUCKET`` is unset, a mapped label is absent from the
-            pinned taxonomy, or an overridden image has a suffixed key; nothing is staged.
+            pinned taxonomy, an override carries a label no included labelset names, or an
+            overridden image has a suffixed key; nothing is staged.
         RuntimeError: An unlisted source was excluded, no annotation row was built, or a source's
             completion marker has no ``completed_at``.
         SourceChanged: An original was replaced between its HEAD and its read.
@@ -253,12 +273,13 @@ def build(args: argparse.Namespace, client: Any) -> int:
     source_ids = _source_ids(client, bucket, prefix, args.source_ids)
     annotations = _read_annotations(bucket, prefix, source_ids, workers=args.workers)
     included = sorted(int(sid) for sid in annotations.annotations["source_id"].unique())
+    overrides = pd.read_parquet(OVERRIDES_PATH)
+    _refuse_unnamed_override_labels(overrides, annotations.annotations, annotations.id2name)
     markers = read_markers(client, bucket, prefix, included, workers=args.workers)
     revisions = _revisions(markers, included)
     mappings = fetch_coralnet_label_mappings()
     labels, label_mapping = _mapped_labels(annotations.id2name, mappings, taxonomy)
     stored = stored_by_stem(list_keys(client, DATASET_BUCKET, IMAGE_PREFIX))
-    overrides = pd.read_parquet(OVERRIDES_PATH)
     scrape = scrape_tables(
         client,
         bucket,
