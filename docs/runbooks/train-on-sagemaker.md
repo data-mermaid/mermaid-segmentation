@@ -22,7 +22,7 @@ Each job start downloads the channel again, also on a resume. The download is bi
 
 - Complete [Set up a development environment](set-up-dev-environment.md), with the AWS CLI.
 - Make sure the account has the IAM grants, the Hugging Face secret and the GitHub environment. They are listed under Prerequisites in [docker/jobs/README.md](../../docker/jobs/README.md#prerequisites).
-- Make sure the account quota "Longest run time for a training job" is at least 480 h (1,728,000 s) in the region you launch in. The account has 480 h in us-east-1 and us-west-2. To raise it elsewhere, open Service Quotas in that region, select Amazon SageMaker, open "Longest run time for a training job", and request an increase at account level.
+- Make sure the account quota "Longest run time for a training job" is at least 120 h (432,000 s) in the region you launch in. The account has 480 h in us-east-1 and us-west-2. To raise it elsewhere, open Service Quotas in that region, select Amazon SageMaker, open "Longest run time for a training job", and request an increase at account level.
 - Set the SageMaker variables in `.env`. They are in the "SageMaker launcher" block of `.env.example`.
 
 - Load `.env` into your shell. The Makefile reads these variables from the environment:
@@ -105,7 +105,7 @@ If only tables change, skip steps 3-5: upload the changed tables and markers ove
 
 The 768 px run YAML sets `train.init_weights`, so `sm-validate`, `sm-dry-run` and `sm-launch` for it need `SM_RUN_CONFIG` and `INIT_FROM_JOB`. A resume takes `RESUME_FROM_JOB` instead, and the launcher refuses both together.
 
-1. Wait for the `cbm_final` job to be `Completed`.
+1. Wait for the `cbm_final` job to be `Completed`. If you resumed it, use the name of the resumed job that completed.
 2. Check the run YAML:
 
    ```bash

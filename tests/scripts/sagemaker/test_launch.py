@@ -156,7 +156,7 @@ def test_build_request_for_res768_points_the_channels_output_and_checkpoints_at_
         "S3Uri": "s3://fake-bucket/runs/mermaidseg-cbm-final-res768-job/checkpoints/",
         "LocalPath": "/opt/ml/checkpoints",
     }
-    assert request["StoppingCondition"] == {"MaxRuntimeInSeconds": 604800}
+    assert request["StoppingCondition"] == {"MaxRuntimeInSeconds": 216000}
     assert request["Environment"] == {
         "AWS_DEFAULT_REGION": _REGION,
         "HF_TOKEN_SECRET_ID": "fake/hf",
@@ -432,6 +432,20 @@ def test_res768_with_a_completed_source_creates_the_job_with_the_init_channel(aw
         "sagemaker.create_training_job",
     ]
     assert aws.sm.created == [_pinned_request(_RES768, _SOURCE_JOB)]
+
+
+def test_res768_from_a_resumed_source_reads_the_init_checkpoint_where_the_source_wrote_it(aws):
+    """A resumed job writes to the first job's checkpoints, not to its own runs/<job>/."""
+    first_job_uri = "s3://fake-bucket/runs/first-job/checkpoints/"
+    aws.sm.source_checkpoint_uri = first_job_uri
+    final = "model_checkpoints/cbm_final/model_final"
+
+    assert launch.main(["--run-config", str(_RES768), "--init-from-job", _SOURCE_JOB]) == 0
+
+    assert aws.s3.heads == [{"Bucket": "fake-bucket", "Key": f"runs/first-job/checkpoints/{final}"}]
+    channels = aws.sm.created[0]["InputDataConfig"]
+    assert [ch["ChannelName"] for ch in channels] == ["config", "init", "cache"]
+    assert channels[1]["DataSource"]["S3DataSource"]["S3Uri"] == first_job_uri + final
 
 
 def test_source_job_not_completed_exits_naming_job_and_status(aws):
