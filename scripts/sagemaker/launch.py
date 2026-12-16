@@ -5,9 +5,9 @@ as the job's ``config`` channel and submits the job. It does not wait for the jo
 
 Before it uploads or submits anything, a real launch pins ``job.image`` to its ECR digest and,
 for a run with ``--init-from-job``, checks that the source job is ``Completed`` and that the
-init checkpoint exists in the staging bucket. For ``--resume-from-job``, it checks that the
-source job is ``Stopped`` or ``Failed``, ran the same ``run_name`` and ``train.args``, and has
-a step checkpoint. The new job then writes to the source's checkpoint URI, so SageMaker
+init checkpoint exists under the source job's checkpoint URI. For ``--resume-from-job``, it
+checks that the source job is ``Stopped`` or ``Failed``, ran the same ``run_name`` and
+``train.args``, and has a step checkpoint. The new job then writes to the source's checkpoint URI, so SageMaker
 restores those checkpoints and the entrypoint resumes from the latest. Any failure exits
 before an upload.
 
@@ -275,15 +275,13 @@ def _pin_image(ecr: Any, registry: str, image: str) -> str:
     return f"{registry}/{repo}@{digest}"
 
 
-def _init_checkpoint_key(init_from_job: str, init_weights: str) -> str:
-    """Return the staging-bucket key of a source job's checkpoint."""
-    return f"runs/{init_from_job}/checkpoints/{init_weights}"
+def _init_checkpoint_uri(
+    sagemaker: Any, s3: Any, init_from_job: str, init_weights: str, region: str
+) -> str:
+    """Check that the source job completed and return its readable init checkpoint's S3 URI.
 
-
-def _check_init_source(
-    sagemaker: Any, s3: Any, bucket: str, init_from_job: str, init_weights: str, region: str
-) -> None:
-    """Check that the source job completed and its init checkpoint is readable.
+    The URI comes from the source's ``CheckpointConfig``: a job that resumed another one
+    writes to that job's checkpoint URI, not to its own ``runs/<job>/checkpoints/``.
 
     Raises:
         ValueError: Naming the job and its status, or the checkpoint's s3:// URI and the S3
@@ -295,12 +293,14 @@ def _check_init_source(
     status = source["TrainingJobStatus"]
     if status != "Completed":
         raise ValueError(f"--init-from-job {init_from_job!r} is {status}, not Completed")
-    key = _init_checkpoint_key(init_from_job, init_weights)
+    uri: str = source["CheckpointConfig"]["S3Uri"] + init_weights
+    bucket, key = _split_s3_uri(uri)
     try:
         s3.head_object(Bucket=bucket, Key=key)
     except ClientError as exc:
         code = exc.response["Error"]["Code"]
-        raise ValueError(f"init checkpoint s3://{bucket}/{key} is not readable: {code}") from exc
+        raise ValueError(f"init checkpoint {uri} is not readable: {code}") from exc
+    return uri
 
 
 _RESUMABLE_STATUSES = ("Stopped", "Failed")
@@ -416,8 +416,7 @@ def build_request(
     runs = f"s3://{env['SM_STAGING_BUCKET']}/runs"
     channels = [_s3_channel("config", f"{runs}/{job_name}/config/")]
     if init_from_job is not None and cfg.train.init_weights is not None:
-        key = _init_checkpoint_key(init_from_job, cfg.train.init_weights)
-        init_uri = f"s3://{env['SM_STAGING_BUCKET']}/{key}"
+        init_uri = f"{runs}/{init_from_job}/checkpoints/{cfg.train.init_weights}"
         channels.append(_s3_channel("init", init_uri))
     if cfg.job.data_cache is not None:
         cache_uri = f"s3://{env['SM_DATA_CACHE_BUCKET']}/{cfg.job.data_cache}"
@@ -483,8 +482,8 @@ def _submit(
 ) -> None:
     """Check the image and the init or resume source, upload the run YAML, then create the job.
 
-    A resume takes the source job's checkpoint URI for ``CheckpointConfig``. Every AWS client
-    is in ``region``.
+    The ``init`` channel and a resume's ``CheckpointConfig`` take the source job's checkpoint
+    URI. Every AWS client is in ``region``.
 
     Raises:
         ValueError: If the image, init source or resume source check fails; nothing is
@@ -499,12 +498,17 @@ def _submit(
     image = _pin_image(
         boto3.client("ecr", region_name=region), env["SM_ECR_REGISTRY"], cfg.job.image
     )
-    if init_from_job is not None and cfg.train.init_weights is not None:
-        _check_init_source(sagemaker, s3, bucket, init_from_job, cfg.train.init_weights, region)
     pinned = {
         **request,
         "AlgorithmSpecification": {**request["AlgorithmSpecification"], "TrainingImage": image},
     }
+    if init_from_job is not None and cfg.train.init_weights is not None:
+        uri = _init_checkpoint_uri(sagemaker, s3, init_from_job, cfg.train.init_weights, region)
+        pinned["InputDataConfig"] = [
+            _s3_channel("init", uri) if channel["ChannelName"] == "init" else channel
+            for channel in request["InputDataConfig"]
+        ]
+        print(f"Init weights: {uri}")
     if resume_from_job is not None:
         uri = _resume_checkpoint_uri(sagemaker, s3, bucket, resume_from_job, cfg, region)
         pinned["CheckpointConfig"] = {**request["CheckpointConfig"], "S3Uri": uri}
@@ -560,8 +564,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         env = read_env(os.environ)
         region = launch_region()
         _check_registry_region(env["SM_ECR_REGISTRY"], region)
-        # A dry run makes no AWS call, so it shows the source job's own checkpoint URI; a real
-        # launch reads the URI from the source job, which differs after a chain of resumes.
+        # A dry run makes no AWS call, so it shows the init or resume source job's own checkpoint
+        # URI; a real launch reads the URI from that job, which differs if it was a resume.
         checkpoint_uri = (
             f"s3://{env['SM_STAGING_BUCKET']}/runs/{args.resume_from_job}/checkpoints/"
             if args.resume_from_job is not None
