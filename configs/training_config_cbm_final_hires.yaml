@@ -1,7 +1,7 @@
 training:
     detach_concepts: true
     concept_mapping_path: "configs/class_to_concepts.csv"
-    concept_removal: configs/concept_removals/min_coverage_trainval.csv
+    concept_removal: configs/concept_removals/final_nov16_2026.csv  # the Nov 16 model's concepts
     concept_source_mask: configs/concept_source_masks/coralnet_only_false.csv
     loss:
         type: ConceptBottleneckLoss
@@ -61,4 +61,4 @@ training:
     padding: 3
     label_roll_up: True
     # Built by scripts/build_label_space.py from these keys; training checks the pins, and CI checks the label keys and input files.
-    label_space: configs/label_spaces/cbm_final
+    label_space: configs/label_spaces/final_nov16_2026
