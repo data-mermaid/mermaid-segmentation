@@ -1,8 +1,8 @@
-# cbm_final on SageMaker; mirrors the cbm_final run of slurm/launch_final.sh.
+# cbm_final on SageMaker; mirrors the cbm_final run of slurm/launch_final.sh, on 4 GPUs instead of 1.
 job:
   name_prefix: mermaidseg-cbm-final
   image: mermaid-segmentation-jobs:training-latest
-  instance_type: ml.g6e.16xlarge
+  instance_type: ml.g6e.12xlarge
   volume_gb: 900
   max_runtime_hours: 120
   data_cache: segmentation-cache/20261127-1534d87/cache/
@@ -11,7 +11,7 @@ train:
   init_weights: null
   args:
     - --training-config
-    - configs/training_config_cbm_final.yaml
+    - configs/training_config_cbm_final_4gpu.yaml
     - --data-config
     - configs/data_config.yaml
     - --model-config

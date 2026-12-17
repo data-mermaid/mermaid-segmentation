@@ -130,7 +130,7 @@ Before training starts, the job log shows one line per dataset from the cache ch
 
 On an `ml.g6e` instance, the ML storage volume is the instance's local NVMe, and the instance type fixes its size. The channel, `/opt/ml/checkpoints` and `/tmp` share that volume. `job.volume_gb` does not change the volume on these instances. SageMaker still refuses a value larger than the local storage (900 GB on `ml.g6e.8xlarge`) or larger than the account quota "Size of EBS volume for a training job instance".
 
-`cbm_final` runs on `ml.g6e.16xlarge`, which has one GPU and 1.9 TB of local storage. On `ml.g6e.8xlarge` the volume is 824 GiB, and only about 39 GiB stays free after the full cache downloads. The run keeps every `model_step*` checkpoint, about 30 files of 1.7 GB, so it needs more than that. Do not delete checkpoints in the job to make room: SageMaker deletes a checkpoint from S3 when it is deleted from `/opt/ml/checkpoints`.
+`cbm_final` runs on `ml.g6e.12xlarge`, which has four GPUs and 3.8 TB of local storage. It uses `configs/training_config_cbm_final_4gpu.yaml`, which differs from the Slurm config only in `world_size`. When you change one of the two files, change the other. On `ml.g6e.8xlarge` the volume is 824 GiB, and only about 39 GiB stays free after the full cache downloads. The run keeps every `model_step*` checkpoint, about 30 files of 1.7 GB, so it needs more than that. Do not delete checkpoints in the job to make room: SageMaker deletes a checkpoint from S3 when it is deleted from `/opt/ml/checkpoints`.
 
 If you stop a multi-GPU job, the MLflow run can stay `RUNNING`. See [docker/jobs/README.md](../../docker/jobs/README.md) for why.
 

@@ -32,7 +32,8 @@ from tests.slurm import test_launchers as launchers
 repo = launchers.repo
 job = launchers.job
 
-_RUNS = Path(__file__).resolve().parents[3] / "sagemaker" / "runs"
+_REPO = Path(__file__).resolve().parents[3]
+_RUNS = _REPO / "sagemaker" / "runs"
 
 
 def _train(init_weights: str | None = None, args: list[str] | None = None) -> TrainConfig:
@@ -54,10 +55,15 @@ def _without_owned(argv: list[str], *extra_flags: str) -> list[str]:
     return kept
 
 
+def _training_section(argv: list[str]) -> dict[str, Any]:
+    path = _REPO / str(launchers._arg(argv, "--training-config"))
+    return yaml.safe_load(path.read_text())["training"]
+
+
 # ---------- same command as Slurm ----------
 
 
-@pytest.mark.parametrize(("name", "ngpu"), [("cbm_final", 1), ("cbm_final_res768", 4)])
+@pytest.mark.parametrize(("name", "ngpu"), [("cbm_final", 4), ("cbm_final_res768", 4)])
 def test_trainer_argv_matches_the_slurm_launcher(repo, job, name, ngpu):
     _, jobs = launchers._launch(repo, "final")
     submitted = launchers._runs(jobs)[name]
@@ -74,8 +80,12 @@ def test_trainer_argv_matches_the_slurm_launcher(repo, job, name, ngpu):
     config = load_run_config(_RUNS / f"{name}.yaml")
     ours = build_trainer_argv(config.train, ngpu=ngpu, cpus=48, python="py")
 
-    # SageMaker alone swaps the tracker, so only it passes a logger config.
-    assert _without_owned(ours, "--logger-config") == _without_owned(slurm_argv)
+    # SageMaker alone swaps the tracker, so only it passes a logger config. The training configs
+    # are compared by content, because cbm_final runs on 1 GPU on Slurm and 4 on SageMaker.
+    assert _without_owned(ours, "--logger-config", "--training-config") == _without_owned(
+        slurm_argv, "--training-config"
+    )
+    assert _training_section(ours) == {**_training_section(slurm_argv), "world_size": ngpu}
     # The Slurm harness runs 1 GPU and 32 CPUs; the values the substrate owns agree there.
     same_host = build_trainer_argv(config.train, ngpu=1, cpus=32, python="py")
     for flag in ("--nccl-timeout-min", "--num-workers", "--preempt-checkpoint-every-steps"):
