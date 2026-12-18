@@ -246,3 +246,5 @@ __marimo__/
 
 # iNat analysis outputs (regenerable)
 inat/outputs/
+experiments/*/outputs/
+experiments/geofencing/data/

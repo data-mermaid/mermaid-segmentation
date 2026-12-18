@@ -1,0 +1,72 @@
+/* Source review widget (review_widget.js); every rule is scoped to .srv-root. */
+.srv-root {
+  --bg: #111214; --panel: #1b1c1f; --panel-2: #24262a; --line: #33363b; --ink: #ececea; --muted: #9a9a95;
+  --accent: #8ab4ff; --ok: #30a46c;
+  height: var(--srv-height, 860px); position: relative; outline: none; border-radius: 8px; overflow: hidden;
+  background: var(--bg); color: var(--ink); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+.srv-root:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+.srv-root * { box-sizing: border-box; }
+.srv-root .srv-app { display: flex; height: 100%; }
+.srv-root .srv-stage { flex: 1; position: relative; overflow: hidden; cursor: crosshair; }
+.srv-root .srv-stage.dragging { cursor: grabbing; }
+.srv-root canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.srv-root .srv-side { width: 380px; flex: none; background: var(--panel); border-left: 1px solid var(--line);
+  display: flex; flex-direction: column; overflow: hidden; }
+.srv-root .srv-scroll { overflow-y: auto; padding: 10px 14px 16px; flex: 1; }
+.srv-root h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+  margin: 14px 0 6px; font-weight: 600; }
+.srv-root h2:first-child { margin-top: 2px; }
+.srv-root .srv-k { text-transform: none; letter-spacing: 0; font-weight: 400; font-family: ui-monospace, Menlo, monospace; }
+.srv-root .srv-muted { color: var(--muted); }
+.srv-root .srv-small { font-size: 12px; margin-top: 4px; }
+.srv-root .srv-row { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; margin-top: 4px; }
+.srv-root button { background: var(--panel-2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
+  padding: 3px 7px; font: inherit; font-size: 12px; cursor: pointer; }
+.srv-root button:hover { border-color: #555a61; }
+.srv-root button.on { border-color: var(--accent); color: #fff; background: #2c3546; }
+.srv-root button.srv-primary { border-color: var(--ok); background: #1d3527; }
+.srv-root select, .srv-root input, .srv-root textarea { width: 100%; background: var(--panel-2); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; font: inherit; font-size: 12px; margin-top: 4px; }
+.srv-root .srv-row select { width: auto; flex: 1; margin-top: 0; }
+.srv-root textarea { height: 70px; resize: vertical; }
+.srv-root kbd { font: 11px ui-monospace, Menlo, monospace; background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 4px; padding: 0 4px; color: var(--ink); }
+.srv-root table { border-collapse: collapse; width: 100%; }
+.srv-root td { padding: 1px 4px 1px 0; vertical-align: top; }
+.srv-root .srv-cover { margin-top: 6px; padding: 6px 8px; background: var(--panel-2); border-radius: 6px; font-size: 12px; }
+.srv-root .srv-cover td:nth-child(odd) { color: var(--muted); }
+.srv-root .srv-cover .srv-muted { font-size: 11px; margin-top: 4px; }
+.srv-root details { margin-top: 6px; font-size: 12px; }
+.srv-root summary { cursor: pointer; color: var(--muted); }
+.srv-root .srv-err td { font-size: 11px; }
+.srv-root .srv-err td.FP { color: #ff6b6b; font-weight: 600; }
+.srv-root .srv-err td.FN { color: #ffd400; font-weight: 600; }
+.srv-root .srv-counts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; text-align: center; margin-top: 6px; }
+.srv-root .srv-counts div { background: var(--panel-2); border-radius: 6px; padding: 3px 0; }
+.srv-root .srv-counts b { display: block; font-size: 15px; }
+.srv-root .srv-counts span { font-size: 11px; color: var(--muted); }
+.srv-root .srv-tags button { font-size: 11px; padding: 2px 6px; }
+.srv-root #pointinfo td:first-child, .srv-root [data-el="pointinfo"] td:first-child { color: var(--muted); width: 36%; }
+.srv-root .srv-verdicts { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-top: 6px; }
+.srv-root .srv-verdicts button { text-align: left; }
+.srv-root .srv-verdicts .m.on { border-color: #e5484d; background: #3a2124; }
+.srv-root .srv-verdicts .a.on { border-color: #30a46c; background: #1d3527; }
+.srv-root .srv-verdicts .q.on { border-color: #e8a33d; background: #3a2f1c; }
+.srv-root .srv-imglist { display: flex; flex-direction: column; gap: 1px; margin-top: 6px; font-size: 12px; }
+.srv-root .srv-imglist > div { display: flex; justify-content: space-between; padding: 2px 6px; border-radius: 5px; cursor: pointer; }
+.srv-root .srv-imglist > div:hover { background: var(--panel-2); }
+.srv-root .srv-imglist > div.cur { background: #2c3546; }
+.srv-root .srv-imglist .done { color: var(--ok); }
+.srv-root .srv-tag { font-size: 10px; padding: 0 4px; border-radius: 3px; background: #3a2f1c; color: #e8a33d; }
+.srv-root .srv-bar { height: 6px; background: var(--panel-2); border-radius: 3px; overflow: hidden; margin-top: 6px; }
+.srv-root .srv-bar > div { height: 100%; background: var(--ok); width: 0; }
+.srv-root .srv-keys td { font-size: 12px; }
+.srv-root .srv-keys td:first-child { width: 40%; white-space: nowrap; }
+.srv-root .srv-legend { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; font-size: 11px; margin-top: 8px; color: var(--muted); }
+.srv-root .srv-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px;
+  vertical-align: -1px; border: 1px solid #000; }
+.srv-root .srv-toast { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); background: #2b2d31;
+  border: 1px solid var(--line); padding: 6px 12px; border-radius: 6px; opacity: 0; transition: opacity .2s;
+  pointer-events: none; }
+.srv-root .srv-toast.show { opacity: 1; }

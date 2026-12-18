@@ -18,10 +18,10 @@ samples ``--n-per-source`` images per source and writes one PNG per image plus t
 ``images.csv`` (per image cover estimates) and ``points.parquet`` (per annotated point).
 
 Usage:
-    python scripts/qualitative_overlays.py --run cbm_scratch100k_base_taxv2 --n-per-source 100 \
+    python experiments/coral_cover/qualitative_overlays.py --run cbm_scratch100k_base_taxv2 --n-per-source 100 \
         --out eval_out/coral_cover/qualitative/base_taxv2
     # live hard coral: P(scleractinia) x P(live), annotations live hard coral only
-    python scripts/qualitative_overlays.py --target live_hard --n-per-source 100 \
+    python experiments/coral_cover/qualitative_overlays.py --target live_hard --n-per-source 100 \
         --out eval_out/coral_cover/qualitative/base_taxv2_live
 """
 
@@ -45,7 +45,7 @@ import torch
 import yaml
 from matplotlib.lines import Line2D
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(_REPO_ROOT), str(_REPO_ROOT / "demo")]
 
 from inference import build_model, load_artifacts  # noqa: E402  (demo module)
@@ -125,7 +125,12 @@ def mermaid_mapping(kind: str, csv_path: Path) -> dict[str, str]:
 def load_context(run: str = "cbm_scratch100k_base_taxv2", sources: list[int] | None = None, split: str = "test",
                  resolution: int = 256, step_dir: str | None = None, mermaid_map: str = "csv",
                  data_config: Path = _REPO_ROOT / "configs/data_config_dedup.yaml",
-                 device: str = "cuda", target: str = "hard") -> Context:
+                 device: str = "cuda", target: str = "hard", checkpoint: Path | None = None,
+                 concept_id2name: Path | None = None, class_to_concepts: Path | None = None,
+                 model_config: Path | None = None) -> Context:
+    """Model and dataset for ``sources``. ``checkpoint``, ``concept_id2name``, ``class_to_concepts`` and
+    ``model_config`` override the paths derived from ``run`` / ``step_dir`` / ``resolution`` (for runs outside the
+    scratch100k layout, e.g. ``cbm_final_resmixed``)."""
     if target not in TARGETS:
         raise ValueError(f"target must be one of {list(TARGETS)}; got {target!r}")
     data = yaml.safe_load(Path(data_config).read_text())
@@ -138,13 +143,14 @@ def load_context(run: str = "cbm_scratch100k_base_taxv2", sources: list[int] | N
                            transform=None, split=split)
 
     ckpt, id2name_path, csv = _run_paths(run, step_dir)
+    ckpt, id2name_path, csv = checkpoint or ckpt, concept_id2name or id2name_path, class_to_concepts or csv
     id2name = json.loads(id2name_path.read_text())
     concept_names = [id2name[k] for k in sorted(id2name, key=int)]
     order_idx = [i for i, n in enumerate(concept_names) if n.startswith("order__")]
     names = base.df_annotations["source_label_name"].astype(str).str.lower().unique().tolist()
     artifacts = load_artifacts(
         checkpoint=ckpt,
-        model_config=_REPO_ROOT / f"configs/model_config_cbm_dpt_lora_vitl_{resolution}.yaml",
+        model_config=model_config or _REPO_ROOT / f"configs/model_config_cbm_dpt_lora_vitl_{resolution}.yaml",
         id2label=_REPO_ROOT / "demo/id2label.json",
         concept_id2name=id2name_path,
     )
