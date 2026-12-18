@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ import torch
 import yaml
 from numpy.typing import NDArray
 from PIL import Image
+from transformers import AutoConfig, AutoModel
 
 import mermaidseg.model.models as mm_models
 from mermaidseg.dataset_reconciliation.concepts import TAXONOMIC_CONCEPTS, parse_concept_rank
@@ -111,10 +113,76 @@ def _derive_concept_value2id(
     return concept_value2id
 
 
-def build_model(artifacts: DemoArtifacts, device: torch.device | str) -> CBMModel:
+# Modules some checkpoints reference in their pickled config (e.g. the training transform of
+# ``cbm_final_resmixed``) that only exist in the training checkout. Inference never uses them.
+MISSING_PICKLED_MODULES: tuple[str, ...] = ("mermaidseg.datasets.multi_resolution",)
+
+
+def stub_missing_pickled_modules(names: tuple[str, ...] = MISSING_PICKLED_MODULES) -> None:
+    """Register placeholder modules so ``torch.load`` can unpickle checkpoints that reference them."""
+    import importlib
+    import sys
+    import types
+
+    def placeholder_getattr(module: str):
+        def getattr_(attr: str):
+            if attr.startswith("__"):
+                raise AttributeError(attr)
+            return type(attr, (), {"__module__": module})
+
+        return getattr_
+
+    for name in names:
+        try:
+            importlib.import_module(name)
+        except ModuleNotFoundError:
+            mod = types.ModuleType(name)
+            mod.__getattr__ = placeholder_getattr(name)  # type: ignore[method-assign]
+            sys.modules[name] = mod
+
+
+@contextmanager
+def backbone_from_config(config_dir: str | Path | None) -> Iterator[None]:
+    """Build the encoder from ``config_dir/config.json`` instead of downloading its (gated) weights.
+
+    Only valid when the checkpoint holds every encoder weight; the strict key check in :func:`build_model`
+    enforces that. ``None`` leaves the normal ``from_pretrained`` path in place.
+    """
+    if config_dir is None:
+        yield
+        return
+    config = AutoConfig.from_pretrained(config_dir)
+
+    class _FromConfig:
+        @staticmethod
+        def from_pretrained(_name: str, **_kwargs: Any) -> torch.nn.Module:
+            return AutoModel.from_config(config)
+
+    original = mm_models.AutoModel
+    mm_models.AutoModel = _FromConfig
+    try:
+        yield
+    finally:
+        mm_models.AutoModel = original
+
+
+def _load_state_dict(path: str, device: torch.device | str) -> Mapping[str, Any]:
+    if path.endswith(".safetensors"):
+        from safetensors.torch import load_file
+
+        return load_file(path, device=str(device))
+    stub_missing_pickled_modules()
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    return ckpt.get("model_state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+
+
+def build_model(
+    artifacts: DemoArtifacts,
+    device: torch.device | str,
+    backbone_config_dir: str | Path | None = None,
+) -> CBMModel:
     num_classes = max(artifacts.id2label.keys()) + 1
-    ckpt = torch.load(artifacts.checkpoint_path, map_location=device, weights_only=False)
-    state_dict = ckpt.get("model_state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+    state_dict = _load_state_dict(artifacts.checkpoint_path, device)
 
     num_concepts = _num_concepts_from_state_dict(state_dict) or len(artifacts.concept_id2name)
     if num_concepts <= 0:
@@ -137,7 +205,8 @@ def build_model(artifacts: DemoArtifacts, device: torch.device | str) -> CBMMode
     )
 
     model_cls = getattr(mm_models, model_name)
-    model = model_cls(num_classes=num_classes, num_concepts=num_concepts, **model_kwargs)
+    with backbone_from_config(backbone_config_dir):
+        model = model_cls(num_classes=num_classes, num_concepts=num_concepts, **model_kwargs)
     state_dict = mm_models.align_peft_checkpoint_state_dict(state_dict, model)
     # Checkpoints from code that deletes the first DPT fusion layer's residual_layer1 lack its weights. That block
     # never runs (layer 0 gets no residual), so its missing keys are harmless; any other mismatch still fails.
@@ -182,7 +251,9 @@ def classes_from_concepts(model: CBMModel, concept_activations: torch.Tensor) ->
     return model.concept_classifier(concept_activations)
 
 
-def tile_starts(length: int, tile_size: int, min_overlap: float = DEFAULT_TILE_OVERLAP) -> list[int]:
+def tile_starts(
+    length: int, tile_size: int, min_overlap: float = DEFAULT_TILE_OVERLAP
+) -> list[int]:
     """Return tile origin positions along one axis with at least ``min_overlap`` overlap."""
     if length <= tile_size:
         return [0]

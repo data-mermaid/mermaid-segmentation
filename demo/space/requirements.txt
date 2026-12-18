@@ -1,0 +1,8 @@
+# As in datamermaid/mermaid-segmentation: gradio and huggingface_hub come from the Space platform (gradio is locked
+# by sdk_version in README.md), and mermaidseg installs from a pinned commit (filled in by demo/build_space.py), which
+# brings torch, transformers, peft, safetensors and albumentations. The demo additionally needs SAM 2 support in
+# transformers (>= 5) and scipy.
+mermaidseg @ git+GITHUB_REPO@MERMAIDSEG_REF
+transformers>=5.7,<6
+scipy
+matplotlib>=3.10.8

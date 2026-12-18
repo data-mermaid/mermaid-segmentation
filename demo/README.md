@@ -78,6 +78,80 @@ Pin the `mermaidseg` git ref in `requirements.txt` (`@main` or a release tag) so
 - Click a pixel to inspect top classes, taxonomy tree, and other concept activations
 - Sample image gallery from `static/`
 
+## Concept explorer (new demo)
+
+[concept_explorer.py](concept_explorer.py) (logic in [explorer_core.py](explorer_core.py)) shows one image's per-pixel
+concept predictions. Concepts are picked in a tree: the taxonomy by lineage (`*__none` channels are hidden), plus
+morphology, health and auxiliary lists. Each concept shows its coverage in the image, with search and "hide absent".
+
+- One concept: probability map (inferno), or binarized at the threshold (default 0.5).
+- Several concepts, drawn in one layered view:
+  - **Fill:** selected taxa, finest rank first. On each pixel the selected genera above the threshold win (by
+    argmax), then the selected families fill the pixels still empty, and so on up the ranks. Selected auxiliary
+    concepts (argmax) fill whatever is left. Taxa get hues along their lineage.
+  - **Morphology:** one hatch per concept. A pixel with several concepts above the threshold shows the union of
+    their hatches, and the legend lists each such combination as its own label.
+  - **Health:** bleached as a white stipple; live dims the non-live pixels.
+  - **Rules:** concept expressions such as `branching * (1 - genus:acropora)`. A rule alone shows its probability
+    map; combined with other concepts it is drawn as a coloured outline.
+- Pick an image (upload or the sample gallery) and press **Run segmentation**. With nothing selected yet,
+  Scleractinia is selected first.
+- "MERMAID classes" replaces the fill with the class argmax.
+- **Rules tab:** preset rules (live hard coral, table Acropora, algae, substrate) show the syntax; hover a tree concept
+  to see its rule name and lineage, or press its **+ rule** button to append it to the expression.
+- Click the view to inspect a pixel: the top MERMAID classes, a taxonomy ladder (top taxon per rank with its
+  confidence and runners-up; hidden when the top class is non-biological, e.g. sand), and the growth form, health
+  and auxiliary concepts.
+- **Mask editing with SAM 2.1** (`facebook/sam2.1-hiera-large`, public; `--no-sam` turns it off):
+  1. Select one concept and press **Start editing**. Its binarized prediction becomes the mask.
+  2. Click the image. In Add mode SAM's object under the click is added; in Remove mode it is cut out. A click in
+     the other mode inside the last object refines that object with a negative point.
+  3. **Save** keeps the mask for this image (browser session only). It replaces the concept's map everywhere:
+     views, coverage, readout, and the MERMAID classes (the class head re-runs on the edited concepts). Its
+     pixels are also added to all the concept's ancestors. Pressing **Save** without editing saves the binarized
+     prediction of the selected concept as is. Keys while editing: `a` = Add, `r` = Remove, `z` = Undo.
+  4. **Download masks** saves every mask saved for the image: one PNG per concept (0/255, display resolution) plus
+     `masks.json` (label, rank, threshold, number of SAM objects, coverage).
+
+Run locally (the DINOv3 backbone is gated: point `HF_HOME` at a cache that has it):
+
+```bash
+HF_HOME=/path/to/hf-cache HF_HUB_OFFLINE=1 .venv/bin/python demo/concept_explorer.py \
+  --checkpoint /path/to/cbm_final_resmixed/model_step50000 \
+  --model-config experiments/model_comparison/configs/model_config_cbm_dpt_lora_vitl_768.yaml \
+  --port 7860
+```
+
+`id2label.json` and `concept_id2name.json` are read from the checkpoint's folder when present. The app binds to
+`127.0.0.1`; from a laptop use `ssh -L 7860:localhost:7860 <node>`.
+
+### Deploy the concept explorer to Hugging Face Spaces
+
+Same layout as `datamermaid/mermaid-segmentation`: a Space repo (`wcs-mermaid/reefformer-demo`) with the code,
+samples and the metadata that must match the weights, and a **private** model repo
+(`wcs-mermaid/reefformer-demo-weights`) with the weights, downloaded at startup. [build_space.py](build_space.py)
+assembles both folders from [space/](space/), the demo code and the checkpoint; `mermaidseg` is pinned in the Space's
+`requirements.txt` to this checkout's `HEAD` (push it first). The weights are exported without optimizer state.
+
+```bash
+.venv/bin/python demo/build_space.py --out OUT \
+  --checkpoint /path/to/cbm_final_resmixed/model_step50000 \
+  --model-config experiments/model_comparison/configs/model_config_cbm_dpt_lora_vitl_768.yaml
+
+hf repos create wcs-mermaid/reefformer-demo-weights --private
+hf upload wcs-mermaid/reefformer-demo-weights OUT/weights .
+hf repos create wcs-mermaid/reefformer-demo --repo-type space --space-sdk gradio
+hf upload wcs-mermaid/reefformer-demo OUT/space . --repo-type space
+```
+
+In the Space settings, add the secret `HF_TOKEN`: a read token whose account has accepted the
+[DINOv3 license](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m) and can read the weights repo (a
+fine-grained token needs explicit read access to it). The Space runs on CPU (about 20 s per image, about 15 s to
+start an edit). ZeroGPU is not supported: the app keeps predictions on the model's device between events.
+
+To test the bundle locally: `DEMO_CHECKPOINT=OUT/weights/model.safetensors python app.py` in `OUT/space`, in an
+environment with `requirements.txt` and `gradio==6.17.3` installed.
+
 ## Static video demo
 
 Render an offline video showing the inferno concept highlight panel, driven by a CSV schedule that switches the highlighted concept expression at specified timestamps (hard cut). Title/subtitle banner is burned in at the top.
