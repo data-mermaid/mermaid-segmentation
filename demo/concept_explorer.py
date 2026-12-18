@@ -440,8 +440,6 @@ APP_CSS = """
 #cx-header { padding: 0 !important; }
 .cx-header-bar { display: flex; align-items: center; gap: 16px; background: var(--background-fill-secondary);
   border: 1px solid var(--border-color-primary); box-shadow: var(--block-shadow); padding: 14px 20px; border-radius: 10px; }
-.cx-header-logo svg { width: 46px; height: 48px; display: block; }
-.cx-header-logo svg path { fill: currentColor; }
 .cx-header-title { font-size: 1.35rem; font-weight: 700; line-height: 1.25; }
 .cx-header-subtitle { margin-top: 2px; color: var(--body-text-color-subdued); font-size: .95rem; }
 .cx-header-subtitle b { color: var(--body-text-color); }
@@ -495,11 +493,9 @@ PLACEHOLDER_NOT_RUN = "Press Run segmentation."
 READOUT_EMPTY = "<div class='cx-readout'><div class='cx-ro-title'>Pixel</div><div class='cx-hint'>Click the image to see the predictions at that pixel.</div></div>"
 
 
-def header_html(logos_dir: Path = _DEMO_DIR / "logos") -> str:
-    svg = logos_dir / "mermaid-logo.svg"
-    logo = svg.read_text(encoding="utf-8") if svg.is_file() else ""
+def header_html() -> str:
     return (
-        f"<div class='cx-header-bar'><div class='cx-header-logo' aria-hidden='true'>{logo}</div><div>"
+        "<div class='cx-header-bar'><div>"
         "<div class='cx-header-title'>ReefFormer Concept Demo</div>"
         "<div class='cx-header-subtitle'>Upload an image or pick a sample and press <b>Run segmentation</b>. "
         "Then pick concepts in the tree, combine them with rules, click the image to inspect a pixel, and "

@@ -4,7 +4,7 @@
         --checkpoint /path/to/cbm_final_resmixed/model_step50000 \\
         --model-config experiments/model_comparison/configs/model_config_cbm_dpt_lora_vitl_768.yaml
 
-* ``<out>/space``: the Space repo. Demo code, sample images, the header logo, and the metadata that must match the
+* ``<out>/space``: the Space repo. Demo code, sample images, and the metadata that must match the
   checkpoint (``id2label.json``, ``concept_id2name.json``, ``model_config.yaml``, ``class_to_concepts.csv``).
   ``mermaidseg`` is installed from the git commit pinned in ``requirements.txt`` (``--mermaidseg-ref``, default:
   this checkout's ``HEAD``, which must be pushed).
@@ -41,7 +41,6 @@ def build_space(out: Path, checkpoint: Path, model_config: Path, mermaidseg_ref:
     for name in DEMO_FILES:
         shutil.copy(DEMO_DIR / name, out / name)
     shutil.copytree(DEMO_DIR / "static", out / "static")
-    shutil.copytree(DEMO_DIR / "logos", out / "logos")
     shutil.copy(REPO_DIR / "configs" / "class_to_concepts.csv", out / "class_to_concepts.csv")
     for name in METADATA_FILES:
         shutil.copy(checkpoint.parent / name, out / name)
