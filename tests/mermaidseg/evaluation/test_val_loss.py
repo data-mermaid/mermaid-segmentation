@@ -308,6 +308,16 @@ def test_val_loss_overrides_the_run_config_for_scoring(tmp_path, monkeypatch):
     assert (tmp_path / "scored" / "metrics.json").is_file()
 
 
+def test_val_loss_does_not_score_the_logit_penalty_of_the_run(tmp_path, monkeypatch):
+    harness = _Harness(monkeypatch, {("ds", "val"): _images(1.0)})
+    harness.cfg.training.loss.taxonomic_logit_l2_weight = 0.5
+
+    harness.run(tmp_path)
+
+    assert harness.loss_args[0].taxonomic_logit_l2_weight == 0.0
+    assert harness.cfg.training.loss.taxonomic_logit_l2_weight == 0.5
+
+
 def test_val_loss_leaves_the_callers_run_config_untouched_and_scores_at_the_bundles_input_size(
     tmp_path, monkeypatch
 ):

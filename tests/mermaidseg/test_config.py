@@ -207,3 +207,18 @@ def test_concept_mapping_file_resolves_a_relative_path_against_the_repo_and_keep
 def test_validate_section_rejects_any_top_level_keys_but_the_section(raw: dict[str, Any]):
     with pytest.raises(ValueError, match=r"^cfg\.yaml: expected the single top-level key 'model'"):
         validate_section(raw, "model", "cfg.yaml")
+
+
+@pytest.mark.parametrize(
+    "key", [("loss", "taxonomic_logit_l2_weight"), ("taxonomic_loss", "rank_relu_weight")]
+)
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_invalid_taxonomy_penalty_weights(tmp_path, key, value):
+    with pytest.raises(ValueError, match=key[-1]):
+        setup_config(_mutated(tmp_path, "training", _set(*key, value=value)))
+
+
+def test_production_has_no_optional_penalties():
+    for path in _CONFIGS.glob("training_config_cbm_final*.yaml"):
+        cfg = load_section(path, "training")
+        assert cfg.loss.taxonomic_logit_l2_weight == cfg.taxonomic_loss.rank_relu_weight == 0

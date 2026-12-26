@@ -293,8 +293,6 @@ class MetaModel:
 
         self.loss = build_loss(training_kwargs.loss, self.concept_layout)
 
-        # Taxonomic KL coherence term added to the concept loss; None when its kl_weight is
-        # not positive.
         taxonomic_loss = build_taxonomic_loss(training_kwargs, self.concept_layout)
         self.taxonomic_loss = taxonomic_loss.to(device) if taxonomic_loss is not None else None
 

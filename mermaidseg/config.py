@@ -54,6 +54,7 @@ class LossConfig(_Strict):
     ignore_index: int
     per_pixel_loss_weight: float
     per_image_loss_weight: float
+    taxonomic_logit_l2_weight: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
 
 class TaxonomicLossConfig(_Strict):
@@ -62,6 +63,7 @@ class TaxonomicLossConfig(_Strict):
     ambiguity_policy: Literal["permissive"]
     kl_weight: float
     kl_stop_grad_coarse: bool
+    rank_relu_weight: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
 
 class OptimizerConfig(_Strict):

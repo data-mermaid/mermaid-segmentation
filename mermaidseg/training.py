@@ -529,6 +529,8 @@ def run(args: argparse.Namespace) -> None:
                     "model/lora_alpha": cfg.model.lora_alpha,
                     "loss/per_pixel_loss_weight": cfg.training.loss.per_pixel_loss_weight,
                     "loss/per_image_loss_weight": cfg.training.loss.per_image_loss_weight,
+                    "loss/taxonomic_logit_l2_weight": cfg.training.loss.taxonomic_logit_l2_weight,
+                    "loss/rank_relu_weight": cfg.training.taxonomic_loss.rank_relu_weight,
                     "loss/kl_weight": cfg.training.taxonomic_loss.kl_weight,
                     "data/resolution": args.resolution,
                     "train/batch_size": cfg.training.batch_size,

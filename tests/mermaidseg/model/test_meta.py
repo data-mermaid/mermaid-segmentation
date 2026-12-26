@@ -433,6 +433,20 @@ def test_validation_epoch_runs_forward_in_eval_under_inference_mode(
     assert seen == [{"training": False, "inference": True}]
 
 
+def test_validation_epoch_adds_the_weighted_logit_penalty(minimal_config, make_meta_model):
+    cfg = _loop_cfg(minimal_config)
+    cfg.training.loss.taxonomic_logit_l2_weight = 0.5
+    meta = make_meta_model(cfg, run_name="val-l2")
+
+    loss, metrics = meta.validation_epoch(_loader())
+
+    weighted = metrics["loss/taxonomic_logit_l2_weighted"]
+    assert weighted == pytest.approx(0.5 * metrics["loss/taxonomic_logit_l2"])
+    assert weighted > 0
+    concepts = cfg.training.loss.lambda_weight * metrics["loss/concepts"]
+    assert loss == pytest.approx(metrics["loss/classification"] + concepts + weighted)
+
+
 def test_train_epoch_after_validation_returns_the_model_to_train_mode(
     minimal_config, make_meta_model
 ):

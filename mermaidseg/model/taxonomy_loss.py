@@ -209,10 +209,42 @@ class TaxonomicCoherenceLoss(torch.nn.Module):
         return total, loss_components
 
 
+class RankReLULoss(torch.nn.Module):
+    """Penalize a child's probability above the total mass of its biological parents."""
+
+    def __init__(self, taxonomy: TaxonomyTree, layout: ConceptLayout) -> None:
+        """Keep all parent edges except those involving the non-biological none class."""
+        super().__init__()
+        self.ranks = layout.ranks
+        matrices = build_parent_matrices(taxonomy, layout)
+        for i, (coarse, fine) in enumerate(pairwise(self.ranks)):
+            parents = matrices[i, i + 1]
+            if coarse.none_index is not None:
+                parents[coarse.none_index, :] = 0
+            if fine.none_index is not None:
+                parents[:, fine.none_index] = 0
+            self.register_buffer(f"parents_{i}", parents)
+            self.register_buffer(f"valid_{i}", parents.any(dim=0).view(1, -1, 1, 1))
+
+    def forward(self, logits: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Sum per-pixel violations across children and average over batch and space."""
+        values = [
+            logits[:, r.start : r.stop].softmax(dim=1, dtype=torch.float32) for r in self.ranks
+        ]
+        total = logits.new_zeros((), dtype=torch.float32)
+        parts = {}
+        for i, (coarse, fine) in enumerate(pairwise(values)):
+            parent_mass = torch.einsum("ij,bihw->bjhw", getattr(self, f"parents_{i}"), coarse)
+            penalty = ((fine - parent_mass).relu() * getattr(self, f"valid_{i}")).sum(dim=1).mean()
+            parts[f"rank_relu/{self.ranks[i].rank}->{self.ranks[i + 1].rank}"] = penalty.detach()
+            total = total + penalty
+        return total, parts
+
+
 class TaxonomicLoss(torch.nn.Module):
     """Taxonomy-aware term added on top of the per-rank cross-entropy of the concept loss.
 
-        L = lambda * sum_r L_KL^(r) / num_ranks
+        L = (kl_weight * sum_r KL_r + rank_relu_weight * sum_r ReLU_r) / num_ranks
 
     The term is divided by the number of taxonomic ranks like the per-rank cross-entropy in
     :class:`~mermaidseg.model.loss.ConceptBottleneckLoss`, so its weight is on the same scale.
@@ -224,6 +256,7 @@ class TaxonomicLoss(torch.nn.Module):
             the same tree the hierarchical metrics use.
         concept_layout: Rank slices of the concept channels.
         kl_weight: Weight ``lambda`` of :class:`TaxonomicCoherenceLoss`. Zero turns the term off.
+        rank_relu_weight: Weight on the child probability excess. Zero disables it.
         kl_stop_grad_coarse: Detach the coarse head's distribution in each KL pair.
     """
 
@@ -233,9 +266,14 @@ class TaxonomicLoss(torch.nn.Module):
         concept_layout: ConceptLayout,
         kl_weight: float = 0.0,
         kl_stop_grad_coarse: bool = True,
+        rank_relu_weight: float = 0.0,
     ) -> None:
-        """Build the coherence loss when ``kl_weight`` is positive."""
+        """Build only the enabled terms."""
         super().__init__()
+        self.rank_relu_weight = rank_relu_weight
+        self.rank_relu_loss = (
+            RankReLULoss(taxonomy, concept_layout) if rank_relu_weight > 0 else None
+        )
         self.kl_weight = kl_weight
         self.num_ranks = len(TAXONOMIC_CONCEPTS)
 
@@ -268,6 +306,13 @@ class TaxonomicLoss(torch.nn.Module):
             loss_components["kl"] = kl_value.detach()
             total = total + self.kl_weight * kl_value
 
+        if self.rank_relu_loss is not None:
+            value, parts = self.rank_relu_loss(concept_logits)
+            value = value / self.num_ranks
+            loss_components.update(parts)
+            loss_components["rank_relu"] = value.detach()
+            total = total + self.rank_relu_weight * value
+
         return total, loss_components
 
 
@@ -276,14 +321,14 @@ def build_taxonomic_loss(
 ) -> TaxonomicLoss | None:
     """The taxonomic term of the ``training`` section, or None when it adds nothing.
 
-    None means its ``kl_weight`` is not positive.
+    None means both taxonomic terms are disabled.
 
     Args:
         training_cfg: The ``training`` config section.
         concept_layout: Rank slices of the run's concept channels.
     """
     section = training_cfg.taxonomic_loss
-    if not section.kl_weight > 0:
+    if section.kl_weight <= 0 and section.rank_relu_weight == 0:
         return None
     # Same tree as the hierarchical metrics.
     taxonomy = build_taxonomy_tree(
@@ -293,5 +338,6 @@ def build_taxonomic_loss(
         taxonomy,
         concept_layout,
         kl_weight=section.kl_weight,
+        rank_relu_weight=section.rank_relu_weight,
         kl_stop_grad_coarse=section.kl_stop_grad_coarse,
     )
