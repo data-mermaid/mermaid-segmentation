@@ -11,7 +11,7 @@ import yaml
 from torch.utils.data import DataLoader
 
 from mermaidseg.data import PointDataset
-from mermaidseg.dataset_reconciliation.artifact_meta import meta_path
+from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1, meta_path
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.concept_source_mask import (
     attach_source_rows,
@@ -40,6 +40,8 @@ def _write_mask(
         "rule": "only_false",
         "source_ids": source_ids if source_ids is not None else sorted({s for s, _ in rows}),
     }
+    meta["n_sources"] = len(meta["source_ids"])
+    meta["mask_sha1"] = file_sha1(path)
     meta_path(path).write_text(yaml.safe_dump(meta))
     return path
 
@@ -185,3 +187,41 @@ def test_schema_removal_rejects_bad_names(table_csv):
         ConceptSchema.from_csv(table_csv, sources={"coralnet"}, removed_concepts=["genus__nope"])
     with pytest.raises(ValueError, match="none"):
         apply_concept_removal(concept_table(), ["genus__none"])
+
+
+def test_mask_rejects_another_build(tmp_path):
+    path = _write_mask(tmp_path, [("5", "bleached")])
+    path.write_text(path.read_text().replace("bleached", "branching"))
+    with pytest.raises(ValueError, match="mask_sha1"):
+        load_concept_source_mask(path, source_mask_schema())
+
+
+@pytest.mark.parametrize(
+    ("ids", "count"),
+    [(["5", "5"], 2), (["5"], 2), (["7"], 1), ("5", 1), ([], 0), ([" "], 1), (["5"], True)],
+)
+def test_bad_inventory_before_removal(tmp_path, ids, count):
+    path = _write_mask(tmp_path, [("5", "tubular")])
+    meta = yaml.safe_load(meta_path(path).read_text())
+    meta.update(source_ids=ids, n_sources=count)
+    meta_path(path).write_text(yaml.safe_dump(meta))
+    with pytest.raises(ValueError, match="source_ids"):
+        load_concept_source_mask(path, source_mask_schema(), removed_concepts=["tubular"])
+
+
+def test_removing_last_pair_keeps_source_covered(tmp_path):
+    path = _write_mask(tmp_path, [("5", "tubular")], source_ids=["5", "7"])
+    mask = load_concept_source_mask(path, source_mask_schema(), removed_concepts=["tubular"])
+    assert mask.covered_sources == {"5", "7"}
+    assert mask.rows_for(["5", "7"]).tolist() == [0, 0]
+    assert mask.keep.all()
+
+
+@pytest.mark.parametrize("key", ["mask_sha1", "n_sources", "source_ids"])
+def test_mask_rejects_missing_inventory_fields(tmp_path, key):
+    path = _write_mask(tmp_path, [("5", "bleached")])
+    meta = yaml.safe_load(meta_path(path).read_text())
+    del meta[key]
+    meta_path(path).write_text(yaml.safe_dump(meta))
+    with pytest.raises(ValueError, match=key):
+        load_concept_source_mask(path, source_mask_schema())

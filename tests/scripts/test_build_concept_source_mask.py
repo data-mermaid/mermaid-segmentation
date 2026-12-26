@@ -127,6 +127,7 @@ def test_the_mask_lists_the_pairs_with_false_points_and_no_true_points(inputs, t
     ]
     meta = yaml.safe_load((tmp_path / "mask.meta.yaml").read_text())
     assert meta["source_ids"] == ["7", "30"]
+    assert meta["mask_sha1"] == script.file_sha1(out)
     assert meta["git_sha"] == "abc"
     assert not {"git_dirty", "data_config_sha1"} & set(meta)
     assert "git_commit" not in meta

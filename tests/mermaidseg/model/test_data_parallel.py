@@ -198,3 +198,30 @@ def test_shard_targets_without_source_rows_leave_the_concepts_unmasked(cbm_schem
 
     # Row 1 of the keep table masks bleached; unmasked, both samples keep their False target 1.
     assert (concepts[:, bleached] == 1).all()
+
+
+def test_empty_supervision_retains_detached_concept_head_gradients():
+    from mermaidseg.model.loss import ConceptBottleneckLoss
+    from tests.conftest import CBM_NUM_CONCEPTS
+
+    head = nn.Conv2d(3, CBM_NUM_CONCEPTS, 1)
+    classifier = nn.Conv2d(CBM_NUM_CONCEPTS, 2, 1)
+    concepts = head(torch.rand(2, 3, 4, 4))
+    probs = concepts.sigmoid()
+    output = ConceptBottleneckOutput(
+        logits=classifier(probs.detach()), concept_logits=concepts, concept_probs=probs
+    )
+    loss_fn = ConceptBottleneckLoss(
+        CBM_CONCEPT_LAYOUT,
+        ignore_index=0,
+        lambda_weight=1.0,
+        per_pixel_loss_weight=0.5,
+        per_image_loss_weight=0.5,
+    )
+    loss, *_ = apply_concept_bottleneck_loss(
+        output, loss_fn, None, torch.ones(2, 4, 4, dtype=torch.long), torch.zeros_like(concepts)
+    )
+    loss.backward()
+    assert head.weight.grad is not None
+    assert torch.count_nonzero(head.weight.grad) == 0
+    assert classifier.weight.grad is not None and torch.isfinite(classifier.weight.grad).all()

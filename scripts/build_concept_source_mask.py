@@ -28,6 +28,7 @@ from mermaidseg.data.config import Split
 from mermaidseg.dataset_reconciliation.artifact_meta import (
     DEFAULT_SCHEMA_CONFIG,
     concept_sidecar_meta,
+    file_sha1,
     meta_path,
     repo_relative,
 )
@@ -110,6 +111,7 @@ def main(argv: list[str] | None = None) -> None:
         "dataset_version": dataset_version,
         "split": split,
         **concept_sidecar_meta(args.data_config, args.concepts, args.schema_config, git.sha),
+        "mask_sha1": file_sha1(args.out),
         "n_sources": n_sources,
         "n_binary_concepts": n_concepts,
         "n_pairs": n_sources * n_concepts,

@@ -55,7 +55,7 @@ uv run python scripts/build_concept_source_mask.py \
     --out configs/concept_source_masks/coralnet_only_false.csv
 ```
 
-The `.meta.yaml` sidecar lists the CoralNet sources that the mask was built from (`source_ids`). Training and `evaluate.py --split train` stop with an error when a CoralNet source of the run is not in that list. If you see that error, rebuild the mask with the run's data config.
+Training verifies the CSV checksum and the complete source inventory before pruning removed concepts. The `.meta.yaml` sidecar lists the CoralNet sources that the mask was built from (`source_ids`). Training and `evaluate.py --split train` stop with an error when a CoralNet source of the run is not in that list. If you see that error, rebuild the mask with the run's data config.
 
 ## Rebuild the label space
 
