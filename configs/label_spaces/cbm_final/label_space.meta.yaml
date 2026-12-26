@@ -43,13 +43,13 @@ data_config: configs/data_config.yaml
 concepts_csv: configs/class_to_concepts.csv
 concepts_csv_sha1: cf75bfa55e62982e08a14ca05a96c67f01415904
 schema_config: configs/data_config.yaml
-created: '2026-12-26T22:01:50'
-git_sha: b917f900c777bea3cf5549b2336ddc62fc76b97e
+created: '2026-12-26T22:02:27'
+git_sha: 50fa2ffe18674e385e46b3ae98bdd93d814eef9f
 training_config: configs/training_config_cbm_final.yaml
 concept_removal: configs/concept_removals/min_coverage_trainval.csv
 concept_removal_sha1: 7dfea22ebdc28888259e97770537d6b7c6f9da94
 concept_source_mask: configs/concept_source_masks/coralnet_only_false.csv
-concept_source_mask_sha1: 846f8236e385008beb945efb1c4e7672b640b409
+concept_source_mask_sha1: c6077f4977437a8c83624e37695ce4730ff18aef
 acknowledged: configs/label_spaces/cbm_final/acknowledged.csv
 n_classes: 78
 n_extra_classes: 7
