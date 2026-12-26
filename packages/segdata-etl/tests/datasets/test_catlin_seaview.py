@@ -241,3 +241,64 @@ def test_build_refuses_an_unpublished_taxonomy_before_probing_an_image(
 
     assert [key for _, _, key, _ in s3.calls if key.startswith(f"{PREFIX}images/")] == []
     assert not stage.exists()
+
+
+def _survey(s3, monkeypatch, photo, *, size=994, row=1005):
+    import hashlib
+
+    from segdata_etl import catlin_frames
+
+    target = "37035029001"
+    other = "37035020101"
+    _ingested(
+        s3,
+        {("IND_MDV", target): jpeg(size, size), ("IND_MDV", other): jpeg(994, 994)},
+        [("IND_MDV", target, row, 0, "Water"), ("IND_MDV", other, 0, 0, "Water")],
+    )
+    monkeypatch.setattr(catlin_frames, "SHA256", {target: hashlib.sha256(photo).hexdigest()})
+    return f"{PREFIX}photo_quadrats/IND_MDV/{target}.jpg"
+
+
+def test_recover_point_only_in_the_reviewed_frame(repo, tmp_path, monkeypatch):
+    s3 = FakeS3()
+    photo = jpeg(1031, 1031)
+    key = _survey(s3, monkeypatch, photo)
+    s3.put(INGEST_BUCKET, key, photo)
+    version = stage_build(catlin_seaview.DATASET, s3, repo, tmp_path)
+    rows = {r["image_id"]: r for r in version.images.to_pylist()}
+    assert rows["37035029001"]["width"] == 1031
+    assert json.loads(rows["37035029001"]["attrs"])["frame"] == "photo_quadrats"
+    assert rows["37035020101"]["width"] == 994
+    assert rows["37035020101"]["attrs"] is None
+    assert version.points.num_rows == 2
+    assert copy_entry(key, photo, "images/catlin_seaview/IND_MDV/37035029001.jpg") in version.copies
+
+
+def test_a_partial_set_of_reviewed_crops_stops_build(repo, tmp_path, monkeypatch):
+    from segdata_etl import catlin_frames
+
+    s3 = FakeS3()
+    photo = jpeg(1031, 1031)
+    s3.put(INGEST_BUCKET, _survey(s3, monkeypatch, photo), photo)
+    monkeypatch.setitem(catlin_frames.SHA256, "37035029501", "0" * 64)
+    with pytest.raises(ValueError, match="missing from the ingest.*37035029501"):
+        stage_build(catlin_seaview.DATASET, s3, repo, tmp_path)
+
+
+@pytest.mark.parametrize("bad", ["missing", "checksum", "dimensions", "bounds", "crop", "corrupt"])
+def test_bad_survey_frame_stops_build(bad, repo, tmp_path, monkeypatch):
+    s3 = FakeS3()
+    photo = jpeg(994, 994) if bad == "dimensions" else jpeg(1031, 1031)
+    if bad == "corrupt":
+        photo = b"bad"
+    key = _survey(
+        s3,
+        monkeypatch,
+        photo,
+        size=995 if bad == "crop" else 994,
+        row=1031 if bad == "bounds" else 1005,
+    )
+    if bad != "missing":
+        s3.put(INGEST_BUCKET, key, photo + b"!" if bad == "checksum" else photo)
+    with pytest.raises((ValueError, OSError)):
+        stage_build(catlin_seaview.DATASET, s3, repo, tmp_path)

@@ -19,6 +19,7 @@ import pandas as pd
 import requests
 from tqdm.auto import tqdm
 
+from .. import catlin_frames as frames
 from ..common.images import find_undecodable
 from ..common.labels import build_classes_and_colors, canonicalize
 from ..common.manifest import IngestSource, build_manifest
@@ -189,6 +190,40 @@ def _drop_damaged(annotations: pd.DataFrame, damaged: dict[str, list[str]]) -> p
     return annotations[keep].reset_index(drop=True)
 
 
+def _prepare_frames(
+    root: Path, annotations: pd.DataFrame, *, download: bool, force: bool
+) -> list[Path]:
+    """Extract the reviewed JPEGs by id or validate a supplied raw tree."""
+    ids = sorted(
+        set(annotations.loc[annotations["region"] == frames.REGION, "image_id"])
+        & frames.SHA256.keys()
+    )
+    if not ids:
+        return []
+    if download:
+        archive = root / "zips" / frames.ARCHIVE
+        if force or not archive.is_file():
+            _stream_download(f"{BASE_URL}/photo-quadrats/{frames.ARCHIVE}", archive)
+        with zipfile.ZipFile(archive) as zf:
+            members: dict[str, zipfile.ZipInfo] = {}
+            for entry in zf.infolist():
+                path = Path(entry.filename)
+                if path.suffix.lower() == ".jpg" and path.stem in ids:
+                    if path.stem in members:
+                        raise ValueError(f"Duplicate Catlin photo-quadrat {path.stem}")
+                    members[path.stem] = entry
+            for image_id in ids:
+                dest = root / frames.photo_key(image_id)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(zf.read(members[image_id]))
+    paths = []
+    for image_id in ids:
+        dest = root / frames.photo_key(image_id)
+        frames.check_photo(image_id, dest.read_bytes())
+        paths.append(dest)
+    return paths
+
+
 def _upload_images(
     client: Any,
     target: S3Target,
@@ -242,6 +277,16 @@ def run(args: argparse.Namespace, client: Any) -> int:
     merges = {raw: canon for raw, canon in raw_to_canonical.items() if raw != canon}
     classes, colors = build_classes_and_colors(annotations["source_label_name"])
 
+    photos = _prepare_frames(
+        data_root, annotations, download=args.data_dir is None, force=args.force_download
+    )
+    upload_files(
+        client,
+        target,
+        [(path, f"{target.prefix}/{path.relative_to(data_root).as_posix()}") for path in photos],
+        workers=args.workers,
+        skip_existing=args.skip_existing_s3,
+    )
     uploaded = _upload_images(
         client,
         target,
@@ -258,7 +303,11 @@ def run(args: argparse.Namespace, client: Any) -> int:
         parquet_columns=PARQUET_COLUMNS,
         dropped={"damaged_images": sum(len(ids) for ids in damaged.values())},
         images_uploaded=sum(uploaded.values()),
-        details={"damaged_images": damaged, "case_merged_labels": merges},
+        details={
+            "damaged_images": damaged,
+            "case_merged_labels": merges,
+            "photo_quadrats": [p.stem for p in photos],
+        },
     )
     put_raw_release(
         client,

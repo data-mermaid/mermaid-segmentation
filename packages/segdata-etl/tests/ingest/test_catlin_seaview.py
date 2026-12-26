@@ -307,3 +307,33 @@ def test_force_download_fetches_again(tmp_path, fake_s3, monkeypatch):
     catlin_seaview.run(_args(tmp_path, None, force_download=True, overwrite=True), fake_s3)
 
     assert len(calls) == 20
+
+
+def test_ingest_reviewed_frame_from_archive(tmp_path, fake_s3, monkeypatch):
+    import hashlib
+
+    from PIL import Image
+
+    from segdata_etl import catlin_frames
+
+    name = "37035029001"
+    buf = io.BytesIO()
+    Image.new("RGB", (1031, 1031)).save(buf, format="JPEG")
+    photo = buf.getvalue()
+    monkeypatch.setattr(catlin_frames, "SHA256", {name: hashlib.sha256(photo).hexdigest()})
+    root = write_catlin_tree(
+        tmp_path / "work",
+        {"IND_MDV": f"{CATLIN_CSV_HEADER}\n{name},1,1,Sand\n"},
+        {f"IND_MDV/{name}": jpg_bytes(994)},
+    )
+    monkeypatch.setattr(catlin_seaview, "_download_raw", lambda *a, **kw: root)
+    monkeypatch.setattr(
+        catlin_seaview.requests,
+        "get",
+        lambda *a, **kw: _FakeResponse(
+            _zip_bytes({f"survey/{name}.jpg": photo, "extra.jpg": b"ignore"})
+        ),
+    )
+    catlin_seaview.run(_args(tmp_path, None), fake_s3)
+    assert fake_s3.objects[(B, f"{P}/photo_quadrats/IND_MDV/{name}.jpg")] == photo
+    assert _image_keys(fake_s3) == [f"{P}/images/IND_MDV/{name}.jpg"]

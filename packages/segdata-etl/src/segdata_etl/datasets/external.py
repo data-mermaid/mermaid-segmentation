@@ -631,11 +631,14 @@ def build_point_dataset(
     source_license: str,
     annotated_ids: Callable[[pd.DataFrame], Iterable[tuple[str, str]]],
     what: str,
+    select_frames: Callable[[Any, IngestedDataset, list[IngestedImage], int], list[IngestedImage]]
+    | None = None,
 ) -> int:
     """Stage a version of a points dataset whose images sit at ``images/<group>/<image_id>.<ext>``.
 
     ``annotated_ids`` maps the ingested annotations to the ``(group, image_id)`` pairs they
     name; ``what`` labels them in the error when they differ from the images ingested.
+    ``select_frames`` resolves alternative annotation frames before bounds filtering.
 
     Returns:
         0 once the version is staged.
@@ -654,6 +657,8 @@ def build_point_dataset(
         what=what,
     )
     require_known_labels(points, inputs.labels)
+    if select_frames is not None:
+        images = select_frames(client, ingested, images, args.workers)
     probe = probe_ingested_images(client, images, ingested=ingested, workers=args.workers)
     points = drop_unreadable_points(points, probe)
     points, out_of_bounds, emptied = drop_points_outside(points, probe_sizes(probe))
