@@ -14,7 +14,7 @@ run config, and averages the ``ConceptBottleneckLoss`` components over batches:
 
 Every run is scored with the same pixel/image reduction (``per_pixel_loss_weight`` and
 ``per_image_loss_weight``, 0.5/0.5 by default), whatever weights it trained with, so runs
-of the loss-weight sweep stay comparable. Each dataset contributes a fixed, seeded subset
+of the loss-weight sweep stay comparable. The optional taxonomic penalties are not scored. Each dataset contributes a fixed, seeded subset
 of at most ``max_images_per_dataset`` images. A component is averaged over the
 batches in which it has labelled pixels. Results are reported per dataset and overall
 (all batches pooled).
@@ -161,6 +161,8 @@ def evaluate_val_loss(
     cfg.training.distributed = False
     cfg.training.loss.per_pixel_loss_weight = per_pixel_loss_weight
     cfg.training.loss.per_image_loss_weight = per_image_loss_weight
+    # The loss is classification + concepts, so a run's logit penalty must not enter it.
+    cfg.training.loss.taxonomic_logit_l2_weight = 0.0
 
     section = split_blocks_only(section, split)
     dataset_dict = build_datasets(

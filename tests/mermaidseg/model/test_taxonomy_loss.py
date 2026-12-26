@@ -281,3 +281,38 @@ def test_build_taxonomic_loss_builds_the_loss_from_the_repo_mapping(monkeypatch)
         "path": REPO_ROOT / "configs" / "class_to_concepts.csv",
         "ambiguity_policy": "permissive",
     }
+
+
+@pytest.mark.parametrize("kl", [0.0, 0.5])
+def test_rank_relu_composes_with_kl_and_backpropagates(kl):
+    tree, layout = _tree(RANKS, PATHS), _layout(RANKS)
+    logits = _logits(ORDER_PROBS, FAMILY_PROBS, GENUS_PROBS).requires_grad_()
+    loss = TaxonomicLoss(tree, layout, kl_weight=kl, rank_relu_weight=0.2)
+    total, parts = loss(logits, _no_labels())
+    base, _ = TaxonomicLoss(tree, layout, kl_weight=kl)(logits, _no_labels())
+    # Only Porites (0.33) exceeds Poritidae (0.25).
+    expected = 0.08 / len(TAXONOMIC_CONCEPTS)
+    assert parts["rank_relu"].item() == pytest.approx(expected, abs=1e-6)
+    torch.testing.assert_close(total, base + 0.2 * expected)
+    total.backward()
+    assert logits.grad[:, 2:5].abs().sum() > 0 and logits.grad[:, 5:].abs().sum() > 0
+    assert torch.isfinite(logits.grad).all()
+
+
+def test_rank_relu_uses_all_parents_and_skips_none_and_orphans():
+    ranks = {"order": ["a", "b", "none"], "family": ["x", "y", "none"]}
+    paths = [("a", "x"), ("b", "x"), (None, "y"), ("none", "none")]
+    loss = TaxonomicLoss(_tree(ranks, paths), _layout(ranks), rank_relu_weight=1.0)
+    for probs in [[0.4, 0.4, 0.2, 0.6, 0.1, 0.3], [0.1, 0.1, 0.8, 0.1, 0.85, 0.05]]:
+        logits = torch.tensor(probs).log().view(1, -1, 1, 1)
+        total, _ = loss(logits, _no_labels())
+        assert total.item() == 0.0
+
+
+def test_build_relu_without_kl(monkeypatch):
+    cfg = training_config(taxonomic_loss={"kl_weight": 0.0, "rank_relu_weight": 0.25})
+    monkeypatch.setattr(
+        taxonomy_loss_module, "build_taxonomy_tree", lambda *a, **kw: _tree(RANKS, PATHS)
+    )
+    loss = build_taxonomic_loss(cfg, _layout(RANKS))
+    assert loss is not None and loss.coherence_loss is None and loss.rank_relu_loss is not None

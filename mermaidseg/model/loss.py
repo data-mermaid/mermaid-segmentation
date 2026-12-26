@@ -117,6 +117,7 @@ class ConceptBottleneckLoss(torch.nn.Module):
         lambda_weight: float,
         per_pixel_loss_weight: float,
         per_image_loss_weight: float,
+        taxonomic_logit_l2_weight: float = 0.0,
         class_loss: type[torch.nn.Module] = torch.nn.CrossEntropyLoss,
         taxonomic_label_smoothing: float = 0.01,
         binary_concept_names: list[str] | None = None,
@@ -125,6 +126,7 @@ class ConceptBottleneckLoss(torch.nn.Module):
 
         Args:
             concept_layout: Rank slices and binary tail of the concept channels.
+            taxonomic_logit_l2_weight: Weight on the mean squared rank logit across all pixels.
             class_loss: Loss class used for classification.
             ignore_index: Target value that is ignored and does not contribute to the input
                 gradient for the classification loss.
@@ -142,6 +144,7 @@ class ConceptBottleneckLoss(torch.nn.Module):
         self.binary_concept_names = binary_concept_names
         self.ignore_index = ignore_index
         self.lambda_weight = lambda_weight
+        self.taxonomic_logit_l2_weight = taxonomic_logit_l2_weight
         self.concept_layout = concept_layout
         self.per_pixel_loss_weight = per_pixel_loss_weight
         self.per_image_loss_weight = per_image_loss_weight
@@ -220,6 +223,13 @@ class ConceptBottleneckLoss(torch.nn.Module):
 
         loss_components["concepts"] = concept_loss_value.detach()
         total_loss = class_loss_value + self.lambda_weight * concept_loss_value
+        if self.taxonomic_logit_l2_weight > 0 and self.concept_layout.binary_offset:
+            rank_logits = concept_logits[:, : self.concept_layout.binary_offset]
+            penalty = rank_logits.float().square().mean()
+            weighted = self.taxonomic_logit_l2_weight * penalty
+            loss_components["taxonomic_logit_l2"] = penalty.detach()
+            loss_components["taxonomic_logit_l2_weighted"] = weighted.detach()
+            total_loss = total_loss + weighted
         return total_loss, loss_components
 
 

@@ -192,3 +192,27 @@ def test_concept_bottleneck_loss_breakdown_names_each_present_rank_and_binary_ch
     assert components["multi_hot/bleached"] == pytest.approx(LN2, rel=1e-6)
     assert float(components["concepts"]) == pytest.approx(LN2 * 4 / 3, rel=1e-6)
     assert total.item() == pytest.approx(LN2 * 7 / 3, rel=1e-6)
+
+
+def test_logit_l2_ignores_binary_and_is_independent_of_label_supervision():
+    layout = ConceptLayout.from_channel_names(["genus__a", "genus__b", "bleached"])
+    logits = torch.tensor([1.0, -3.0, 500.0]).reshape(1, 3, 1, 1).requires_grad_()
+    args = (
+        torch.zeros(1, 2, 1, 1),
+        torch.ones(1, 1, 1, dtype=torch.long),
+        logits,
+        torch.zeros_like(logits),
+    )
+
+    def run(weight):
+        return ConceptBottleneckLoss(
+            layout, ignore_index=0, lambda_weight=0.0, taxonomic_logit_l2_weight=weight, **WEIGHTS
+        )(*args)
+
+    base, base_parts = run(0)
+    total, parts = run(0.1)
+    assert "taxonomic_logit_l2" not in base_parts
+    assert parts["taxonomic_logit_l2"] == 5
+    torch.testing.assert_close(total, base + 0.5)
+    total.backward()
+    torch.testing.assert_close(logits.grad.flatten(), torch.tensor([0.1, -0.3, 0.0]))
