@@ -40,7 +40,7 @@ channels_by_kind:
   phylum: 17
 data_config: configs/data_config.yaml
 concepts_csv: configs/class_to_concepts.csv
-concepts_csv_sha1: b55540ec6b964a08fbd280dc6f9639a95d3394b9
+concepts_csv_sha1: cf75bfa55e62982e08a14ca05a96c67f01415904
 schema_config: configs/data_config.yaml
-created: '2026-12-07T16:12:52'
-git_sha: 0285a16dd64d4e20ab43f5610f3a6c9b2527dca3
+created: '2026-12-26T22:01:38'
+git_sha: 4eae39042afacab4362fa42ce21b76e5a6fa73b2
