@@ -32,7 +32,10 @@ def _find_training_configs(root: Path) -> list[Path]:
     return found
 
 
-_TRAINING_CONFIGS = _find_training_configs(_REPO / "configs")
+# The single pre-lineage model describes a historical export. Its original
+# inputs are pinned by the export commit, independently of active training.
+_ATTESTED = _REPO / "configs/training_config_final_nov16_2026.yaml"
+_TRAINING_CONFIGS = [p for p in _find_training_configs(_REPO / "configs") if p != _ATTESTED]
 
 
 def _training_section(config: Path) -> dict:
@@ -169,3 +172,20 @@ def test_the_source_mask_dataset_is_trained_on():
             meta = read_sidecar(csv, artifact="derived config")
             if "dataset" in meta:
                 assert datasets[meta["dataset"]].get("train"), csv.name
+
+
+def test_attested_layout_still_describes_the_november_export():
+    training = TrainingConfig.model_validate(_training_section(_ATTESTED))
+    space = read_label_space(_REPO / training.label_space)
+    assert space.meta["label_keys_sha1"] == label_keys_sha1(training)
+    assert space.meta["concept_removal_sha1"] == _file_sha1_or_none(training.concept_removal)
+    assert space.meta["concepts_csv_sha1"] == "b55540ec6b964a08fbd280dc6f9639a95d3394b9"
+    assert space.meta["concept_source_mask_sha1"] == "f6097f641b734a7cf4089b4923dba002f02de582"
+    assert len(space.classes) == 79 and len(space.concepts) == 349
+
+
+@pytest.mark.parametrize("config", _TRAINING_CONFIGS, ids=lambda path: path.name)
+def test_current_runs_share_coverage_based_label_space(config):
+    section = _training_section(config)
+    assert section["label_space"] == "configs/label_spaces/cbm_final"
+    assert section["concept_removal"] == "configs/concept_removals/min_coverage_trainval.csv"
