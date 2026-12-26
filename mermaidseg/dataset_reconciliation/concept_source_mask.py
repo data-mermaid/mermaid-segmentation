@@ -24,10 +24,11 @@ import torch
 
 from mermaidseg.data.base import VersionDataset
 from mermaidseg.data.config import DataSection, Split, entry_split_groups
-from mermaidseg.data.factory import open_dataset_version
 from mermaidseg.data.point_dataset import select_points
 from mermaidseg.dataset_reconciliation.artifact_meta import (
     check_label_keys,
+    concept_tables,
+    file_sha1,
     read_sidecar,
     select_groups,
     source_id_of_group,
@@ -149,7 +150,7 @@ def section_point_annotations(
     Raises:
         ValueError: The version has no ``points.parquet``, or :func:`point_annotations` fails.
     """
-    version = open_dataset_version(section, dataset, cache_dir)
+    version = concept_tables(section, dataset, cache_dir)
     if version.points is None:
         raise ValueError(f"{dataset} {version.manifest.version} has no points.parquet")
     entry = section.datasets[dataset]
@@ -214,13 +215,36 @@ def load_concept_source_mask(
     """Read a mask CSV from ``scripts/build_concept_source_mask.py`` into a keep table.
 
     Checks, before training starts:
+    - the CSV checksum and its source inventory agree with the sidecar;
     - every concept is a binary channel of ``schema``; concepts in ``removed_concepts`` (removed
       from the run by ``training.concept_removal``) are skipped, anything else is an error;
     """
     path = Path(path)
     meta = read_sidecar(path, artifact="concept source mask")
 
+    for key in ("mask_sha1", "source_ids", "n_sources"):
+        if key not in meta:
+            raise ValueError(f"{path}: missing {key}. Rebuild the mask and sidecar together.")
+    if meta["mask_sha1"] != file_sha1(path):
+        raise ValueError(f"{path}: mask_sha1 mismatch. Rebuild the mask and sidecar together.")
+    ids = meta["source_ids"]
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or not all(isinstance(s, str) and s.strip() for s in ids)
+    ):
+        raise ValueError(f"{path}: source_ids must be a list of non-empty strings")
+    covered = frozenset(ids)
+    if (
+        type(meta["n_sources"]) is not int
+        or len(covered) != len(ids)
+        or len(covered) != meta["n_sources"]
+    ):
+        raise ValueError(f"{path}: duplicate source_ids or incorrect n_sources")
     df = pd.read_csv(path, dtype={"source_id": str, "concept": str})
+    # Check before pruning. A covered source may lose its last pair to concept removal.
+    if not df["source_id"].isin(covered).all():
+        raise ValueError(f"{path}: CSV contains a source outside the sidecar's source_ids")
 
     binary = set(schema.layout.binary_names)
     removed = set(removed_concepts)
@@ -252,7 +276,7 @@ def load_concept_source_mask(
         source_ids=source_ids,
         keep=keep,
         path=str(path),
-        covered_sources=frozenset(str(s) for s in meta["source_ids"]),
+        covered_sources=covered,
         data_config=meta.get("data_config"),
     )
 

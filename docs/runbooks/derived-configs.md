@@ -27,7 +27,7 @@ The CoralscapesV2 probe point sets are derived too. They belong to evaluation; s
 ## Before you start
 
 - Complete [Set up a development environment](set-up-dev-environment.md).
-- Fill the cache from the data config that the builders read. The three builders read only the synced cache and make no S3 call. To sync, load `.env` if it holds `AWS_PROFILE` (`set -a; source .env; set +a`). See [Get the data](training-datasets.md#get-the-data).
+- Fill the cache from the data config that the builders read. All three builders use the published tables, independent of local resizes and image decode skips. A `--tables-only` sync is sufficient. To sync, load `.env` if it holds `AWS_PROFILE` (`set -a; source .env; set +a`). See [Get the data](training-datasets.md#get-the-data).
 
 Rebuild in the order of this page.
 
@@ -55,7 +55,7 @@ uv run python scripts/build_concept_source_mask.py \
     --out configs/concept_source_masks/coralnet_only_false.csv
 ```
 
-The `.meta.yaml` sidecar lists the CoralNet sources that the mask was built from (`source_ids`). Training and `evaluate.py --split train` stop with an error when a CoralNet source of the run is not in that list. If you see that error, rebuild the mask with the run's data config.
+Training verifies the CSV checksum and the complete source inventory before pruning removed concepts. The `.meta.yaml` sidecar lists the CoralNet sources that the mask was built from (`source_ids`). Training and `evaluate.py --split train` stop with an error when a CoralNet source of the run is not in that list. If you see that error, rebuild the mask with the run's data config.
 
 ## Rebuild the label space
 

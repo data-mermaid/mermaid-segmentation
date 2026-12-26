@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import yaml
 
-from mermaidseg.dataset_reconciliation.artifact_meta import meta_path
+from mermaidseg.dataset_reconciliation.artifact_meta import file_sha1, meta_path
 from mermaidseg.dataset_reconciliation.concept_schema import ConceptSchema
 from mermaidseg.dataset_reconciliation.concept_source_mask import (
     MASK_COLUMNS,
@@ -56,7 +56,14 @@ def test_non_numeric_source_ids_follow_the_numeric_ones_in_the_keep_table(tmp_pa
         {"source_id": ["b", "12", "7"], "concept": ["bleached"] * 3, "n_false": [1, 1, 1]}
     ).to_csv(path, index=False)
     meta_path(path).write_text(
-        yaml.safe_dump({"dataset": "coralnet", "source_ids": ["b", "12", "7"]})
+        yaml.safe_dump(
+            {
+                "dataset": "coralnet",
+                "source_ids": ["b", "12", "7"],
+                "n_sources": 3,
+                "mask_sha1": file_sha1(path),
+            }
+        )
     )
 
     mask = load_concept_source_mask(path, source_mask_schema())

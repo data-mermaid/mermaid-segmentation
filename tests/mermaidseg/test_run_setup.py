@@ -212,7 +212,14 @@ def _label_space_copy_recording_inputs(run: SimpleNamespace, **recorded: str) ->
     meta.update(recorded)
     meta_file.write_text(yaml.safe_dump(meta))
     meta_path(mask).write_text(
-        yaml.safe_dump({"source_ids": ["1"], "concepts_csv_sha1": meta["concepts_csv_sha1"]})
+        yaml.safe_dump(
+            {
+                "source_ids": ["1"],
+                "n_sources": 1,
+                "mask_sha1": file_sha1(mask),
+                "concepts_csv_sha1": meta["concepts_csv_sha1"],
+            }
+        )
     )
     meta_path(removal).write_text("{}\n")
     cfg = run.training_cfg
