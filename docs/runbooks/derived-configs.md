@@ -12,6 +12,13 @@ Three committed configs are built by scripts from `configs/data_config.yaml`, th
 
 ## What to rebuild, and when
 
+All active training runs use the coverage-derived `cbm_final` label space.
+The `final_nov16_2026` files describe a historical export. Leave them unchanged.
+For its original concept table, source mask and split, use a checkout at
+`f9834cf9317f3f32a9456e95c8b289ceea4e7a3b`. Use the export's own lineage
+commit to reproduce the bundle. A new run can have different concept channels,
+so initialize both phases from the same label space.
+
 | Derived config | Built by | Inputs | Rebuild after a change to |
 |---|---|---|---|
 | `configs/concept_removals/min_coverage_trainval.csv` | `scripts/build_concept_removal.py` | The data config, the `stats/label_counts.parquet` of each dataset it pins, `configs/class_to_concepts.csv` | A pin or a split selection in the data config, a split file such as `configs/splits/coralnet.csv`, or `class_to_concepts.csv` |

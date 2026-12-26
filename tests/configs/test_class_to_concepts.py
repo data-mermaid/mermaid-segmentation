@@ -26,6 +26,8 @@ def configured_datasets() -> set[str]:
 # Sediment is sand with rubble left unknown. Branching and calcareous algae has
 # unknown taxonomy and rubble left unknown. The derived rule would force FALSE.
 _RUBBLE_NOT_GIVEN = {
+    ("unknown", "coralnet"),
+    ("unidentified", "coralnet"),
     ("sediment", "coralnet"),
     ("sediment", "catlin_seaview"),
     ("branching and calcareous algae", "coralnet"),
@@ -66,3 +68,20 @@ def test_rubble_rows_are_neither_sand_nor_hard_substrate(table):
 def test_every_source_is_a_configured_dataset(table, configured_datasets):
     sources = set(table["source_dataset_source"])
     assert sources <= configured_datasets, sorted(sources - configured_datasets)
+
+
+def test_peyssonnelia_trains_macroalgae(table):
+    row = table[
+        (table.source_dataset_source == "coralnet")
+        & (table.source_label_class_name == "cred-peyssonnelia spp")
+    ]
+    assert row.macroalgae.tolist() == ["TRUE"]
+
+
+@pytest.mark.parametrize("name", ["unknown", "unidentified"])
+def test_unidentified_coralnet_points_have_no_negative_targets(table, name):
+    row = table[
+        (table.source_dataset_source == "coralnet") & (table.source_label_class_name == name)
+    ]
+    assert row.target_label_class_name.tolist() == ["unknown"]
+    assert row.loc[:, "kingdom":].eq("not_given").all().all()
