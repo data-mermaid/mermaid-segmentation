@@ -27,7 +27,7 @@ data:
     coralnet:
       version: 20261124-cfc389d
       manifest_sha256: a9de45e16219340929e1fdfb908759cd560407bcff7fb636b8ddd812b269e8a4
-      split_file: configs/splits/coralnet.csv
+      split_file: configs/splits/coralnet_final_nov16_2026.csv
       resize: {max_edge: 2048, filter: lanczos, jpeg_quality: 95}
       train: {use: [train]}
       val: {use: [val]}

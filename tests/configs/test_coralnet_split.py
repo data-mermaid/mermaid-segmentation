@@ -67,3 +67,20 @@ def test_excluded_rows_have_blank_split_group_and_read_through_read_split_file(s
     assert (excluded["split_group"] == "").all()
     listed = set(read_split_file(_SPLITS / "coralnet.csv").column("group").to_pylist())
     assert listed == set(split_table["group"])
+
+
+def test_noisy_source_exclusion_is_the_only_change_to_the_historical_split(split_table, data_cfg):
+    old = pd.read_csv(
+        _SPLITS / "coralnet_final_nov16_2026.csv", dtype=str, keep_default_na=False
+    ).set_index("group")
+    assert old.loc["s6573"].tolist() == ["6573", "303", "val"]
+    old.loc["s6573", ["split_group", "split"]] = ["", "excluded"]
+    pd.testing.assert_frame_equal(split_table.set_index("group").sort_index(), old.sort_index())
+    assert split_table.split.value_counts().to_dict() == {
+        "train": 500,
+        "val": 101,
+        "test": 139,
+        "excluded": 554,
+    }
+    selected = sync_plan(DataSection.model_validate(data_cfg), _REPO).selection["coralnet"]
+    assert selected is not None and "s6573" not in selected
