@@ -321,7 +321,20 @@ Without `--data-dir`, the run downloads `tabular-data.zip` and one zip for each 
 ```text
 <data-dir>/tabular-data/annotations_<region>.csv
 <data-dir>/<region>/<quadrat_id>.jpg
+<data-dir>/photo_quadrats/IND_MDV/<reviewed_quadrat_id>.jpg
 ```
+
+For 59 reviewed Maldives quadrats, the 994px annotated JPEG crops the 1031px frame
+used for the annotations. Ingest also downloads [the survey archive](http://data.qld.edu.au/public/Q1281/photo-quadrats/IND_MDV_37035_201504.zip)
+and extracts its JPEGs by the 59 stems in `segdata_etl/catlin_frames.py`. For
+`--data-dir`, provide those same files in the tree above. Keep the original crops.
+Ingest and build both check the selected JPEGs against the committed SHA-256 values.
+A build from the existing ingestion prefix needs no new ingest.
+
+The build records the chosen original in each corrected image's `attrs` before
+checking point bounds. Expect 11,357 images and 858,365 points, including nine
+recovered on 37035029001. Five points outside unrelated frames remain excluded.
+Do not replace the other 116 survey images or switch other surveys to photo-quadrats.
 
 ### Moorea Labeled Corals
 
