@@ -11,11 +11,22 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
+from mermaidseg.data.config import DataSection
 from mermaidseg.io import REPO_ROOT
+from segdata_spec import DATASET_BUCKET
+from segdata_spec.manifest import Pin
+from segdata_spec.read import VersionTables, open_tables
 
 DEFAULT_SCHEMA_CONFIG = REPO_ROOT / "configs" / "data_config.yaml"
 
 _GROUP = re.compile(r"s(\d+)")
+
+
+def concept_tables(section: DataSection, name: str, cache_dir: Path) -> VersionTables:
+    """Count the pinned tables independently of local image resizing and decode skips."""
+    entry = section.datasets[name]
+    pin = Pin(name=name, version=entry.version, manifest_sha256=entry.manifest_sha256)
+    return open_tables(cache_dir, DATASET_BUCKET, pin)
 
 
 def file_sha1(path: str | Path) -> str:

@@ -222,3 +222,20 @@ def test_every_committed_input_is_checked_as_tracked(inputs, tmp_path, clean_tre
             tmp_path / "coralnet.csv",
         )
     ]
+
+
+def test_counts_use_pinned_tables_without_a_resized_image_cache(inputs, tmp_path):
+    from mermaidseg.dataset_reconciliation.concept_removal import section_train_label_counts
+    from mermaidseg.io import load_section
+
+    config = inputs["data_config"]
+    raw = yaml.safe_load(config.read_text())
+    raw["data"]["datasets"]["coralnet"]["resize"] = {
+        "max_edge": 2048,
+        "filter": "lanczos",
+        "jpeg_quality": 95,
+    }
+    config.write_text(yaml.safe_dump(raw))
+    _run(inputs, tmp_path / "mask.csv")
+    counts = section_train_label_counts(load_section(config, "data"), inputs["cache_dir"])
+    assert counts["n"].sum() == 5

@@ -24,10 +24,10 @@ import torch
 
 from mermaidseg.data.base import VersionDataset
 from mermaidseg.data.config import DataSection, Split, entry_split_groups
-from mermaidseg.data.factory import open_dataset_version
 from mermaidseg.data.point_dataset import select_points
 from mermaidseg.dataset_reconciliation.artifact_meta import (
     check_label_keys,
+    concept_tables,
     file_sha1,
     read_sidecar,
     select_groups,
@@ -150,7 +150,7 @@ def section_point_annotations(
     Raises:
         ValueError: The version has no ``points.parquet``, or :func:`point_annotations` fails.
     """
-    version = open_dataset_version(section, dataset, cache_dir)
+    version = concept_tables(section, dataset, cache_dir)
     if version.points is None:
         raise ValueError(f"{dataset} {version.manifest.version} has no points.parquet")
     entry = section.datasets[dataset]

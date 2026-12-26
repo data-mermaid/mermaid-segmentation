@@ -26,9 +26,9 @@ import scipy.sparse as sp
 
 from mermaidseg.config import TrainingConfig
 from mermaidseg.data.config import DataSection, entry_split_groups
-from mermaidseg.data.factory import open_dataset_version
 from mermaidseg.dataset_reconciliation.artifact_meta import (
     check_label_keys,
+    concept_tables,
     read_sidecar,
     select_groups,
     source_id_of_group,
@@ -247,7 +247,7 @@ def section_train_label_counts(section: DataSection, cache_dir: Path) -> pd.Data
     for name, entry in section.datasets.items():
         if entry.train is None:
             continue
-        version = open_dataset_version(section, name, cache_dir)
+        version = concept_tables(section, name, cache_dir)
         if version.points is not None:
             require_single_annotator(name, version.points.column("annotator").to_pylist())
         parts.append(

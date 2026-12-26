@@ -27,7 +27,7 @@ The CoralscapesV2 probe point sets are derived too. They belong to evaluation; s
 ## Before you start
 
 - Complete [Set up a development environment](set-up-dev-environment.md).
-- Fill the cache from the data config that the builders read. The three builders read only the synced cache and make no S3 call. To sync, load `.env` if it holds `AWS_PROFILE` (`set -a; source .env; set +a`). See [Get the data](training-datasets.md#get-the-data).
+- Fill the cache from the data config that the builders read. All three builders use the published tables, independent of local resizes and image decode skips. A `--tables-only` sync is sufficient. To sync, load `.env` if it holds `AWS_PROFILE` (`set -a; source .env; set +a`). See [Get the data](training-datasets.md#get-the-data).
 
 Rebuild in the order of this page.
 
