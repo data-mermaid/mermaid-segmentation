@@ -16,7 +16,7 @@ from scripts.sagemaker.run_config import RunConfig, load_run_config
 
 _RUNS = Path(__file__).resolve().parents[3] / "sagemaker" / "runs"
 _CBM = _RUNS / "cbm_final.yaml"
-_RES768 = _RUNS / "cbm_final_res768.yaml"
+_RESMIXED = _RUNS / "cbm_final_resmixed.yaml"
 _SOURCE_JOB = "mermaidseg-cbm-final-20260101T000000Z-abc123"
 _DATA_CACHE = f"s3://fake-cache-bucket/{load_run_config(_CBM).job.data_cache}"
 # Not the account's home region, so a hard-coded region fails these tests.
@@ -77,7 +77,7 @@ def _write(tmp_path: Path, cfg: RunConfig) -> Path:
 
 @pytest.mark.parametrize(
     ("path", "extra"),
-    [(_CBM, []), (_RES768, ["--init-from-job", _SOURCE_JOB])],
+    [(_CBM, []), (_RESMIXED, ["--init-from-job", _SOURCE_JOB])],
 )
 def test_committed_run_yamls_pass_check_without_env(no_sm_env, capsys, path, extra):
     assert launch.main(["--run-config", str(path), "--check", *extra]) == 0
@@ -90,7 +90,7 @@ def test_committed_run_yamls_pass_check_without_env(no_sm_env, capsys, path, ext
 @pytest.mark.parametrize(
     ("run_yaml", "init_from_job"),
     [
-        pytest.param(_RES768, None, id="init_weights-without-job"),
+        pytest.param(_RESMIXED, None, id="init_weights-without-job"),
         pytest.param(_CBM, _SOURCE_JOB, id="job-without-init_weights"),
     ],
 )
@@ -101,7 +101,7 @@ def test_init_weights_and_init_from_job_must_be_given_together(run_yaml, init_fr
 
 def test_invalid_init_from_job_name_raises():
     with pytest.raises(ValueError, match="job name"):
-        launch.validate_run(load_run_config(_RES768), "-starts-with-dash")
+        launch.validate_run(load_run_config(_RESMIXED), "-starts-with-dash")
 
 
 def test_unknown_trainer_flag_fails_as_value_error():
@@ -132,9 +132,13 @@ def test_nonexistent_config_path_fails_naming_it():
 # ---------- build_request ----------
 
 
-def test_build_request_for_res768_points_the_channels_output_and_checkpoints_at_the_job():
+def test_build_request_for_resmixed_points_the_channels_output_and_checkpoints_at_the_job():
     request = launch.build_request(
-        load_run_config(_RES768), "mermaidseg-cbm-final-res768-job", _FAKE_ENV, _REGION, _SOURCE_JOB
+        load_run_config(_RESMIXED),
+        "mermaidseg-cbm-final-resmixed-job",
+        _FAKE_ENV,
+        _REGION,
+        _SOURCE_JOB,
     )
 
     uris = {
@@ -142,7 +146,7 @@ def test_build_request_for_res768_points_the_channels_output_and_checkpoints_at_
         for channel in request["InputDataConfig"]
     }
     assert uris == {
-        "config": "s3://fake-bucket/runs/mermaidseg-cbm-final-res768-job/config/",
+        "config": "s3://fake-bucket/runs/mermaidseg-cbm-final-resmixed-job/config/",
         "init": (
             "s3://fake-bucket/runs/mermaidseg-cbm-final-20260101T000000Z-abc123/"
             "checkpoints/model_checkpoints/cbm_final/model_final"
@@ -150,10 +154,10 @@ def test_build_request_for_res768_points_the_channels_output_and_checkpoints_at_
         "cache": _DATA_CACHE,
     }
     assert request["OutputDataConfig"] == {
-        "S3OutputPath": "s3://fake-bucket/runs/mermaidseg-cbm-final-res768-job/output/"
+        "S3OutputPath": "s3://fake-bucket/runs/mermaidseg-cbm-final-resmixed-job/output/"
     }
     assert request["CheckpointConfig"] == {
-        "S3Uri": "s3://fake-bucket/runs/mermaidseg-cbm-final-res768-job/checkpoints/",
+        "S3Uri": "s3://fake-bucket/runs/mermaidseg-cbm-final-resmixed-job/checkpoints/",
         "LocalPath": "/opt/ml/checkpoints",
     }
     assert request["StoppingCondition"] == {"MaxRuntimeInSeconds": 216000}
@@ -412,8 +416,8 @@ def test_unknown_image_tag_exits_naming_the_image_before_any_write(aws):
     _assert_nothing_written(aws)
 
 
-def test_res768_with_a_completed_source_creates_the_job_with_the_init_channel(aws):
-    args = ["--run-config", str(_RES768), "--init-from-job", _SOURCE_JOB]
+def test_resmixed_with_a_completed_source_creates_the_job_with_the_init_channel(aws):
+    args = ["--run-config", str(_RESMIXED), "--init-from-job", _SOURCE_JOB]
 
     assert launch.main(args) == 0
 
@@ -431,16 +435,16 @@ def test_res768_with_a_completed_source_creates_the_job_with_the_init_channel(aw
         "s3.upload_file",
         "sagemaker.create_training_job",
     ]
-    assert aws.sm.created == [_pinned_request(_RES768, _SOURCE_JOB)]
+    assert aws.sm.created == [_pinned_request(_RESMIXED, _SOURCE_JOB)]
 
 
-def test_res768_from_a_resumed_source_reads_the_init_checkpoint_where_the_source_wrote_it(aws):
+def test_resmixed_from_a_resumed_source_reads_the_init_checkpoint_where_the_source_wrote_it(aws):
     """A resumed job writes to the first job's checkpoints, not to its own runs/<job>/."""
     first_job_uri = "s3://fake-bucket/runs/first-job/checkpoints/"
     aws.sm.source_checkpoint_uri = first_job_uri
     final = "model_checkpoints/cbm_final/model_final"
 
-    assert launch.main(["--run-config", str(_RES768), "--init-from-job", _SOURCE_JOB]) == 0
+    assert launch.main(["--run-config", str(_RESMIXED), "--init-from-job", _SOURCE_JOB]) == 0
 
     assert aws.s3.heads == [{"Bucket": "fake-bucket", "Key": f"runs/first-job/checkpoints/{final}"}]
     channels = aws.sm.created[0]["InputDataConfig"]
@@ -451,7 +455,7 @@ def test_res768_from_a_resumed_source_reads_the_init_checkpoint_where_the_source
 def test_source_job_not_completed_exits_naming_job_and_status(aws):
     status = "InProgress"
     aws.sm.source_status = status
-    args = ["--run-config", str(_RES768), "--init-from-job", _SOURCE_JOB]
+    args = ["--run-config", str(_RESMIXED), "--init-from-job", _SOURCE_JOB]
 
     with pytest.raises(SystemExit, match=rf"^ERROR: .*{_SOURCE_JOB}.*{status}"):
         launch.main(args)
@@ -463,7 +467,7 @@ def test_source_job_not_completed_exits_naming_job_and_status(aws):
 def test_undescribable_source_job_exits_naming_job_and_code(aws):
     code = "ValidationException"
     aws.sm.describe_error = _client_error(code)
-    args = ["--run-config", str(_RES768), "--init-from-job", _SOURCE_JOB]
+    args = ["--run-config", str(_RESMIXED), "--init-from-job", _SOURCE_JOB]
 
     with pytest.raises(
         SystemExit, match=rf"^ERROR: cannot describe.*{_SOURCE_JOB}.*{code}.*in {_REGION}"
@@ -477,7 +481,7 @@ def test_undescribable_source_job_exits_naming_job_and_code(aws):
 def test_unreadable_init_checkpoint_exits_naming_uri_and_code(aws):
     code = "404"
     aws.s3.head_error = _client_error(code)
-    args = ["--run-config", str(_RES768), "--init-from-job", _SOURCE_JOB]
+    args = ["--run-config", str(_RESMIXED), "--init-from-job", _SOURCE_JOB]
     uri = f"s3://fake-bucket/runs/{_SOURCE_JOB}/checkpoints/model_checkpoints/cbm_final/model_final"
 
     with pytest.raises(SystemExit, match=rf"^ERROR: .*{re.escape(uri)}.*{code}"):
@@ -503,9 +507,9 @@ def test_make_run_id_with_too_long_prefix_raises():
 
 # ---------- --resume-from-job ----------
 
-_RESUME_JOB = "mermaidseg-cbm-final-res768-20260102T000000Z-def456"
+_RESUME_JOB = "mermaidseg-cbm-final-resmixed-20260102T000000Z-def456"
 # The first job of the chain: a resumed job keeps writing to its checkpoint URI.
-_FIRST_JOB = "mermaidseg-cbm-final-res768-20260101T000000Z-aaa111"
+_FIRST_JOB = "mermaidseg-cbm-final-resmixed-20260101T000000Z-aaa111"
 _CHAIN_URI = f"s3://fake-bucket/runs/{_FIRST_JOB}/checkpoints/"
 
 
@@ -516,28 +520,28 @@ def _stage_resume_source(
     checkpoints: tuple[str, ...] = ("model.json", "model_step10000"),
     config_files: int = 1,
 ) -> None:
-    """Make _RESUME_JOB a source job of the res768 run, as the fakes return it."""
+    """Make _RESUME_JOB a source job of the resmixed run, as the fakes return it."""
     aws.sm.source_status = status
     aws.sm.source_checkpoint_uri = _CHAIN_URI
-    body = json.dumps((launched or load_run_config(_RES768)).model_dump()).encode()
+    body = json.dumps((launched or load_run_config(_RESMIXED)).model_dump()).encode()
     for i in range(config_files):
         aws.s3.objects[("fake-bucket", f"runs/{_RESUME_JOB}/config/run{i}.yaml")] = body
-    run_prefix = f"runs/{_FIRST_JOB}/checkpoints/model_checkpoints/cbm_final_res768/"
+    run_prefix = f"runs/{_FIRST_JOB}/checkpoints/model_checkpoints/cbm_final_resmixed/"
     for name in checkpoints:
         aws.s3.objects[("fake-bucket", run_prefix + name)] = b""
 
 
 def _resume_args() -> list[str]:
-    return ["--run-config", str(_RES768), "--resume-from-job", _RESUME_JOB]
+    return ["--run-config", str(_RESMIXED), "--resume-from-job", _RESUME_JOB]
 
 
 def test_a_resume_needs_no_init_from_job_for_a_run_with_init_weights():
-    launch.validate_run(load_run_config(_RES768), None, _RESUME_JOB)
+    launch.validate_run(load_run_config(_RESMIXED), None, _RESUME_JOB)
 
 
 def test_invalid_resume_from_job_name_raises():
     with pytest.raises(ValueError, match="--resume-from-job"):
-        launch.validate_run(load_run_config(_RES768), None, "-starts-with-dash")
+        launch.validate_run(load_run_config(_RESMIXED), None, "-starts-with-dash")
 
 
 def test_resume_and_init_from_job_together_are_rejected(no_sm_env):
@@ -574,7 +578,7 @@ def test_resume_creates_the_job_on_the_sources_checkpoint_uri(aws, status):
 
 def test_resume_accepts_a_source_run_yaml_written_before_data_cache_existed(aws):
     _stage_resume_source(aws)
-    older = load_run_config(_RES768).model_dump()
+    older = load_run_config(_RESMIXED).model_dump()
     del older["job"]["data_cache"]
     aws.s3.objects[("fake-bucket", f"runs/{_RESUME_JOB}/config/run0.yaml")] = json.dumps(
         older
@@ -597,10 +601,10 @@ def test_resume_of_a_job_that_is_not_stopped_or_failed_exits_naming_the_status(a
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("run_name", "cbm_final_res768_b"), ("args", ["--batch-size", "4"])],
+    [("run_name", "cbm_final_resmixed_b"), ("args", ["--batch-size", "4"])],
 )
 def test_resume_of_a_job_with_a_different_train_block_exits_naming_the_field(aws, field, value):
-    _stage_resume_source(aws, launched=_config(_RES768, **{field: value}))
+    _stage_resume_source(aws, launched=_config(_RESMIXED, **{field: value}))
 
     with pytest.raises(SystemExit, match=rf"^ERROR: .*train\.{field}="):
         launch.main(_resume_args())
@@ -610,7 +614,7 @@ def test_resume_of_a_job_with_a_different_train_block_exits_naming_the_field(aws
 
 def test_resume_without_a_step_checkpoint_exits_naming_the_run_prefix(aws):
     _stage_resume_source(aws, checkpoints=("model.json", "model_step10000.partial"))
-    prefix = f"s3://fake-bucket/runs/{_FIRST_JOB}/checkpoints/model_checkpoints/cbm_final_res768/"
+    prefix = f"s3://fake-bucket/runs/{_FIRST_JOB}/checkpoints/model_checkpoints/cbm_final_resmixed/"
 
     with pytest.raises(SystemExit, match=rf"^ERROR: {re.escape(prefix)} has no step checkpoint"):
         launch.main(_resume_args())

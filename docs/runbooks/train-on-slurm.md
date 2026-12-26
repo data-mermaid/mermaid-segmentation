@@ -1,6 +1,6 @@
 # Train on Slurm
 
-This runbook trains the final model on the Slurm cluster: `cbm_final` at 256 px, then its 768 px fine-tune `cbm_final_res768`. [SageMaker](train-on-sagemaker.md) is the backup, and runs the same `scripts/train.py` command.
+This runbook trains the final model on the Slurm cluster: `cbm_final` at 256 px, then its mixed-resolution fine-tune `cbm_final_resmixed`. [SageMaker](train-on-sagemaker.md) is the backup, and runs the same `scripts/train.py` command.
 
 - [Before you start](#before-you-start)
 - [Fill the data cache](#fill-the-data-cache)
@@ -100,9 +100,11 @@ MERMAIDSEG_ENV_FILE=/path/to/other.env bash slurm/launch_final.sh --skip-sync
 
 To submit only some runs, name them: `bash slurm/launch_final.sh cbm_final`.
 
-The 768 px run waits for the 256 px run:
+The fine-tune runs 50,000 updates on four GPUs. For each of two equally weighted microbatches per update, every rank uses the same uniformly drawn preset and random orientation. The third preset value is images per GPU. Validation uses a global batch of 32. Validation and export use 512 × 512 pixels. The two stages must share a label space and the same data pins. Start from a freshly trained 256 px checkpoint after a data or label change.
 
-- If `cbm_final` is not in the same submission, the launcher submits `cbm_final_res768` only when `outputs/model_checkpoints/cbm_final/model_final` exists and has not changed for 10 minutes. Otherwise it prints `waiting : cbm_final_res768 (needs …)` and submits nothing for it. Run the launcher again later.
+The mixed-resolution run waits for the 256 px run:
+
+- If `cbm_final` is not in the same submission, the launcher submits `cbm_final_resmixed` only when `outputs/model_checkpoints/cbm_final/model_final` exists and has not changed for 10 minutes. Otherwise it prints `waiting : cbm_final_resmixed (needs …)` and submits nothing for it. Run the launcher again later.
 
 The run settings are in `configs/training_config_cbm_final.yaml`, `configs/training_config_cbm_final_hires.yaml` and the header comment of `slurm/launch_final.sh`.
 
@@ -147,7 +149,7 @@ To keep the new wandb run separate from the old one, change `MERMAIDSEG_WANDB_ID
 | The launcher prints `cache check failed; nothing submitted` | Read the lines above it: each failed line says what to do. For a cache failure, run `scripts/sync_data.py` with the same data config and cache dir, or launch without `--skip-sync`. |
 | The launcher prints `encoder download failed; nothing submitted` | Check `HF_TOKEN` and access to the DINOv3 repo, then run the launcher again. |
 | The job fails because a dataset is not synced | The cache lacks a version, group or resize that the data config selects. Run the launcher again without `--skip-sync` to sync it. |
-| `cbm_final_res768` runs out of GPU memory | Set `FINAL_768_BATCH` and `FINAL_768_ACCUM` in `.env` (for example `FINAL_768_BATCH=4`, `FINAL_768_ACCUM=8`). The launcher sources `.env` after your shell, so shell values are used only when `.env` does not set them. Their product must stay 32, or the launcher refuses. |
+| `cbm_final_resmixed` runs out of GPU memory | Profile the failing shape and reduce its per-GPU count in the shared preset list. Restart under a fresh run name. |
 | A job is cancelled about a second after it starts, with no logs | Do not pass parameters with `sbatch --export=ALL,VAR=...`. A site prolog cancels such jobs. Pass them as arguments to `train.sbatch`. |
 | A multi-GPU job times out in a collective | The NCCL flight recorder writes each rank's last collectives to `logs/nccl_trace_<run>_<job id>_rank_*`. |
 

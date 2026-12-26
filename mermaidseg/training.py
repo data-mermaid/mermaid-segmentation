@@ -29,6 +29,7 @@ from mermaidseg.checkpoint import (
 from mermaidseg.config import TrainingConfig
 from mermaidseg.data.config import DataSection
 from mermaidseg.data.factory import build_datasets
+from mermaidseg.data.multi_resolution import MultiResolutionBatchSampler, MultiResolutionDataset
 from mermaidseg.dataset_reconciliation.artifact_meta import meta_path
 from mermaidseg.dataset_reconciliation.concept_source_mask import attach_source_rows
 from mermaidseg.dataset_reconciliation.label_space import (
@@ -400,15 +401,28 @@ def run(args: argparse.Namespace) -> None:
             f"{len(concept_source_mask.source_ids)} sources",
         )
 
-    train_loader = make_shuffled_loader(
-        dist_ctx, ConcatDataset(train_datasets), generator=train_generator, **loader_kwargs
-    )
+    mixed = cfg.training.multi_resolution
+    if mixed is None:
+        train_loader = make_shuffled_loader(
+            dist_ctx, ConcatDataset(train_datasets), generator=train_generator, **loader_kwargs
+        )
+        train_info = f"train batches: {len(train_loader)}"
+    else:
+        views = MultiResolutionDataset(train_datasets, section, mixed)
+        sampler = MultiResolutionBatchSampler(len(views), mixed, dist_ctx, train_generator)
+        train_kwargs = {
+            k: v for k, v in loader_kwargs.items() if k not in ("batch_size", "drop_last")
+        }
+        train_loader = DataLoader(
+            views, batch_sampler=sampler, generator=train_generator, **train_kwargs
+        )
+        train_info = f"train presets (H, W, images per GPU): {mixed.presets}"
     loader_kwargs["prefetch_factor"] = cfg.training.loader.val_prefetch_factor
     val_loader = make_shuffled_loader(
         dist_ctx, ConcatDataset(val_datasets), generator=val_generator, **loader_kwargs
     )
 
-    print0(dist_ctx, f"train batches: {len(train_loader)}   val batches: {len(val_loader)}")
+    print0(dist_ctx, f"{train_info}   val batches: {len(val_loader)}")
     concept_id2name = schema.channel_id2name()
     run_name = cfg.run_name
     if run_name is None:
@@ -533,7 +547,14 @@ def run(args: argparse.Namespace) -> None:
                     "loss/rank_relu_weight": cfg.training.taxonomic_loss.rank_relu_weight,
                     "loss/kl_weight": cfg.training.taxonomic_loss.kl_weight,
                     "data/resolution": args.resolution,
-                    "train/batch_size": cfg.training.batch_size,
+                    **(
+                        {"train/batch_size": cfg.training.batch_size}
+                        if mixed is None
+                        else {
+                            "train/presets": str(mixed.presets),
+                            "val/batch_size": cfg.training.batch_size,
+                        }
+                    ),
                     "train/grad_accum_steps": int(cfg.training.grad_accum_steps),
                     "train/world_size": dist_ctx.world_size,
                 }

@@ -63,7 +63,7 @@ def _training_section(argv: list[str]) -> dict[str, Any]:
 # ---------- same command as Slurm ----------
 
 
-@pytest.mark.parametrize(("name", "ngpu"), [("cbm_final", 4), ("cbm_final_res768", 4)])
+@pytest.mark.parametrize(("name", "ngpu"), [("cbm_final", 4), ("cbm_final_resmixed", 4)])
 def test_trainer_argv_matches_the_slurm_launcher(repo, job, name, ngpu):
     _, jobs = launchers._launch(repo, "final")
     submitted = launchers._runs(jobs)[name]
@@ -473,7 +473,7 @@ def test_main_creates_the_nccl_trace_dir_for_several_gpus(tmp_path, monkeypatch)
 
 
 def test_main_passes_the_init_channel_file_as_init_weights(tmp_path, monkeypatch):
-    execs = _stub_main(tmp_path, monkeypatch, ngpu=4, run="cbm_final_res768")
+    execs = _stub_main(tmp_path, monkeypatch, ngpu=4, run="cbm_final_resmixed")
     monkeypatch.setenv(BUILD_GIT_SHA_ENV, "abc123")
     init_dir = tmp_path / "init"
     init_dir.mkdir()
@@ -488,7 +488,7 @@ def test_main_passes_the_init_channel_file_as_init_weights(tmp_path, monkeypatch
 
 
 def test_main_without_the_init_file_raises_listing_the_init_channel(tmp_path, monkeypatch):
-    execs = _stub_main(tmp_path, monkeypatch, ngpu=4, run="cbm_final_res768")
+    execs = _stub_main(tmp_path, monkeypatch, ngpu=4, run="cbm_final_resmixed")
     monkeypatch.setenv(BUILD_GIT_SHA_ENV, "abc123")
     init_dir = tmp_path / "init"
     (init_dir / "model_checkpoints").mkdir(parents=True)
@@ -502,10 +502,10 @@ def test_main_without_the_init_file_raises_listing_the_init_channel(tmp_path, mo
 
 
 def test_main_resumes_from_the_restored_checkpoint_without_the_init_file(tmp_path, monkeypatch):
-    execs = _stub_main(tmp_path, monkeypatch, ngpu=4, run="cbm_final_res768")
+    execs = _stub_main(tmp_path, monkeypatch, ngpu=4, run="cbm_final_resmixed")
     monkeypatch.setenv(BUILD_GIT_SHA_ENV, "abc123")
     monkeypatch.setattr(entrypoint, "INIT_DIR", tmp_path / "no-init-channel")
-    run_dir = tmp_path / "out" / "model_checkpoints" / "cbm_final_res768"
+    run_dir = tmp_path / "out" / "model_checkpoints" / "cbm_final_resmixed"
     run_dir.mkdir(parents=True)
     (run_dir / "model_step10000").touch()
 

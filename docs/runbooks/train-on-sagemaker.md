@@ -12,7 +12,7 @@ Each job start downloads the channel again, also on a resume. The download is bi
 - [Test with dev runs](#test-with-dev-runs)
 - [Build or refresh the data cache](#build-or-refresh-the-data-cache)
 - [Launch cbm_final](#launch-cbm_final)
-- [Launch the 768 px fine-tune](#launch-the-768-px-fine-tune)
+- [Launch the mixed-resolution fine-tune](#launch-the-mixed-resolution-fine-tune)
 - [Follow a job](#follow-a-job)
 - [Resume a stopped or failed job](#resume-a-stopped-or-failed-job)
 - [Run in another region](#run-in-another-region)
@@ -65,7 +65,7 @@ To check the image locally before you merge, run `make sm-smoke`.
 
 The run YAMLs in `sagemaker/runs/dev/` run the same trainer for minutes to a few hours instead of weeks. Use them to check a new image before a final run.
 
-Launch them as in the sections below, with `SM_RUN_CONFIG=sagemaker/runs/dev/<file>`. `dev/smoke_res768.yaml` also needs `INIT_FROM_JOB=<a Completed dev/smoke.yaml job>`, and `dev/probe_res768.yaml` needs `INIT_FROM_JOB=<a Completed dev/probe.yaml job>`.
+Launch them as in the sections below, with `SM_RUN_CONFIG=sagemaker/runs/dev/<file>`. `dev/smoke_resmixed.yaml` also needs `INIT_FROM_JOB=<a Completed dev/smoke.yaml job>`, and `dev/probe_resmixed.yaml` needs `INIT_FROM_JOB=<a Completed dev/probe.yaml job>`.
 
 ## Build or refresh the data cache
 
@@ -86,7 +86,7 @@ When a pin changes, update the cache: if images change, build a new prefix; if o
    ```
 
 3. Upload the directory to a new prefix that names the date and the short commit of the checkout that ran the sync, for example `s3://$SM_DATA_CACHE_BUCKET/segmentation-cache/<YYYYMMDD>-<sha>/cache/`.
-4. Set `job.data_cache` in `cbm_final.yaml` and `cbm_final_res768.yaml` to the new prefix (`segmentation-cache/<YYYYMMDD>-<sha>/cache/`, with no bucket), and merge that change before you build the image.
+4. Set `job.data_cache` in `cbm_final.yaml` and `cbm_final_resmixed.yaml` to the new prefix (`segmentation-cache/<YYYYMMDD>-<sha>/cache/`, with no bucket), and merge that change before you build the image.
 5. Copy the new prefix to the `SM_DATA_CACHE_BUCKET` of every region you launch in, before you launch there. The launcher does not check that the prefix exists, so a missing prefix fails at job start.
 
 If only tables change, skip steps 3-5: upload the changed tables and markers over the current prefix in every region you launch in.
@@ -101,21 +101,23 @@ If only tables change, skip steps 3-5: upload the changed tables and markers ove
 
 2. Record the job name from the output. You need it to follow the job and to launch the fine-tune.
 
-## Launch the 768 px fine-tune
+## Launch the mixed-resolution fine-tune
 
-The 768 px run YAML sets `train.init_weights`, so `sm-validate`, `sm-dry-run` and `sm-launch` for it need `SM_RUN_CONFIG` and `INIT_FROM_JOB`. A resume takes `RESUME_FROM_JOB` instead, and the launcher refuses both together.
+Use a completed 256 px job built with the same pins and label space. The [Slurm recipe](train-on-slurm.md) describes the shared presets, accumulation and 512 px evaluation size.
+
+The mixed-resolution run YAML sets `train.init_weights`, so `sm-validate`, `sm-dry-run` and `sm-launch` for it need `SM_RUN_CONFIG` and `INIT_FROM_JOB`. A resume takes `RESUME_FROM_JOB` instead, and the launcher refuses both together.
 
 1. Wait for the `cbm_final` job to be `Completed`. If you resumed it, use the name of the resumed job that completed.
 2. Check the run YAML:
 
    ```bash
-   make sm-validate SM_RUN_CONFIG=sagemaker/runs/cbm_final_res768.yaml INIT_FROM_JOB=<cbm_final job name>
+   make sm-validate SM_RUN_CONFIG=sagemaker/runs/cbm_final_resmixed.yaml INIT_FROM_JOB=<cbm_final job name>
    ```
 
 3. Submit the job:
 
    ```bash
-   make sm-launch SM_RUN_CONFIG=sagemaker/runs/cbm_final_res768.yaml INIT_FROM_JOB=<cbm_final job name>
+   make sm-launch SM_RUN_CONFIG=sagemaker/runs/cbm_final_resmixed.yaml INIT_FROM_JOB=<cbm_final job name>
    ```
 
 ## Follow a job
