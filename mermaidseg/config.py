@@ -94,6 +94,16 @@ class LoaderConfig(_Strict):
     val_prefetch_factor: int
 
 
+_PatchSide = Annotated[int, Field(strict=True, gt=0, multiple_of=16)]
+_PerRank = Annotated[int, Field(strict=True, gt=0)]
+
+
+class MultiResolutionConfig(_Strict):
+    """Uniformly sampled (height, width, images per rank) triples for training."""
+
+    presets: list[tuple[_PatchSide, _PatchSide, _PerRank]] = Field(min_length=1)
+
+
 class TrainingConfig(_Strict):
     """The ``training`` section."""
 
@@ -112,6 +122,7 @@ class TrainingConfig(_Strict):
     iterations_per_val_epoch: int
     iterations_per_train_epoch: int
     batch_size: int
+    multi_resolution: MultiResolutionConfig | None = None
     seed: int
     loader: LoaderConfig
     stall_dump_sec: int

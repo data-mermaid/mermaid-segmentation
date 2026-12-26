@@ -1051,3 +1051,33 @@ def test_resolve_amp_dtype_normalises_case_and_separators(name):
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_resolve_amp_dtype_passes_a_torch_dtype_through(dtype):
     assert meta_module.resolve_amp_dtype(dtype) is dtype
+
+
+def test_unequal_rectangular_microbatches_have_equal_weight(minimal_config, make_meta_model):
+    images, labels = _images_labels(4)
+    first = (images[:3], labels[:3])
+    second = (images[3:].repeat(1, 1, 1, 2), labels[3:].repeat(1, 1, 2))
+
+    def run(name, batches, initial=None):
+        cfg = _standard_cfg(
+            minimal_config, iterations_per_train_epoch=1, grad_accum_steps=len(batches)
+        )
+        meta = make_meta_model(cfg, run_name=name)
+        if initial is not None:
+            meta.model.load_state_dict(initial)
+        for module in meta.model.modules():
+            if isinstance(module, torch.nn.Dropout):
+                module.p = 0
+        state = {key: value.clone() for key, value in meta.model.state_dict().items()}
+        grads = _capture_step_grads(meta)
+        meta.train_epoch(batches, evaluator=None, epoch=0)
+        assert meta.global_step == 1
+        return state, grads
+
+    state, mixed = run("mixed", [first, second])
+    _, a = run("square", [first], state)
+    _, b = run("wide", [second], state)
+    assert a.keys() == b.keys() == mixed.keys()
+    assert any(not torch.allclose(a[name], b[name]) for name in mixed)
+    for name, value in mixed.items():
+        torch.testing.assert_close(value, (a[name] + b[name]) / 2, atol=1e-5, rtol=1e-5)

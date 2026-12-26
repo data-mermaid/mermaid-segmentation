@@ -426,11 +426,11 @@ def test_decaying_configs_reach_zero_at_the_last_update(name):
 # ---------- training launchers ----------
 
 
-def test_final_runs_the_768_fine_tune_after_the_final_run(repo):
+def test_final_runs_the_mixed_fine_tune_after_the_final_run(repo):
     _, jobs = _launch(repo, "final")
     runs = _runs(jobs)
-    assert list(runs) == ["cbm_final", "cbm_final_res768"]
-    final, hires = runs["cbm_final"], runs["cbm_final_res768"]
+    assert list(runs) == ["cbm_final", "cbm_final_resmixed"]
+    final, hires = runs["cbm_final"], runs["cbm_final_resmixed"]
     for job in (final, hires):
         assert _arg(job, "--data-config") == "configs/data_config.yaml"
     assert _arg(final, "--training-config") == "configs/training_config_cbm_final.yaml"
@@ -438,9 +438,9 @@ def test_final_runs_the_768_fine_tune_after_the_final_run(repo):
     assert _opt(hires, "dependency") == "afterok:100001"
     assert _opt(hires, "gres") == "gpu:4"
     assert _arg(hires, "--init-weights") == "outputs/model_checkpoints/cbm_final/model_final"
-    assert _arg(hires, "--resolution") == "768"
+    assert _arg(hires, "--resolution") == "512"
     assert _arg(hires, "--training-config") == "configs/training_config_cbm_final_hires.yaml"
-    assert int(_arg(hires, "--batch-size")) * int(_arg(hires, "--grad-accum-steps")) == 32
+    assert "--batch-size" not in hires and "--grad-accum-steps" not in hires
     assert "--per-pixel-loss-weight" not in hires + final
 
 
@@ -638,22 +638,14 @@ def test_selecting_one_run_submits_only_that_run(repo):
     assert list(_runs(jobs)) == ["cbm_final"]
 
 
-def test_768_batch_and_accum_must_multiply_to_32(repo):
-    result = _run_launcher(
-        repo, "final", env_overrides={"FINAL_768_BATCH": "16", "FINAL_768_ACCUM": "4"}
-    )
-    assert result.returncode == 2
-    assert "not 32" in result.stderr
-
-
 # ---------- lib_launch.sh ----------
 
-_HIRES = "cbm_final_res768"
+_HIRES = "cbm_final_resmixed"
 _HIRES_SOURCE = "outputs/model_checkpoints/cbm_final/model_final"
 
 
 def _age_checkpoint(repo: Path, minutes: float) -> Path:
-    """Create the 768 run's source checkpoint, last written ``minutes`` ago."""
+    """Create the mixed run's source checkpoint, last written ``minutes`` ago."""
     path = repo / _HIRES_SOURCE
     path.parent.mkdir(parents=True)
     path.touch()

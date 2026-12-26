@@ -1350,3 +1350,44 @@ def test_relaunch_into_a_run_dir_with_a_differing_label_space_copy_is_refused_be
 
     assert loaded == []
     assert not (run_dir / "model.json").exists()
+
+
+def test_mixed_step_preserves_fixed_validation_and_export(
+    monkeypatch, tmp_path, mock_dinov3_encoder
+):
+    _, tracker = _install_smoke_fakes(monkeypatch, tmp_path, mock_dinov3_encoder)
+    output = tmp_path / "out"
+    args = _smoke_args(
+        tmp_path,
+        output,
+        tmp_path / "cache",
+        training_overrides={"concept_source_mask": "", "grad_accum_steps": 2},
+    )
+    config = Path(args.training_config)
+    raw = yaml.safe_load(config.read_text())
+    raw["training"]["multi_resolution"] = {"presets": [[112, 224, 1]]}
+    config.write_text(yaml.safe_dump(raw))
+    data_path = Path(args.data_config)
+    data = yaml.safe_load(data_path.read_text())
+    data["data"]["datasets"]["coralscapes_v2"]["train"]["transform"] = {
+        "RandomResizedCrop": {"size": [56, 56], "ratio": [0.75, 1.33], "scale": [0.2, 1.0]}
+    }
+    data_path.write_text(yaml.safe_dump(data))
+
+    # Exercise the actual training loop without needing fork-based DataLoader workers.
+    def local_loader(*a, **kwargs):
+        kwargs.update(
+            num_workers=0, persistent_workers=False, prefetch_factor=None, pin_memory=False
+        )
+        return DataLoader(*a, **kwargs)
+
+    monkeypatch.setattr(training, "DataLoader", local_loader)
+    training.run(args)
+    directory = output / "model_checkpoints" / SMOKE_RUN
+    sidecar = json.loads((directory / "model.json").read_text())
+    assert sidecar["preprocessing"]["size_hw"] == [SMOKE_RESOLUTION] * 2
+    assert tracker.params["val/batch_size"] == 2
+    assert "train/batch_size" not in tracker.params
+    checkpoint = torch.load(directory / "model_step1", weights_only=True)
+    assert checkpoint["config"]["training"]["multi_resolution"] == {"presets": [[112, 224, 1]]}
+    assert checkpoint["global_step"] == 1

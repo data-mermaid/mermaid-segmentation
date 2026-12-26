@@ -1,6 +1,6 @@
 """Checks for torchrun DDP: rank setup, sampler shards, and the collective helpers.
 
-The 768px job splits each 12-image microbatch into four contiguous shards of 3
+The fixed-size fixture splits each 12-image microbatch into four contiguous shards of 3
 and averages the shard losses. These tests lock that split, the loss-component
 reduce, and the cross-rank finite flag. No process group is started: the
 collectives are faked serially by ``LockstepRanks``. The window skip that uses

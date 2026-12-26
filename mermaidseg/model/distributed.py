@@ -1,4 +1,4 @@
-"""Multi-process data parallel (torchrun + DDP) for the 768px fine-tune.
+"""Multi-process data parallel (torchrun + DDP) for the mixed-resolution fine-tune.
 
 One process per GPU. Each rank trains on a contiguous slice of every global
 microbatch: rank ``r`` of ``W`` gets images ``[r * B / W, (r + 1) * B / W)``,

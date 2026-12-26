@@ -91,7 +91,7 @@ Points that take more than one file to see:
 - **One training entrypoint, many substrates.** `scripts/train.py` is the only way to train. Local
   shell, `slurm/launch_final.sh` (the default lane) and `scripts/sagemaker/` (`make sm-*`, the backup
   lane) are thin launchers that run it with the same configs. Keep substrate logic out of
-  `mermaidseg/`. The final model is two runs: `cbm_final` (256 px crops) and the 768 px fine-tune
+  `mermaidseg/`. The final model is two runs: `cbm_final` (256 px crops) and the mixed-resolution fine-tune
   (`training_config_cbm_final_hires.yaml`, `--init-weights` from `cbm_final`, DDP through torchrun in
   `mermaidseg/model/distributed.py`).
 - **Configs are strict.** `mermaidseg/config.py` makes every key required and makes an unknown key
